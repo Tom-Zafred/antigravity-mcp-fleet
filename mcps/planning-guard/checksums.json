@@ -1,0 +1,23 @@
+{
+  "schema": "agy-gist-checksums-v1",
+  "algorithm": "sha256-lf",
+  "gistId": "8b9baeb32cb2451c2c4d115a4e49ae8e",
+  "files": {
+    "Antigravity_RFC_Two_Stage_Planning_and_Alignment.md": "071ae2c81ccdc017f7062905b95eebec846bc95a57b48e79686ca491c951e13f",
+    "LICENSE": "a86c56ae1cb16fed0db8fa14805154ceea4121f0289f8a316a5abc62fb47f51e",
+    "NOTICE": "e4a443a997d410d32a9d7f326b85006832c6f2fd9e3ea7ae6cb073be1244767f",
+    "README.md": "6f6f6f87747b6a6946ff9dfd14716ebbfa2862e12291487e25931e40804f2ce4",
+    "install.js": "4f7c127e21ebe8175afc6805f6ce08c768cd7a142f16fcaf12a5eef905b430af",
+    "instructions.md": "7fd2a79ed44422b351886f8edcbb5c481dca6bbc6aa6348865617779813ff8af",
+    "package.json": "06f3b765f28778d7f3c9e9bc7aa2cde426ab53d97fb3194f9f197f65941649d5",
+    "pg_compiler.js": "30247bb050a2aa1eb0213ee442136cdbd9663b4b6eb2e274d200a6ca3d9ab95e",
+    "pg_defects.js": "6912bcd93095a5289712ea27a44fbd23f35f53c46b6e794d676a694999c4e2af",
+    "pg_handlers.js": "9eebd1c1f3d8df954c47ff559d33ad3a6a4b757564b7ba0f819b5752c88858e1",
+    "pg_state.js": "690c17a21c502abdbb7e9ebfcb8eb01316638197c3f2d3d26f62fb76ab86e4eb",
+    "pg_telemetry.js": "b18ffc2f90e3e6a5dc3b966fa5f93e549275cec4846125610011d8456c9b2bc6",
+    "pg_verifier.js": "d933281d59aa5e21c97f824114aa3005b81cd5852b9cc617a937a3dd5ba64b8a",
+    "server.js": "2c07c3883cc79d34680e917b04c996ec044c3a7d06524f87e3651f608c6d012c",
+    "uninstall.js": "2d4b78b4618fa53910d2ee6373a3163f49ba92d915beb447b75c9645afcb53a1",
+    "verify.js": "65af7768f36e9d873f3994b49ee52013d46cb140553c125ead0d3ea0ad4fc307"
+  }
+}

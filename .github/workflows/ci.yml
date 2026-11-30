@@ -1,0 +1,119 @@
+name: Antigravity MCP Fleet 3-OS CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-fleet:
+    name: Verify Fleet (${{ matrix.os }} / Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+        node:
+          - "24"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Initialise isolated CI HOME and USERPROFILE
+        shell: bash
+        run: |
+          ISOLATED_HOME="$(node -e "const fs=require('node:fs'),os=require('node:os'),path=require('node:path');const d=fs.mkdtempSync(path.join(os.tmpdir(),'agy-ci-home-'));console.log(d);")"
+          echo "HOME=$ISOLATED_HOME" >> "$GITHUB_ENV"
+          echo "USERPROFILE=$ISOLATED_HOME" >> "$GITHUB_ENV"
+          echo "AGY_SKIP_MCP_REFRESH=1" >> "$GITHUB_ENV"
+
+      - name: Syntax check all MCP servers, bundle installers, and scripts
+        shell: bash
+        run: |
+          node <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { execFileSync } = require('node:child_process');
+          const roots = ['mcps', 'bundle', 'scripts'];
+          let checked = 0;
+          function walk(dir) {
+            if (!fs.existsSync(dir)) return;
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === '.svn') continue;
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) walk(full);
+              else if (entry.isFile() && /\.(?:js|cjs)$/i.test(entry.name)) {
+                execFileSync(process.execPath, ['-c', full], { stdio: 'inherit' });
+                checked++;
+              }
+            }
+          }
+          for (const r of roots) walk(r);
+          console.log('Syntax check passed for ' + checked + ' JS files.');
+          EOF
+
+      - name: Run Adversarial Verification Fixture (v1.1.0)
+        shell: bash
+        run: node tests/adversarial_verification_fixture.mjs
+
+      - name: Run Public Fleet Honesty, Tool Count & Checksum Verifier
+        shell: bash
+        run: node scripts/verify_public_fleet.js
+
+      - name: Verify workbench-guard --profile=core (15 tools)
+        shell: bash
+        run: |
+          node <<'EOF'
+          const assert = require('node:assert/strict');
+          const { spawnSync } = require('node:child_process');
+          const initReq = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {} } });
+          const listReq = JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+          const res = spawnSync(process.execPath, ['mcps/workbench-guard/server.js', '--profile=core'], {
+            input: initReq + '\n' + listReq + '\n',
+            encoding: 'utf8',
+            timeout: 10000
+          });
+          assert.strictEqual(res.status, 0, res.stderr || 'non-zero exit');
+          const msg = res.stdout.split(/\r?\n/).filter((l) => l.trim().startsWith('{')).map((l) => JSON.parse(l)).find((m) => m.id === 2);
+          assert.ok(msg && msg.result && Array.isArray(msg.result.tools), 'missing tools/list response');
+          assert.strictEqual(msg.result.tools.length, 15, 'expected 15 core tools, got ' + msg.result.tools.length);
+          console.log('Verified workbench-guard --profile=core: 15 tools');
+          EOF
+
+      - name: Run workbench-guard verification suite
+        shell: bash
+        run: node mcps/workbench-guard/verify.js
+
+      - name: Run session-guard verification suite
+        shell: bash
+        run: node mcps/session-guard/verify.js
+
+      - name: Run planning-guard verification suite
+        shell: bash
+        run: node mcps/planning-guard/verify.js
+
+      - name: Run governance-guard verification suite (default sync mode)
+        shell: bash
+        run: node mcps/governance-guard/verify.js
+
+      - name: Run governance-guard verification suite (copy-hash sync mode)
+        shell: bash
+        env:
+          AGY_GOVERNANCE_SYNC_MODE: copy-hash
+        run: node mcps/governance-guard/verify.js

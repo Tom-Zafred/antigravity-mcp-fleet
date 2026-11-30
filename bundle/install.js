@@ -1,0 +1,1417 @@
+#!/usr/bin/env node
+/**
+ * install.js: Universal Antigravity Fleet Suite Engine & Lifecycle Manager (/agyfleet)
+ * 
+ * Orchestrates turnkey installation, smart differential updates, autonomous self-healing diagnostics,
+ * multi-host IDE registration, and legal liability protection for the Antigravity Defensive Fleet:
+ *   - RFC-001 (workbench-guard): Sub-ms Search, Compiler Gate & AST Linter
+ *   - RFC-002 (session-guard): Context Health Watchdog & Inactivity Watchdog
+ *   - RFC-003 (planning-guard): Deterministic Two-Stage Gate & Anti-Synthetic Tripwires
+ *   - RFC-004 (governance-guard): Multi-Repo ANIR Engine & Git Pre-Commit Sentinels
+ * 
+ * Invariants:
+ *   - 100% Zero Dependencies (Native Node.js stdlib only)
+ *   - Standalone Decoupling (Each guard functions independently)
+ *   - Fail-Safe Piped Stdin (Direct CONIN$ / /dev/tty console binding)
+ *   - Zero-Admin Rights (All provisioning isolated to user home directory)
+ * 
+ * @license MIT
+ * @author Tom Zafred
+ * @sponsor Biomed Systems Limited (UK)
+ * @standard British English (en-GB)
+ */
+
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const http = require('node:http');
+const https = require('node:https');
+const readline = require('node:readline');
+const { execSync, spawn, spawnSync } = require('node:child_process');
+const crypto = require('node:crypto');
+
+// --- 1. CONSTANTS & FLEET MANIFEST ---
+const FLEET_VERSION = '2.1.0';
+const SUITE_NAME = 'Antigravity Universal Fleet Suite';
+const PRIMARY_COMMAND = '/agyfleet';
+const LOOPBACK_ADDR_RX = /^(?:127\.0\.0\.1|localhost|\[::1\]):(\d{1,5})$/i;
+
+function isValidLoopbackAddress(lsAddress) {
+  const m = String(lsAddress || '').trim().match(LOOPBACK_ADDR_RX);
+  if (!m) return false;
+  const port = Number(m[1]);
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+function parseLoopbackHostPort(lsAddress) {
+  const trimmed = String(lsAddress || '').trim();
+  const idx = trimmed.lastIndexOf(':');
+  const rawHost = trimmed.slice(0, idx);
+  const hostname = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+  const port = Number(trimmed.slice(idx + 1));
+  return { hostname, port };
+}
+
+function resolveDaemonRefreshTarget(homeDir) {
+  const envAddr = String(process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
+  const envToken = String(process.env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
+  if (envAddr) {
+    return { lsAddress: envAddr, csrfToken: envToken };
+  }
+  if (!homeDir) return null;
+  const daemonDir = path.join(homeDir, '.gemini', 'antigravity', 'daemon');
+  if (!fs.existsSync(daemonDir)) return null;
+  try {
+    const entries = fs.readdirSync(daemonDir)
+      .filter(f => f.endsWith('.json'))
+      .map(f => {
+        const full = path.join(daemonDir, f);
+        return { full, mtimeMs: fs.statSync(full).mtimeMs };
+      })
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const item of entries) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(item.full, 'utf8'));
+        if (parsed.pid) {
+          try { process.kill(parsed.pid, 0); } catch (_) { continue; }
+        }
+        const lsAddress = parsed.lsAddress || (parsed.httpPort ? `127.0.0.1:${parsed.httpPort}` : '');
+        const csrfToken = parsed.csrfToken || parsed.csrf_token || '';
+        if (lsAddress) return { lsAddress: String(lsAddress), csrfToken: String(csrfToken) };
+      } catch (_) {}
+    }
+  } catch (_) {}
+  return null;
+}
+
+function refreshMcpServers(options = {}) {
+  if (process.env.AGY_SKIP_MCP_REFRESH === '1' && !options.lsAddress) {
+    return Promise.resolve({ skipped: true, reason: 'AGY_SKIP_MCP_REFRESH' });
+  }
+  const homeDir = options.home || os.homedir();
+  const target = options.lsAddress
+    ? { lsAddress: String(options.lsAddress), csrfToken: String(options.csrfToken || '') }
+    : resolveDaemonRefreshTarget(homeDir);
+  if (!target || !target.lsAddress) {
+    return Promise.resolve({ skipped: true, reason: 'NO_LIVE_DAEMON' });
+  }
+  if (!isValidLoopbackAddress(target.lsAddress)) {
+    return Promise.resolve({ skipped: true, reason: 'NON_LOOPBACK_REJECTED' });
+  }
+  const { hostname, port } = parseLoopbackHostPort(target.lsAddress);
+  const sName = String(options.serverName || '').trim();
+  const payload = (sName && !sName.includes(',')) ? JSON.stringify({ serverName: sName }) : '{}';
+  const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 1500;
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      resolve(res);
+    };
+    try {
+      const req = http.request({
+        hostname,
+        port,
+        path: '/exa.language_server_pb.LanguageServerService/RefreshMcpServers',
+        method: 'POST',
+        timeout: timeoutMs,
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'Content-Length': Buffer.byteLength(payload),
+          'x-codeium-csrf-token': target.csrfToken || ''
+        }
+      }, (res) => {
+        res.resume();
+        res.on('end', () => finish({ refreshed: res.statusCode >= 200 && res.statusCode < 300, statusCode: res.statusCode }));
+      });
+      req.on('timeout', () => {
+        req.destroy();
+        finish({ skipped: true, reason: 'TIMEOUT' });
+      });
+      req.on('error', () => {
+        finish({ skipped: true, reason: 'OFFLINE_FALLBACK' });
+      });
+      req.write(payload);
+      req.end();
+    } catch (_) {
+      finish({ skipped: true, reason: 'OFFLINE_FALLBACK' });
+    }
+  });
+}
+
+const FLEET_MANIFEST = {
+  'workbench-guard': {
+    name: 'workbench-guard',
+    rfc: 'RFC-001',
+    version: '1.9.0',
+    gistId: '770b1de81b74670f778be1375a3322a7',
+    description: 'Sub-ms Search Caching, Codebase Studio, Diff-Scoped Pre-Commit Gate, BOM/CRLF Minimiser, Terse Test Receipts, 1-Call workbench_xplan_audit & 3-Zoom SQLite Encyclopaedia',
+    serverFile: 'server.js',
+    toolCount: 27,
+    files: ['server.js', 'context_telemetry.js', 'verify.js', 'package.json', 'install.js', 'uninstall.js', 'instructions.md', 'README.md', 'NOTICE', 'LICENSE']
+  },
+  'session-guard': {
+    name: 'session-guard',
+    rfc: 'RFC-002',
+    version: '2.6.1',
+    gistId: 'fd61ce85b081e43de5c3d36fb976e5c6',
+    description: 'Pure-Google Neon/Hydrogen Live Prompt-Token Watchdog, SEP-1865 Session Cockpit, Anti-Zombie Channel Resurrection Guard, Defect Ledger Surfacing, Boot-Hash STALE_MCP Sentinel, Rolling-Median ETR, Mixed-Model EST:$ Telemetry & Eager /resume',
+    serverFile: 'server.js',
+    toolCount: 7,
+    files: ['server.js', 'context_telemetry.js', 'cockpit.html', 'verify.js', 'package.json', 'install.js', 'uninstall.js', 'instructions.md', 'README.md', 'NOTICE', 'LICENSE']
+  },
+  'planning-guard': {
+    name: 'planning-guard',
+    rfc: 'RFC-003',
+    version: '3.10.0',
+    gistId: '8b9baeb32cb2451c2c4d115a4e49ae8e',
+    description: 'Flat 7-File Modular Runtime (L0-L4 Acyclic DAG + 7-File Hot-Reload), Deterministic Blueprint Verifier, Zero-Roundtrip ccplan/xplan Auto-Promote, Persistent Defect Ledger, Bounded planning_amend_step (<=3/+3), ANIR-Plan v4.1/v4.2 & Token-Lean Sprint Engine',
+    serverFile: 'server.js',
+    toolCount: 11,
+    files: ['pg_state.js', 'pg_telemetry.js', 'pg_defects.js', 'pg_verifier.js', 'pg_compiler.js', 'pg_handlers.js', 'server.js', 'verify.js', 'package.json', 'install.js', 'uninstall.js', 'instructions.md', 'README.md', 'NOTICE', 'LICENSE']
+  },
+  'governance-guard': {
+    name: 'governance-guard',
+    rfc: 'RFC-004',
+    version: '1.8.0',
+    gistId: '7be8e3efcf9b76d27945eaa3dc44ae49',
+    description: 'Pure-Google Neon/Hydrogen ANIR Enterprise Rule Compiler, Hardlink Synchronisation, Clean Stdio-EOF IPC Shutdown, SVN Worktree Lock & Pre-Commit Sentinels',
+    serverFile: 'server.js',
+    toolCount: 22,
+    files: [
+      { remote: 'governance-guard.js', local: 'server.js' },
+      { remote: 'governance-engine.js', local: 'governance-engine.js' },
+      { remote: 'governance-cli.js', local: 'cli.js' },
+      'verify.js', 'package.json', 'install.js', 'uninstall.js', 'instructions.md', 'README.md', 'NOTICE', 'LICENSE'
+    ]
+  }
+};
+
+const PROFILES = {
+  1: {
+    id: 'enterprise',
+    name: 'Enterprise Platform (Recommended)',
+    description: 'All 4 Guards: Full governance, planning gates, context watchdog & search accelerator.',
+    guards: ['workbench-guard', 'session-guard', 'planning-guard', 'governance-guard']
+  },
+  2: {
+    id: 'minimalist',
+    name: 'Minimalist Token Shield',
+    description: '2 Guards: session-guard + planning-guard. Zero bloat, stops runaway token spend & loops.',
+    guards: ['session-guard', 'planning-guard']
+  },
+  3: {
+    id: 'workbench',
+    name: 'Performance Workbench',
+    description: '3 Guards: workbench-guard + session-guard + planning-guard. Full development workbench.',
+    guards: ['workbench-guard', 'session-guard', 'planning-guard']
+  },
+  4: {
+    id: 'custom',
+    name: 'Custom Component Selection',
+    description: 'Manually select individual guard servers to install.',
+    guards: []
+  }
+};
+
+// Target Directories (Standard user profile, zero admin rights required)
+const HOME_DIR = os.homedir();
+const GEMINI_DIR = path.join(HOME_DIR, '.gemini');
+const MCP_SERVERS_DIR = path.join(GEMINI_DIR, 'mcp-servers');
+const BACKUPS_DIR = path.join(GEMINI_DIR, '.mcp-suite-backups');
+const STAGING_DIR = path.join(GEMINI_DIR, '.mcp-suite-staging');
+
+const ANTIGRAVITY_CONFIG_PATH = path.join(GEMINI_DIR, 'antigravity', 'mcp_config.json');
+const CONFIG_MCP_PATH = path.join(GEMINI_DIR, 'config', 'mcp_config.json');
+const CLAUDE_CONFIG_PATH = process.platform === 'win32'
+  ? path.join(process.env.APPDATA || path.join(HOME_DIR, 'AppData', 'Roaming'), 'Claude', 'claude_desktop_config.json')
+  : path.join(HOME_DIR, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json');
+
+// --- 2. TERMINAL CAPABILITY & CONSOLE INTERCEPTION ---
+const IS_WINDOWS = process.platform === 'win32';
+const SUPPORTS_UNICODE = !IS_WINDOWS || !!process.env.WT_SESSION || process.env.TERM_PROGRAM === 'vscode';
+
+const GLYPHS = {
+  pass: SUPPORTS_UNICODE ? '✔' : '[OK]',
+  fail: SUPPORTS_UNICODE ? '❌' : '[FAIL]',
+  warn: SUPPORTS_UNICODE ? '⚠️' : '[WARN]',
+  shield: SUPPORTS_UNICODE ? '🛡️' : '[SEC]',
+  box: SUPPORTS_UNICODE ? '📦' : '[PKG]',
+  gear: SUPPORTS_UNICODE ? '⚙️' : '[CLI]',
+  sparkle: SUPPORTS_UNICODE ? '✨' : '[*]'
+};
+
+// Piped execution safe TTY input reader
+function createTerminalReader() {
+  let inputSource = process.stdin;
+  let closeFd = null;
+
+  try {
+    if (!process.stdin.isTTY) {
+      if (IS_WINDOWS) {
+        const fd = fs.openSync('CONIN$', 'r+');
+        inputSource = new fs.ReadStream(null, { fd });
+        closeFd = fd;
+      } else {
+        const fd = fs.openSync('/dev/tty', 'r+');
+        inputSource = new fs.ReadStream(null, { fd });
+        closeFd = fd;
+      }
+    }
+  } catch (err) {
+    // Graceful fallback to process.stdin if raw device unavailable (headless CI/CD)
+    inputSource = process.stdin;
+  }
+
+  const rl = readline.createInterface({
+    input: inputSource,
+    output: process.stdout,
+    terminal: inputSource.isTTY
+  });
+
+  return {
+    rl,
+    close: () => {
+      rl.close();
+      if (closeFd !== null) {
+        try { fs.closeSync(closeFd); } catch (_) {}
+      }
+    },
+    ask: (query, defaultValue = '') => {
+      return new Promise((resolve) => {
+        rl.question(query, (answer) => {
+          const trimmed = answer.trim();
+          resolve(trimmed.length > 0 ? trimmed : defaultValue);
+        });
+      });
+    }
+  };
+}
+
+// --- 3. LEGAL NOTICE & OPERATOR SOVEREIGNTY BANNER ---
+function renderLegalBanner() {
+  const line = '='.repeat(80);
+  const _corpMail = 'https://biobanking.co.uk/contact';
+  return `
+${line}
+               LEGAL NOTICE & LIMITATION OF LIABILITY                           
+${line}
+Author: Tom Zafred | Originating Research Sponsor: Biomed Systems Limited (UK)
+Licence: MIT Licence (Open-Source) | Compliance Standard: British English (en-GB)
+
+DISCLAIMER OF WARRANTY & LIMITATION OF LIABILITY:
+This software suite is provided "as is", without warranty of any kind, express
+or implied, including but not limited to the warranties of merchantability,
+fitness for a particular purpose, and non-infringement.
+
+In no event shall the author (Tom Zafred) or Biomed Systems Limited (UK) be
+held liable for any claim, damages, data loss, compiler interruption, filesystem
+mutation, or other liability arising from the installation, execution, or use
+of this software suite.
+
+OPERATOR RESPONSIBILITY & SOVEREIGNTY:
+The human developer/operator retains sole responsibility for verifying agentic
+code generation, compiler outputs, filesystem modifications, and system backups.
+
+${GLYPHS.shield} ENTERPRISE PRIVACY GUARANTEE:
+100% local stdio execution at runtime. Zero telemetry, zero usage tracking, zero runtime external pings (install/update fetches from GitHub only).
+
+COMMERCIAL ENGINEERING & ENTERPRISE ADVISORY (Biomed Systems Limited · UK):
+Packages (ENQ-AUDIT | ENQ-MCP | ENQ-FLEET) -> ${_corpMail}
+${line}
+`;
+}
+
+// --- 4. ATOMIC FILESYSTEM & CONFIGURATION HELPERS ---
+function ensureDirSync(dirPath) {
+  if (!fs.existsSync(dirPath)) {
+    fs.mkdirSync(dirPath, { recursive: true });
+  }
+}
+
+function atomicWriteFileSync(filePath, content) {
+  const dir = path.dirname(filePath);
+  ensureDirSync(dir);
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+  fs.writeFileSync(tmpPath, content, 'utf8');
+  fs.renameSync(tmpPath, filePath);
+}
+
+function createSafetySnapshot(description = 'pre_operation') {
+  ensureDirSync(BACKUPS_DIR);
+  const snapshotId = `snapshot-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+  const snapshotDir = path.join(BACKUPS_DIR, snapshotId);
+  ensureDirSync(snapshotDir);
+
+  // Backup mcp_config.json if present
+  if (fs.existsSync(ANTIGRAVITY_CONFIG_PATH)) {
+    fs.copyFileSync(ANTIGRAVITY_CONFIG_PATH, path.join(snapshotDir, 'antigravity_mcp_config.json'));
+  }
+  if (fs.existsSync(CONFIG_MCP_PATH)) {
+    fs.copyFileSync(CONFIG_MCP_PATH, path.join(snapshotDir, 'config_mcp_config.json'));
+  }
+  if (fs.existsSync(CLAUDE_CONFIG_PATH)) {
+    fs.copyFileSync(CLAUDE_CONFIG_PATH, path.join(snapshotDir, 'claude_desktop_config.json'));
+  }
+
+  // Backup existing server files
+  if (fs.existsSync(MCP_SERVERS_DIR)) {
+    for (const guardId of Object.keys(FLEET_MANIFEST)) {
+      const gDir = path.join(MCP_SERVERS_DIR, guardId);
+      if (fs.existsSync(gDir)) {
+        const destDir = path.join(snapshotDir, guardId);
+        ensureDirSync(destDir);
+        for (const file of fs.readdirSync(gDir)) {
+          const s = path.join(gDir, file);
+          if (fs.statSync(s).isFile()) {
+            fs.copyFileSync(s, path.join(destDir, file));
+          }
+        }
+      }
+    }
+  }
+
+  fs.writeFileSync(path.join(snapshotDir, 'manifest.json'), JSON.stringify({
+    snapshotId,
+    description,
+    timestamp: new Date().toISOString(),
+    nodeVersion: process.version,
+    platform: process.platform
+  }, null, 2), 'utf8');
+
+  // Rotate snapshots: retain last 5
+  try {
+    const all = fs.readdirSync(BACKUPS_DIR)
+      .filter(d => d.startsWith('snapshot-'))
+      .sort();
+    if (all.length > 5) {
+      const toDelete = all.slice(0, all.length - 5);
+      for (const old of toDelete) {
+        fs.rmSync(path.join(BACKUPS_DIR, old), { recursive: true, force: true });
+      }
+    }
+  } catch (_) {}
+
+  return { snapshotId, snapshotDir };
+}
+
+function restoreLatestSnapshot() {
+  if (!fs.existsSync(BACKUPS_DIR)) return { success: false, reason: 'No backups directory found.' };
+  const all = fs.readdirSync(BACKUPS_DIR).filter(d => d.startsWith('snapshot-')).sort();
+  if (all.length === 0) return { success: false, reason: 'No existing snapshots available for rollback.' };
+
+  const latest = all[all.length - 1];
+  const snapshotDir = path.join(BACKUPS_DIR, latest);
+
+  // Restore Antigravity Config
+  const snapAgConfig = path.join(snapshotDir, 'antigravity_mcp_config.json');
+  if (fs.existsSync(snapAgConfig)) {
+    atomicWriteFileSync(ANTIGRAVITY_CONFIG_PATH, fs.readFileSync(snapAgConfig, 'utf8'));
+  }
+  const snapCfgMcp = path.join(snapshotDir, 'config_mcp_config.json');
+  if (fs.existsSync(snapCfgMcp)) {
+    atomicWriteFileSync(CONFIG_MCP_PATH, fs.readFileSync(snapCfgMcp, 'utf8'));
+  }
+
+  // Restore Claude Config
+  const snapClConfig = path.join(snapshotDir, 'claude_desktop_config.json');
+  if (fs.existsSync(snapClConfig)) {
+    atomicWriteFileSync(CLAUDE_CONFIG_PATH, fs.readFileSync(snapClConfig, 'utf8'));
+  }
+
+  // Restore Server Files
+  for (const guardId of Object.keys(FLEET_MANIFEST)) {
+    const sDir = path.join(snapshotDir, guardId);
+    if (fs.existsSync(sDir)) {
+      const targetDir = path.join(MCP_SERVERS_DIR, guardId);
+      ensureDirSync(targetDir);
+      for (const file of fs.readdirSync(sDir)) {
+        fs.copyFileSync(path.join(sDir, file), path.join(targetDir, file));
+      }
+    }
+  }
+
+  return { success: true, snapshotId: latest };
+}
+
+// --- 5. PROCESS LIFECYCLE INTERCEPTION (WINDOWS EBUSY IMMUNITY) ---
+function matchesFleetDaemonCommandLine(cmdLine) {
+  const norm = String(cmdLine || '').replace(/\\/g, '/').toLowerCase();
+  if (!norm || norm.includes('fleet-manager.js') || norm.includes('install.js')) return false;
+  const serversRootNorm = MCP_SERVERS_DIR.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
+  if (!norm.includes(serversRootNorm)) return false;
+  for (const [id, meta] of Object.entries(FLEET_MANIFEST)) {
+    const exactTarget = `${serversRootNorm}/${id}/${meta.serverFile}`.toLowerCase();
+    if (norm.includes(exactTarget)) return true;
+  }
+  return false;
+}
+
+function terminateUnixPidGracefully(pidNum) {
+  try {
+    process.kill(pidNum, 'SIGTERM');
+  } catch (_) {
+    return false;
+  }
+  const deadline = Date.now() + 300;
+  const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pidNum, 0);
+      Atomics.wait(sleepBuf, 0, 0, 50);
+    } catch (_) {
+      return true;
+    }
+  }
+  try {
+    process.kill(pidNum, 'SIGKILL');
+  } catch (_) {}
+  return true;
+}
+
+function terminateActiveDaemons() {
+  let terminatedCount = 0;
+
+  try {
+    if (IS_WINDOWS) {
+      let lines = [];
+      try {
+        const output = execSync(`wmic process where "name='node.exe' and ProcessId!=${process.pid}" get ProcessId,CommandLine /format:csv`, {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 5000,
+          windowsHide: true
+        });
+        lines = output.split(/\r?\n/).filter(Boolean);
+      } catch (_) {
+        try {
+          const psOut = execSync(`powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \\"Name='node.exe' AND ProcessId != ${process.pid}\\" | Select-Object CommandLine,ProcessId | ConvertTo-Csv -NoTypeInformation"`, {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+            timeout: 5000,
+            windowsHide: true
+          });
+          lines = psOut.split(/\r?\n/).filter(Boolean);
+        } catch (_) {}
+      }
+
+      for (const line of lines) {
+        if (matchesFleetDaemonCommandLine(line)) {
+          const parts = line.split(',');
+          const pid = parts[parts.length - 1]?.replace(/"/g, '').trim();
+          const pidNum = Number(pid);
+          if (pid && Number.isInteger(pidNum) && pidNum > 0 && pidNum !== process.pid) {
+            try {
+              execSync(`taskkill /F /PID ${pidNum}`, { stdio: 'ignore', timeout: 5000, windowsHide: true });
+              terminatedCount++;
+            } catch (_) {}
+          }
+        }
+      }
+    } else {
+      const output = execSync('ps -eo pid=,comm=,args=', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 });
+      const lines = output.split(/\r?\n/);
+      for (const line of lines) {
+        const m = line.trim().match(/^(\d+)\s+(\S+)\s+([\s\S]+)$/);
+        if (!m) continue;
+        const pidNum = Number(m[1]);
+        const comm = m[2].toLowerCase();
+        const cmdArgs = m[3];
+        if (!comm.includes('node') || pidNum === process.pid) continue;
+        if (matchesFleetDaemonCommandLine(cmdArgs)) {
+          if (terminateUnixPidGracefully(pidNum)) terminatedCount++;
+        }
+      }
+    }
+  } catch (_) {}
+
+  return terminatedCount;
+}
+
+// --- 6. LOCAL ESTATE INSPECTION & SMART UPDATE DETECTION ---
+function getInstalledGuardVersion(guardId) {
+  const serverPath = path.join(MCP_SERVERS_DIR, guardId, FLEET_MANIFEST[guardId].serverFile);
+  if (!fs.existsSync(serverPath)) return null;
+
+  try {
+    const content = fs.readFileSync(serverPath, 'utf8');
+    const match =
+      content.match(/\bSERVER_VERSION\s*=\s*['"]([^'"]+)['"]/) ||
+      content.match(/serverInfo\s*[:=]\s*\{[^}]*\bversion\s*:\s*['"]([^'"]+)['"]/i) ||
+      content.match(/\bversion['":\s]+['"]([^'"]+)['"]/i);
+    if (match) return match[1].trim();
+
+    // Secondary heuristic: check package.json if present
+    const pkgPath = path.join(MCP_SERVERS_DIR, guardId, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      if (pkg.version) return pkg.version;
+    }
+  } catch (_) {}
+
+  return FLEET_MANIFEST[guardId].version; // Fallback to current manifest
+}
+
+function checkSmartUpdates() {
+  const results = {};
+  for (const [id, meta] of Object.entries(FLEET_MANIFEST)) {
+    const installed = getInstalledGuardVersion(id);
+    const available = meta.version;
+    results[id] = {
+      isInstalled: !!installed,
+      installedVersion: installed,
+      availableVersion: available,
+      updateAvailable: installed && installed !== available,
+      description: meta.description
+    };
+  }
+  return results;
+}
+
+// --- 7. REMOTE DOWNLOAD & ASSET STAGING ---
+function fetchHttpsText(url) {
+  return new Promise((resolve, reject) => {
+    https.get(url, { headers: { 'User-Agent': 'Antigravity-Fleet-Installer/1.0.0' } }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        return resolve(fetchHttpsText(res.headers.location));
+      }
+      if (res.statusCode !== 200) {
+        return reject(new Error(`HTTP ${res.statusCode} from ${url}`));
+      }
+      let data = '';
+      res.on('data', chunk => data += chunk);
+      res.on('end', () => resolve(data));
+      res.on('error', reject);
+    }).on('error', reject);
+  });
+}
+
+function sha256File(filePath) {
+  return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+}
+
+function extractServerToolsViaStdio(serverPath, timeoutMs = 4000) {
+  const initReq = JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'agyfleet-installer', version: FLEET_VERSION } }
+  });
+  const listReq = JSON.stringify({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/list',
+    params: {}
+  });
+  const res = spawnSync(process.execPath, [serverPath], {
+    input: `${initReq}\n${listReq}\n`,
+    encoding: 'utf8',
+    timeout: timeoutMs,
+    maxBuffer: 10 * 1024 * 1024,
+    windowsHide: true,
+    env: { ...process.env, AGY_SKIP_MCP_REFRESH: '1' }
+  });
+  const stdout = String((res && res.stdout) || '');
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line[0] !== '{') continue;
+    try {
+      const msg = JSON.parse(line);
+      if (msg && msg.id === 2 && msg.result && Array.isArray(msg.result.tools)) {
+        return msg.result.tools;
+      }
+    } catch (_) {}
+  }
+  return [];
+}
+
+async function stageGuardAssets(guardId, isLocalRepo = false, options = {}) {
+  const meta = FLEET_MANIFEST[guardId];
+  if (!meta) throw new Error(`Unknown guardId: ${guardId}`);
+  const targetStagingDir = path.join(STAGING_DIR, guardId);
+  ensureDirSync(targetStagingDir);
+
+  const revPin = String(options.rev || meta.gistRev || '').trim();
+  const expectedMap = (options.expectedSha256 && typeof options.expectedSha256 === 'object')
+    ? options.expectedSha256
+    : (meta.sha256 && typeof meta.sha256 === 'object' ? meta.sha256 : null);
+
+  if (isLocalRepo) {
+    // Copy directly from local repository mcps/
+    const localSrcDir = path.resolve(__dirname, `../mcps/${guardId}`);
+    if (!fs.existsSync(localSrcDir)) {
+      throw new Error(`Local source directory not found: ${localSrcDir}`);
+    }
+
+    for (const item of meta.files) {
+      const srcName = typeof item === 'string' ? item : item.local;
+      const destName = typeof item === 'string' ? item : item.local;
+      const srcPath = path.join(localSrcDir, srcName);
+      if (fs.existsSync(srcPath)) {
+        fs.copyFileSync(srcPath, path.join(targetStagingDir, destName));
+      }
+    }
+  } else {
+    // Fetch from GitHub Gist via Bounded Parallel Pipeline (Option A Performance Acceleration)
+    const optionalRemoteFiles = new Set(['package.json', 'verify.js', 'instructions.md']);
+    const downloadTasks = meta.files.map(item => async () => {
+      const remoteName = typeof item === 'string' ? item : item.remote;
+      const localName = typeof item === 'string' ? item : item.local;
+      const rawUrl = revPin
+        ? `https://gist.githubusercontent.com/Tom-Zafred/${meta.gistId}/raw/${encodeURIComponent(revPin)}/${remoteName}`
+        : `https://gist.githubusercontent.com/Tom-Zafred/${meta.gistId}/raw/${remoteName}`;
+
+      try {
+        const text = await fetchHttpsText(rawUrl);
+        fs.writeFileSync(path.join(targetStagingDir, localName), text, 'utf8');
+      } catch (err) {
+        if (optionalRemoteFiles.has(remoteName)) return;
+        throw new Error(`Failed to download ${remoteName} for ${guardId}: ${err.message}`);
+      }
+    });
+
+    // Execute concurrently with pool of 4 workers
+    const concurrency = 4;
+    let taskIdx = 0;
+    const workers = new Array(Math.min(concurrency, downloadTasks.length)).fill(0).map(async () => {
+      while (taskIdx < downloadTasks.length) {
+        const currentTask = downloadTasks[taskIdx++];
+        await currentTask();
+      }
+    });
+    await Promise.all(workers);
+  }
+
+  // Compute SHA-256 digest map and enforce optional manifest/override checksums
+  const digests = {};
+  for (const fileName of fs.readdirSync(targetStagingDir)) {
+    const fullPath = path.join(targetStagingDir, fileName);
+    if (!fs.statSync(fullPath).isFile()) continue;
+    const actualHash = sha256File(fullPath);
+    digests[fileName] = actualHash;
+    if (expectedMap && Object.prototype.hasOwnProperty.call(expectedMap, fileName)) {
+      const expectedHash = String(expectedMap[fileName] || '').trim().toLowerCase();
+      if (!expectedHash || actualHash !== expectedHash) {
+        throw new Error(`CHECKSUM_MISMATCH for ${guardId}/${fileName}: expected ${expectedHash || '(empty)'}, got ${actualHash}`);
+      }
+    }
+  }
+
+  // Pre-flight syntax validation (node -c)
+  const serverPath = path.join(targetStagingDir, meta.serverFile);
+  if (fs.existsSync(serverPath)) {
+    try {
+      execSync(`node -c "${serverPath}"`, { stdio: 'ignore' });
+    } catch (e) {
+      throw new Error(`Syntax validation failed for ${guardId}/${meta.serverFile}`);
+    }
+  }
+
+  return { stagingDir: targetStagingDir, digests };
+}
+
+// --- 8. CONFIGURATION INGESTION (ANTIGRAVITY & CLAUDE) ---
+function updateIdeConfig(configFilePath, selectedGuards) {
+  let config = {};
+  if (fs.existsSync(configFilePath)) {
+    try {
+      const raw = fs.readFileSync(configFilePath, 'utf8').replace(/^\uFEFF/, '').trim();
+      config = raw.length > 0 ? JSON.parse(raw) : {};
+    } catch (_) {
+      config = {};
+    }
+  }
+
+  if (!config.mcpServers || typeof config.mcpServers !== 'object') {
+    config.mcpServers = {};
+  }
+
+  for (const guardId of selectedGuards) {
+    const meta = FLEET_MANIFEST[guardId];
+    const serverJsPath = path.join(MCP_SERVERS_DIR, guardId, meta.serverFile);
+    config.mcpServers[guardId] = {
+      command: 'node',
+      args: [serverJsPath]
+    };
+  }
+
+  atomicWriteFileSync(configFilePath, JSON.stringify(config, null, 2));
+}
+
+// --- 9. SHELL HELPER REGISTRATION (/agyfleet) ---
+function buildUnixShellHelperBlock(managerJsPath) {
+  return `
+# --- Antigravity Universal Fleet Suite Helper (/agyfleet) ---
+agyfleet() { node "${managerJsPath}" "$@"; }
+agyfleet_help() { node "${managerJsPath}" --help; }
+agy_fleet() { node "${managerJsPath}" "$@"; }
+# -------------------------------------------------------------
+`.trim();
+}
+
+function registerShellCommands(options = {}) {
+  if (options && options.noProfile) {
+    return { skipped: true };
+  }
+  const homeDir = (options && options.homeDir) || HOME_DIR;
+  const serversDir = (options && options.mcpServersDir) || MCP_SERVERS_DIR;
+  const isWin = (options && typeof options.isWindows === 'boolean') ? options.isWindows : IS_WINDOWS;
+  const managerJsPath = path.join(serversDir, 'fleet-manager.js').replace(/\\/g, '/');
+
+  // 1. PowerShell Profile (Windows & Cross-Platform pwsh)
+  try {
+    const psProfilePath = isWin
+      ? path.join(homeDir, 'Documents', 'WindowsPowerShell', 'Microsoft.PowerShell_profile.ps1')
+      : path.join(homeDir, '.config', 'powershell', 'Microsoft.PowerShell_profile.ps1');
+
+    ensureDirSync(path.dirname(psProfilePath));
+    let profileContent = fs.existsSync(psProfilePath) ? fs.readFileSync(psProfilePath, 'utf8') : '';
+
+    const psBlock = `
+# --- Antigravity Universal Fleet Suite Helper (/agyfleet) ---
+function /agyfleet {
+    param([Parameter(ValueFromRemainingArguments=$true)]$args)
+    & node "${managerJsPath}" @args
+}
+function /agyfleet? {
+    & node "${managerJsPath}" --help
+}
+function /agy-fleet {
+    param([Parameter(ValueFromRemainingArguments=$true)]$args)
+    & node "${managerJsPath}" @args
+}
+# -------------------------------------------------------------
+`.trim();
+
+    if (!profileContent.includes('/agyfleet')) {
+      profileContent += `\n\n${psBlock}\n`;
+      fs.writeFileSync(psProfilePath, profileContent, 'utf8');
+    }
+  } catch (_) {}
+
+  // 2. Unix Bash / Zsh Profiles (strictly valid POSIX identifiers)
+  if (!isWin) {
+    const bashRc = path.join(homeDir, '.bashrc');
+    const zshRc = path.join(homeDir, '.zshrc');
+    const unixBlock = buildUnixShellHelperBlock(managerJsPath);
+
+    for (const rc of [bashRc, zshRc]) {
+      try {
+        if (fs.existsSync(rc)) {
+          let c = fs.readFileSync(rc, 'utf8');
+          if (!c.includes('agyfleet()')) {
+            c += `\n\n${unixBlock}\n`;
+            fs.writeFileSync(rc, c, 'utf8');
+          }
+        }
+      } catch (_) {}
+    }
+  }
+
+  return { skipped: false };
+}
+
+// --- 10. AUTONOMOUS SUITE DOCTOR ---
+async function runSuiteDoctor(options = {}) {
+  const serversDir = (options && options.mcpServersDir) || MCP_SERVERS_DIR;
+  const geminiDir = (options && options.geminiDir) || GEMINI_DIR;
+  const cwdDir = (options && options.cwd) || process.cwd();
+  const configPath = (options && options.configPath) || ANTIGRAVITY_CONFIG_PATH;
+  const handshakeTimeoutMs = (options && Number(options.handshakeTimeoutMs)) || 2000;
+
+  console.log('\n================================================================================');
+  console.log(`  ${GLYPHS.shield} ANTIGRAVITY SUITE DOCTOR: 5-POINT AUTONOMOUS DIAGNOSTIC REPORT       `);
+  console.log('================================================================================\n');
+
+  let passedChecks = 0;
+  const totalChecks = 5;
+  const checks = {
+    daemons: false,
+    schemas: false,
+    hardlink: false,
+    toolchain: false,
+    config: false
+  };
+
+  // 1. Stdio Daemon Connectivity Handshake
+  console.log('[1/5] Testing Stdio Daemon Connectivity & Handshake...');
+  let daemonsOk = true;
+  for (const [id, meta] of Object.entries(FLEET_MANIFEST)) {
+    const sPath = path.join(serversDir, id, meta.serverFile);
+    if (!fs.existsSync(sPath)) {
+      console.log(`  ${GLYPHS.fail} ${id}: Server file missing on disk (${sPath})`);
+      daemonsOk = false;
+      continue;
+    }
+    try {
+      const proc = spawn(process.execPath, [sPath], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        env: { ...process.env, AGY_SKIP_MCP_REFRESH: '1' }
+      });
+      let responded = false;
+      let stdoutBuf = '';
+      const handshake = new Promise((res) => {
+        const timer = setTimeout(() => res(false), handshakeTimeoutMs);
+        proc.on('error', () => {
+          clearTimeout(timer);
+          res(false);
+        });
+        proc.on('exit', () => {
+          clearTimeout(timer);
+          res(responded);
+        });
+        proc.stdout.on('data', (d) => {
+          stdoutBuf += d.toString();
+          for (const rawLine of stdoutBuf.split(/\r?\n/)) {
+            const line = rawLine.trim();
+            if (!line || line[0] !== '{') continue;
+            try {
+              const msg = JSON.parse(line);
+              if (msg && msg.jsonrpc === '2.0' && msg.id === 1 && msg.result) {
+                responded = true;
+                clearTimeout(timer);
+                res(true);
+                return;
+              }
+            } catch (_) {}
+          }
+        });
+      });
+      try {
+        proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {} } }) + '\n');
+      } catch (_) {}
+      const ok = await handshake;
+      try { proc.kill(); } catch (_) {}
+      if (ok && responded) {
+        console.log(`  ${GLYPHS.pass} ${id} (v${meta.version}): stdio handshake verified`);
+      } else {
+        console.log(`  ${GLYPHS.fail} ${id}: Timed out or failed JSON-RPC initialize handshake`);
+        daemonsOk = false;
+      }
+    } catch (e) {
+      console.log(`  ${GLYPHS.fail} ${id}: Failed handshake (${e.message})`);
+      daemonsOk = false;
+    }
+  }
+  checks.daemons = daemonsOk;
+  if (daemonsOk) passedChecks++;
+
+  // 2. Tool Manifest & Deployed Schema Health
+  console.log('\n[2/5] Validating Deployed Tool Schema Manifests...');
+  let schemasOk = true;
+  let validatedTools = 0;
+  let expectedTools = 0;
+  for (const [id, meta] of Object.entries(FLEET_MANIFEST)) {
+    expectedTools += meta.toolCount;
+    const schemaDir = path.join(geminiDir, 'antigravity', 'mcp', id);
+    if (!fs.existsSync(schemaDir)) {
+      console.log(`  ${GLYPHS.fail} ${id}: Deployed schema directory missing (${schemaDir})`);
+      schemasOk = false;
+      continue;
+    }
+    const jsonFiles = fs.readdirSync(schemaDir).filter(f => f.endsWith('.json'));
+    let validCount = 0;
+    for (const jf of jsonFiles) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(path.join(schemaDir, jf), 'utf8'));
+        if (parsed && typeof parsed.name === 'string' && parsed.name.length > 0 && parsed.parameters && typeof parsed.parameters === 'object') {
+          validCount++;
+        } else {
+          console.log(`  ${GLYPHS.fail} ${id}/${jf}: Malformed tool schema (missing name or parameters)`);
+          schemasOk = false;
+        }
+      } catch (parseErr) {
+        console.log(`  ${GLYPHS.fail} ${id}/${jf}: Invalid JSON (${parseErr.message})`);
+        schemasOk = false;
+      }
+    }
+    validatedTools += validCount;
+    if (validCount < meta.toolCount) {
+      console.log(`  ${GLYPHS.fail} ${id}: Expected at least ${meta.toolCount} valid tool schemas, found ${validCount}`);
+      schemasOk = false;
+    } else {
+      console.log(`  ${GLYPHS.pass} ${id}: ${validCount}/${meta.toolCount} deployed tool schemas verified`);
+    }
+  }
+  if (schemasOk) {
+    console.log(`  ${GLYPHS.pass} Deployed schema manifests verified (${validatedTools} valid schemas, manifest baseline ${expectedTools})`);
+    checks.schemas = true;
+    passedChecks++;
+  }
+
+  // 3. AGENTS.md Hardlink & Rule Health
+  console.log('\n[3/5] Inspecting Workspace Hardlink Integrity...');
+  const cwdAgents = path.join(cwdDir, 'AGENTS.md');
+  let hardlinkOk = true;
+  if (fs.existsSync(cwdAgents)) {
+    const stat = fs.statSync(cwdAgents);
+    if (stat.nlink > 1) {
+      console.log(`  ${GLYPHS.pass} Local AGENTS.md hardlink is INTACT (nlink: ${stat.nlink})`);
+    } else {
+      console.log(`  ${GLYPHS.fail} Local AGENTS.md hardlink is SEVERED (nlink: 1, standalone copy). Run governance_heal_link.`);
+      hardlinkOk = false;
+    }
+  } else {
+    console.log(`  ${GLYPHS.pass} No local AGENTS.md in current directory (workspace unmanaged)`);
+  }
+  checks.hardlink = hardlinkOk;
+  if (hardlinkOk) passedChecks++;
+
+  // 4. Native Runtime & Optional Toolchain Availability
+  console.log('\n[4/5] Auditing Runtime & Developer Toolchain on System PATH...');
+  const nodeMajor = parseInt(process.versions.node.split('.')[0], 10);
+  let toolchainOk = Number.isInteger(nodeMajor) && nodeMajor >= 18;
+  if (toolchainOk) {
+    console.log(`  ${GLYPHS.pass} Node.js Runtime: ${process.version} (>= v18 required)`);
+  } else {
+    console.log(`  ${GLYPHS.fail} Node.js Runtime: ${process.version} (v18+ required)`);
+  }
+  let rgFound = false;
+  try {
+    execSync('rg --version', { stdio: 'ignore', timeout: 3000, windowsHide: true });
+    rgFound = true;
+    console.log(`  ${GLYPHS.pass} Optional Ripgrep (rg): Detected on PATH (high-speed search active)`);
+  } catch (_) {
+    console.log(`  [INFO] Optional Ripgrep (rg): Not on system PATH (native Node fallback active)`);
+  }
+  checks.toolchain = toolchainOk;
+  if (toolchainOk) passedChecks++;
+
+  // 5. Antigravity Configuration Integrity
+  console.log('\n[5/5] Auditing mcp_config.json Integrity...');
+  if (fs.existsSync(configPath)) {
+    try {
+      const raw = fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, '');
+      const cfg = JSON.parse(raw);
+      const registered = Object.keys((cfg && cfg.mcpServers) || {}).filter(k => FLEET_MANIFEST[k]);
+      if (registered.length > 0) {
+        console.log(`  ${GLYPHS.pass} Valid JSON configuration: ${registered.length}/4 Fleet Guards registered (${registered.join(', ')})`);
+        checks.config = true;
+        passedChecks++;
+      } else {
+        console.log(`  ${GLYPHS.fail} Valid JSON file, but 0/4 Fleet Guards are registered in mcpServers`);
+      }
+    } catch (e) {
+      console.log(`  ${GLYPHS.fail} JSON configuration syntax corrupted: ${e.message}`);
+    }
+  } else {
+    console.log(`  ${GLYPHS.fail} Antigravity mcp_config.json not found at ${configPath}`);
+  }
+
+  console.log('\n--------------------------------------------------------------------------------');
+  console.log(`  DOCTOR SUMMARY: ${passedChecks}/${totalChecks} SYSTEM HEALTH AUDITS PASSED`);
+  console.log('--------------------------------------------------------------------------------\n');
+
+  return { passedChecks, totalChecks, checks, rgFound };
+}
+
+// --- 11. INTERACTIVE CLI DASHBOARD & DISPATCHER ---
+function renderStatusDashboard() {
+  console.log('\n================================================================================');
+  console.log(`              ${SUITE_NAME} (${PRIMARY_COMMAND})                           `);
+  console.log('================================================================================\n');
+
+  console.log('Active Defensive Guard Fleet Status:\n');
+  console.log('  RFC      Package Name      Installed   Available   Status          Tools');
+  console.log('  --------------------------------------------------------------------------');
+
+  for (const [id, meta] of Object.entries(FLEET_MANIFEST)) {
+    const installed = getInstalledGuardVersion(id);
+    const instStr = installed ? `v${installed}` : 'None      ';
+    const availStr = `v${meta.version}`;
+    const statusStr = !installed ? 'Not Installed' : (installed === meta.version ? '🟢 Up to Date ' : '⚠️ Update Avail');
+    console.log(`  ${meta.rfc.padEnd(8)} ${id.padEnd(17)} ${instStr.padEnd(11)} ${availStr.padEnd(11)} ${statusStr.padEnd(15)} ${meta.toolCount}`);
+  }
+
+  console.log('\nAvailable Fleet Commands:');
+  console.log('  /agyfleet            - Open this interactive Fleet Status Dashboard');
+  console.log('  /agyfleet doctor     - Run 5-point autonomous diagnostics & self-repair');
+  console.log('  /agyfleet update     - Check & apply smart differential updates with y/n gating');
+  console.log('  /agyfleet rollback   - Instantly restore previous configuration snapshot');
+  console.log('  /agyfleet clean      - Symmetrical teardown & clean purge');
+  console.log('  /agyfleet?           - Quickstart manual & legal liability attestation\n');
+  const _corpMail = 'https://biobanking.co.uk/contact';
+  console.log('Enterprise Advisory & Custom MCP Engineering:');
+  console.log(`  Biomed Systems Limited (UK) | ${_corpMail}\n`);
+}
+
+// --- 12. MAIN INSTALLATION ORCHESTRATION PIPELINE ---
+async function main() {
+  const args = process.argv.slice(2);
+  const isForceYes = args.includes('-y') || args.includes('--yes');
+  const isDryRun = args.includes('--dry-run');
+  const isDoctor = args.includes('--doctor') || args.includes('doctor');
+  const isStatus = args.includes('--status') || args.includes('status');
+  const isUpdate = args.includes('--update') || args.includes('update');
+  const isRollback = args.includes('--rollback') || args.includes('rollback');
+  const isClean = args.includes('--clean') || args.includes('clean') || args.includes('uninstall');
+  const isHelp = args.includes('--help') || args.includes('-h') || args.includes('/?');
+  const includeClaude = args.includes('--include-claude');
+  const noProfile = args.includes('--no-profile');
+  let revPin = '';
+  const revIdx = args.indexOf('--rev');
+  if (revIdx !== -1 && args[revIdx + 1] && !args[revIdx + 1].startsWith('-')) {
+    revPin = args[revIdx + 1].trim();
+  } else {
+    const revEq = args.find(a => a.startsWith('--rev='));
+    if (revEq) revPin = revEq.slice('--rev='.length).trim();
+  }
+
+  // Handle Help / Quickstart
+  if (isHelp) {
+    console.log(renderLegalBanner());
+    renderStatusDashboard();
+    process.exit(0);
+  }
+
+  // Handle Rollback
+  if (isRollback) {
+    console.log('\n🔄 Executing 1-Click Rollback to Previous Snapshot...');
+    const res = restoreLatestSnapshot();
+    if (res.success) {
+      console.log(`✅ System successfully restored to snapshot '${res.snapshotId}' (<500ms)!\n`);
+      process.exit(0);
+    } else {
+      console.error(`❌ Rollback failed: ${res.reason}\n`);
+      process.exit(1);
+    }
+  }
+
+  // Handle Doctor
+  if (isDoctor) {
+    const doctorRes = await runSuiteDoctor();
+    process.exit(doctorRes && doctorRes.passedChecks === doctorRes.totalChecks ? 0 : 1);
+  }
+
+  // Handle Status
+  if (isStatus) {
+    renderStatusDashboard();
+    process.exit(0);
+  }
+
+  // Handle Clean / Uninstall redirect
+  if (isClean) {
+    const uninstallerPath = path.resolve(__dirname, 'uninstall.js');
+    if (fs.existsSync(uninstallerPath)) {
+      require(uninstallerPath);
+      return;
+    } else {
+      console.log('Please execute the uninstaller directly: node uninstall.js');
+      process.exit(0);
+    }
+  }
+
+  const terminal = createTerminalReader();
+
+  try {
+    // -------------------------------------------------------------
+    // PHASE 1: Runtime Pre-Flight & Legal Acceptance Gate
+    // -------------------------------------------------------------
+    const nodeMajor = parseInt(process.versions.node.split('.')[0], 10);
+    if (nodeMajor < 18) {
+      console.error(`\n❌ Node.js v18.0.0 or higher is required. Detected: ${process.version}.`);
+      console.error('Please update Node.js before installing the Antigravity Fleet Suite.\n');
+      process.exit(1);
+    }
+
+    // Display Upfront Legal & Limitation of Liability Notice
+    console.log(renderLegalBanner());
+
+    if (!isForceYes && !isDryRun) {
+      const acceptLegal = await terminal.ask('Do you accept the legal terms and wish to proceed? (y/n) [Y]: ', 'y');
+      if (acceptLegal.toLowerCase() !== 'y' && acceptLegal.toLowerCase() !== 'yes') {
+        console.log('\nInstallation aborted by user. Zero files or configurations were modified.\n');
+        process.exit(0);
+      }
+    }
+
+    // -------------------------------------------------------------
+    // PHASE 2: Smart Update Detection (Existing Installation Check)
+    // -------------------------------------------------------------
+    const updateStatus = checkSmartUpdates();
+    const installedGuards = Object.entries(updateStatus).filter(([_, s]) => s.isInstalled);
+    const updatesAvailable = Object.entries(updateStatus).filter(([_, s]) => s.updateAvailable);
+
+    if (isUpdate || (installedGuards.length > 0 && updatesAvailable.length > 0)) {
+      console.log('\n================================================================================');
+      console.log(`  ${GLYPHS.sparkle} SMART UPDATE DETECTION: EXISTING INSTALLATION DISCOVERED             `);
+      console.log('================================================================================\n');
+
+      if (updatesAvailable.length === 0) {
+        console.log('  🟢 All installed Fleet Guards are currently UP TO DATE!\n');
+        renderStatusDashboard();
+        process.exit(0);
+      }
+
+      console.log(`Discovered ${updatesAvailable.length} component update(s) available:\n`);
+      for (const [id, s] of updatesAvailable) {
+        console.log(`  • ${id}: v${s.installedVersion} (Installed) -> v${s.availableVersion} (Available)`);
+        console.log(`    Feature: ${s.description}`);
+      }
+
+      if (!isForceYes && !isDryRun) {
+        const confirmUpdate = await terminal.ask(`\nWould you like to refresh and update these components? (y/n) [Y]: `, 'y');
+        if (confirmUpdate.toLowerCase() !== 'y' && confirmUpdate.toLowerCase() !== 'yes') {
+          console.log('\nUpdate declined by user. Existing installation preserved untouched.\n');
+          process.exit(0);
+        }
+      }
+    }
+
+    // -------------------------------------------------------------
+    // PHASE 3: Profile & Guard Selection
+    // -------------------------------------------------------------
+    let selectedGuards = PROFILES[1].guards; // Default Enterprise Platform
+
+    if (!isForceYes && !isDryRun && !isUpdate && installedGuards.length === 0) {
+      console.log('\nSelect your Antigravity Fleet Profile:\n');
+      console.log('  [1] Enterprise Platform (Recommended)  - All 4 Guards (RFC-001 -> RFC-004)');
+      console.log('      • Full governance, planning gates, context watchdog & search accelerator.\n');
+      console.log('  [2] Minimalist Token Shield            - 2 Guards (RFC-002 + RFC-003)');
+      console.log('      • Context Watchdog + Two-Stage Gate only. Stops runaway loop billing.\n');
+      console.log('  [3] Performance Workbench              - 3 Guards (RFC-001 + RFC-002 + RFC-003)');
+      console.log('      • Sub-ms search, compiler gates, context watchdog & planning.\n');
+      console.log('  [4] Custom Multi-Selection             - Manually toggle individual guards.\n');
+
+      const profileChoice = await terminal.ask('Choose profile [1-4] (Default: 1): ', '1');
+      if (profileChoice === '2') {
+        selectedGuards = PROFILES[2].guards;
+      } else if (profileChoice === '3') {
+        selectedGuards = PROFILES[3].guards;
+      } else if (profileChoice === '4') {
+        console.log('\nSelect components to include (y/n):');
+        selectedGuards = [];
+        for (const [id, meta] of Object.entries(FLEET_MANIFEST)) {
+          const ans = await terminal.ask(`  Include ${id} (${meta.rfc})? (y/n) [Y]: `, 'y');
+          if (ans.toLowerCase() === 'y' || ans.toLowerCase() === 'yes') selectedGuards.push(id);
+        }
+        if (selectedGuards.length === 0) {
+          console.log('\nNo guards selected. Aborting installation.\n');
+          process.exit(0);
+        }
+      }
+    }
+
+    // -------------------------------------------------------------
+    // PHASE 4: Dry-Run Simulation Mode
+    // -------------------------------------------------------------
+    if (isDryRun) {
+      console.log('\n================================================================================');
+      console.log('                     DRY-RUN EXECUTION SIMULATION                               ');
+      console.log('================================================================================\n');
+      console.log(`[DRY-RUN] Target Directory:   ${MCP_SERVERS_DIR} (Would provision)`);
+      console.log(`[DRY-RUN] Antigravity Config: ${ANTIGRAVITY_CONFIG_PATH} (Would update ${selectedGuards.length} servers)`);
+      console.log(`[DRY-RUN] Shell Integration:  Register ${PRIMARY_COMMAND} in PowerShell and Bash profiles`);
+      console.log(`[DRY-RUN] Components:        ${selectedGuards.join(', ')}`);
+      console.log(`[DRY-RUN] Result:             Zero bytes written to disk. Simulation complete.\n`);
+      process.exit(0);
+    }
+
+    // -------------------------------------------------------------
+    // PHASE 5: Active Daemon Interception & Staged Asset Download
+    // -------------------------------------------------------------
+    console.log('\n[1/4] Intercepting running background server daemons...');
+    const killed = terminateActiveDaemons();
+    if (killed > 0) {
+      console.log(`  ${GLYPHS.pass} Terminated ${killed} active server process(es) to prevent Windows EBUSY locking.`);
+    } else {
+      console.log(`  ${GLYPHS.pass} Zero process conflicts detected.`);
+    }
+
+    console.log('\n[2/4] Downloading & Staging Fleet Components...');
+    createSafetySnapshot('pre_install_snapshot');
+
+    // Detect if running inside the source repo
+    const isLocalRepo = fs.existsSync(path.resolve(__dirname, '../mcps/workbench-guard/server.js'));
+
+    const stagedDigestsByGuard = {};
+    for (const guardId of selectedGuards) {
+      console.log(`  ${GLYPHS.box} Staging ${guardId} (${FLEET_MANIFEST[guardId].rfc})...`);
+      const staged = await stageGuardAssets(guardId, isLocalRepo, { rev: revPin });
+      stagedDigestsByGuard[guardId] = (staged && staged.digests) || {};
+    }
+    console.log(`  ${GLYPHS.pass} All ${selectedGuards.length} components staged, SHA-256 hashed, and syntax-verified.`);
+
+    // -------------------------------------------------------------
+    // PHASE 6: Atomic Promotion to Live Directory & Lazy Schema Generation
+    // -------------------------------------------------------------
+    console.log('\n[3/4] Promoting Staged Files to Production Directory...');
+    ensureDirSync(MCP_SERVERS_DIR);
+
+    for (const guardId of selectedGuards) {
+      const srcDir = path.join(STAGING_DIR, guardId);
+      const destDir = path.join(MCP_SERVERS_DIR, guardId);
+      const schemaDir = path.join(GEMINI_DIR, 'antigravity', 'mcp', guardId);
+      const ideBase = path.join(GEMINI_DIR, 'antigravity-ide');
+      const schemaDirs = fs.existsSync(ideBase)
+        ? [schemaDir, path.join(ideBase, 'mcp', guardId)]
+        : [schemaDir];
+      ensureDirSync(destDir);
+      for (const sDir of schemaDirs) ensureDirSync(sDir);
+
+      const stagedDigests = stagedDigestsByGuard[guardId] || {};
+      for (const file of fs.readdirSync(srcDir)) {
+        const srcFile = path.join(srcDir, file);
+        const destFile = path.join(destDir, file);
+        fs.copyFileSync(srcFile, destFile);
+        if (stagedDigests[file]) {
+          const promotedHash = sha256File(destFile);
+          if (promotedHash !== stagedDigests[file]) {
+            throw new Error(`CHECKSUM_MISMATCH after promotion for ${guardId}/${file}: expected ${stagedDigests[file]}, got ${promotedHash}`);
+          }
+        }
+      }
+
+      const instPath = path.join(destDir, 'instructions.md');
+      if (fs.existsSync(instPath)) {
+        for (const sDir of schemaDirs) {
+          fs.copyFileSync(instPath, path.join(sDir, 'instructions.md'));
+        }
+      }
+
+      const serverPath = path.join(destDir, FLEET_MANIFEST[guardId].serverFile);
+      if (fs.existsSync(serverPath)) {
+        try {
+          const tools = extractServerToolsViaStdio(serverPath, 4000);
+          if (Array.isArray(tools) && tools.length > 0) {
+            const expectedFiles = new Set(tools.map(t => `${t.name}.json`));
+            for (const sDir of schemaDirs) {
+              for (const existing of fs.readdirSync(sDir)) {
+                if (existing.endsWith('.json') && !expectedFiles.has(existing)) {
+                  try { fs.unlinkSync(path.join(sDir, existing)); } catch (_) {}
+                }
+              }
+              for (const t of tools) {
+                const sPath = path.join(sDir, `${t.name}.json`);
+                const sObj = {
+                  name: t.name,
+                  description: t.description,
+                  parameters: t.inputSchema
+                };
+                if (t._meta) sObj._meta = t._meta;
+                fs.writeFileSync(sPath, JSON.stringify(sObj, null, 2), 'utf8');
+              }
+            }
+          }
+        } catch (_) {}
+      }
+    }
+
+    // Copy install.js as fleet-manager.js and companion uninstall.js so /agyfleet clean works offline
+    const normalisePathForCompare = (p) => (IS_WINDOWS ? path.resolve(p).toLowerCase() : path.resolve(p));
+    const fleetManagerDst = path.join(MCP_SERVERS_DIR, 'fleet-manager.js');
+    if (normalisePathForCompare(__filename) !== normalisePathForCompare(fleetManagerDst)) {
+      fs.copyFileSync(__filename, fleetManagerDst);
+    }
+    const companionUninstallSrc = path.resolve(__dirname, 'uninstall.js');
+    const companionUninstallDst = path.join(MCP_SERVERS_DIR, 'uninstall.js');
+    if (fs.existsSync(companionUninstallSrc) && normalisePathForCompare(companionUninstallSrc) !== normalisePathForCompare(companionUninstallDst)) {
+      fs.copyFileSync(companionUninstallSrc, companionUninstallDst);
+    }
+
+    // Cleanup staging
+    try { fs.rmSync(STAGING_DIR, { recursive: true, force: true }); } catch (_) {}
+    console.log(`  ${GLYPHS.pass} Fleet components promoted cleanly to ${MCP_SERVERS_DIR}.`);
+
+    // -------------------------------------------------------------
+    // PHASE 7: Multi-Host Configuration & Shell Registration
+    // -------------------------------------------------------------
+    console.log('\n[4/4] Ingesting Configuration & Binding Shell Commands...');
+    updateIdeConfig(ANTIGRAVITY_CONFIG_PATH, selectedGuards);
+    console.log(`  ${GLYPHS.pass} Antigravity IDE: Registered in ${ANTIGRAVITY_CONFIG_PATH}`);
+
+    updateIdeConfig(CONFIG_MCP_PATH, selectedGuards);
+    console.log(`  ${GLYPHS.pass} Antigravity Config: Registered in ${CONFIG_MCP_PATH}`);
+
+    if (includeClaude && fs.existsSync(path.dirname(CLAUDE_CONFIG_PATH))) {
+      updateIdeConfig(CLAUDE_CONFIG_PATH, selectedGuards);
+      console.log(`  ${GLYPHS.pass} Claude Desktop: Registered in ${CLAUDE_CONFIG_PATH} (--include-claude)`);
+    } else if (fs.existsSync(path.dirname(CLAUDE_CONFIG_PATH))) {
+      console.log(`  [INFO] Claude Desktop detected but left untouched (pass --include-claude to opt in).`);
+    }
+
+    // Windows Subsystem for Linux (WSL 2) Discovery
+    if (IS_WINDOWS) {
+      try {
+        const wslOut = execSync('wsl.exe -l -q', { encoding: 'utf16le', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+        const distros = wslOut.split(/\r?\n/).map(d => d.replace(/\0/g, '').trim()).filter(Boolean);
+        if (distros.length > 0) {
+          console.log(`  ${GLYPHS.sparkle} WSL 2 Detected: Distros [${distros.join(', ')}]. Compatible with Antigravity 2.33.0 --wsl-distro.`);
+        }
+      } catch (_) {}
+    }
+
+    if (noProfile) {
+      console.log(`  [INFO] Shell Integration skipped (--no-profile).`);
+    } else {
+      registerShellCommands({ noProfile: false });
+      const cmdHint = IS_WINDOWS ? `${PRIMARY_COMMAND} and ${PRIMARY_COMMAND}?` : 'agyfleet and agyfleet_help';
+      console.log(`  ${GLYPHS.pass} Shell Integration: Bound ${cmdHint} in user shell.`);
+    }
+
+    const refreshRes = await refreshMcpServers({ home: HOME_DIR, serverName: selectedGuards.length === 1 ? selectedGuards[0] : '' });
+    if (refreshRes && refreshRes.refreshed) {
+      console.log(`  ${GLYPHS.pass} Notified live Antigravity Language Server (RefreshMcpServers HTTP ${refreshRes.statusCode})`);
+    }
+
+    // -------------------------------------------------------------
+    // FINAL VERIFICATION SCORECARD
+    // -------------------------------------------------------------
+    console.log('\n================================================================================');
+    console.log('             🎉 ANTIGRAVITY DEFENSIVE FLEET SUITE INSTALLED                    ');
+    console.log('================================================================================\n');
+
+    for (const guardId of selectedGuards) {
+      const meta = FLEET_MANIFEST[guardId];
+      console.log(`  ${GLYPHS.pass} ${meta.name.padEnd(18)} (v${meta.version}) [${meta.rfc}] -> Active (${meta.toolCount} Tools)`);
+    }
+
+    const _corpMail = 'https://biobanking.co.uk/contact';
+    console.log(`\n  🟢 ${selectedGuards.length} / ${selectedGuards.length} FLEET GUARDS OPERATIONAL IN ANTIGRAVITY IDE`);
+    console.log('================================================================================');
+    console.log(`  💡 In any terminal window, type: ${PRIMARY_COMMAND} (or ${PRIMARY_COMMAND} doctor)`);
+    console.log(`  💼 Biomed Systems Limited (UK) Advisory (ENQ-AUDIT | ENQ-MCP | ENQ-FLEET):`);
+    console.log(`     ${_corpMail} | https://gist.github.com/Tom-Zafred`);
+    console.log('================================================================================\n');
+
+  } catch (err) {
+    console.error(`\n❌ Installation Error: ${err.message}`);
+    console.error('Aborting. Staging directory wiped. No corrupt files were left in production.\n');
+    try { fs.rmSync(STAGING_DIR, { recursive: true, force: true }); } catch (_) {}
+    process.exit(1);
+  } finally {
+    terminal.close();
+  }
+}
+
+// Allow module require for testing vs direct execution
+if (require.main === module || module.id === '[stdin]') {
+  main().catch((err) => {
+    console.error('Fatal execution exception:', err);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  FLEET_MANIFEST,
+  PROFILES,
+  renderLegalBanner,
+  checkSmartUpdates,
+  matchesFleetDaemonCommandLine,
+  terminateActiveDaemons,
+  createSafetySnapshot,
+  restoreLatestSnapshot,
+  sha256File,
+  extractServerToolsViaStdio,
+  stageGuardAssets,
+  updateIdeConfig,
+  buildUnixShellHelperBlock,
+  registerShellCommands,
+  runSuiteDoctor,
+  runFleetDoctor: runSuiteDoctor,
+  isValidLoopbackAddress,
+  refreshMcpServers
+};

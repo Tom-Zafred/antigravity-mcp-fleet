@@ -1,0 +1,15 @@
+{
+  "name": "session-guard",
+  "version": "2.6.1",
+  "description": "Native Session Lifecycle Management, Tiered Context Health Watchdog & Automated Session Handoff MCP Server",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "author": "Tom Zafred",
+  "funding": {
+    "type": "corporate",
+    "name": "Biomed Systems Limited (UK)"
+  },
+  "license": "MIT"
+}

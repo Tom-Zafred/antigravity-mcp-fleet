@@ -1,0 +1,19 @@
+{
+  "name": "governance-guard",
+  "version": "1.8.0",
+  "description": "Enterprise Rule Governance Engine MCP server for multi-repository rule management, dual-mode ANIR compilation, and cross-platform hard link synchronisation.",
+  "main": "server.js",
+  "bin": {
+    "gov": "./cli.js"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test/engine-test.js"
+  },
+  "author": "Tom Zafred",
+  "funding": {
+    "type": "corporate",
+    "name": "Biomed Systems Limited (UK)"
+  },
+  "license": "MIT"
+}

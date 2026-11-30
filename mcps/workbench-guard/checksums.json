@@ -1,0 +1,18 @@
+{
+  "schema": "agy-gist-checksums-v1",
+  "algorithm": "sha256-lf",
+  "gistId": "770b1de81b74670f778be1375a3322a7",
+  "files": {
+    "Antigravity_RFC_Autonomous_Developer_Workbench.md": "b8447dcb73b98b452c692b96c0a672a7ef9d07f25ed8d166c0a651cd1bc8df51",
+    "LICENSE": "a86c56ae1cb16fed0db8fa14805154ceea4121f0289f8a316a5abc62fb47f51e",
+    "NOTICE": "e4a443a997d410d32a9d7f326b85006832c6f2fd9e3ea7ae6cb073be1244767f",
+    "README.md": "58fb573f5c14ac563b4ef50bf2d30e8535da1ce28bdb0e5574a2e6c7a1d583ed",
+    "context_telemetry.js": "c96763fdda4aa3259a6a5bc3937a3d5240db2fb5c337f1872507b7bd10310067",
+    "install.js": "646f20fd12420e788cb0f092604908c667e70cc5e8b4cfd6ded2b321250178e5",
+    "instructions.md": "b7c059587d596042b9b9673699f9816fa27e29d336c871ef4743e98f5f1ad588",
+    "package.json": "743c76a29060dd2b6ea2db42dc4b551f019cc2396172ca663c2c55f2d308163a",
+    "server.js": "0d0f8d46f55cb6eda91c0202cdd89d87d0b5674397ff8e86f17fae626ddc902c",
+    "uninstall.js": "1796df3ae921d4535ff74aa72c94d91ff7d38e71548c7a1d2fde3e5a28080917",
+    "verify.js": "d0f3b2a8602c1d2f7d1387a5e000d4e01c13dbe2c596e1f6d0222dffe9adcdb0"
+  }
+}

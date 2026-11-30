@@ -1,0 +1,16 @@
+{
+  "name": "workbench-guard",
+  "version": "1.9.0",
+  "description": "Autonomous Developer Workbench, Diff-Scoped Pre-Commit Gate, BOM/CRLF Asset Minimiser, Terse Test Receipts & 1-Call Post-Sprint XPLAN Audit MCP Server",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "author": "Tom Zafred",
+  "funding": {
+    "type": "corporate",
+    "name": "Biomed Systems Limited (UK)",
+    "url": "https://gist.github.com/Tom-Zafred"
+  },
+  "license": "MIT"
+}

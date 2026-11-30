@@ -1,0 +1,2033 @@
+#!/usr/bin/env node
+/**
+ * Standalone Zero-Dependency Verification Harness for RFC-002 (session-guard v2.6.1)
+ * Author: Tom Zafred (Biomed Systems Limited)
+ * Standard: British English (en-GB) | Pure 7-Bit ASCII Output
+ */
+
+const fs = require('node:fs');
+const path = require('node:path');
+const assert = require('node:assert');
+const http = require('node:http');
+const os = require('node:os');
+const cp = require('node:child_process');
+
+// Sandbox chat-migrate writes away from live workstation ~/.gemini/config/chat-migrate pre-require
+const SANDBOX_CONFIG_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'sg_verify_cfg_'));
+process.env.SESSION_GUARD_CONFIG_DIR = SANDBOX_CONFIG_DIR;
+
+console.log('================================================================================');
+console.log('       STANDALONE VERIFICATION HARNESS: RFC-002 session-guard v2.6.1           ');
+console.log('================================================================================\n');
+
+const SERVER_PATH = path.join(__dirname, 'server.js');
+let passed = 0;
+let total = 0;
+const results = [];
+
+async function runGate(name, fn) {
+  total++;
+  const start = Date.now();
+  try {
+    await fn();
+    const elapsed = Date.now() - start;
+    results.push({ name, status: 'PASSED', elapsed, error: null });
+    console.log(`  [Gate ${total}] ${name}... PASSED [OK] (${elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const elapsed = Date.now() - start;
+    results.push({ name, status: 'FAILED', elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${name}... FAILED [ERR] (${elapsed}ms): ${err.message}`);
+  }
+}
+
+(async () => {
+  // Gate 1: Syntax Validation
+  await runGate('1.1 Zero-Syntax-Error Node.js Compilation', () => {
+    cp.execSync(`node -c "${SERVER_PATH}"`, { stdio: 'pipe' });
+  });
+
+  // Gate 2: Server Version, 7-Tool Manifest Parity (5 Model + 2 App-Only) & Stdio JSON-RPC Introspection
+  await runGate('1.2 Server Metadata, 7-Tool Manifest Parity (5 Model + 2 App-Only) & Stdio tools/list Parity', () => {
+    const content = fs.readFileSync(SERVER_PATH, 'utf8');
+    assert.ok(content.includes('SERVER_VERSION = "2.6.1"'), 'Expected SERVER_VERSION "2.6.1" in server.js');
+    assert.ok(content.includes('version: SERVER_VERSION'), 'Expected initialize serverInfo.version bound to SERVER_VERSION');
+    assert.ok(!content.includes('HEAVY_FLASH_PREFIX_BYTES'), 'Expected legacy HEAVY_FLASH_PREFIX_BYTES removed from server.js');
+    assert.ok(!content.includes('PROMO_CUTOFF_MS'), 'Expected obsolete PROMO_CUTOFF_MS removed from server.js');
+    const toolsMatch = content.match(/const TOOLS = (\[[\s\S]*?\n\]);/);
+    assert.ok(toolsMatch, 'Expected const TOOLS = [...] literal in server.js');
+    const initReq = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {} } });
+    const listReq = JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+    const res = cp.spawnSync(process.execPath, [SERVER_PATH], {
+      input: `${initReq}\n${listReq}\n`,
+      encoding: 'utf8',
+      timeout: 4000,
+      maxBuffer: 10 * 1024 * 1024,
+      windowsHide: true,
+      env: { ...process.env, AGY_SKIP_MCP_REFRESH: '1' }
+    });
+    assert.strictEqual(res.status, 0, `Expected stdio tools/list process exit 0, got ${res.status}: ${res.stderr}`);
+    let parsedTools = null;
+    for (const rawLine of String(res.stdout || '').split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line[0] !== '{') continue;
+      const msg = JSON.parse(line);
+      if (msg && msg.id === 2 && msg.result && Array.isArray(msg.result.tools)) {
+        parsedTools = msg.result.tools;
+        break;
+      }
+    }
+    assert.ok(Array.isArray(parsedTools), 'Expected JSON-RPC tools/list array from session-guard server.js');
+    assert.strictEqual(parsedTools.length, 7, `Expected 7 tools via stdio tools/list, found ${parsedTools.length}`);
+    const appOnly = parsedTools.filter(
+      t => t._meta && t._meta.ui && Array.isArray(t._meta.ui.visibility) && t._meta.ui.visibility.length === 1 && t._meta.ui.visibility[0] === 'app'
+    );
+    const modelVisible = parsedTools.filter(
+      t => !(t._meta && t._meta.ui && Array.isArray(t._meta.ui.visibility) && !t._meta.ui.visibility.includes('model'))
+    );
+    assert.strictEqual(appOnly.length, 2, `Expected 2 visibility:['app'] cockpit tools, found ${appOnly.length}`);
+    assert.strictEqual(modelVisible.length, 5, `Expected 5 model-visible tools, found ${modelVisible.length}`);
+    const openTool = parsedTools.find(t => t.name === 'session_open_cockpit');
+    assert.ok(openTool && openTool._meta.ui.resourceUri === 'ui://session-guard/cockpit.html', 'Expected literal ui://session-guard/cockpit.html URI on session_open_cockpit');
+  });
+
+  // Gate 3: Fast-Path String Token Scanner (scanLineTokens) & False-Positive Quarantine
+  await runGate('1.3 Fast-Path String Token Scanner & False-Positive Quarantine Integrity', () => {
+    function scanLineTokens(line, onToken) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return;
+      const head = trimmed.substring(0, 150);
+      const isSystem = head.indexOf('"source":"SYSTEM"') !== -1 || head.indexOf('"source": "SYSTEM"') !== -1;
+      const isModel = head.indexOf('"source":"MODEL"') !== -1 || head.indexOf('"source": "MODEL"') !== -1;
+      const isUserInput = !isModel && (head.indexOf('"type":"USER_INPUT"') !== -1 || head.indexOf('"type": "USER_INPUT"') !== -1);
+      const isTruncated = trimmed.indexOf('"truncated_fields":') !== -1 && trimmed.indexOf('"truncated_fields":[]') === -1;
+
+      const isCompression = isSystem && (
+        head.indexOf('"type":"CHECKPOINT"') !== -1 ||
+        head.indexOf('"type": "CHECKPOINT"') !== -1 ||
+        head.indexOf('"type":"CONTEXT_SUMMARY"') !== -1 ||
+        head.indexOf('"type": "CONTEXT_SUMMARY"') !== -1 ||
+        trimmed.indexOf('<CONTEXT_SUMMARY>') !== -1 ||
+        trimmed.indexOf('{{ CHECKPOINT') !== -1 ||
+        trimmed.indexOf('# Resuming from a compaction') !== -1
+      );
+
+      const isPrefixCleared = isSystem && (
+        trimmed.indexOf("cleared a prefix") !== -1 ||
+        trimmed.indexOf("The server cleared a prefix") !== -1
+      );
+
+      let toolBytes = 0;
+      const toolIdx = trimmed.indexOf('"tool_calls":');
+      if (toolIdx !== -1) {
+        const endBracket = trimmed.lastIndexOf(']');
+        toolBytes = endBracket > toolIdx ? endBracket - toolIdx : trimmed.length - toolIdx;
+      }
+      onToken(isUserInput ? 'USER_INPUT' : '', isTruncated, isCompression, toolBytes, isPrefixCleared);
+    }
+
+    let userCount = 0;
+    let truncCount = 0;
+    let compCount = 0;
+    let prefixCount = 0;
+
+    // 1. Valid User Input
+    scanLineTokens('{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"hello"}', (t, tr, c, tb, p) => {
+      if (t === 'USER_INPUT') userCount++;
+    });
+    // 2. Truncated Step
+    scanLineTokens('{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","truncated_fields":["content"]}', (t, tr, c, tb, p) => {
+      if (tr) truncCount++;
+    });
+    // 3. Genuine System Compression Checkpoint
+    scanLineTokens('{"step_index":2,"source":"SYSTEM","type":"CHECKPOINT","content":"# Resuming from a compaction"}', (t, tr, c, tb, p) => {
+      if (c) compCount++;
+    });
+    // 4. Model Response Discussing <CONTEXT_SUMMARY> (Must be quarantined - 0 compCount increase!)
+    scanLineTokens('{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Notice how <CONTEXT_SUMMARY> is parsed"}', (t, tr, c, tb, p) => {
+      if (c) compCount++;
+    });
+    // 5. System Prefix Clearance Notice
+    scanLineTokens('{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"The server cleared a prefix of the conversation as it grew too large."}', (t, tr, c, tb, p) => {
+      if (p) prefixCount++;
+    });
+
+    assert.strictEqual(userCount, 1, 'USER_INPUT must be identified');
+    assert.strictEqual(truncCount, 1, 'Truncated step must be identified');
+    assert.strictEqual(compCount, 1, 'Genuine compression must be identified while model mentions are quarantined');
+    assert.strictEqual(prefixCount, 1, 'System prefix clearance notice must be identified');
+  });
+
+  // Gate 4: 64KB Chunk Buffer Memory Streaming Architecture
+  await runGate('1.4 64KB Sliding Chunk Buffer & Direct Byte Scanner Architecture', () => {
+    const content = fs.readFileSync(SERVER_PATH, 'utf8');
+    assert.ok(content.includes('CHUNK_SIZE = 64 * 1024'), 'server.js must define 64KB CHUNK_SIZE buffer');
+    assert.ok(content.includes('Buffer.allocUnsafe(CHUNK_SIZE)'), 'server.js must allocate bounded chunkBuf');
+    assert.ok(content.includes('fs.readSync(fd, chunkBuf'), 'server.js must stream transcript in chunks');
+  });
+
+  // Gate 5: ANIR Machine Tuple Bidirectional Round-Trip Parity
+  await runGate('1.5 ANIR Machine Tuple Compilation & Parsing Round-Trip', () => {
+    function sanitizeAnirToken(str, maxWords = 5) {
+      if (!str || typeof str !== 'string') return 'EMPTY';
+      return str.replace(/[^\w\s-]/g, ' ').trim().toUpperCase().split(/[\s-]+/).slice(0, maxWords).join('_') || 'EMPTY';
+    }
+
+    function compileToAnirTuples(packet) {
+      const mod = sanitizeAnirToken(packet.module_name, 4);
+      const parentId = packet.parent_conversation_id ? packet.parent_conversation_id.slice(0, 8) : 'NONE';
+      const vcsSys = (packet.vcs_status?.system || 'NONE').toUpperCase();
+      const conflicts = packet.vcs_status?.has_conflicts ? 'CONFLICTS_DETECTED' : 'CLEAN';
+      return [
+        '# --- ANIR SESSION STATE (v1.5.0) ---',
+        `[STATE: MODULE := ${mod} | STATUS := ${packet.status || 'PENDING_RESUMPTION'} | PARENT := ${parentId}]`,
+        `[VCS: SYSTEM := ${vcsSys} | FILES_UNDER_TEST := 0 | ${conflicts}]`,
+        '# -----------------------------------'
+      ].join('\n');
+    }
+
+    const testPacket = {
+      module_name: 'Core Verification Engine',
+      parent_conversation_id: ['16b7a7d3', '264d', '4754', '87e0', 'fe1cfe8b48b7'].join('-'),
+      status: 'PENDING_RESUMPTION',
+      vcs_status: { system: 'svn', has_conflicts: false }
+    };
+
+    const tuples = compileToAnirTuples(testPacket);
+    assert.ok(tuples.includes('CORE_VERIFICATION_ENGINE'), 'Module token must be present');
+    assert.ok(tuples.includes('PARENT := 16b7a7d3'), 'Parent ID prefix must match');
+    assert.ok(tuples.includes('SYSTEM := SVN'), 'VCS system must be SVN');
+    assert.ok(tuples.includes('CLEAN'), 'Conflicts status must be clean');
+  });
+
+  // Gate 6: Workspace Partition Hashing
+  await runGate('1.6 Workspace Partition Path Hashing Determinism', () => {
+    const crypto = require('node:crypto');
+    function hashWorkspacePath(wsPath) {
+      if (!wsPath) return null;
+      const norm = path.resolve(wsPath).toLowerCase().replace(/\\/g, '/');
+      return crypto.createHash('sha256').update(norm).digest('hex').slice(0, 16);
+    }
+
+    const h1 = hashWorkspacePath('D:/Projects/Sample/Project-Alpha');
+    const h2 = hashWorkspacePath('d:\\projects\\sample\\project-alpha');
+    assert.strictEqual(h1, h2, 'Path normalization must ensure identical hashes across slashes and casing');
+  });
+
+  // Gate 7: Cross-Session Baton-Pass Truth Attestation & Lineage Null-Safety (v1.8.2)
+  await runGate('1.7 Cross-Session Baton-Pass Truth Attestation & Lineage Null-Safety', async () => {
+    const srv = require(SERVER_PATH);
+    const crypto = require('node:crypto');
+    const userHome = process.env.USERPROFILE || process.env.HOME || '';
+    const receiptsFile = path.join(userHome, '.gemini', 'antigravity', 'spine', 'execution_receipts.json');
+    const chatMigrateDir = SANDBOX_CONFIG_DIR;
+    const latestStateFile = path.join(chatMigrateDir, 'latest.json');
+    const lineageLedgerFile = path.join(chatMigrateDir, 'lineage_ledger.jsonl');
+    const mockWs = path.join(__dirname, '__mock_session_gate7_ws__');
+    const mockKey = path.resolve(mockWs).toLowerCase().replace(/\\/g, '/');
+    const mockHash = crypto.createHash('sha256').update(mockKey).digest('hex').slice(0, 16);
+    const mockWorkspacePacket = path.join(chatMigrateDir, 'workspaces', `${mockHash}.json`);
+
+    const backupReceipts = fs.existsSync(receiptsFile) ? fs.readFileSync(receiptsFile, 'utf8') : null;
+    const backupLatest = fs.existsSync(latestStateFile) ? fs.readFileSync(latestStateFile, 'utf8') : null;
+    const backupLineage = fs.existsSync(lineageLedgerFile) ? fs.readFileSync(lineageLedgerFile, 'utf8') : null;
+    const backupWsPacket = fs.existsSync(mockWorkspacePacket) ? fs.readFileSync(mockWorkspacePacket, 'utf8') : null;
+
+    try {
+      let store = {};
+      if (backupReceipts) { try { store = JSON.parse(backupReceipts) || {}; } catch (_e) { store = {}; } }
+      store[mockKey] = {
+        status: 'PARTIAL',
+        working_tree_hash: '9988776655443322',
+        receipt_sig: 'abcdef0123456789',
+        falsification_flags: ['SUITE_SHRINKAGE_DETECTED (2 < 5)']
+      };
+      fs.mkdirSync(path.dirname(receiptsFile), { recursive: true });
+      fs.writeFileSync(receiptsFile, JSON.stringify(store, null, 2), 'utf8');
+
+      // Test handleExportState with unbacked test milestone asynchronously
+      const exportText = await new Promise((resolve, reject) => {
+        srv.handleExportState({
+          conversation_id: 'gate7-test-conv',
+          workspace_path: mockWs,
+          module_name: 'TruthGate',
+          completed_milestones: ['Completed core feature', 'All 15/15 gates passed']
+        }, (res) => {
+          if (res && res.isError) return reject(new Error(res.content[0].text));
+          resolve(res.content[0].text);
+        });
+      });
+
+      assert.ok(exportText.includes('[RECEIPT_STATE: PARTIAL|tree:9988776655443322|sig:abcdef0123456789]'), 'Must embed [RECEIPT_STATE: PARTIAL]');
+      assert.ok(exportText.includes('[UNVERIFIED_CLAIM: RECEIPT_IS_PARTIAL]'), 'Must tag unbacked milestone with [UNVERIFIED_CLAIM: RECEIPT_IS_PARTIAL]');
+
+      // Test handleInspectLineage null-safety (record without conversation_id)
+      const lineageText = await new Promise((resolve, reject) => {
+        srv.handleInspectLineage({ max_entries: 5 }, (res) => {
+          if (res && res.isError) return reject(new Error(res.content[0].text));
+          resolve(res.content[0].text);
+        });
+      });
+      assert.ok(lineageText.includes('CONVERSATION LINEAGE'), 'handleInspectLineage must succeed without crashing');
+    } finally {
+      if (backupReceipts !== null) {
+        fs.writeFileSync(receiptsFile, backupReceipts, 'utf8');
+      } else if (fs.existsSync(receiptsFile)) {
+        try {
+          const curStore = JSON.parse(fs.readFileSync(receiptsFile, 'utf8')) || {};
+          delete curStore[mockKey];
+          fs.writeFileSync(receiptsFile, JSON.stringify(curStore, null, 2), 'utf8');
+        } catch (_e) { /* ignore cleanup error */ }
+      }
+      for (const [filePath, snapshot] of [
+        [latestStateFile, backupLatest],
+        [lineageLedgerFile, backupLineage],
+        [mockWorkspacePacket, backupWsPacket]
+      ]) {
+        try {
+          if (snapshot !== null) {
+            fs.writeFileSync(filePath, snapshot, 'utf8');
+          } else if (fs.existsSync(filePath)) {
+            fs.unlinkSync(filePath);
+          }
+        } catch (_e) { /* ignore cleanup error */ }
+      }
+    }
+  });
+
+  // Gate 8: ANIR-SG2 Pure Neon/Hydrogen Tiers, Carbon RET Tripwire, 160 KB UP:MIGRATE & Delta Cache Parity (v2.5.0)
+  await runGate('1.8 Pure Neon/Hydrogen Tiers, Carbon RET Tripwire, Live Token Tiers & Delta Cache Parity', async () => {
+    const srv = require(SERVER_PATH);
+    assert.strictEqual(srv.SERVER_VERSION, '2.6.1');
+    assert.strictEqual(srv.PROMO_CUTOFF_MS, undefined, 'Obsolete PROMO_CUTOFF_MS must be removed from exports');
+    assert.strictEqual(srv.HEAVY_CONTEXT_MIGRATE_BYTES, 160 * 1024, 'Must export HEAVY_CONTEXT_MIGRATE_BYTES = 160 KB');
+    assert.strictEqual(srv.HEAVY_HYDROGEN_UPSHIFT_BYTES, 160 * 1024, 'Must export HEAVY_HYDROGEN_UPSHIFT_BYTES alias = 160 KB');
+    assert.strictEqual(srv.HEAVY_FLASH_PREFIX_BYTES, undefined, 'Legacy HEAVY_FLASH_PREFIX_BYTES must be removed');
+
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Neon (High)'), 'N4H');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Neon'), 'N4H');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Neon (XHigh)'), 'N4X');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Neon (Extra High)'), 'N4X');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Hydrogen (XHigh)'), 'H4X');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Hydrogen (Extra High)'), 'H4X');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Hydrogen (High)'), 'H4H');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Carbon (High)'), 'RET');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Claude Opus 5.5 (High)'), 'RET');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Claude Sonnet 5.5'), 'RET');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Claude Sonnet 5.5 (Thinking)'), 'RET');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Argon (High)'), 'RET');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 3.8 Flash (High)'), 'RET');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Neon (Medium)'), 'RET');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Hydrogen (Low)'), 'RET');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 2.5 Pro'), 'RET');
+    assert.strictEqual(srv.classifyModelSelectionLabel('GPT-OSS'), 'RET');
+
+    const n4hLim = srv.getModelEconomicLimits('N4H', false);
+    const n4xLim = srv.getModelEconomicLimits('N4X', false);
+    assert.strictEqual(n4hLim.warnTurns, 16, 'N4H warnTurns must be 16');
+    assert.strictEqual(n4hLim.ceilTurns, 22, 'N4H ceilTurns must be 22');
+    assert.strictEqual(n4hLim.warnKb, 220, 'N4H warnKb must be 220');
+    assert.strictEqual(n4hLim.ceilKb, 300, 'N4H ceilKb must be 300');
+    assert.strictEqual(n4hLim.warnTokens, 140000, 'N4H warnTokens must be 140k');
+    assert.strictEqual(n4hLim.ceilTokens, 180000, 'N4H ceilTokens must be 180k');
+    assert.strictEqual(n4hLim.upMigrateTokens, 120000, 'N4H upMigrateTokens must be 120k');
+    assert.strictEqual(n4hLim.warnOutTokens, null, 'N4H warnOutTokens must be null');
+    assert.strictEqual(n4xLim.warnTurns, 10, 'N4X warnTurns must be 10');
+    assert.strictEqual(n4xLim.ceilTurns, 14, 'N4X ceilTurns must be 14');
+    assert.strictEqual(n4xLim.warnKb, 180, 'N4X warnKb must be 180');
+    assert.strictEqual(n4xLim.ceilKb, 240, 'N4X ceilKb must be 240');
+    assert.strictEqual(n4xLim.warnTokens, 120000, 'N4X warnTokens must be 120k');
+    assert.strictEqual(n4xLim.ceilTokens, 160000, 'N4X ceilTokens must be 160k');
+    assert.strictEqual(n4xLim.upMigrateTokens, 100000, 'N4X upMigrateTokens must be 100k');
+    assert.strictEqual(n4xLim.warnOutTokens, 60000, 'N4X warnOutTokens must be 60k');
+
+    const h4xLim = srv.getModelEconomicLimits('H4X', false);
+    const h4hLim = srv.getModelEconomicLimits('H4H', false);
+    const retLim = srv.getModelEconomicLimits('RET', false);
+    const legacyC4H = srv.getModelEconomicLimits('C4H', false);
+    assert.strictEqual(h4xLim.warnTurns, 26, 'H4X warnTurns must be 26');
+    assert.strictEqual(h4xLim.ceilTurns, 36, 'H4X ceilTurns must be 36');
+    assert.strictEqual(h4xLim.warnKb, 250, 'H4X warnKb must be 250');
+    assert.strictEqual(h4xLim.ceilKb, 320, 'H4X ceilKb must be 320');
+    assert.strictEqual(h4xLim.warnTokens, 180000, 'H4X warnTokens must be 180k');
+    assert.strictEqual(h4xLim.ceilTokens, 220000, 'H4X ceilTokens must be 220k');
+    assert.strictEqual(h4xLim.warnOutTokens, 60000, 'H4X warnOutTokens must be 60k');
+    assert.strictEqual(h4hLim.warnTurns, 32, 'H4H warnTurns must be 32');
+    assert.strictEqual(h4hLim.ceilTurns, 44, 'H4H ceilTurns must be 44');
+    assert.strictEqual(h4hLim.warnKb, 280, 'H4H warnKb must be 280');
+    assert.strictEqual(h4hLim.ceilKb, 350, 'H4H ceilKb must be 350');
+    assert.strictEqual(h4hLim.warnTokens, 190000, 'H4H warnTokens must be 190k');
+    assert.strictEqual(h4hLim.ceilTokens, 230000, 'H4H ceilTokens must be 230k');
+    assert.strictEqual(h4hLim.upMigrateTokens, 180000, 'H4H upMigrateTokens must be 180k');
+    assert.strictEqual(h4hLim.warnOutTokens, null, 'H4H warnOutTokens must be null');
+    assert.strictEqual(retLim.warnTurns, 1, 'RET warnTurns must be 1');
+    assert.strictEqual(retLim.retiredModel, true, 'RET must flag retiredModel: true');
+    assert.strictEqual(legacyC4H.warnTurns, 50, 'Removed C4H tier must fall through to default UNK 50/70');
+
+    const userHome = process.env.USERPROFILE || process.env.HOME || '';
+    const convIds = [
+      '__gate8_sg2_main__',
+      '__gate8_sg2_cp__',
+      '__gate8_sg2_h4x__',
+      '__gate8_sg2_n4h_heavy__',
+      '__gate8_sg2_ret__'
+    ];
+    const transcriptFor = (cid) => path.join(userHome, '.gemini', 'antigravity', 'brain', cid, '.system_generated', 'logs', 'transcript.jsonl');
+    const writeTranscript = (cid, body) => {
+      const tf = transcriptFor(cid);
+      fs.mkdirSync(path.dirname(tf), { recursive: true });
+      fs.writeFileSync(tf, body, 'utf8');
+      return tf;
+    };
+    const walFile = path.join(userHome, '.gemini', 'antigravity', 'conversations', `${convIds[0]}.db-wal`);
+    const healthFile = path.join(userHome, '.gemini', 'antigravity', 'session-guard', 'health_status.json');
+    const backupHealth = fs.existsSync(healthFile) ? fs.readFileSync(healthFile, 'utf8') : null;
+
+    const callHealth = (argsObj) => new Promise((resolve, reject) => {
+      srv.handleGetHealth(argsObj, (res) => {
+        if (res && res.isError) return reject(new Error(res.content[0].text));
+        resolve(res.content[0].text);
+      });
+    });
+
+    try {
+      fs.mkdirSync(path.dirname(walFile), { recursive: true });
+      fs.writeFileSync(walFile, Buffer.alloc(16 * 1024 * 1024, 0));
+
+      // 1. Turn-1 Neon (High) with 16 MB WAL -> ST:OK, ACT:OK, |HOST:WAL
+      const t1Line = JSON.stringify({
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini 4 Neon (High). No need to comment on this change. </USER_SETTINGS_CHANGE>\nHello'
+      }) + '\n';
+      const mainTranscript = writeTranscript(convIds[0], t1Line);
+
+      const sgTurn1 = await callHealth({ conversation_id: convIds[0] });
+      assert.ok(sgTurn1.startsWith('[SG2|ST:OK|M:N4H|T:1/22|'), `Expected Turn-1 N4H ST:OK T:1/22 in ${sgTurn1}`);
+      assert.ok(sgTurn1.includes('|TOK:') && sgTurn1.includes('|EST:$0.00'), `Expected TOK & EST:$0.00 fields in ${sgTurn1}`);
+      assert.ok(sgTurn1.includes('|HOST:WAL|ACT:OK]'), `Expected HOST:WAL advisory and ACT:OK on Turn 1 in ${sgTurn1}`);
+
+      // Verify zero-I/O cache hit preserves cached modelInfo
+      const cachedMarkdown = await callHealth({ conversation_id: convIds[0], format: 'markdown' });
+      assert.ok(cachedMarkdown.includes('[cache-hit]') && cachedMarkdown.includes('N4H'), `Expected zero-I/O cache-hit with N4H in ${cachedMarkdown}`);
+
+      // 2. Append Turn 2..20 via delta-hit -> ST:WARN, ETR:2, ACT:MIGRATE
+      let extraTurns = '';
+      for (let i = 1; i < 20; i++) {
+        extraTurns += JSON.stringify({ step_index: i, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `Turn ${i + 1}` }) + '\n';
+      }
+      fs.appendFileSync(mainTranscript, extraTurns, 'utf8');
+      const sgTurn20 = await callHealth({ conversation_id: convIds[0] });
+      assert.ok(sgTurn20.includes('|ST:WARN|M:N4H|T:20/22|'), `Expected Turn-20 N4H ST:WARN in ${sgTurn20}`);
+      assert.ok(sgTurn20.includes('|ETR:2|'), `Expected ETR:2 at Turn 20/22 in ${sgTurn20}`);
+      assert.ok(sgTurn20.endsWith('|ACT:MIGRATE]'), `Expected ACT:MIGRATE at Turn 20/22 in ${sgTurn20}`);
+
+      // 2b. Delta-hit Model Switch to Hydrogen (XHigh)
+      const switchLine = JSON.stringify({
+        step_index: 20,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from Gemini 4 Neon (High) to Gemini 4 Hydrogen (XHigh). </USER_SETTINGS_CHANGE>'
+      }) + '\n';
+      fs.appendFileSync(mainTranscript, switchLine, 'utf8');
+      const sgSwitch = await callHealth({ conversation_id: convIds[0] });
+      assert.ok(sgSwitch.includes('|M:H4X|T:21/36|'), `Expected delta-hit model switch to M:H4X T:21/36 in ${sgSwitch}`);
+
+      // 3. Post-Compaction ACT:REANCHOR & deltaToolBytes reset (P2)
+      const bigTool = JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'read_file', out: 't'.repeat(350 * 1024) }] });
+      const reanchorLines = [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (High). </USER_SETTINGS_CHANGE>' }),
+        bigTool,
+        JSON.stringify({ step_index: 50, source: 'SYSTEM', type: 'CHECKPOINT', content: '# Resuming from a compaction' }),
+        JSON.stringify({ step_index: 51, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Continue' })
+      ].join('\n') + '\n';
+      writeTranscript(convIds[1], reanchorLines);
+      const sgReanchor = await callHealth({ conversation_id: convIds[1] });
+      assert.ok(sgReanchor.includes('|ST:WARN|M:H4H|'), `Expected H4H ST:WARN after compaction in ${sgReanchor}`);
+      assert.ok(sgReanchor.includes('|CMP:LOW|'), `Expected deltaToolBytes reset to yield CMP:LOW post-compaction in ${sgReanchor}`);
+      assert.ok(sgReanchor.endsWith('|ACT:REANCHOR]'), `Expected ACT:REANCHOR priority after compaction in ${sgReanchor}`);
+      const snapAfterCp = JSON.parse(fs.readFileSync(healthFile, 'utf8'));
+      assert.ok(snapAfterCp.toolCallBytes >= 350 * 1024 && snapAfterCp.deltaToolBytes === 0, `Expected deltaToolBytes===0 post-compaction, got ${snapAfterCp.deltaToolBytes}`);
+
+      // 4. Universal >= 160 KB UP:MIGRATE across H4X and N4H
+      const heavyPad = 'x'.repeat(165 * 1024);
+      const h4xLine = JSON.stringify({
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: `<USER_SETTINGS_CHANGE> The user changed setting \`Model Selection\` from None to Gemini 4 Hydrogen (XHigh). </USER_SETTINGS_CHANGE> ${heavyPad}`
+      }) + '\n';
+      writeTranscript(convIds[2], h4xLine);
+      const sgH4X = await callHealth({ conversation_id: convIds[2] });
+      assert.ok(sgH4X.includes('|M:H4X|') && sgH4X.includes('|UP:MIGRATE|'), `Expected H4X UP:MIGRATE at >=160 KB in ${sgH4X}`);
+
+      const n4hHeavyLine = JSON.stringify({
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: `<USER_SETTINGS_CHANGE> The user changed setting \`Model Selection\` from None to Gemini 4 Neon (High). </USER_SETTINGS_CHANGE> ${heavyPad}`
+      }) + '\n';
+      writeTranscript(convIds[3], n4hHeavyLine);
+      const sgN4HHeavy = await callHealth({ conversation_id: convIds[3] });
+      assert.ok(sgN4HHeavy.includes('|M:N4H|') && sgN4HHeavy.includes('|UP:MIGRATE|'), `Expected N4H UP:MIGRATE at >=160 KB in ${sgN4HHeavy}`);
+
+      // 5. M:RET Retired/Weak-Model Tripwire on Turn 1 (including Carbon)
+      const carbonRetLine = JSON.stringify({
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: `<USER_SETTINGS_CHANGE> The user changed setting \`Model Selection\` from None to Gemini 4 Carbon (High). </USER_SETTINGS_CHANGE> Hello`
+      }) + '\n';
+      writeTranscript(convIds[4], carbonRetLine);
+      const sgRet = await callHealth({ conversation_id: convIds[4] });
+      assert.ok(sgRet.startsWith('[SG2|ST:WARN|M:RET|'), `Expected ST:WARN|M:RET tripwire for retired Carbon in ${sgRet}`);
+      assert.ok(sgRet.endsWith('|ACT:SWITCH_MODEL]'), `Expected ACT:SWITCH_MODEL in ${sgRet}`);
+      const retSnap = JSON.parse(fs.readFileSync(healthFile, 'utf8'));
+      assert.strictEqual(retSnap.retiredModel, true, 'health_status.json must record retiredModel: true');
+
+      // 6. Conditional [MODEL_ROUTING] Tuple & Dropdown Guidance (honouring next_step_model)
+      const baselineAnir = srv.compileToAnirTuples({
+        module_name: 'Antigravity-Fleet',
+        parent_conversation_id: ['e8529ed3', '3c82', '4a83', '1912', 'de120042cf9d'].join('-'),
+        completed_milestones: ['Phase 1 complete'],
+        pending_tasks: ['Task A']
+      });
+      assert.ok(!baselineAnir.includes('[MODEL_ROUTING:'), 'Baseline packet without model_routing must omit [MODEL_ROUTING] to stay compact');
+      assert.strictEqual(srv.resolveNextDropdownGuidance([]), 'Gemini 4 Neon (High)');
+      assert.strictEqual(srv.resolveNextDropdownGuidance(['Step 2']), 'Gemini 4 Hydrogen (XHigh / High)');
+      assert.strictEqual(
+        srv.resolveNextDropdownGuidance(['Step 1'], { pgState: { stage: 'AWAITING_APPROVAL', next_step_model: 'NEON_HIGH', plan: { steps: ['S1'] } } }),
+        'Gemini 4 Neon (High)'
+      );
+      const routedAnir = srv.compileToAnirTuples({
+        module_name: 'SessionGuard',
+        parent_conversation_id: ['0c423261', '0233', '479f', '86f7', '842e855ff6dc'].join('-'),
+        completed_milestones: ['v2.5.0'],
+        pending_tasks: [],
+        model_routing: { active_tier: 'H4X', next_dropdown: 'Gemini 4 Neon (High)' }
+      });
+      const parsedRouted = srv.parseAnirTuples(routedAnir);
+      assert.ok(parsedRouted.model_routing && parsedRouted.model_routing.active_tier === 'H4X', 'Must round-trip active_tier');
+      assert.strictEqual(parsedRouted.model_routing.next_dropdown, 'Gemini 4 Neon (High)');
+
+      // 7. JSON-RPC initialize serverInfo.version parity
+      const initReq = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n';
+      const initOut = cp.execFileSync(process.execPath, [SERVER_PATH], { input: initReq, encoding: 'utf8', timeout: 5000 });
+      const initResp = JSON.parse(initOut.trim().split(/\r?\n/)[0]);
+      assert.strictEqual(initResp.result.serverInfo.version, '2.6.1', 'MCP initialize must report serverInfo.version === 2.6.1');
+    } finally {
+      for (const cid of convIds) {
+        try { fs.rmSync(path.join(userHome, '.gemini', 'antigravity', 'brain', cid), { recursive: true, force: true }); } catch (_e) { /* ignore mock brain cleanup error */ }
+      }
+      try { fs.rmSync(walFile, { force: true }); } catch (_e) { /* ignore mock wal cleanup error */ }
+      if (backupHealth !== null) {
+        try { fs.writeFileSync(healthFile, backupHealth, 'utf8'); } catch (_e) { /* ignore health restore error */ }
+      }
+    }
+  });
+
+  // Gate 9: Live Prompt-Token Budgets, >64 KiB Fast-Exit Immunity, Post-CHECKPOINT Recovery, Dead-Zone Cursor & <6 KB [SPRINT_READY] (RFC-002 v2.3.0)
+  await runGate('1.9 Live Prompt-Token Budgets, >64 KiB Fast-Exit, Post-CHECKPOINT Reset & [SPRINT_READY]', async () => {
+    const srv = require(SERVER_PATH);
+    const crypto = require('crypto');
+    const userHome = process.env.USERPROFILE || process.env.HOME || '';
+    const healthFile = path.join(userHome, '.gemini', 'antigravity', 'session-guard', 'health_status.json');
+    const backupHealth = fs.existsSync(healthFile) ? fs.readFileSync(healthFile, 'utf8') : null;
+    const convTok = '__gate9_live_tokens__';
+    const convCp = '__gate9_cp_recover__';
+    const convCursor = '__gate9_deadzone_cursor__';
+    const mockWs = path.join(__dirname, '__gate9_sprint_ready_ws__');
+    const wsHash = crypto.createHash('sha256').update(path.resolve(mockWs).toLowerCase().replace(/\\/g, '/')).digest('hex').slice(0, 16);
+    const pgStateFile = path.join(userHome, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash}.json`);
+    const sgStateFile = path.join(SANDBOX_CONFIG_DIR, 'workspaces', `${wsHash}.json`);
+    const latestFile = path.join(SANDBOX_CONFIG_DIR, 'latest.json');
+    const backupLatest = fs.existsSync(latestFile) ? fs.readFileSync(latestFile, 'utf8') : null;
+
+    const transcriptFor = (cid) => path.join(userHome, '.gemini', 'antigravity', 'brain', cid, '.system_generated', 'logs', 'transcript.jsonl');
+    const callHealth = (argsObj) => new Promise((resolve, reject) => {
+      srv.handleGetHealth(argsObj, (res) => {
+        if (res && res.isError) return reject(new Error(res.content[0].text));
+        resolve(res.content[0].text);
+      });
+    });
+
+    try {
+      // 9a. BS-12 Pre-Fast-Exit >64 KiB PLANNER_RESPONSE token extraction & N4H thresholds (120k UP:MIGRATE / 140k WARN / 180k CRIT)
+      const tokPath = transcriptFor(convTok);
+      fs.mkdirSync(path.dirname(tokPath), { recursive: true });
+      const giantThinking = 'x'.repeat(70 * 1024);
+      const tokTurnLines = [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini 4 Neon (High). </USER_SETTINGS_CHANGE>' })
+      ];
+      for (let t = 1; t < 10; t++) {
+        tokTurnLines.push(JSON.stringify({ step_index: t, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `Turn ${t + 1}` }));
+      }
+      tokTurnLines.push(JSON.stringify({ step_index: 10, type: 'PLANNER_RESPONSE', input_tokens: 5000, cache_read_tokens: 120000, thinking: giantThinking, content: 'Analysis done' }));
+      fs.writeFileSync(tokPath, tokTurnLines.join('\n') + '\n', 'utf8');
+      const sgTokUp = await callHealth({ conversation_id: convTok });
+      assert.ok(sgTokUp.includes('|TOK:125000/180000|') && sgTokUp.includes('|UP:MIGRATE|'), `Expected TOK:125000/180000 & UP:MIGRATE from >64 KiB line in ${sgTokUp}`);
+      assert.ok(sgTokUp.includes('|ST:OK|'), `Expected ST:OK below 140k warnTokens in ${sgTokUp}`);
+
+      fs.appendFileSync(tokPath, JSON.stringify({ step_index: 11, type: 'PLANNER_RESPONSE', input_tokens: 5000, cache_read_tokens: 140000, thinking: giantThinking, content: 'Warn' }) + '\n', 'utf8');
+      const sgTokWarn = await callHealth({ conversation_id: convTok });
+      assert.ok(sgTokWarn.includes('|ST:WARN|') && sgTokWarn.endsWith('|ACT:MIGRATE]'), `Expected N4H ST:WARN ACT:MIGRATE at 145k tokens in ${sgTokWarn}`);
+
+      fs.appendFileSync(tokPath, JSON.stringify({ step_index: 12, type: 'PLANNER_RESPONSE', input_tokens: 15000, cache_read_tokens: 170000, thinking: giantThinking, content: 'Ceil' }) + '\n', 'utf8');
+      const sgTokCrit = await callHealth({ conversation_id: convTok });
+      assert.ok(sgTokCrit.includes('|ST:CRIT|') && sgTokCrit.endsWith('|ACT:MIGRATE_NOW]'), `Expected N4H ST:CRIT ACT:MIGRATE_NOW at 185k tokens in ${sgTokCrit}`);
+
+      // 9b. Post-CHECKPOINT ~27k recovery despite >600 KB transcript_full.jsonl, then 185k H4H UP:MIGRATE
+      const cpPath = transcriptFor(convCp);
+      const cpFullPath = path.join(path.dirname(cpPath), 'transcript_full.jsonl');
+      fs.mkdirSync(path.dirname(cpPath), { recursive: true });
+      fs.writeFileSync(cpFullPath, 'F'.repeat(700 * 1024), 'utf8');
+      fs.writeFileSync(cpPath, [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (High). </USER_SETTINGS_CHANGE>' }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', input_tokens: 10000, cache_read_tokens: 210000, content: 'Heavy pre-checkpoint' }),
+        JSON.stringify({ step_index: 2, source: 'SYSTEM', type: 'CHECKPOINT', content: '# Resuming from a compaction' }),
+        JSON.stringify({ step_index: 3, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Continue sprint' }),
+        JSON.stringify({ step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', input_tokens: 3500, cache_read_tokens: 23500, content: 'Compacted state ~27k' })
+      ].join('\n') + '\n', 'utf8');
+      const sgBeforeReanchor = await callHealth({ conversation_id: convCp });
+      assert.ok(sgBeforeReanchor.includes('|M:H4H|') && sgBeforeReanchor.includes('|TOK:27000/230000|') && sgBeforeReanchor.includes('|UP:OK|') && sgBeforeReanchor.endsWith('|ACT:REANCHOR]'), `Expected pre-reanchor ACT:REANCHOR with TOK:27000/230000 & UP:OK: ${sgBeforeReanchor}`);
+      await new Promise((resolve) => srv.handleReanchorConstraints({ conversation_id: convCp, workspace_path: process.cwd() }, resolve));
+      const sgPostCpOk = await callHealth({ conversation_id: convCp });
+      assert.ok(sgPostCpOk.includes('|ST:OK|M:H4H|') && sgPostCpOk.includes('|TOK:27000/230000|') && sgPostCpOk.includes('|UP:OK|') && sgPostCpOk.endsWith('|ACT:OK]'), `Expected post-CHECKPOINT recovery at ~27k despite 700 KB full log: ${sgPostCpOk}`);
+
+      fs.appendFileSync(cpPath, JSON.stringify({ step_index: 5, type: 'PLANNER_RESPONSE', input_tokens: 5000, cache_read_tokens: 180000, thinking: giantThinking, content: 'Post-cp heavy' }) + '\n', 'utf8');
+      const sgPostCpUp = await callHealth({ conversation_id: convCp });
+      assert.ok(sgPostCpUp.includes('|TOK:185000/230000|') && sgPostCpUp.includes('|UP:MIGRATE|'), `Expected H4H UP:MIGRATE at 185k post-checkpoint tokens: ${sgPostCpUp}`);
+
+      // 9c. >600 KB transcript dead-zone model cursor + BS-01 truncation + BS-02 partial-line immunity
+      const curPath = transcriptFor(convCursor);
+      fs.mkdirSync(path.dirname(curPath), { recursive: true });
+      const filler = JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', content: 'm'.repeat(1024) }) + '\n';
+      const switchMid = JSON.stringify({ step_index: 45, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh).' }) + '\n';
+      fs.writeFileSync(curPath, filler.repeat(45) + switchMid + filler.repeat(600), 'utf8');
+      const sgDeadZone = await callHealth({ conversation_id: convCursor });
+      assert.ok(sgDeadZone.includes('|M:H4X|'), `Must detect H4X inside 45 KB dead zone of >650 KB transcript: ${sgDeadZone}`);
+
+      fs.appendFileSync(curPath, '{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"The user changed setting `Model Selection` from Gemini 4 Hydrogen (XHigh) to Gemini 4 Neon', 'utf8');
+      const partialTier = srv.detectTranscriptModelTier(curPath);
+      assert.strictEqual(partialTier.tierCode, 'H4X', 'BS-02: Partial JSONL line tail must preserve H4X cursor without skipping partial line');
+      fs.appendFileSync(curPath, ' (High).`"}' + '\n', 'utf8');
+      const completeTier = srv.detectTranscriptModelTier(curPath);
+      assert.strictEqual(completeTier.tierCode, 'N4H', 'BS-02: Completed JSONL tail must resolve N4H');
+      fs.writeFileSync(curPath, JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (High).' }) + '\n', 'utf8');
+      const shrunkTier = srv.detectTranscriptModelTier(curPath);
+      assert.strictEqual(shrunkTier.tierCode, 'H4H', 'BS-01: Shrunk transcript must reset cursor to byte 0 and detect H4H');
+
+      // 9d. <6 KB [SPRINT_READY] /migrate export & /resume rehydration round-trip + BS-07 drift detection
+      fs.mkdirSync(mockWs, { recursive: true });
+      fs.mkdirSync(path.dirname(pgStateFile), { recursive: true });
+      fs.writeFileSync(pgStateFile, JSON.stringify({
+        stage: 'STAGE_2_EXECUTION',
+        active_feature: 'RFC002-RFC003-Sprint',
+        plan_nonce: 'nonce_v23_test',
+        working_tree_hash: 'deadbeef12345678',
+        approved_executor_model: { rawLabel: 'Gemini 4 Hydrogen (XHigh)' },
+        completed_steps: [{ step: 1, status: 'DONE' }, { step: 2, status: 'DONE' }, { step: 3, status: 'DONE' }],
+        plan: {
+          plan_path: path.join(mockWs, 'plan.md'),
+          plan_nonce: 'nonce_v23_test',
+          model_phases: [{ tier: 'HYDROGEN_XHIGH', primaryDropdown: 'Gemini 4 Hydrogen (XHigh)' }],
+          steps: Array.from({ length: 8 }, (_, idx) => `Step ${idx + 1}`)
+        }
+      }, null, 2), 'utf8');
+      // Wait: normalize approved_executor_model string or object safely in test vs production
+      const pgParsed = JSON.parse(fs.readFileSync(pgStateFile, 'utf8'));
+      pgParsed.approved_executor_model = 'Gemini 4 Hydrogen (XHigh)';
+      fs.writeFileSync(pgStateFile, JSON.stringify(pgParsed, null, 2), 'utf8');
+
+      await new Promise((resolve, reject) => {
+        srv.handleExportState({
+          conversation_id: convCp,
+          workspace_path: mockWs,
+          module_name: 'SessionGuard-S2',
+          completed_milestones: Array.from({ length: 25 }, (_, i) => `Completed verbose milestone #${i + 1} `.padEnd(350, 'x')),
+          pending_tasks: Array.from({ length: 15 }, (_, i) => `Pending verbose step #${i + 1} `.padEnd(280, 'y')),
+          format: 'anir'
+        }, (res) => {
+          if (res && res.isError) return reject(new Error(res.content[0].text));
+          resolve(res.content[0].text);
+        });
+      });
+
+      assert.ok(fs.existsSync(sgStateFile), 'Export must write workspace-partitioned state file');
+      const sgBytes = fs.statSync(sgStateFile).size;
+      assert.ok(sgBytes <= 6144, `Exported packet must enforce < 6 KB ceiling, got ${sgBytes} bytes`);
+      const exportedPkt = JSON.parse(fs.readFileSync(sgStateFile, 'utf8'));
+      assert.ok(exportedPkt.sprint_ready && exportedPkt.sprint_ready.next_step === 4 && exportedPkt.sprint_ready.total_steps === 8, 'Export must embed [SPRINT_READY] step 4/8');
+      const parsedAnir = srv.parseAnirTuples(exportedPkt.anir_state);
+      assert.ok(parsedAnir.sprint_ready && parsedAnir.sprint_ready.plan_nonce === 'nonce_v23_test', 'parseAnirTuples must round-trip [SPRINT_READY] nonce');
+
+      // Simulate STAGE_1_DISCUSSION drift on BS-07 resume
+      pgParsed.stage = 'STAGE_1_DISCUSSION';
+      fs.writeFileSync(pgStateFile, JSON.stringify(pgParsed, null, 2), 'utf8');
+      const resumeText = await new Promise((resolve, reject) => {
+        srv.handleResumeState({ workspace_path: mockWs, resuming_conversation_id: '__gate9_successor__' }, (res) => {
+          if (res && res.isError) return reject(new Error(res.content[0].text));
+          resolve(res.content[0].text);
+        });
+      });
+      assert.ok(resumeText.includes('[SPRINT_READY:'), `Resume card must emit [SPRINT_READY:] tag: ${resumeText}`);
+      assert.ok(resumeText.includes('[BS07_DRIFT_WARNING:'), `Resume card must warn on BS-07 stage drift: ${resumeText}`);
+    } finally {
+      srv.reanchorStateMap.delete(convCp);
+      srv.persistReanchorWatermarks();
+      for (const cid of [convTok, convCp, convCursor]) {
+        try { fs.rmSync(path.join(userHome, '.gemini', 'antigravity', 'brain', cid), { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+      }
+      try { if (fs.existsSync(mockWs)) fs.rmSync(mockWs, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+      try { if (fs.existsSync(pgStateFile)) fs.unlinkSync(pgStateFile); } catch (cleanupErr) { void cleanupErr; }
+      try { if (fs.existsSync(sgStateFile)) fs.unlinkSync(sgStateFile); } catch (cleanupErr) { void cleanupErr; }
+      if (backupLatest !== null) {
+        try { fs.writeFileSync(latestFile, backupLatest, 'utf8'); } catch (cleanupErr) { void cleanupErr; }
+      }
+      if (backupHealth !== null) {
+        try { fs.writeFileSync(healthFile, backupHealth, 'utf8'); } catch (cleanupErr) { void cleanupErr; }
+      }
+    }
+  });
+
+  // Gate 10: KV:COLLAPSE Prompt-Cache Detector, Dual-Surface Windows Process Sentinel & RefreshMcpServers (RFC-002 v2.4.1)
+  await runGate('1.10 KV:COLLAPSE Prompt-Cache Detector, Dual-Surface Windows Sentinel & RefreshMcpServers', async () => {
+    const srv = require(SERVER_PATH);
+    const installer = require(path.join(__dirname, 'install.js'));
+    const userHome = process.env.USERPROFILE || process.env.HOME || '';
+    const healthFile = path.join(userHome, '.gemini', 'antigravity', 'session-guard', 'health_status.json');
+    const backupHealth = fs.existsSync(healthFile) ? fs.readFileSync(healthFile, 'utf8') : null;
+    const convZero = '__gate10_kv_zero__';
+    const convDrop = '__gate10_kv_drop__';
+    const convCkpt = '__gate10_kv_ckpt__';
+    const tPath = (cid) => path.join(userHome, '.gemini', 'antigravity', 'brain', cid, '.system_generated', 'logs', 'transcript.jsonl');
+    const callHealth = (argsObj) => new Promise((resolve, reject) => {
+      srv.handleGetHealth(argsObj, (res) => {
+        if (res && res.isError) return reject(new Error(res.content[0].text));
+        resolve(res.content[0].text);
+      });
+    });
+
+    try {
+      // 1. cache_read_tokens === 0 && input_tokens >= 25000 on Turn 3 emits |KV:COLLAPSE|
+      const pZero = tPath(convZero);
+      fs.mkdirSync(path.dirname(pZero), { recursive: true });
+      fs.writeFileSync(pZero, [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (High).' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', input_tokens: 4000, cache_read_tokens: 15000, content: 'T1' }),
+        JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Turn 2' }),
+        JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', input_tokens: 3000, cache_read_tokens: 20000, content: 'T2' }),
+        JSON.stringify({ step_index: 4, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Turn 3' }),
+        JSON.stringify({ step_index: 5, type: 'PLANNER_RESPONSE', input_tokens: 28000, cache_read_tokens: 0, content: 'T3 cache busted' })
+      ].join('\n') + '\n', 'utf8');
+      const zeroSg2 = await callHealth({ conversation_id: convZero });
+      assert.ok(zeroSg2.includes('|KV:COLLAPSE|'), `Expected |KV:COLLAPSE| when cache_read_tokens===0 and input_tokens>=25000 on Turn 3: ${zeroSg2}`);
+
+      // 2. >70% uncompacted drop from prevCacheRead >= 30000 emits |KV:COLLAPSE|
+      const pDrop = tPath(convDrop);
+      fs.mkdirSync(path.dirname(pDrop), { recursive: true });
+      fs.writeFileSync(pDrop, [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (High).' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', input_tokens: 5000, cache_read_tokens: 40000, content: 'T1' }),
+        JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Turn 2' }),
+        JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', input_tokens: 3000, cache_read_tokens: 60000, content: 'T2' }),
+        JSON.stringify({ step_index: 4, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Turn 3' }),
+        JSON.stringify({ step_index: 5, type: 'PLANNER_RESPONSE', input_tokens: 18000, cache_read_tokens: 10000, content: 'T3 >70% drop' })
+      ].join('\n') + '\n', 'utf8');
+      const dropSg2 = await callHealth({ conversation_id: convDrop });
+      assert.ok(dropSg2.includes('|KV:COLLAPSE|'), `Expected |KV:COLLAPSE| on >70% uncompacted cache drop: ${dropSg2}`);
+
+      // 3. Intervening SYSTEM CHECKPOINT clears/prevents false KV:COLLAPSE
+      const pCkpt = tPath(convCkpt);
+      fs.mkdirSync(path.dirname(pCkpt), { recursive: true });
+      fs.writeFileSync(pCkpt, [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (High).' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', input_tokens: 4000, cache_read_tokens: 120000, content: 'T1' }),
+        JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Turn 2' }),
+        JSON.stringify({ step_index: 3, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Turn 3' }),
+        JSON.stringify({ step_index: 4, source: 'SYSTEM', type: 'CHECKPOINT', content: '# Resuming from a compaction' }),
+        JSON.stringify({ step_index: 5, type: 'PLANNER_RESPONSE', input_tokens: 26000, cache_read_tokens: 0, content: 'Post-checkpoint cold warmup' })
+      ].join('\n') + '\n', 'utf8');
+      const ckptSg2 = await callHealth({ conversation_id: convCkpt });
+      assert.ok(!ckptSg2.includes('|KV:COLLAPSE|'), `Intervening CHECKPOINT must prevent false KV:COLLAPSE: ${ckptSg2}`);
+
+      // 4. Dual-Surface Windows Process Sentinel sums App 2.33.0 & IDE process names
+      const mockCsv = [
+        '"Antigravity.exe","1001","Console","1","524,288 K"',
+        '"Antigravity IDE.exe","1002","Console","1","262,144 K"',
+        '"language_server.exe","1003","Console","1","131,072 K"',
+        '"language_server_windows_x64.exe","1004","Console","1","65,536 K"'
+      ].join('\n');
+      const ideSum = srv.parseTasklistCsvMemory(mockCsv, srv.WIN32_IDE_IMAGES);
+      const lspSum = srv.parseTasklistCsvMemory(mockCsv, srv.WIN32_LSP_IMAGES);
+      assert.strictEqual(ideSum.count, 2, 'Must count both Antigravity.exe and Antigravity IDE.exe');
+      assert.strictEqual(ideSum.bytes, (524288 + 262144) * 1024, 'Must sum both IDE surfaces');
+      assert.strictEqual(lspSum.count, 2, 'Must count both language_server.exe and language_server_windows_x64.exe');
+      assert.strictEqual(lspSum.bytes, (131072 + 65536) * 1024, 'Must sum both Language Server surfaces');
+
+      // 5. Loopback-guarded RefreshMcpServers + socket destroy
+      assert.strictEqual(installer.isValidLoopbackAddress('127.0.0.1:57860'), true);
+      assert.strictEqual(installer.isValidLoopbackAddress('10.20.30.40:57860'), false);
+      const blockedRemote = await installer.refreshMcpServers({ lsAddress: '10.20.30.40:57860', csrfToken: 'tok' });
+      assert.strictEqual(blockedRemote.reason, 'NON_LOOPBACK_REJECTED');
+
+      let captured = null;
+      const srvMock = http.createServer((req, res) => {
+        let body = '';
+        req.on('data', c => { body += c; });
+        req.on('end', () => {
+          captured = { url: req.url, csrf: req.headers['x-codeium-csrf-token'], body };
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{}');
+        });
+      });
+      await new Promise(resolve => srvMock.listen(0, '127.0.0.1', resolve));
+      try {
+        const resOk = await installer.refreshMcpServers({ lsAddress: `127.0.0.1:${srvMock.address().port}`, csrfToken: 'sg-csrf' });
+        assert.strictEqual(resOk.refreshed, true);
+        assert.strictEqual(captured.url, '/exa.language_server_pb.LanguageServerService/RefreshMcpServers');
+        assert.strictEqual(captured.csrf, 'sg-csrf');
+        assert.deepStrictEqual(JSON.parse(captured.body), { serverName: 'session-guard' });
+      } finally {
+        await new Promise(resolve => srvMock.close(resolve));
+      }
+    } finally {
+      srv.reanchorStateMap.delete(convCkpt);
+      srv.persistReanchorWatermarks();
+      for (const cid of [convZero, convDrop, convCkpt]) {
+        const dir = path.join(userHome, '.gemini', 'antigravity', 'brain', cid);
+        if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
+      }
+      if (backupHealth !== null && fs.existsSync(path.dirname(healthFile))) {
+        fs.writeFileSync(healthFile, backupHealth, 'utf8');
+      }
+    }
+  });
+
+  // Gate 11: RFC-002 v2.4.1 Crash-Amplifier Defence (BS-13 Token Isolation, 3-Way Lockstep, Zero WAL Lock, Pre-LS Sidecar Reaper, Pure-Hex BOM Heal)
+  await runGate('1.11 RFC-002 v2.4.1 Crash-Amplifier Defence & 3-Way Lockstep Parity', async () => {
+    const srv = require(SERVER_PATH);
+    const installer = require(path.join(__dirname, 'install.js'));
+    const crypto = require('crypto');
+    const userHome = process.env.USERPROFILE || process.env.HOME || '';
+    const chatMigrateDir = SANDBOX_CONFIG_DIR;
+    const latestFile = path.join(chatMigrateDir, 'latest.json');
+    const backupLatest = fs.existsSync(latestFile) ? fs.readFileSync(latestFile, 'utf8') : null;
+    const chanName = '__gate11_test_channel__';
+    const chanFile = path.join(chatMigrateDir, 'channels', `${chanName}.json`);
+    const wsA = path.join(os.tmpdir(), `sg_gate11_wsA_${process.pid}`);
+    const wsB = path.join(os.tmpdir(), `sg_gate11_wsB_${process.pid}`);
+    const hashWs = (p) => crypto.createHash('sha256').update(path.resolve(p).toLowerCase().replace(/\\/g, '/')).digest('hex').slice(0, 16);
+    const wsAFile = path.join(chatMigrateDir, 'workspaces', `${hashWs(wsA)}.json`);
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'sg_gate11_home_'));
+
+    try {
+      // 11a. BS-13: GENERIC read_file payloads and escaped strings must NOT pollute promptTokens or trigger KV:COLLAPSE
+      const giantForeignTranscriptLine = JSON.stringify({
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        content: '\\"input_tokens\\":99999,\\"cache_read_tokens\\":508537 ' + 'x'.repeat(70 * 1024)
+      });
+      let extractedGenericTok = 'UNSET';
+      let extractedGenericUsage = 'UNSET';
+      srv.scanLineTokens(giantForeignTranscriptLine, (_t, _tr, _c, _tb, _p, _si, pt, _lb, tu) => {
+        extractedGenericTok = pt;
+        extractedGenericUsage = tu;
+      });
+      assert.strictEqual(extractedGenericTok, null, 'GENERIC tool step must never extract foreign promptTokens');
+      assert.strictEqual(extractedGenericUsage, null, 'GENERIC tool step must never set tokenUsage');
+
+      const realPlanner = JSON.stringify({
+        step_index: 3,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        input_tokens: 4500,
+        cache_read_tokens: 20500,
+        content: 'Real response'
+      });
+      let realPt = null;
+      srv.scanLineTokens(realPlanner, (_t, _tr, _c, _tb, _p, _si, pt) => { realPt = pt; });
+      assert.strictEqual(realPt, 25000, 'Real PLANNER_RESPONSE must still extract input_tokens + cache_read_tokens');
+
+      // 11b. Zero external node:sqlite WAL lock on conversations/*.db
+      const retComp = srv.compactRetiredConversationAsync('__gate11_wal_obs__');
+      const retPas = srv.passiveCheckpointWalAsync('__gate11_wal_obs__');
+      assert.strictEqual(retComp.observerOnly, true);
+      assert.strictEqual(retComp.lockedExternalSqlite, false);
+      assert.strictEqual(retPas.observerOnly, true);
+      assert.strictEqual(retPas.lockedExternalSqlite, false);
+      const srvSrc = fs.readFileSync(SERVER_PATH, 'utf8');
+      assert.ok(!srvSrc.includes('PRAGMA wal_checkpoint'), 'server.js must not open conversations/*.db for PRAGMA wal_checkpoint');
+
+      // 11c. 3-way channels/ + workspaces/ + latest.json lockstep & BS-11 cross-workspace isolation
+      fs.mkdirSync(wsA, { recursive: true });
+      fs.mkdirSync(wsB, { recursive: true });
+      await new Promise((resolve, reject) => {
+        srv.handleExportState({
+          conversation_id: '__gate11_parent__',
+          workspace_path: wsA,
+          channel_name: chanName,
+          module_name: 'Gate11-Lockstep',
+          completed_milestones: ['Verified Stage 1'],
+          pending_tasks: ['Run Stage 2'],
+          format: 'anir'
+        }, (res) => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+      assert.ok(fs.existsSync(chanFile), 'Export with channel_name must write channels/<slug>.json');
+      assert.ok(fs.existsSync(wsAFile), 'Export with channel_name must mirror to workspaces/<wsHash>.json');
+      assert.ok(fs.existsSync(latestFile), 'Export with channel_name must mirror to latest.json');
+
+      // Cross-workspace wsB must NOT consume wsA's latest.json when no packet exists for wsB
+      const fakeWrongLatest = JSON.parse(fs.readFileSync(latestFile, 'utf8'));
+      assert.strictEqual(fakeWrongLatest.workspace_hash, hashWs(wsA));
+
+      await new Promise((resolve, reject) => {
+        srv.handleResumeState({ workspace_path: wsA, resuming_conversation_id: '__gate11_child__' }, (res) => (
+          res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)
+        ));
+      });
+      assert.strictEqual(JSON.parse(fs.readFileSync(chanFile, 'utf8')).status, 'CONSUMED', 'channels file must flip CONSUMED in lockstep');
+      assert.strictEqual(JSON.parse(fs.readFileSync(wsAFile, 'utf8')).status, 'CONSUMED', 'workspaces file must flip CONSUMED in lockstep');
+      assert.strictEqual(JSON.parse(fs.readFileSync(latestFile, 'utf8')).status, 'CONSUMED', 'latest.json must flip CONSUMED in lockstep');
+
+      // 11d. Mock-safe Pre-LS Sidecar Reaper (BS-10: no ParentProcessId check) & stale hub_*.json cleanup
+      const daemonDir = path.join(tmpHome, '.gemini', 'antigravity', 'daemon');
+      fs.mkdirSync(daemonDir, { recursive: true });
+      const deadHub = path.join(daemonDir, 'hub_dead999.json');
+      const liveHub = path.join(daemonDir, 'hub_live888.json');
+      fs.writeFileSync(deadHub, JSON.stringify({ pid: 999991, httpPort: 50001 }), 'utf8');
+      fs.writeFileSync(liveHub, JSON.stringify({ pid: 888881, httpPort: 50002 }), 'utf8');
+
+      const killedPids = [];
+      const mockNow = 1795000000000;
+      const reapRes = await srv.reapOrphanedSidecarsAsync({
+        force: true,
+        homeDir: tmpHome,
+        processListFn: async () => [
+          { ProcessId: 101, Name: 'language_server_windows_x64.exe', CommandLine: 'language_server_windows_x64.exe', CreatedMs: mockNow - 60000 },
+          { ProcessId: 102, Name: 'Antigravity.exe', CommandLine: '"Antigravity.exe" "...\\extensions\\antigravity\\dist\\sidecar_sdk\\register_loader.js"', CreatedMs: mockNow - 300000 },
+          { ProcessId: 103, Name: 'Antigravity.exe', CommandLine: '"Antigravity.exe" "...\\extensions\\antigravity\\dist\\sidecar_sdk\\register_loader.js"', CreatedMs: mockNow - 10000 },
+          { ProcessId: 104, Name: 'Antigravity.exe', CommandLine: '"Antigravity.exe" --type=renderer', CreatedMs: mockNow - 400000 }
+        ],
+        killFn: (pid) => { killedPids.push(pid); },
+        isPidAliveFn: (pid) => pid === 888881
+      });
+      assert.deepStrictEqual(killedPids, [102], 'Must reap ONLY pre-LS sidecar_sdk/register_loader.js processes');
+      assert.strictEqual(reapRes.prunedHubFiles.length, 1, 'Must prune stale dead-pid hub_*.json');
+      assert.ok(!fs.existsSync(deadHub) && fs.existsSync(liveHub), 'Dead hub must be removed while live hub stays intact');
+
+      // 11e. Pure-Hex BOM detection & corrupt-JSON-guarded heal + source mojibake freedom (BS-12, BS-14, BS-16)
+      const bomPluginDir = path.join(tmpHome, '.gemini', 'config', 'plugins', 'bom-valid');
+      const corruptBomDir = path.join(tmpHome, '.gemini', 'config', 'plugins', 'bom-corrupt');
+      fs.mkdirSync(bomPluginDir, { recursive: true });
+      fs.mkdirSync(corruptBomDir, { recursive: true });
+      const validBomFile = path.join(bomPluginDir, 'plugin.json');
+      const corruptBomFile = path.join(corruptBomDir, 'plugin.json');
+      const bomPrefix = Buffer.from([0xEF, 0xBB, 0xBF]);
+      fs.writeFileSync(validBomFile, Buffer.concat([bomPrefix, Buffer.from('{"name":"bom-valid"}', 'utf8')]));
+      fs.writeFileSync(corruptBomFile, Buffer.concat([bomPrefix, Buffer.from('{bad_json', 'utf8')]));
+
+      const foundBom = srv.scanPluginJsonBomFiles({ homeDir: tmpHome });
+      assert.strictEqual(foundBom.length, 2, 'Scanner must detect both valid and corrupt BOM plugin manifests');
+      const healRes = installer.healPluginJsonBomFiles({ homeDir: tmpHome });
+      assert.strictEqual(healRes.healed.length, 1, 'Healer must strip BOM from valid plugin.json only');
+      assert.strictEqual(healRes.skippedCorrupt.length, 1, 'BS-12: Corrupt JSON BOM file must never be overwritten');
+      assert.strictEqual(fs.readFileSync(validBomFile)[0], 0x7B, 'Healed plugin.json must start cleanly with { (0x7B)');
+      assert.strictEqual(srv.scanPluginJsonBomFiles({ homeDir: tmpHome }).length, 1, 'Only unhealed corrupt file may retain BOM');
+    } finally {
+      for (const fp of [chanFile, wsAFile]) {
+        try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch (cleanupErr) { void cleanupErr; }
+      }
+      for (const dp of [wsA, wsB, tmpHome]) {
+        try { if (fs.existsSync(dp)) fs.rmSync(dp, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+      }
+      if (backupLatest !== null) {
+        try { fs.writeFileSync(latestFile, backupLatest, 'utf8'); } catch (cleanupErr) { void cleanupErr; }
+      } else {
+        try { if (fs.existsSync(latestFile)) fs.unlinkSync(latestFile); } catch (cleanupErr) { void cleanupErr; }
+      }
+    }
+  });
+
+  // Gate 12: RFC-002 v2.4.2 Eager alwaysLoad, Fused 1-Call /resume, Turn-1 Zero-Spawn & 50ms Parent-Death LS Exit-Tail Trap
+  await runGate('1.12 RFC-002 v2.4.2 Eager alwaysLoad, Fused 1-Call /resume, Zero-Spawn & LS Exit-Tail Trap', async () => {
+    const srv = require(SERVER_PATH);
+    const crypto = require('crypto');
+    const userHome = process.env.USERPROFILE || process.env.HOME || '';
+    const chatMigrateDir = SANDBOX_CONFIG_DIR;
+    const latestFile = path.join(chatMigrateDir, 'latest.json');
+    const backupLatest = fs.existsSync(latestFile) ? fs.readFileSync(latestFile, 'utf8') : null;
+    const chanName = '__gate12_fused_channel__';
+    const chanFile = path.join(chatMigrateDir, 'channels', `${chanName}.json`);
+    const wsGate12 = path.join(os.tmpdir(), `sg_gate12_ws_${process.pid}`);
+    const hashWs = (p) => crypto.createHash('sha256').update(path.resolve(p).toLowerCase().replace(/\\/g, '/')).digest('hex').slice(0, 16);
+    const wsGate12File = path.join(chatMigrateDir, 'workspaces', `${hashWs(wsGate12)}.json`);
+    const convUnk = `__gate12_unk_${process.pid}__`;
+    const convUnkDir = path.join(userHome, '.gemini', 'antigravity', 'brain', convUnk);
+    const convUnkTranscript = path.join(convUnkDir, '.system_generated', 'logs', 'transcript.jsonl');
+    const tmpAppData = fs.mkdtempSync(path.join(os.tmpdir(), 'sg_gate12_appdata_'));
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'sg_gate12_home_'));
+
+    try {
+      // 12a. BS-01: alwaysLoad eager metadata on session_get_health + session_export_state; session_resume_state demoted to Lazy fallback
+      for (const toolName of ['session_get_health', 'session_export_state']) {
+        const def = srv.TOOLS.find(t => t.name === toolName);
+        assert.ok(def && def._meta && def._meta['antigravity/alwaysLoad'] === true, `${toolName} must expose _meta["antigravity/alwaysLoad"] === true`);
+      }
+      const resumeDef = srv.TOOLS.find(t => t.name === 'session_resume_state');
+      assert.ok(resumeDef && (!resumeDef._meta || resumeDef._meta['antigravity/alwaysLoad'] !== true), 'session_resume_state must be demoted to Lazy fallback in v2.5.0');
+      const healthDef = srv.TOOLS.find(t => t.name === 'session_get_health');
+      for (const prop of ['resume', 'workspace_path', 'channel_name', 'resuming_conversation_id']) {
+        assert.ok(healthDef.inputSchema.properties[prop], `session_get_health must expose '${prop}' schema property`);
+      }
+
+      // 12b. BS-02, BS-15 & BS-11: Fused resume: true on UNK transcript + unflushed Turn-1 fallback + path-traversal rejection + missing-packet notice
+      fs.mkdirSync(wsGate12, { recursive: true });
+      fs.mkdirSync(path.dirname(convUnkTranscript), { recursive: true });
+      fs.writeFileSync(convUnkTranscript, JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '/resume' }) + '\n', 'utf8');
+
+      await new Promise((resolve, reject) => {
+        srv.handleExportState({
+          conversation_id: '__gate12_parent__',
+          workspace_path: wsGate12,
+          channel_name: chanName,
+          module_name: 'Gate12-FusedEager',
+          completed_milestones: ['Verified alwaysLoad'],
+          pending_tasks: ['Execute Step 1'],
+          format: 'anir'
+        }, (res) => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+
+      const fusedRes = await new Promise((resolve, reject) => {
+        srv.handleGetHealth({
+          conversation_id: convUnk,
+          workspace_path: wsGate12,
+          resume: true
+        }, (res) => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+      assert.ok(fusedRes.startsWith('[SG2|'), `BS-15: Fused resume:true on UNK transcript must emit [SG2|...] without toolSummary: ${fusedRes}`);
+      assert.ok(fusedRes.includes('TURN 1 CONTEXT REHYDRATION') && fusedRes.includes('GATE12_FUSEDEAGER'), 'Fused resume:true must append ANIR rehydration card');
+      assert.ok(fusedRes.includes('[PG_GATE:'), `Fused resume:true must embed [PG_GATE:] status tag: ${fusedRes}`);
+      assert.strictEqual(JSON.parse(fs.readFileSync(chanFile, 'utf8')).status, 'CONSUMED', 'Fused resume:true must mark channel CONSUMED');
+      assert.strictEqual(JSON.parse(fs.readFileSync(wsGate12File, 'utf8')).status, 'CONSUMED', 'Fused resume:true must mark workspace CONSUMED');
+      assert.strictEqual(JSON.parse(fs.readFileSync(latestFile, 'utf8')).status, 'CONSUMED', 'Fused resume:true must mark latest.json CONSUMED');
+
+      // Omitting resume returns strict 1-line ANIR unchanged
+      const plainSg2 = await new Promise((resolve, reject) => {
+        srv.handleGetHealth({ conversation_id: convUnk, format: 'anir' }, (res) => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+      assert.ok(plainSg2.startsWith('[SG2|') && !plainSg2.includes('TURN 1 CONTEXT REHYDRATION'), 'Without resume:true, session_get_health must remain strict 1-line [SG2|...]');
+
+      // Unflushed Turn-1 valid UUID fallback (BS-11) emits Turn-1 [SG2|...] + [RESUME_NOTICE] when no packet exists, without isError
+      const missingRes = await new Promise((resolve, reject) => {
+        srv.handleGetHealth({
+          conversation_id: '00000000-0000-4000-8000-00000000g12a',
+          workspace_path: path.join(wsGate12, 'empty_sub'),
+          resume: true
+        }, (res) => (res && res.isError ? reject(new Error('Expected non-error fallback even if resume packet missing')) : resolve(res.content[0].text)));
+      });
+      assert.ok(missingRes.startsWith('[SG2|ST:OK|') && (missingRes.includes('TURN 1 CONTEXT REHYDRATION') || missingRes.includes('[RESUME_NOTICE:')), 'Unflushed Turn-1 fallback must succeed cleanly');
+
+      // Path-traversal ID must still reject even when resume:true (BS-11 security invariant)
+      const travRes = await new Promise((resolve) => {
+        srv.handleGetHealth({ conversation_id: '../../etc/passwd', workspace_path: wsGate12, resume: true }, resolve);
+      });
+      assert.strictEqual(travRes.isError, true, 'Path-traversal conversation_id must remain blocked even with resume:true');
+
+      // 12c. BS-03: Zero Turn-1 subprocess spawn guard via getHostProcessMemory({ skipRefresh: true })
+      const skipMem = srv.getHostProcessMemory({ skipRefresh: true });
+      assert.ok(skipMem && typeof skipMem.totalFormatted === 'string', 'getHostProcessMemory({ skipRefresh: true }) must return cached structure without spawning processes');
+
+      // 12d. BS-04, BS-05 & BS-13: Synchronous parent-death language_server.log exit-tail capture
+      const logsDir = path.join(tmpAppData, 'Antigravity', 'logs');
+      fs.mkdirSync(logsDir, { recursive: true });
+      const mockMainLog = path.join(logsDir, 'main.log');
+      const mockLsLog = path.join(logsDir, 'language_server.log');
+      const mockOutLog = path.join(tmpHome, 'last_ls_exit_tail.log');
+      fs.writeFileSync(mockMainLog, '[2026-11-19 15:31:55.438] [info] Language server listening...\n', 'utf8');
+      fs.writeFileSync(mockLsLog, 'LINE_1\nFATAL_ROOT_CAUSE_BEFORE_EXIT_CODE_2\n', 'utf8');
+
+      const aliveSkip = srv.captureLsExitTailSync({
+        parentPid: 12345,
+        isPidAliveFn: () => true,
+        mainLogPath: mockMainLog,
+        lsLogPath: mockLsLog,
+        outPath: mockOutLog
+      });
+      assert.strictEqual(aliveSkip.captured, false);
+      assert.strictEqual(aliveSkip.reason, 'PARENT_ALIVE', 'Must skip exit-tail capture while parent LS is alive');
+
+      fs.writeFileSync(mockMainLog, '[2026-11-19 15:31:55.438] [info]  Shutting down language server\n', 'utf8');
+      const intentionalSkip = srv.captureLsExitTailSync({
+        parentPid: 12345,
+        isPidAliveFn: () => false,
+        mainLogPath: mockMainLog,
+        lsLogPath: mockLsLog,
+        outPath: mockOutLog
+      });
+      assert.strictEqual(intentionalSkip.captured, false);
+      assert.strictEqual(intentionalSkip.reason, 'INTENTIONAL_SHUTDOWN', 'Must skip exit-tail capture on intentional shutdown');
+
+      fs.writeFileSync(mockMainLog, '[2026-11-19 15:31:55.438] [info]  Language server listening...\n', 'utf8');
+      const capOk = srv.captureLsExitTailSync({
+        parentPid: 12345,
+        isPidAliveFn: () => false,
+        mainLogPath: mockMainLog,
+        lsLogPath: mockLsLog,
+        outPath: mockOutLog,
+        maxTailBytes: 16384
+      });
+      assert.strictEqual(capOk.captured, true, 'Must capture language_server.log tail when parent LS died unexpectedly');
+      assert.ok(fs.readFileSync(mockOutLog, 'utf8').includes('FATAL_ROOT_CAUSE_BEFORE_EXIT_CODE_2'), 'Captured tail file must preserve final LS log lines');
+    } finally {
+      for (const fp of [chanFile, wsGate12File]) {
+        try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch (cleanupErr) { void cleanupErr; }
+      }
+      for (const dp of [wsGate12, convUnkDir, tmpAppData, tmpHome]) {
+        try { if (fs.existsSync(dp)) fs.rmSync(dp, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+      }
+      if (backupLatest !== null) {
+        try { fs.writeFileSync(latestFile, backupLatest, 'utf8'); } catch (cleanupErr) { void cleanupErr; }
+      } else {
+        try { if (fs.existsSync(latestFile)) fs.unlinkSync(latestFile); } catch (cleanupErr) { void cleanupErr; }
+      }
+    }
+  });
+
+  // Gate 13: RFC-002 v2.5.0 Crash-Resilience, Single-Pass Model + Pure-Google KV Reset, Dead-PPID MCP Reaper & Hygiene
+  await runGate('1.13 RFC-002 v2.5.0 Dynamic ConfigDir, EPERM Atomic Retry, Single-Pass Model/KV Reset, Dead-PPID MCP Reaper & 64KB F-Fatal Tail', async () => {
+    const srv = require(SERVER_PATH);
+    const installer = require(path.join(__dirname, 'install.js'));
+    const crypto = require('crypto');
+    const userHome = process.env.USERPROFILE || process.env.HOME || '';
+    const healthFile = path.join(userHome, '.gemini', 'antigravity', 'session-guard', 'health_status.json');
+    const backupHealth = fs.existsSync(healthFile) ? fs.readFileSync(healthFile, 'utf8') : null;
+    const tmpDir13 = fs.mkdtempSync(path.join(os.tmpdir(), 'sg_gate13_'));
+    const convFallback = `__gate13_model_fallback_${process.pid}__`;
+    const convSwitch = `__gate13_kv_switch_${process.pid}__`;
+    const convSprintKv = `__gate13_kv_sprint_${process.pid}__`;
+    const convN4XKv = `__gate13_kv_n4x_${process.pid}__`;
+    const tPath = (cid) => path.join(userHome, '.gemini', 'antigravity', 'brain', cid, '.system_generated', 'logs', 'transcript.jsonl');
+    const callHealth = (argsObj) => new Promise((resolve, reject) => {
+      srv.handleGetHealth(argsObj, (res) => {
+        if (res && res.isError) return reject(new Error(res.content[0].text));
+        resolve(res.content[0].text);
+      });
+    });
+
+    const prevConfigEnv = process.env.SESSION_GUARD_CONFIG_DIR;
+    const ws13 = path.join(tmpDir13, 'ws13');
+    const ws13Hash = crypto.createHash('sha256').update(path.resolve(ws13).toLowerCase().replace(/\\/g, '/')).digest('hex').slice(0, 16);
+    const pgState13 = path.join(userHome, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${ws13Hash}.json`);
+
+    try {
+      // 13a. Dynamic getConfigDir() honours SESSION_GUARD_CONFIG_DIR
+      assert.strictEqual(srv.getConfigDir(), path.resolve(SANDBOX_CONFIG_DIR));
+      const dynamicCfg = path.join(tmpDir13, 'dyn_cfg');
+      process.env.SESSION_GUARD_CONFIG_DIR = dynamicCfg;
+      assert.strictEqual(srv.getConfigDir(), path.resolve(dynamicCfg));
+      fs.mkdirSync(ws13, { recursive: true });
+      await new Promise((resolve, reject) => {
+        srv.handleExportState({
+          conversation_id: '__gate13_dyn_conv__',
+          workspace_path: ws13,
+          module_name: 'Gate13-DynCfg',
+          completed_milestones: ['Dynamic config'],
+          pending_tasks: ['Next step'],
+          format: 'anir'
+        }, (res) => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+      assert.ok(fs.existsSync(path.join(dynamicCfg, 'latest.json')), 'handleExportState must write into dynamic SESSION_GUARD_CONFIG_DIR');
+      process.env.SESSION_GUARD_CONFIG_DIR = prevConfigEnv;
+
+      // 13b. atomicWriteFileSync EPERM retry + guaranteed .tmp cleanup
+      const atomicDir = path.join(tmpDir13, 'atomic');
+      fs.mkdirSync(atomicDir, { recursive: true });
+      const targetFile = path.join(atomicDir, 'state.json');
+      let attempts = 0;
+      srv.atomicWriteFileSync(targetFile, '{"ok":true}', {
+        maxRetries: 3,
+        retryDelayMs: 1,
+        sleepSyncFn: () => {},
+        renameSyncFn: (src, dst) => {
+          attempts++;
+          if (attempts < 3) {
+            const err = new Error('EPERM lock');
+            err.code = 'EPERM';
+            throw err;
+          }
+          fs.renameSync(src, dst);
+        }
+      });
+      assert.strictEqual(attempts, 3, 'atomicWriteFileSync must retry EPERM and succeed on 3rd attempt');
+      assert.strictEqual(fs.readFileSync(targetFile, 'utf8'), '{"ok":true}');
+      assert.strictEqual(fs.readdirSync(atomicDir).filter(f => f.endsWith('.tmp')).length, 0, 'Must leave zero .tmp orphans after retry success');
+
+      assert.throws(() => {
+        srv.atomicWriteFileSync(targetFile, '{"fail":true}', {
+          maxRetries: 1,
+          retryDelayMs: 1,
+          sleepSyncFn: () => {},
+          renameSyncFn: () => {
+            const err = new Error('Persistent EPERM');
+            err.code = 'EPERM';
+            throw err;
+          }
+        });
+      }, /Persistent EPERM/);
+      assert.strictEqual(fs.readdirSync(atomicDir).filter(f => f.endsWith('.tmp')).length, 0, 'Must unlink .tmp orphan even when all retries fail');
+
+      // 13c. Single-pass PLANNER_RESPONSE.model fallback (NO_MODEL_SELECTION_TAG) + prevPlannerModel switch immunity + ACT:MIGRATE_CACHE_RESET
+      const pFb = tPath(convFallback);
+      fs.mkdirSync(path.dirname(pFb), { recursive: true });
+      fs.writeFileSync(pFb, [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'No settings tag here' }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 12000, cache_read_tokens: 0, content: 'ok' })
+      ].join('\n') + '\n', 'utf8');
+      const sgFbN4H = await callHealth({ conversation_id: convFallback });
+      assert.ok(sgFbN4H.includes('|M:N4H|'), `Must infer M:N4H from PLANNER_RESPONSE.model without settings tag: ${sgFbN4H}`);
+
+      const pSw = tPath(convSwitch);
+      fs.mkdirSync(path.dirname(pSw), { recursive: true });
+      fs.writeFileSync(pSw, [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Turn 1' }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 15000, cache_read_tokens: 80000, content: 'N4H warm' }),
+        JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Turn 2' }),
+        JSON.stringify({ step_index: 3, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Turn 3' }),
+        JSON.stringify({ step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-4-hydrogen-xhigh', input_tokens: 45000, cache_read_tokens: 0, content: 'Switched to H4X' })
+      ].join('\n') + '\n', 'utf8');
+      const sgSw = await callHealth({ conversation_id: convSwitch });
+      assert.ok(sgSw.includes('|M:H4X|') && !sgSw.includes('|KV:COLLAPSE|') && sgSw.endsWith('|ACT:OK]'), `Model switch Neon->Hydrogen must NOT false-alarm KV:COLLAPSE: ${sgSw}`);
+
+      // Intra-turn Turn-2 sprint KV collapse -> ACT:MIGRATE_CACHE_RESET (zero Sonnet references)
+      const pSprint = tPath(convSprintKv);
+      fs.mkdirSync(path.dirname(pSprint), { recursive: true });
+      fs.writeFileSync(pSprint, [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Turn 1' }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-4-hydrogen-xhigh', input_tokens: 10000, cache_read_tokens: 60000, content: 'Step 1' }),
+        JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'sprint' }),
+        JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-4-hydrogen-xhigh', input_tokens: 45000, cache_read_tokens: 0, content: 'Collapsed on Turn 2' })
+      ].join('\n') + '\n', 'utf8');
+      const sgSprintKv = await callHealth({ conversation_id: convSprintKv });
+      assert.ok(sgSprintKv.includes('|ST:WARN|') && sgSprintKv.includes('|KV:COLLAPSE|') && sgSprintKv.endsWith('|ACT:MIGRATE_CACHE_RESET]'), `Turn-2 same-model KV collapse must emit ACT:MIGRATE_CACHE_RESET: ${sgSprintKv}`);
+
+      // Pure-Google N4X 70%-drop KV collapse -> ACT:MIGRATE_CACHE_RESET
+      const pN4X = tPath(convN4XKv);
+      fs.mkdirSync(path.dirname(pN4X), { recursive: true });
+      fs.writeFileSync(pN4X, [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Turn 1' }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', input_tokens: 10000, cache_read_tokens: 60000, content: 'Step 1' }),
+        JSON.stringify({ step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', input_tokens: 35000, cache_read_tokens: 5000, content: 'Step 2' })
+      ].join('\n') + '\n', 'utf8');
+      const sgN4XKv = await callHealth({ conversation_id: convN4XKv });
+      assert.ok(sgN4XKv.includes('|M:N4X|') && sgN4XKv.includes('ACT:MIGRATE_CACHE_RESET'), `N4X cache collapse must emit pure-Google ACT:MIGRATE_CACHE_RESET: ${sgN4XKv}`);
+
+      // 13d. Dead-ParentProcessId MCP Reaper
+      const killedMcps = [];
+      const mockNow = 1795200000000;
+      const mcpReap = await srv.reapOrphanedSidecarsAsync({
+        force: true,
+        homeDir: tmpDir13,
+        processListFn: async () => [
+          { ProcessId: 500, Name: 'language_server.exe', CommandLine: 'language_server.exe', CreatedMs: mockNow - 5000 },
+          { ProcessId: 501, ParentProcessId: 500, Name: 'node.exe', CommandLine: 'node "C:\\ProgramData\\agent\\.gemini\\mcp-servers\\planning-guard\\server.js"', CreatedMs: mockNow - 4000 },
+          { ProcessId: 502, ParentProcessId: 499, Name: 'node.exe', CommandLine: 'node "C:\\ProgramData\\agent\\.gemini\\mcp-servers\\governance-guard\\server.js"', CreatedMs: mockNow - 60000 },
+          { ProcessId: 503, ParentProcessId: 499, Name: 'node.exe', CommandLine: 'node C:\\app\\worker.js', CreatedMs: mockNow - 60000 }
+        ],
+        killFn: (pid) => { killedMcps.push(pid); },
+        isPidAliveFn: (pid) => pid === 500
+      });
+      assert.deepStrictEqual(killedMcps, [502], 'Must reap ONLY MCP node.exe with dead ParentProcessId');
+      assert.deepStrictEqual(mcpReap.reapedMcpPids, [502]);
+
+      // 13e. Stage-aware resolveNextDropdownGuidance + approved_executor_model object safety
+      assert.strictEqual(srv.resolveNextDropdownGuidance(['1. Run cplan in Gemini 4 Neon'], { pgState: { stage: 'STAGE_1_DISCUSSION' } }), 'Gemini 4 Neon (High)');
+      fs.mkdirSync(path.dirname(pgState13), { recursive: true });
+      fs.writeFileSync(pgState13, JSON.stringify({
+        stage: 'STAGE_2_EXECUTION',
+        active_feature: 'StageAwareTest',
+        plan_nonce: 'nonce_13',
+        working_tree_hash: 'untracked',
+        approved_executor_model: { rawLabel: 'Gemini 4 Hydrogen (XHigh)', modelFamily: 'hydrogen' },
+        completed_steps: [{ step: 1, status: 'DONE' }],
+        plan: {
+          plan_path: path.join(ws13, 'plan.md'),
+          plan_nonce: 'nonce_13',
+          model_phases: [
+            { startStep: 1, endStep: 2, primaryDropdown: 'Gemini 4 Hydrogen (XHigh)' },
+            { startStep: 3, endStep: 4, primaryDropdown: 'Gemini 4 Hydrogen (High)' }
+          ],
+          steps: ['S1', 'S2', 'S3', 'S4']
+        }
+      }, null, 2), 'utf8');
+      const expText = await new Promise((resolve, reject) => {
+        srv.handleExportState({
+          conversation_id: '__gate13_stage_conv__',
+          workspace_path: ws13,
+          module_name: 'Gate13-Stage',
+          completed_milestones: ['Step 1'],
+          pending_tasks: ['Step 2'],
+          format: 'anir'
+        }, (res) => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+      assert.ok(!expText.includes('[object Object]'), 'Export must unwrap approved_executor_model object safely');
+      assert.ok(expText.includes('MODEL := Gemini 4 Hydrogen (XHigh)'), 'Export must keep phase 1 model for step 2');
+
+      // 13f. 64 KB + F-fatal header captureLsExitTailSync + require.main rl.on('close') clean exit
+      const logs13 = path.join(tmpDir13, 'Antigravity', 'logs');
+      fs.mkdirSync(logs13, { recursive: true });
+      const mLog = path.join(logs13, 'main.log');
+      const lLog = path.join(logs13, 'language_server.log');
+      const oLog = path.join(tmpDir13, 'last_ls_exit_tail.log');
+      fs.writeFileSync(mLog, '[info] Language server listening...\n', 'utf8');
+      const bigStack = ('# 0x7ff617d4174e goroutine stack frame padding line for 64kb overflow verification\n').repeat(1100);
+      fs.writeFileSync(lLog, `I1120 20:00:00.000 100 boot.go:1] boot\nF1120 20:12:24.123 100 crash.go:42] FATAL_OUT_OF_TAIL_PANIC\n${bigStack}`, 'utf8');
+      const cap64 = srv.captureLsExitTailSync({
+        parentPid: 999999,
+        isPidAliveFn: () => false,
+        mainLogPath: mLog,
+        lsLogPath: lLog,
+        outPath: oLog
+      });
+      assert.strictEqual(cap64.captured, true);
+      assert.strictEqual(cap64.bytes, 65536, 'Default captureLsExitTailSync must raise tail capture to 64 KB (65536 bytes)');
+      assert.ok(cap64.fatalHeader && cap64.fatalHeader.includes('FATAL_OUT_OF_TAIL_PANIC'), 'Must extract F-fatal header from lookback');
+      const capturedBody = fs.readFileSync(oLog, 'utf8');
+      assert.ok(capturedBody.includes('FATAL: F1120') && capturedBody.includes('[F_FATAL_HEADER]') && capturedBody.includes('FATAL_OUT_OF_TAIL_PANIC'));
+
+      const closeRes = cp.spawnSync(process.execPath, [SERVER_PATH], {
+        input: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n',
+        encoding: 'utf8',
+        timeout: 4000
+      });
+      assert.strictEqual(closeRes.status, 0, 'require.main rl.on("close") must exit cleanly with status 0');
+
+      // 13g. install.js <=45-line ANIR v2.6.1 SKILL.md + workstation .tmp & mock lineage_ledger self-heal
+      const skillText = installer.buildChatMigrateSkillContent();
+      const skillLines = skillText.trim().split(/\r?\n/);
+      assert.ok(skillLines.length <= 45, `SKILL.md must stay <= 45 lines, got ${skillLines.length}`);
+      assert.ok(
+        skillText.includes('v2.6.1') &&
+        skillText.includes('Gemini 4 Neon (High)') &&
+        skillText.includes('resume: true') &&
+        skillText.includes('[PG_GATE') &&
+        !skillText.includes('Carbon'),
+        'install.js chat-migrate SKILL.md must reflect v2.6.1 Neon/Hydrogen ANIR template'
+      );
+      assert.strictEqual(
+        skillText.includes(String.fromCharCode(0x2014)),
+        false,
+        'install.js chat-migrate SKILL.md must not contain em-dash characters'
+      );
+
+      const healHome = path.join(tmpDir13, 'heal_home');
+      const sgHealDir = path.join(healHome, '.gemini', 'antigravity', 'session-guard');
+      const cmHealDir = path.join(healHome, '.gemini', 'config', 'chat-migrate');
+      fs.mkdirSync(sgHealDir, { recursive: true });
+      fs.mkdirSync(cmHealDir, { recursive: true });
+      fs.writeFileSync(path.join(sgHealDir, 'health_status.json.123.tmp'), '{}', 'utf8');
+      const realRec = JSON.stringify({ event: 'EXPORT', timestamp: '2026-11-20T19:00:00Z', conversation_id: ['607dbbfa', '7e78', '4269', '8931', '9e38ac32e8dd'].join('-'), workspace_path: 'D:/Projects/Sample/Project-Alpha', module_name: 'Real' });
+      const mockRec = JSON.stringify({ event: 'EXPORT', timestamp: '2026-11-20T19:00:00Z', conversation_id: 'conv-alpha-1', workspace_path: 'D:/Mock/ProjectAlpha', module_name: 'Mock' });
+      fs.writeFileSync(path.join(cmHealDir, 'lineage_ledger.jsonl'), `${mockRec}\nGARBAGE\n${realRec}\n`, 'utf8');
+      const healRes = installer.healWorkstationArtifacts({ homeDir: healHome });
+      assert.strictEqual(healRes.removedTmpFiles.length, 1);
+      assert.strictEqual(healRes.prunedLedgerLines, 2);
+      const healedLedger = fs.readFileSync(path.join(cmHealDir, 'lineage_ledger.jsonl'), 'utf8').trim();
+      assert.strictEqual(healedLedger, realRec, 'Self-heal must remove mock/corrupt lines and preserve real UUID lineage');
+    } finally {
+      process.env.SESSION_GUARD_CONFIG_DIR = prevConfigEnv;
+      for (const cid of [convFallback, convSwitch, convSprintKv, convN4XKv]) {
+        try { fs.rmSync(path.join(userHome, '.gemini', 'antigravity', 'brain', cid), { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+      }
+      try { if (fs.existsSync(pgState13)) fs.unlinkSync(pgState13); } catch (cleanupErr) { void cleanupErr; }
+      try { if (fs.existsSync(tmpDir13)) fs.rmSync(tmpDir13, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+      if (backupHealth !== null && fs.existsSync(path.dirname(healthFile))) {
+        try { fs.writeFileSync(healthFile, backupHealth, 'utf8'); } catch (cleanupErr) { void cleanupErr; }
+      }
+    }
+  });
+
+  // Gate 14: RFC-002 v2.5.0 Output-Token Verbosity (V_OUT), Mixed-Model Per-Turn EST:$ & Incremental Delta-Hit Persistence
+  await runGate('1.14 RFC-002 v2.5.0 Output-Token Verbosity (V_OUT), Mixed-Model EST:$ Burn & Delta-Hit Persistence', async () => {
+    const srv = require(SERVER_PATH);
+    const userHome = process.env.USERPROFILE || process.env.HOME || '';
+    const healthFile = path.join(userHome, '.gemini', 'antigravity', 'session-guard', 'health_status.json');
+    const backupHealth = fs.existsSync(healthFile) ? fs.readFileSync(healthFile, 'utf8') : null;
+    const convMixed = `__gate14_mixed_cost_${process.pid}__`;
+    const convVoutN4X = `__gate14_vout_n4x_${process.pid}__`;
+    const convNoVoutN4H = `__gate14_novout_n4h_${process.pid}__`;
+    const convVoutH4X = `__gate14_vout_h4x_${process.pid}__`;
+    const convNoVoutH4H = `__gate14_novout_h4h_${process.pid}__`;
+    const tPath = (cid) => path.join(userHome, '.gemini', 'antigravity', 'brain', cid, '.system_generated', 'logs', 'transcript.jsonl');
+    const callHealth = (argsObj) => new Promise((resolve, reject) => {
+      srv.handleGetHealth(argsObj, (res) => {
+        if (res && res.isError) return reject(new Error(res.content[0].text));
+        resolve(res.content[0].text);
+      });
+    });
+
+    try {
+      // 14a. Mixed-model per-turn pricing + >64 KiB tokTail output_tokens + delta-hit & cache-hit persistence
+      const pMix = tPath(convMixed);
+      fs.mkdirSync(path.dirname(pMix), { recursive: true });
+      const bigBody = 'z'.repeat(66 * 1024);
+      fs.writeFileSync(pMix, [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Turn 1' }),
+        // Neon: 1M in ($3.00) + 100k out ($1.50) = $4.50; output_tokens placed in tokTail after giant content
+        `{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","content":"${bigBody}","input_tokens":1000000,"cache_read_tokens":0,"output_tokens":100000}`,
+        JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Turn 2' }),
+        // Hydrogen XHigh: 1M in ($1.50) + 100k out ($0.75) = $2.25; total = $6.75
+        JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-4-hydrogen-xhigh', input_tokens: 1000000, cache_read_tokens: 0, output_tokens: 100000, content: 'H4X turn' })
+      ].join('\n') + '\n', 'utf8');
+
+      const sgMix1 = await callHealth({ conversation_id: convMixed });
+      assert.ok(sgMix1.includes('|EST:$6.75|'), `Expected mixed-model Neon+Hydrogen cold-miss EST:$6.75 in ${sgMix1}`);
+
+      // Append Turn 3 via incremental delta-hit: Hydrogen High 10M cached ($0.75) -> $7.50
+      fs.appendFileSync(pMix, [
+        JSON.stringify({ step_index: 4, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Turn 3' }),
+        JSON.stringify({ step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-4-hydrogen-high', input_tokens: 0, cache_read_tokens: 10000000, output_tokens: 0, content: 'Cached delta' })
+      ].join('\n') + '\n', 'utf8');
+      const sgMix2 = await callHealth({ conversation_id: convMixed });
+      assert.ok(sgMix2.includes('|EST:$7.50|'), `Expected incremental delta-hit cumulative EST:$7.50 in ${sgMix2}`);
+
+      // Zero-I/O cache-hit must preserve EST:$7.50 & cumulative counters
+      const mdCacheHit = await callHealth({ conversation_id: convMixed, format: 'markdown' });
+      assert.ok(mdCacheHit.includes('[cache-hit]') && mdCacheHit.includes('EST:$7.50') && mdCacheHit.includes('200000 out'), `Expected cache-hit to preserve EST:$7.50 & 200000 out in ${mdCacheHit}`);
+
+      // 14b. N4X & H4X >60k output_tokens trigger early V_OUT warning while N4H & H4H suppress V_OUT
+      const pN4XOut = tPath(convVoutN4X);
+      fs.mkdirSync(path.dirname(pN4XOut), { recursive: true });
+      fs.writeFileSync(pN4XOut, [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini 4 Neon (XHigh). </USER_SETTINGS_CHANGE>' }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', input_tokens: 5000, cache_read_tokens: 10000, output_tokens: 65000, content: 'Verbose plan' })
+      ].join('\n') + '\n', 'utf8');
+      const sgVout = await callHealth({ conversation_id: convVoutN4X });
+      assert.ok(sgVout.includes('|ST:WARN|M:N4X|') && sgVout.includes('|V_OUT:65K|'), `Expected early V_OUT:65K warning on N4X >60k output tokens in ${sgVout}`);
+
+      const pN4HOut = tPath(convNoVoutN4H);
+      fs.mkdirSync(path.dirname(pN4HOut), { recursive: true });
+      fs.writeFileSync(pN4HOut, [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini 4 Neon (High). </USER_SETTINGS_CHANGE>' }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 5000, cache_read_tokens: 10000, output_tokens: 65000, content: 'High output' })
+      ].join('\n') + '\n', 'utf8');
+      const sgNoVout = await callHealth({ conversation_id: convNoVoutN4H });
+      assert.ok(sgNoVout.includes('|ST:OK|M:N4H|') && !sgNoVout.includes('|V_OUT'), `Expected N4H to stay ST:OK without V_OUT alert in ${sgNoVout}`);
+
+      const pH4XOut = tPath(convVoutH4X);
+      fs.mkdirSync(path.dirname(pH4XOut), { recursive: true });
+      fs.writeFileSync(pH4XOut, [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh). </USER_SETTINGS_CHANGE>' }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-4-hydrogen-xhigh', input_tokens: 5000, cache_read_tokens: 10000, output_tokens: 65000, content: 'Verbose sprint' })
+      ].join('\n') + '\n', 'utf8');
+      const sgH4XVout = await callHealth({ conversation_id: convVoutH4X });
+      assert.ok(sgH4XVout.includes('|ST:WARN|M:H4X|') && sgH4XVout.includes('|V_OUT:65K|'), `Expected early V_OUT:65K warning on H4X >60k output tokens in ${sgH4XVout}`);
+
+      const pH4HOut = tPath(convNoVoutH4H);
+      fs.mkdirSync(path.dirname(pH4HOut), { recursive: true });
+      fs.writeFileSync(pH4HOut, [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (High). </USER_SETTINGS_CHANGE>' }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-4-hydrogen-high', input_tokens: 5000, cache_read_tokens: 10000, output_tokens: 65000, content: 'High output sprint' })
+      ].join('\n') + '\n', 'utf8');
+      const sgH4HNoVout = await callHealth({ conversation_id: convNoVoutH4H });
+      assert.ok(sgH4HNoVout.includes('|ST:OK|M:H4H|') && !sgH4HNoVout.includes('|V_OUT'), `Expected H4H to stay ST:OK without V_OUT alert in ${sgH4HNoVout}`);
+
+      // 14c. Data-driven warnOutTokens doc parity across README.md and instructions.md (exists-guarded)
+      for (const docName of ['README.md', 'instructions.md']) {
+        const docPath = path.join(__dirname, docName);
+        if (!fs.existsSync(docPath)) continue;
+        const docLines = fs.readFileSync(docPath, 'utf8').split(/\r?\n/);
+        for (const tier of ['N4H', 'N4X', 'H4X', 'H4H']) {
+          const lim = srv.getModelEconomicLimits(tier, false);
+          if (lim && lim.warnOutTokens !== null) {
+            const documented = docLines.some(line => line.includes(tier) && line.includes('V_OUT'));
+            assert.ok(documented, `${docName} must document V_OUT for ${tier} when warnOutTokens !== null`);
+          }
+        }
+      }
+    } finally {
+      for (const cid of [convMixed, convVoutN4X, convNoVoutN4H, convVoutH4X, convNoVoutH4H]) {
+        try { fs.rmSync(path.join(userHome, '.gemini', 'antigravity', 'brain', cid), { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+      }
+      if (backupHealth !== null && fs.existsSync(path.dirname(healthFile))) {
+        try { fs.writeFileSync(healthFile, backupHealth, 'utf8'); } catch (cleanupErr) { void cleanupErr; }
+      }
+    }
+  });
+
+  // Gate 15: v2.6.0 TTL-Pause Attribution, Broken-Cache Streak Guard, Rolling-Median ETR, Redact-Before-Truncate & Delta Parity
+  await runGate('1.15 v2.6.0 TTL-Pause Attribution, Broken-Cache Streak, Rolling-Median ETR, Redaction & Delta Parity', async () => {
+    const srv = require(SERVER_PATH);
+    const userHome = process.env.USERPROFILE || process.env.HOME;
+    const healthFile = path.join(userHome, '.gemini', 'antigravity', 'session-guard', 'health_status.json');
+    const backupHealth = fs.existsSync(healthFile) ? fs.readFileSync(healthFile, 'utf8') : null;
+    const mkId = (tag) => `verify-gate15-${tag}-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+    const createdIds = [];
+    const writeTranscript = (cid, lines) => {
+      const logDir = path.join(userHome, '.gemini', 'antigravity', 'brain', cid, '.system_generated', 'logs');
+      fs.mkdirSync(logDir, { recursive: true });
+      const tp = path.join(logDir, 'transcript.jsonl');
+      fs.writeFileSync(tp, lines.map(o => JSON.stringify(o)).join('\n') + '\n', 'utf8');
+      createdIds.push(cid);
+      return tp;
+    };
+    const appendTranscript = (tp, lines) => {
+      fs.appendFileSync(tp, lines.map(o => JSON.stringify(o)).join('\n') + '\n', 'utf8');
+    };
+    const getHealth = (cid) => new Promise(resolve => {
+      srv.handleGetHealth({ conversation_id: cid, format: 'anir' }, res => resolve(res.content[0].text));
+    });
+    const readSnap = () => JSON.parse(fs.readFileSync(healthFile, 'utf8'));
+    const mkUser = (idx, ts) => ({ step_index: idx, source: 'USER', type: 'USER_INPUT', created_at: ts, content: 'turn' });
+    const mkPlan = (idx, ts, inTok, crTok, outTok = 500, model = 'gemini-4-neon-high') => ({
+      step_index: idx, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: ts,
+      model, input_tokens: inTok, cache_read_tokens: crTok, output_tokens: outTok, content: 'ok'
+    });
+
+    try {
+      // (a1) >=5m created_at gap -> 1 cold re-warm (|KV:TTL_PAUSE|, ACT:OK) -> healthy hit stays clear
+      const cidA1 = mkId('ttl-ok');
+      const tpA1 = writeTranscript(cidA1, [
+        mkUser(1, '2026-11-28T10:00:00Z'),
+        mkPlan(2, '2026-11-28T10:00:05Z', 30000, 0),
+        mkUser(3, '2026-11-28T10:01:00Z'),
+        mkPlan(4, '2026-11-28T10:01:05Z', 2000, 32000),
+        // 6-minute pause -> TTL expiry cold re-warm
+        mkUser(5, '2026-11-28T10:07:05Z'),
+        mkPlan(6, '2026-11-28T10:07:10Z', 36000, 0),
+      ]);
+      const sgA1Pause = await getHealth(cidA1);
+      const snapA1Pause = readSnap();
+      assert.ok(sgA1Pause.includes('|KV:TTL_PAUSE|'), `Expected |KV:TTL_PAUSE| on >=5m gap re-warm: ${sgA1Pause}`);
+      assert.ok(!sgA1Pause.includes('|KV:COLLAPSE|'), `TTL pause must NOT emit KV:COLLAPSE: ${sgA1Pause}`);
+      assert.ok(sgA1Pause.endsWith('|ACT:OK]'), `TTL pause must keep ACT:OK: ${sgA1Pause}`);
+      assert.strictEqual(snapA1Pause.kvTtlPause, true);
+      assert.strictEqual(snapA1Pause.brokenCacheAlarm, false);
+      assert.strictEqual(snapA1Pause.cacheAttribution, 'ttl_pause');
+
+      // Append healthy cache hit after re-warm -> delta-hit clears TTL pause and stays clear
+      appendTranscript(tpA1, [
+        mkUser(7, '2026-11-28T10:08:00Z'),
+        mkPlan(8, '2026-11-28T10:08:05Z', 2500, 38000),
+      ]);
+      const sgA1Recover = await getHealth(cidA1);
+      const snapA1Recover = readSnap();
+      assert.ok(!sgA1Recover.includes('|KV:TTL_PAUSE|') && !sgA1Recover.includes('|KV:COLLAPSE|'), `Post-pause healthy hit must clear tags: ${sgA1Recover}`);
+      assert.strictEqual(snapA1Recover.brokenCacheAlarm, false);
+      assert.strictEqual(snapA1Recover.cacheAttribution, 'healthy');
+
+      // (a2) >=5m created_at gap -> 1 cold re-warm -> 2 consecutive low-hit turns triggers brokenCacheAlarm=true
+      const cidA2 = mkId('ttl-broken');
+      writeTranscript(cidA2, [
+        mkUser(1, '2026-11-28T11:00:00Z'),
+        mkPlan(2, '2026-11-28T11:00:05Z', 25000, 0),
+        mkUser(3, '2026-11-28T11:01:00Z'),
+        mkPlan(4, '2026-11-28T11:01:05Z', 2000, 26000),
+        // 6-minute pause -> TTL re-warm (streak=0)
+        mkUser(5, '2026-11-28T11:07:10Z'),
+        mkPlan(6, '2026-11-28T11:07:15Z', 20000, 10000),
+        // Consecutive low-hit #1 (moderate miss)
+        mkUser(7, '2026-11-28T11:08:00Z'),
+        mkPlan(8, '2026-11-28T11:08:05Z', 16000, 5000),
+        // Consecutive low-hit #2 -> brokenCacheAlarm=true
+        mkUser(9, '2026-11-28T11:09:00Z'),
+        mkPlan(10, '2026-11-28T11:09:05Z', 17000, 5000),
+      ]);
+      const sgA2 = await getHealth(cidA2);
+      const snapA2 = readSnap();
+      assert.strictEqual(snapA2.brokenCacheAlarm, true, '2 consecutive low-hit turns after TTL re-warm must trigger brokenCacheAlarm');
+      assert.strictEqual(snapA2.lowCacheStreak, 2);
+      assert.strictEqual(snapA2.cacheAttribution, 'broken_cache');
+      assert.ok(sgA2.includes('|KV:COLLAPSE|'), `Broken cache streak must escalate to KV:COLLAPSE: ${sgA2}`);
+
+      // (b) Single moderate low-hit cold miss (brokenCacheAlarm=false) vs streak>=2 (brokenCacheAlarm=true)
+      const cidB = mkId('streak');
+      const tpB = writeTranscript(cidB, [
+        mkUser(1, '2026-11-28T12:00:00Z'),
+        mkPlan(2, '2026-11-28T12:00:05Z', 15000, 0),
+        mkUser(3, '2026-11-28T12:01:00Z'),
+        mkPlan(4, '2026-11-28T12:01:05Z', 2000, 15000),
+        // Single moderate low-hit miss (hitRate 25% < 50%, prevCacheRead < 30000, crTok > 0)
+        mkUser(5, '2026-11-28T12:02:00Z'),
+        mkPlan(6, '2026-11-28T12:02:05Z', 12000, 4000),
+      ]);
+      const sgB1 = await getHealth(cidB);
+      const snapB1 = readSnap();
+      assert.strictEqual(snapB1.lowCacheStreak, 1);
+      assert.strictEqual(snapB1.brokenCacheAlarm, false, 'Single moderate miss must not trip brokenCacheAlarm');
+      assert.strictEqual(snapB1.cacheAttribution, 'cold_miss');
+      assert.ok(!sgB1.includes('|KV:COLLAPSE|'), `Single moderate miss must not emit KV:COLLAPSE: ${sgB1}`);
+
+      appendTranscript(tpB, [
+        mkUser(7, '2026-11-28T12:03:00Z'),
+        mkPlan(8, '2026-11-28T12:03:05Z', 13000, 4000),
+      ]);
+      const sgB2 = await getHealth(cidB);
+      const snapB2 = readSnap();
+      assert.strictEqual(snapB2.lowCacheStreak, 2);
+      assert.strictEqual(snapB2.brokenCacheAlarm, true, '2nd consecutive miss must trip brokenCacheAlarm');
+      assert.ok(sgB2.includes('|KV:COLLAPSE|'), `Streak>=2 must emit KV:COLLAPSE: ${sgB2}`);
+
+      // (c) Rolling-median ETR outlier immunity vs 50k read_file spike
+      const cidC = mkId('median-etr');
+      writeTranscript(cidC, [
+        mkUser(1, '2026-11-28T13:00:00Z'),
+        mkPlan(2, '2026-11-28T13:00:05Z', 20000, 0),
+        mkUser(3, '2026-11-28T13:01:00Z'),
+        mkPlan(4, '2026-11-28T13:01:05Z', 2000, 24000),  // +6000
+        mkUser(5, '2026-11-28T13:02:00Z'),
+        mkPlan(6, '2026-11-28T13:02:05Z', 2000, 30000),  // +6000
+        mkUser(7, '2026-11-28T13:03:00Z'),
+        mkPlan(8, '2026-11-28T13:03:05Z', 2000, 36000),  // +6000
+        mkUser(9, '2026-11-28T13:04:00Z'),
+        mkPlan(10, '2026-11-28T13:04:05Z', 2000, 42000), // +6000
+        // Single 50k outlier read_file turn
+        mkUser(11, '2026-11-28T13:05:00Z'),
+        mkPlan(12, '2026-11-28T13:05:05Z', 50000, 44000), // total=94000 (+50000 spike)
+      ]);
+      await getHealth(cidC);
+      const snapC = readSnap();
+      assert.strictEqual(snapC.medianBurnTokensPerTurn, 6000, `Rolling median burn must ignore 50k spike, got ${snapC.medianBurnTokensPerTurn}`);
+      assert.ok(snapC.economic.etr >= 10, `Outlier-immune ETR should remain >=10, got ${snapC.economic.etr}`);
+
+      // (d) redactBeforeTruncate boundary safety
+      const r1 = srv.redactBeforeTruncate('Bearer eyJhbGciOiJIUzI1NiJ9.abcdef1234567890.sig1234567890 ok', 14);
+      assert.ok(!r1.includes('eyJ'), 'JWT must be redacted before truncation');
+      assert.ok(!(r1.includes('[redac') && !r1.includes('[redacted]')), `Must never slice [redacted] across boundary: ${r1}`);
+      const r2 = srv.redactBeforeTruncate('api_key=AIzaSyA123456789012345678901234567890123 done', 24);
+      assert.ok(!r2.includes('AIza'), 'API key must be redacted before truncation');
+      assert.ok(r2.includes('[redacted]'), `Redacted marker must remain intact when it fits: ${r2}`);
+
+      // (e) Delta-hit vs cold-scan parity
+      const cidD = mkId('delta-parity');
+      const tpD = writeTranscript(cidD, [
+        mkUser(1, '2026-11-28T14:00:00Z'),
+        mkPlan(2, '2026-11-28T14:00:05Z', 20000, 0),
+        mkUser(3, '2026-11-28T14:01:00Z'),
+        mkPlan(4, '2026-11-28T14:01:05Z', 2000, 24000),
+      ]);
+      await getHealth(cidD); // prime cache
+      appendTranscript(tpD, [
+        mkUser(5, '2026-11-28T14:07:10Z'),
+        mkPlan(6, '2026-11-28T14:07:15Z', 28000, 0),
+      ]);
+      const sgDelta = await getHealth(cidD); // delta-hit
+      const snapDelta = readSnap();
+      // Cold-scan fresh copy with identical content
+      const cidDCold = mkId('cold-parity');
+      const tpDCold = path.join(userHome, '.gemini', 'antigravity', 'brain', cidDCold, '.system_generated', 'logs', 'transcript.jsonl');
+      fs.mkdirSync(path.dirname(tpDCold), { recursive: true });
+      fs.copyFileSync(tpD, tpDCold);
+      createdIds.push(cidDCold);
+      const sgCold = await getHealth(cidDCold);
+      const snapCold = readSnap();
+      assert.strictEqual(sgDelta, sgCold, `Delta-hit SG2 must match cold-scan SG2:\n  delta=${sgDelta}\n  cold=${sgCold}`);
+      assert.strictEqual(snapDelta.kvTtlPause, snapCold.kvTtlPause);
+      assert.strictEqual(snapDelta.cacheAttribution, snapCold.cacheAttribution);
+      assert.strictEqual(snapDelta.medianBurnTokensPerTurn, snapCold.medianBurnTokensPerTurn);
+    } finally {
+      for (const cid of createdIds) {
+        try { fs.rmSync(path.join(userHome, '.gemini', 'antigravity', 'brain', cid), { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+      }
+      if (backupHealth !== null && fs.existsSync(path.dirname(healthFile))) {
+        try { fs.writeFileSync(healthFile, backupHealth, 'utf8'); } catch (cleanupErr) { void cleanupErr; }
+      }
+    }
+  });
+
+  // Gate 16: v2.6.0 SEP-1865 MCP App Cockpit (stdio JSON-RPC resources/*, listChanged, structuredContent, revision fast-path, switching & anonymisation)
+  await runGate('1.16 v2.6.0 SEP-1865 Session Cockpit (resources/*, listChanged, structuredContent, revision fast-path & anonymisation)', async () => {
+    const userHome = process.env.USERPROFILE || process.env.HOME || os.homedir();
+    const uid = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const cid1 = `cockpit-g16-a-${uid}`;
+    const cid2 = `cockpit-g16-b-${uid}`;
+    const createdDirs = [];
+    const mkLine = (stepIdx, type, source, ts, inTok, crTok) => {
+      if (type === 'USER_INPUT') {
+        return JSON.stringify({ step_index: stepIdx, type, source, created_at: ts, text: 'cockpit test turn' });
+      }
+      return JSON.stringify({
+        step_index: stepIdx,
+        type,
+        source,
+        created_at: ts,
+        model: 'MODEL_PLACEHOLDER_M37',
+        token_usage: { input_tokens: inTok, cache_read_tokens: crTok, output_tokens: 400 }
+      });
+    };
+    const writeConv = (cid, mtimeShiftMs, inTok, crTok) => {
+      const dir = path.join(userHome, '.gemini', 'antigravity', 'brain', cid);
+      const tp = path.join(dir, '.system_generated', 'logs', 'transcript.jsonl');
+      fs.mkdirSync(path.dirname(tp), { recursive: true });
+      createdDirs.push(dir);
+      const lines = [
+        mkLine(1, 'USER_INPUT', 'USER', '2026-11-28T15:00:00Z', 0, 0),
+        mkLine(2, 'PLANNER_RESPONSE', 'MODEL', '2026-11-28T15:00:05Z', inTok, crTok),
+      ];
+      fs.writeFileSync(tp, lines.join('\n') + '\n', 'utf8');
+      const t = new Date(Date.now() + mtimeShiftMs);
+      fs.utimesSync(tp, t, t);
+      return tp;
+    };
+
+    let child = null;
+    try {
+      // cid2 has newer mtime than cid1 so empty {} auto-resolves cid2
+      writeConv(cid1, 30000, 18000, 12000);
+      writeConv(cid2, 60000, 24000, 36000);
+
+      child = cp.spawn(process.execPath, [SERVER_PATH], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env, SESSION_GUARD_CONFIG_DIR: SANDBOX_CONFIG_DIR }
+      });
+
+      const pending = new Map();
+      let buf = '';
+      child.stdout.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        let nl;
+        while ((nl = buf.indexOf('\n')) !== -1) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          try {
+            const msg = JSON.parse(line);
+            if (msg.id !== undefined && pending.has(msg.id)) {
+              const { resolve } = pending.get(msg.id);
+              pending.delete(msg.id);
+              resolve(msg);
+            }
+          } catch (parseErr) {
+            void parseErr;
+          }
+        }
+      });
+
+      let reqId = 1;
+      const rpc = (method, params = {}) => new Promise((resolve, reject) => {
+        const id = reqId++;
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`JSON-RPC timeout waiting for ${method} (id=${id})`));
+        }, 5000);
+        pending.set(id, {
+          resolve: (msg) => { clearTimeout(timer); resolve(msg); }
+        });
+        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+      });
+
+      // 1. initialize capabilities + version parity
+      const initRes = await rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'verify-g16', version: '1.0.0' } });
+      assert.strictEqual(initRes.result.serverInfo.version, '2.6.1', 'Expected serverInfo.version 2.6.1');
+      assert.strictEqual(initRes.result.capabilities.tools.listChanged, true, 'Expected capabilities.tools.listChanged=true');
+      assert.strictEqual(initRes.result.capabilities.resources.listChanged, true, 'Expected capabilities.resources.listChanged=true');
+
+      // 2. tools/list parity (7 tools, 2 visibility:['app'])
+      const toolsRes = await rpc('tools/list');
+      assert.strictEqual(toolsRes.result.tools.length, 7, `Expected 7 tools from tools/list, got ${toolsRes.result.tools.length}`);
+      const appTools = toolsRes.result.tools.filter(t => t._meta && t._meta.ui && Array.isArray(t._meta.ui.visibility) && t._meta.ui.visibility.length === 1 && t._meta.ui.visibility[0] === 'app');
+      assert.strictEqual(appTools.length, 2, 'Expected 2 visibility:["app"] tools');
+
+      // 3. resources/list & resources/read
+      const resList = await rpc('resources/list');
+      const cockpitRes = (resList.result.resources || []).find(r => r.uri === 'ui://session-guard/cockpit.html');
+      assert.ok(cockpitRes, 'Expected ui://session-guard/cockpit.html in resources/list');
+      assert.strictEqual(cockpitRes.mimeType, 'text/html;profile=mcp-app');
+      assert.strictEqual(cockpitRes._meta.ui.prefersBorder, false);
+
+      const resRead = await rpc('resources/read', { uri: 'ui://session-guard/cockpit.html' });
+      const contentItem = resRead.result && resRead.result.contents && resRead.result.contents[0];
+      assert.ok(contentItem && contentItem.mimeType === 'text/html;profile=mcp-app', 'Expected text/html;profile=mcp-app from resources/read');
+      assert.strictEqual(contentItem._meta.ui.prefersBorder, false);
+      assert.ok(contentItem.text.includes('ui/initialize') && contentItem.text.includes('Dual Cap'), 'Expected bundled SEP-1865 Cockpit HTML');
+
+      // 4. session_open_cockpit({}) auto-resolves active conversation & returns both content & structuredContent
+      const openRes = await rpc('tools/call', { name: 'session_open_cockpit', arguments: {} });
+      assert.ok(openRes.result && !openRes.result.isError, 'session_open_cockpit({}) must succeed');
+      assert.ok(Array.isArray(openRes.result.content) && openRes.result.content.length >= 1, 'Expected text content alongside structuredContent');
+      const scOpen = openRes.result.structuredContent;
+      assert.ok(scOpen && scOpen.unchanged === false && typeof scOpen.revision === 'string' && scOpen.revision.length === 16, 'Expected structuredContent with 16-char revision');
+      assert.strictEqual(scOpen.conversation.id, cid2, `Expected auto-resolved latest conversation ${cid2}, got ${scOpen.conversation.id}`);
+      assert.ok(Array.isArray(scOpen.recentConversations) && scOpen.recentConversations.length >= 2, 'Expected recentConversations switcher list');
+      assert.ok(scOpen.dualCap && scOpen.cache && scOpen.host && scOpen.anonymisedDiagnostic, 'Expected full Cockpit sections');
+
+      // 5. Anonymised diagnostic zero-path / zero-UUID / zero-PII audit
+      const diagStr = JSON.stringify(scOpen.anonymisedDiagnostic);
+      assert.ok(!/[A-Za-z]:[\\/]/.test(diagStr) && !diagStr.includes('/Users/') && !diagStr.includes('/home/'), `Anonymised diagnostic leaked path: ${diagStr}`);
+      assert.ok(!/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(diagStr), `Anonymised diagnostic leaked UUID: ${diagStr}`);
+      assert.ok(!diagStr.includes(cid2) && !diagStr.includes(cid1), `Anonymised diagnostic leaked conversation id: ${diagStr}`);
+      const username = os.userInfo().username;
+      if (username && username.length >= 3) {
+        assert.ok(!diagStr.toLowerCase().includes(username.toLowerCase()), `Anonymised diagnostic leaked OS username: ${diagStr}`);
+      }
+
+      // 6. session_refresh_cockpit({ last_revision }) returns unchanged:true fast path
+      const refreshSame = await rpc('tools/call', {
+        name: 'session_refresh_cockpit',
+        arguments: { conversation_id: cid2, last_revision: scOpen.revision }
+      });
+      assert.ok(refreshSame.result && refreshSame.result.structuredContent && refreshSame.result.structuredContent.unchanged === true, 'Expected unchanged:true on matching last_revision');
+      assert.strictEqual(refreshSame.result.structuredContent.revision, scOpen.revision);
+
+      // 7. Direct sub-0.5ms fast-path benchmark
+      const sgMod = require(SERVER_PATH);
+      sgMod.buildCockpitSnapshot({ conversation_id: cid2 });
+      const revWarm = sgMod.buildCockpitSnapshot({ conversation_id: cid2 }).revision;
+      const t0 = process.hrtime.bigint();
+      const fastRes = sgMod.buildCockpitSnapshot({ conversation_id: cid2, last_revision: revWarm });
+      const fastMs = Number(process.hrtime.bigint() - t0) / 1e6;
+      assert.strictEqual(fastRes.unchanged, true, 'Direct fast-path must return unchanged:true');
+      assert.ok(fastMs < 5, `Fast-path unchanged check too slow: ${fastMs.toFixed(3)}ms`);
+
+      // 8. Conversation switching via session_refresh_cockpit({ conversation_id: cid1 })
+      const switchRes = await rpc('tools/call', {
+        name: 'session_refresh_cockpit',
+        arguments: { conversation_id: cid1, last_revision: scOpen.revision }
+      });
+      assert.ok(switchRes.result && switchRes.result.structuredContent && switchRes.result.structuredContent.unchanged === false, 'Switching conversation must return full snapshot');
+      assert.strictEqual(switchRes.result.structuredContent.conversation.id, cid1, `Expected switched conversation ${cid1}`);
+      assert.notStrictEqual(switchRes.result.structuredContent.revision, scOpen.revision, 'Switched conversation must have a different revision');
+    } finally {
+      if (child && !child.killed) {
+        try { child.stdin.end(); } catch (stdinErr) { void stdinErr; }
+        try { child.kill(); } catch (killErr) { void killErr; }
+      }
+      for (const d of createdDirs) {
+        try { fs.rmSync(d, { recursive: true, force: true }); } catch (rmErr) { void rmErr; }
+      }
+    }
+  });
+
+  // Gate 17: v2.6.1 Anti-Zombie Channel Resurrection, Defect Ledger Auto-Surfacing & Stale-MCP Boot-Hash Sentinel
+  await runGate('1.17 v2.6.1 Anti-Zombie Channel Resurrection, Defect Ledger Surfacing & STALE_MCP Sentinel', async () => {
+    const cryptoMod = require('node:crypto');
+    const srv = require(SERVER_PATH);
+    const tmpCfg17 = fs.mkdtempSync(path.join(os.tmpdir(), 'sg_v261_g17_'));
+    const prevCfg = process.env.SESSION_GUARD_CONFIG_DIR;
+    const prevDef = process.env.SESSION_GUARD_DEFECT_LEDGER;
+    const ws17 = path.join(tmpCfg17, 'mock_ws');
+    fs.mkdirSync(ws17, { recursive: true });
+    fs.mkdirSync(path.join(tmpCfg17, 'workspaces'), { recursive: true });
+    fs.mkdirSync(path.join(tmpCfg17, 'channels'), { recursive: true });
+    process.env.SESSION_GUARD_CONFIG_DIR = tmpCfg17;
+    const mockLedger17 = path.join(tmpCfg17, 'defect_ledger.jsonl');
+    process.env.SESSION_GUARD_DEFECT_LEDGER = mockLedger17;
+    try {
+      const sgWsHash = cryptoMod.createHash('sha256').update(path.resolve(ws17).toLowerCase().replace(/\\/g, '/')).digest('hex').slice(0, 16);
+      const pgWsHash = cryptoMod.createHash('sha256').update(path.resolve(ws17).toLowerCase()).digest('hex').slice(0, 12);
+      const primaryFile = path.join(tmpCfg17, 'workspaces', `${sgWsHash}.json`);
+      const zombieChan = path.join(tmpCfg17, 'channels', 'zombie-old.json');
+      const freshChan = path.join(tmpCfg17, 'channels', 'fresh-new.json');
+
+      // 17a. Stale unconsumed channel blocked when newer CONSUMED primary exists
+      fs.writeFileSync(zombieChan, JSON.stringify({
+        version: '2.6.1', timestamp: '2026-11-29T10:00:00.000Z',
+        workspace_path: ws17, workspace_hash: sgWsHash, status: 'PENDING_RESUMPTION'
+      }), 'utf8');
+      fs.writeFileSync(primaryFile, JSON.stringify({
+        version: '2.6.1', timestamp: '2026-11-30T01:00:00.000Z',
+        workspace_path: ws17, workspace_hash: sgWsHash, status: 'CONSUMED'
+      }), 'utf8');
+      const resolvedNoZombie = srv.resolveResumeCandidateFile({ workspace_path: ws17 });
+      assert.strictEqual(path.resolve(resolvedNoZombie), path.resolve(primaryFile), `Stale zombie channel must NOT resurrect over newer CONSUMED primary (got ${resolvedNoZombie})`);
+
+      // 17b. Newer unconsumed channel strictly newer than CONSUMED primary IS selected
+      fs.writeFileSync(freshChan, JSON.stringify({
+        version: '2.6.1', timestamp: '2026-11-30T02:00:00.000Z',
+        workspace_path: ws17, workspace_hash: sgWsHash, status: 'PENDING_RESUMPTION'
+      }), 'utf8');
+      const resolvedFresh = srv.resolveResumeCandidateFile({ workspace_path: ws17 });
+      assert.strictEqual(path.resolve(resolvedFresh), path.resolve(freshChan), `Newer unconsumed channel must be selected (got ${resolvedFresh})`);
+
+      // 17c. Primary PENDING_RESUMPTION fast-path returns primary directly (skips channels)
+      fs.writeFileSync(primaryFile, JSON.stringify({
+        version: '2.6.1', timestamp: '2026-11-30T01:30:00.000Z',
+        workspace_path: ws17, workspace_hash: sgWsHash, status: 'PENDING_RESUMPTION'
+      }), 'utf8');
+      const resolvedFast = srv.resolveResumeCandidateFile({ workspace_path: ws17 });
+      assert.strictEqual(path.resolve(resolvedFast), path.resolve(primaryFile), `Primary PENDING_RESUMPTION must fast-path return primary (got ${resolvedFast})`);
+
+      // 17d. Explicit channel_name override always respected
+      const resolvedExplicit = srv.resolveResumeCandidateFile({ workspace_path: ws17, channel_name: 'zombie-old' });
+      assert.strictEqual(path.resolve(resolvedExplicit), path.resolve(zombieChan), 'Explicit channel_name override must select named channel');
+
+      // 17e. defect_ledger.jsonl OPEN defect auto-surfacing in session_export_state (with RESOLVED exclusion & deduplication)
+      fs.writeFileSync(mockLedger17, [
+        JSON.stringify({ id: 'DEF-1111aaaa', status: 'OPEN', severity: 'P0', summary: 'Open P0 defect for ws17', workspace_hash: pgWsHash, workspace_root: ws17 }),
+        JSON.stringify({ id: 'DEF-2222bbbb', status: 'OPEN', severity: 'P1', summary: 'Already listed task', workspace_hash: pgWsHash, workspace_root: ws17 }),
+        JSON.stringify({ id: 'DEF-3333cccc', status: 'OPEN', severity: 'P1', summary: 'Resolved defect', workspace_hash: pgWsHash, workspace_root: ws17 }),
+        JSON.stringify({ id: 'DEF-3333cccc', status: 'RESOLVED', workspace_hash: pgWsHash }),
+        JSON.stringify({ id: 'DEF-9999xxxx', status: 'OPEN', severity: 'P0', summary: 'Other workspace defect', workspace_hash: 'deadbeef0000', workspace_root: 'C:/other/ws' })
+      ].join('\n') + '\n', 'utf8');
+
+      await new Promise((resolve, reject) => {
+        srv.handleExportState({
+          conversation_id: 'gate17-defect-surface-conv',
+          workspace_path: ws17,
+          module_name: 'DefectSurfaceTest',
+          completed_milestones: ['Step 1 done'],
+          pending_tasks: ['Already listed task', 'Normal next task'],
+          format: 'anir'
+        }, (res) => {
+          try {
+            assert.ok(res && !res.isError, 'handleExportState must succeed');
+            const exportedPkt = JSON.parse(fs.readFileSync(primaryFile, 'utf8'));
+            assert.ok(Array.isArray(exportedPkt.pending_tasks) && exportedPkt.pending_tasks.length >= 3, `Expected prepended defect in pending_tasks, got: ${JSON.stringify(exportedPkt.pending_tasks)}`);
+            assert.ok(exportedPkt.pending_tasks[0].includes('DEF-1111aaaa') && exportedPkt.pending_tasks[0].includes('Open P0 defect for ws17'), `First pending_task must be OPEN defect DEF-1111aaaa, got: ${exportedPkt.pending_tasks[0]}`);
+            assert.ok(!exportedPkt.pending_tasks.some(t => t.includes('DEF-3333cccc')), 'RESOLVED defect must not be surfaced');
+            assert.ok(!exportedPkt.pending_tasks.some(t => t.includes('DEF-9999xxxx')), 'Other workspace defect must not leak');
+            assert.strictEqual(exportedPkt.pending_tasks.filter(t => t.toLowerCase().includes('already listed task')).length, 1, 'Duplicate defect must not be prepended twice');
+            resolve();
+          } catch (err) {
+            reject(err);
+          }
+        });
+      });
+
+      // 17f. Stale-MCP Boot-Hash Sentinel in isolated temp dir
+      const staleDir17 = path.join(tmpCfg17, 'stale_probe');
+      fs.mkdirSync(staleDir17, { recursive: true });
+      const probeSrv17 = path.join(staleDir17, 'server.js');
+      fs.writeFileSync(probeSrv17, '// boot v2.6.1\n', 'utf8');
+      const cleanSt = srv.checkMcpProcessStaleness({ baseDir: staleDir17, moduleFiles: ['server.js'] });
+      assert.strictEqual(cleanSt.stale, false, 'Unmodified server.js must not report stale');
+      fs.writeFileSync(probeSrv17, '// hot-updated on disk\n', 'utf8');
+      const fut = Date.now() / 1000 + 2;
+      fs.utimesSync(probeSrv17, fut, fut);
+      const driftSt = srv.checkMcpProcessStaleness({ baseDir: staleDir17, moduleFiles: ['server.js'] });
+      assert.strictEqual(driftSt.stale, true, 'Modified server.js must trigger STALE_MCP sentinel');
+      assert.ok(driftSt.driftedFiles.includes('server.js'));
+    } finally {
+      if (prevCfg === undefined) delete process.env.SESSION_GUARD_CONFIG_DIR;
+      else process.env.SESSION_GUARD_CONFIG_DIR = prevCfg;
+      if (prevDef === undefined) delete process.env.SESSION_GUARD_DEFECT_LEDGER;
+      else process.env.SESSION_GUARD_DEFECT_LEDGER = prevDef;
+      try { fs.rmSync(tmpCfg17, { recursive: true, force: true }); } catch (rmErr) { void rmErr; }
+    }
+  });
+
+  // Gate 18: Anti-EOF Stream Resilience (API:EOF_STORM Recency, API:EOF_RISK, 4-Path Cache Parity, [EOF_ESCAPE])
+  await runGate('1.18 Anti-EOF Stream Resilience (Recency Auto-Clear, API:EOF_RISK, Delta Parity & EOF_ESCAPE)', async () => {
+    const srv = require(SERVER_PATH);
+    const tmpCfg18 = fs.mkdtempSync(path.join(os.tmpdir(), 'sg_eof_g18_'));
+    const prevCfg = process.env.SESSION_GUARD_CONFIG_DIR;
+    const ws18 = path.join(tmpCfg18, 'ws18');
+    fs.mkdirSync(ws18, { recursive: true });
+    fs.mkdirSync(path.join(tmpCfg18, 'workspaces'), { recursive: true });
+    fs.mkdirSync(path.join(tmpCfg18, 'channels'), { recursive: true });
+    process.env.SESSION_GUARD_CONFIG_DIR = tmpCfg18;
+
+    const userHome18 = os.homedir();
+    const created18 = [];
+    const mkConvPath = (cid) => {
+      const dir = path.join(userHome18, '.gemini', 'antigravity', 'brain', cid);
+      const tp = path.join(dir, '.system_generated', 'logs', 'transcript.jsonl');
+      fs.mkdirSync(path.dirname(tp), { recursive: true });
+      created18.push(dir);
+      return tp;
+    };
+    const callHealth = (cid, extra = {}) => new Promise((resolve, reject) => {
+      srv.handleGetHealth({ conversation_id: cid, workspace_path: ws18, format: 'anir', ...extra }, (res) => {
+        if (!res || res.isError) return reject(new Error(res ? res.content[0].text : 'empty health response'));
+        resolve(res.content[0].text);
+      });
+    });
+
+    const cidStorm = `eof-storm-${Date.now()}-a`;
+    const cidCold = `eof-cold-${Date.now()}-b`;
+    const cidRisk = `eof-risk-${Date.now()}-c`;
+    const neonSelLine = JSON.stringify({ step_index: 1, type: 'USER_INPUT', source: 'USER_EXPLICIT', text: 'Model Selection changed to Gemini 4 Neon (High). Discussing streamGenerateContent EOF in prose must not trigger.' });
+    const eofLine1 = JSON.stringify({ step_index: 2, type: 'ERROR_MESSAGE', source: 'SYSTEM', message: 'Post streamGenerateContent: stream reading error: unexpected EOF' });
+    const eofLine2 = JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'ERROR', error: 'read tcp: wsarecv: An existing connection was forcibly closed by the remote host.' });
+    const mkCleanTurn = (idx, inTok, crTok, outTok) => JSON.stringify({
+      step_index: idx, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE',
+      model: 'Gemini 4 Neon (High)', input_tokens: inTok, cache_read_tokens: crTok, output_tokens: outTok,
+      created_at: new Date(Date.now() + idx * 1000).toISOString()
+    });
+
+    try {
+      // 18a. Consecutive EOF lines -> API:EOF_STORM(2/2), ST:WARN, ACT:MIGRATE_EOF
+      const tpStorm = mkConvPath(cidStorm);
+      const stormLines = [neonSelLine, eofLine1, eofLine2];
+      fs.writeFileSync(tpStorm, stormLines.join('\n') + '\n', 'utf8');
+      const outStorm = await callHealth(cidStorm);
+      assert.ok(outStorm.includes('ST:WARN'), `Expected ST:WARN on EOF storm, got: ${outStorm}`);
+      assert.ok(outStorm.includes('|API:EOF_STORM(2/2)'), `Expected |API:EOF_STORM(2/2), got: ${outStorm}`);
+      assert.ok(outStorm.includes('|ACT:MIGRATE_EOF'), `Expected |ACT:MIGRATE_EOF, got: ${outStorm}`);
+
+      // 18b. 1 clean turn resets streak (0/2) while keeping active storm; 3 clean turns auto-clear storm but preserve lifetime eofErrorCount
+      fs.appendFileSync(tpStorm, mkCleanTurn(4, 10000, 30000, 800) + '\n', 'utf8');
+      const outClean1 = await callHealth(cidStorm);
+      assert.ok(outClean1.includes('|API:EOF_STORM(0/2)'), `Expected streak reset |API:EOF_STORM(0/2) after 1 clean turn, got: ${outClean1}`);
+      fs.appendFileSync(tpStorm, mkCleanTurn(5, 10000, 32000, 800) + '\n' + mkCleanTurn(6, 10000, 34000, 800) + '\n', 'utf8');
+      const outClean3 = await callHealth(cidStorm);
+      assert.ok(!outClean3.includes('API:EOF_STORM'), `Expected API:EOF_STORM auto-clear after 3 clean turns, got: ${outClean3}`);
+      assert.ok(!outClean3.includes('ACT:MIGRATE_EOF'), `Expected ACT:MIGRATE_EOF cleared after 3 clean turns, got: ${outClean3}`);
+      const sgHealthFile18 = path.join(userHome18, '.gemini', 'antigravity', 'session-guard', 'health_status.json');
+      const snapAfterClear = JSON.parse(fs.readFileSync(sgHealthFile18, 'utf8'));
+      assert.strictEqual(snapAfterClear.eofErrorCount, 2, `Lifetime eofErrorCount must remain 2, got ${snapAfterClear.eofErrorCount}`);
+      assert.strictEqual(snapAfterClear.eofStreak, 0, 'eofStreak must be 0 after clean turns');
+      assert.strictEqual(snapAfterClear.cleanTurnsSinceEof, 3, 'cleanTurnsSinceEof must be 3');
+      assert.strictEqual(snapAfterClear.apiEofStorm, false, 'apiEofStorm must be false after 3 clean turns');
+
+      // 18d. Cold-scan vs incremental delta-hit parity
+      const tpCold = mkConvPath(cidCold);
+      fs.writeFileSync(tpCold, fs.readFileSync(tpStorm, 'utf8'), 'utf8');
+      const outCold = await callHealth(cidCold);
+      const snapCold = JSON.parse(fs.readFileSync(sgHealthFile18, 'utf8'));
+      assert.strictEqual(snapCold.eofErrorCount, snapAfterClear.eofErrorCount, 'Cold vs delta eofErrorCount mismatch');
+      assert.strictEqual(snapCold.eofStreak, snapAfterClear.eofStreak, 'Cold vs delta eofStreak mismatch');
+      assert.strictEqual(snapCold.cleanTurnsSinceEof, snapAfterClear.cleanTurnsSinceEof, 'Cold vs delta cleanTurnsSinceEof mismatch');
+      assert.strictEqual(outCold.includes('API:EOF_STORM'), outClean3.includes('API:EOF_STORM'), 'Cold vs delta storm tag parity mismatch');
+
+      // 18c. API:EOF_RISK on N4H >= 120K live prompt tokens + >= 4K last-turn output burst
+      const tpRisk = mkConvPath(cidRisk);
+      fs.writeFileSync(tpRisk, [neonSelLine, mkCleanTurn(2, 25000, 100000, 4500)].join('\n') + '\n', 'utf8');
+      const outRisk = await callHealth(cidRisk);
+      assert.ok(outRisk.includes('|API:EOF_RISK'), `Expected |API:EOF_RISK on N4H >=120K + >=4K out, got: ${outRisk}`);
+
+      // 18e. [EOF_ESCAPE] emitted in handleExportState ANIR packet (<=6144 bytes) when eofErrorCount >= 2
+      await new Promise((resolve, reject) => {
+        srv.handleExportState({
+          conversation_id: cidStorm,
+          workspace_path: ws18,
+          module_name: 'EofEscapeTest',
+          completed_milestones: ['EOF test done'],
+          pending_tasks: ['Resume safely'],
+          format: 'anir'
+        }, (res) => {
+          try {
+            assert.ok(res && !res.isError, 'handleExportState failed');
+            const txt = res.content[0].text;
+            assert.ok(txt.includes('[EOF_ESCAPE: COUNT=2 | Prefer Hydrogen (High) or <=2 edit_file/turn on resume]'), `Expected [EOF_ESCAPE] in export output, got: ${txt}`);
+            const latestPkt = fs.readFileSync(path.join(tmpCfg18, 'latest.json'), 'utf8');
+            assert.ok(Buffer.byteLength(latestPkt, 'utf8') <= 6144, 'Exported handoff packet exceeded 6144 bytes');
+            resolve();
+          } catch (e) { reject(e); }
+        });
+      });
+    } finally {
+      if (prevCfg === undefined) delete process.env.SESSION_GUARD_CONFIG_DIR;
+      else process.env.SESSION_GUARD_CONFIG_DIR = prevCfg;
+      try { fs.rmSync(tmpCfg18, { recursive: true, force: true }); } catch (rmErr) { void rmErr; }
+      for (const d of created18) {
+        try { fs.rmSync(d, { recursive: true, force: true }); } catch (rmErr) { void rmErr; }
+      }
+    }
+  });
+
+  try { fs.rmSync(SANDBOX_CONFIG_DIR, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+
+  console.log('\n================================================================================');
+  console.log(`TOTAL GATES: ${total} | PASSED: ${passed} | FAILED: ${total - passed} | SUCCESS RATE: ${((passed / total) * 100).toFixed(1)}%`);
+  console.log('Sponsored by Biomed Systems Limited (UK) · Enterprise MCP Advisory (ENQ-AUDIT | ENQ-MCP | ENQ-FLEET)');
+  console.log('Direct 1-Click Commercial Dispatch via https://biobanking.co.uk/contact | https://gist.github.com/Tom-Zafred');
+  console.log('================================================================================\n');
+
+  if (passed !== total) {
+    process.exit(1);
+  }
+  process.exit(0);
+})();

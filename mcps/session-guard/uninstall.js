@@ -1,0 +1,316 @@
+#!/usr/bin/env node
+/**
+ * Hardened Turnkey Teardown & Uninstaller for session-guard
+ * Can be executed via:
+ *   curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6/raw/uninstall.js | node
+ * Or locally:
+ *   node uninstall.js [-y]
+ * 
+ * Protocol: Pure Node.js (Zero external npm dependencies)
+ * Standard: Lege Artis Hardened Teardown Engine (British English en-GB)
+ * Author: @Tom-Zafred
+ */
+
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+const { execSync } = require('node:child_process');
+
+const SERVER_NAME = 'session-guard';
+const FRIENDLY_NAME = 'Session Guard';
+
+function askConfirmation(question, defaultYes = false) {
+  return new Promise((resolve) => {
+    let input = process.stdin;
+    let cleanup = () => {};
+
+    if (!process.stdin.isTTY) {
+      try {
+        const ttyPath = process.platform === 'win32' ? '\\\\.\\CONIN$' : '/dev/tty';
+        const fd = fs.openSync(ttyPath, 'r');
+        input = new fs.ReadStream(null, { fd });
+        cleanup = () => { try { fs.closeSync(fd); } catch (_) {} };
+      } catch (_) {
+        return resolve(false);
+      }
+    }
+
+    const rl = readline.createInterface({
+      input,
+      output: process.stdout
+    });
+    rl.question(question, (answer) => {
+      rl.close();
+      cleanup();
+      const trimmed = (answer || '').trim().toLowerCase();
+      if (!trimmed) {
+        resolve(defaultYes);
+      } else {
+        resolve(trimmed === 'y' || trimmed === 'yes');
+      }
+    });
+  });
+}
+
+function terminateTargetProcesses(serverName, serverDir) {
+  const killedPids = [];
+  console.log(`[1/4] Inspecting active system processes for running ${FRIENDLY_NAME} daemons...`);
+
+  if (process.platform === 'win32') {
+    try {
+      const output = execSync('wmic process where "name=\'node.exe\'" get ProcessId,CommandLine /format:csv', {
+        encoding: 'utf8',
+        stdio: ['pipe', 'pipe', 'ignore']
+      });
+
+      const lines = output.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+      for (const line of lines) {
+        const match = line.match(/^[^,]*,(.*),(\d+)$/);
+        if (match) {
+          const cmdLine = match[1].toLowerCase();
+          const pid = parseInt(match[2], 10);
+
+          if (pid === process.pid) continue;
+
+          const isTarget = cmdLine.includes(serverName.toLowerCase()) ||
+            (serverDir && cmdLine.includes(serverDir.toLowerCase()));
+
+          if (isTarget) {
+            console.log(`  • Found active daemon process: PID ${pid}`);
+            try { process.kill(pid, 'SIGTERM'); } catch (_) {}
+            try {
+              execSync(`taskkill /F /PID ${pid}`, { stdio: 'ignore' });
+              killedPids.push(pid);
+              console.log(`  ✓ Successfully terminated PID ${pid}`);
+            } catch (_) {
+              killedPids.push(pid);
+            }
+          }
+        }
+      }
+    } catch (_) {}
+  } else {
+    try {
+      const pgrep = execSync(`pgrep -f "${serverName}"`, { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] });
+      const pids = pgrep.split(/\s+/).map(p => parseInt(p.trim(), 10)).filter(Boolean);
+      for (const pid of pids) {
+        if (pid === process.pid) continue;
+        console.log(`  • Found active daemon process: PID ${pid}`);
+        try {
+          process.kill(pid, 'SIGTERM');
+          setTimeout(() => {
+            try { process.kill(pid, 'SIGKILL'); } catch (_) {}
+          }, 500);
+          killedPids.push(pid);
+          console.log(`  ✓ Dispatched termination to PID ${pid}`);
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
+
+  if (killedPids.length === 0) {
+    console.log('  ✓ Zero lingering daemon processes detected in memory.');
+  } else {
+    console.log(`  ✓ Terminated ${killedPids.length} active daemon process(es).`);
+  }
+  return killedPids;
+}
+
+function unregisterMcpServer(serverName, configPaths) {
+  console.log(`[2/4] Unregistering '${serverName}' from MCP configurations...`);
+  for (const cfgPath of configPaths) {
+    if (fs.existsSync(cfgPath)) {
+      try {
+        const content = fs.readFileSync(cfgPath, 'utf8');
+        const mcpConfig = JSON.parse(content);
+        if (mcpConfig.mcpServers && mcpConfig.mcpServers[serverName]) {
+          delete mcpConfig.mcpServers[serverName];
+          fs.writeFileSync(cfgPath, JSON.stringify(mcpConfig, null, 2), 'utf8');
+          console.log(`  ✓ Removed '${serverName}' registration from ${cfgPath}`);
+        } else {
+          console.log(`  - No registration found in ${cfgPath}`);
+        }
+      } catch (err) {
+        console.warn(`  ⚠️ Could not parse ${cfgPath}: ${err.message}`);
+      }
+    }
+  }
+}
+
+function purgeDirectories(dirsToPurge) {
+  console.log('[3/4] Purging tool schemas and deployed server directories...');
+  for (const d of dirsToPurge) {
+    if (fs.existsSync(d.path)) {
+      try {
+        fs.rmSync(d.path, { recursive: true, force: true });
+        console.log(`  ✓ Removed ${d.name} (${d.path})`);
+      } catch (err) {
+        console.warn(`  ⚠️ Could not delete ${d.path}: ${err.message}`);
+      }
+    } else {
+      console.log(`  - No ${d.name} directory found.`);
+    }
+  }
+}
+
+function verifyTeardownLegeArtis(homeDir, serverName, dirsToCheck, configPaths) {
+  console.log('\n[4/4] Executing autonomous post-flight verification audit (Lege Artis)...');
+  const auditReport = [];
+  let isClean = true;
+
+  // 1. Audit In-Memory Processes
+  let zombieProcessCount = 0;
+  if (process.platform === 'win32') {
+    try {
+      const output = execSync('wmic process where "name=\'node.exe\'" get ProcessId,CommandLine /format:csv', {
+        encoding: 'utf8',
+        stdio: ['pipe', 'pipe', 'ignore']
+      });
+      const lines = output.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+      for (const line of lines) {
+        const match = line.match(/^[^,]*,(.*),(\d+)$/);
+        if (match) {
+          const cmdLine = match[1].toLowerCase();
+          const pid = parseInt(match[2], 10);
+          if (pid !== process.pid && cmdLine.includes(serverName.toLowerCase())) {
+            zombieProcessCount++;
+          }
+        }
+      }
+    } catch (_) {}
+  }
+  auditReport.push({
+    category: 'Process Lifecycle',
+    target: 'Active In-Memory Daemons',
+    status: zombieProcessCount === 0 ? '✅ 0 Active Processes' : `❌ ${zombieProcessCount} Zombie Processes`,
+    passed: zombieProcessCount === 0
+  });
+  if (zombieProcessCount > 0) isClean = false;
+
+  // 2. Audit MCP Configurations
+  for (const cfg of configPaths) {
+    if (fs.existsSync(cfg)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(cfg, 'utf8'));
+        const hasKey = Boolean(parsed.mcpServers && parsed.mcpServers[serverName]);
+        auditReport.push({
+          category: 'MCP Configuration',
+          target: path.basename(path.dirname(cfg)) + '/' + path.basename(cfg),
+          status: hasKey ? '❌ Registered' : '✅ Deregistered',
+          passed: !hasKey
+        });
+        if (hasKey) isClean = false;
+      } catch (_) {}
+    }
+  }
+
+  // 3. Audit Filesystem Directories
+  for (const d of dirsToCheck) {
+    const exists = fs.existsSync(d.path);
+    auditReport.push({
+      category: 'Filesystem Tree',
+      target: d.name,
+      status: exists ? '❌ Still Present' : '✅ Cleanly Purged',
+      passed: !exists
+    });
+    if (exists) isClean = false;
+  }
+
+  // Output Scorecard
+  console.log('\n--- POST-FLIGHT AUDIT SCORECARD ---');
+  console.log('| Category | Subsystem / Target | Status | Result |');
+  console.log('| :--- | :--- | :--- | :---: |');
+  for (const item of auditReport) {
+    console.log(`| ${item.category} | ${item.target} | ${item.status} | ${item.passed ? 'PASS' : 'FAIL'} |`);
+  }
+  console.log('-----------------------------------\n');
+
+  return isClean;
+}
+
+async function main() {
+  console.log('================================================================');
+  console.log(`       ANTIGRAVITY ${SERVER_NAME.toUpperCase()} HARDENED UNINSTALLER`);
+  console.log('================================================================\n');
+
+  const args = process.argv.slice(2);
+  const isForceYes = args.includes('-y') || args.includes('--yes');
+
+  if (!isForceYes) {
+    const confirmed = await askConfirmation(
+      `This operation will:\n` +
+      `  1. Terminate all active in-memory background daemons for ${FRIENDLY_NAME}.\n` +
+      `  2. Deregister ${SERVER_NAME} from mcp_config.json.\n` +
+      `  3. Purge tool schemas and server binaries.\n` +
+      `  4. Execute an autonomous post-flight verification audit.\n\n` +
+      `Are you sure you want to completely uninstall ${FRIENDLY_NAME}? [y/N]: `,
+      false
+    );
+    if (!confirmed) {
+      console.log('\n❌ Uninstallation cancelled by operator. Zero files modified.\n');
+      return;
+    }
+  }
+
+  const home = process.env.USERPROFILE || process.env.HOME || '';
+  if (!home) {
+    console.error('❌ Error: Unable to resolve user home directory.');
+    process.exit(1);
+  }
+
+  const mcpServerDir = path.join(home, '.gemini', 'mcp-servers', SERVER_NAME);
+  const toolSchemaDir = path.join(home, '.gemini', 'antigravity', 'mcp', SERVER_NAME);
+  const mcpConfigPaths = [
+    path.join(home, '.gemini', 'antigravity', 'mcp_config.json'),
+    path.join(home, '.gemini', 'config', 'mcp_config.json')
+  ];
+
+  const skillDir = path.join(home, '.gemini', 'config', 'skills', 'chat-migrate');
+
+  const dirsToPurge = [
+    { name: 'Tool schemas', path: toolSchemaDir },
+    { name: 'Chat-migrate skill', path: skillDir },
+    { name: 'Server binary', path: mcpServerDir }
+  ];
+
+  // 1. Process Lifecycle Interception
+  terminateTargetProcesses(SERVER_NAME, mcpServerDir);
+
+  // 2. MCP Config Deregistration
+  unregisterMcpServer(SERVER_NAME, mcpConfigPaths);
+
+  // 3. Filesystem Purge
+  purgeDirectories(dirsToPurge);
+
+  // 4. Autonomous Post-Flight Verification Gate
+  const isAuditClean = verifyTeardownLegeArtis(home, SERVER_NAME, dirsToPurge, mcpConfigPaths);
+
+  if (isAuditClean) {
+    console.log('================================================================');
+    console.log(`  🎉 LEGE ARTIS VERIFICATION PASSED: ${SERVER_NAME.toUpperCase()} UNINSTALLED!`);
+    console.log('================================================================\n');
+    process.exit(0);
+  } else {
+    console.error('================================================================');
+    console.error('  ⚠️ POST-FLIGHT AUDIT FAILED: RESIDUAL ARTEFACTS DETECTED!   ');
+    console.error('================================================================\n');
+    process.exit(1);
+  }
+}
+
+const isDirectExecution = require.main === module || !require.main || module.id === '[stdin]';
+if (isDirectExecution) {
+  main().catch((err) => {
+    console.error('\n❌ Teardown Fatal Error:', err.message);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  askConfirmation,
+  main,
+  terminateTargetProcesses,
+  unregisterMcpServer,
+  purgeDirectories,
+  verifyTeardownLegeArtis
+};

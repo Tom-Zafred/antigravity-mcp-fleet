@@ -1,0 +1,16 @@
+{
+  "name": "planning-guard",
+  "version": "3.10.0",
+  "description": "Deterministic Two-Stage Planning Gate (Flat 7-File DAG), Machine Blueprint Verifier, Zero-Roundtrip ccplan/xplan Auto-Promote, Persistent Defect Ledger, Bounded Amendment (<=3/+3), Quick-Fix Fast-Path & Token-Lean Sprint Engine MCP Server",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "author": "Tom Zafred",
+  "funding": {
+    "type": "corporate",
+    "name": "Biomed Systems Limited (UK)",
+    "url": "https://gist.github.com/Tom-Zafred"
+  },
+  "license": "MIT"
+}
