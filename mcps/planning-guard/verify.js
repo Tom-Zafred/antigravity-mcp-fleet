@@ -5171,6 +5171,252 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     try { srv33.clearWorkspaceBackups(tmpWs33); } catch (cleanupErr) { void cleanupErr; }
   }
 
+  // ============================================================================
+  // GATE 34: 1.34 Adversarial Hardening (Read-Only Probes, Patch Containment, Transcript Boundary, reset_baseline Taint, Tree/Timestamp Parity)
+  // ============================================================================
+  total++;
+  const g34Start = Date.now();
+  const g34Name = '1.34 Adversarial Hardening (Read-Only Probes, Patch Containment, Transcript Boundary, reset_baseline Taint, Tree/Timestamp Parity)';
+  const srv34 = require(SERVER_PATH);
+  const pgState34 = require(path.join(path.dirname(SERVER_PATH), 'pg_state.js'));
+  const pgVerifier34 = require(path.join(path.dirname(SERVER_PATH), 'pg_verifier.js'));
+  const pgTelemetry34 = require(path.join(path.dirname(SERVER_PATH), 'pg_telemetry.js'));
+  const pgCompiler34 = require(path.join(path.dirname(SERVER_PATH), 'pg_compiler.js'));
+  const os34 = require('node:os');
+  const crypto34 = require('node:crypto');
+  const tmpWs34 = path.join(os34.tmpdir(), `pg_gate34_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`);
+  const wsKey34 = tmpWs34.toLowerCase().replace(/\\/g, '/');
+  const wsHash34 = crypto34.createHash('sha256').update(wsKey34).digest('hex').substring(0, 16);
+  const stateFile34 = path.join(pgState34.WORKSPACE_STATES_DIR, `workspace-${wsHash34}.json`);
+  const manifestFile34 = srv34.getSprintManifestPath(tmpWs34);
+  const prevStdioActive34 = global.__PLANNING_GUARD_STDIO_ACTIVE__;
+  const prevAllowTestTx34 = process.env.AGY_ALLOW_TEST_TRANSCRIPT_PATH;
+  try {
+    fs.mkdirSync(tmpWs34, { recursive: true });
+    fs.writeFileSync(path.join(tmpWs34, 'probeFile34.js'), 'function ok34() { return 1; }\nmodule.exports = { ok34 };\n', 'utf8');
+    fs.writeFileSync(path.join(tmpWs34, '.gitignore'), '.env\npackage-lock.json\n', 'utf8');
+    cp.execFileSync('git', ['init'], { cwd: tmpWs34, stdio: 'pipe', windowsHide: true });
+    cp.execFileSync('git', ['config', 'user.name', 'Runner'], { cwd: tmpWs34, stdio: 'pipe', windowsHide: true });
+    cp.execFileSync('git', ['config', 'user.email', 'runner.local'], { cwd: tmpWs34, stdio: 'pipe', windowsHide: true });
+    cp.execFileSync('git', ['add', '.'], { cwd: tmpWs34, stdio: 'pipe', windowsHide: true });
+    cp.execFileSync('git', ['commit', '-m', 'init'], { cwd: tmpWs34, stdio: 'pipe', windowsHide: true });
+
+    // (1) Read-only [PROBE_k] gate rejects node -e & mutating commands while allowing node --check
+    const evalProbeRes = pgVerifier34.probeBaselineVerifyCommands(
+      '[STEP_1 | TITLE: Eval Probe]\n[PROBE_1: node -e "console.log(1)"]\n[VERIFY_1: node -c probeFile34.js]',
+      tmpWs34
+    );
+    assert.strictEqual(evalProbeRes.ok, false, 'node -e probe must be rejected');
+    assert.ok(evalProbeRes.results.some(r => String(r.error || '').includes('BLOCKED_BY_NON_READONLY_PROBE')), `Expected BLOCKED_BY_NON_READONLY_PROBE for node -e, got: ${JSON.stringify(evalProbeRes)}`);
+
+    const mutProbeRes = pgVerifier34.probeBaselineVerifyCommands(
+      '[STEP_1 | TITLE: Mutate Probe]\n[PROBE_1: rm -rf probeFile34.js]\n[VERIFY_1: node -c probeFile34.js]',
+      tmpWs34
+    );
+    assert.strictEqual(mutProbeRes.ok, false, 'Mutating probe must be rejected');
+    assert.ok(mutProbeRes.results.some(r => String(r.error || '').includes('BLOCKED_BY_NON_READONLY_PROBE')), `Expected BLOCKED_BY_NON_READONLY_PROBE for rm, got: ${JSON.stringify(mutProbeRes)}`);
+
+    const okProbeRes = pgVerifier34.probeBaselineVerifyCommands(
+      '[STEP_1 | TITLE: Clean Probe]\n[PROBE_1: node --check probeFile34.js]\n[VERIFY_1: node -c probeFile34.js]',
+      tmpWs34
+    );
+    assert.strictEqual(okProbeRes.ok, true, `Read-only node --check probe must pass, got: ${JSON.stringify(okProbeRes)}`);
+
+    const dqBacktickRes = pgVerifier34.validateProbeReadOnly('node --check "`id`"', 1);
+    assert.strictEqual(dqBacktickRes.ok, false, 'Double-quoted backtick substitution must be rejected');
+    assert.ok(dqBacktickRes.errors.some(e => e.includes('BLOCKED_BY_NON_READONLY_PROBE')), 'Double-quoted backtick must emit BLOCKED_BY_NON_READONLY_PROBE');
+
+    const preloadProbeRes = pgVerifier34.probeBaselineVerifyCommands(
+      '[STEP_1 | TITLE: Preload Probe]\n[PROBE_1: node --check --require ./evil.js probeFile34.js]\n[VERIFY_1: node -c probeFile34.js]',
+      tmpWs34
+    );
+    assert.strictEqual(preloadProbeRes.ok, false, 'node --check --require probe must be rejected');
+    assert.ok(preloadProbeRes.results.some(r => String(r.error || '').includes('BLOCKED_BY_NON_READONLY_PROBE')), 'Node preload probe must emit BLOCKED_BY_NON_READONLY_PROBE');
+    assert.strictEqual(pgVerifier34.validateProbeReadOnly('node --check --import ./evil.mjs probeFile34.js', 1).ok, false, 'node --import must be rejected');
+    assert.strictEqual(pgVerifier34.validateProbeReadOnly('node --check --loader ./evil.mjs probeFile34.js', 1).ok, false, 'node --loader must be rejected');
+
+    const rgPreProbeRes = pgVerifier34.probeBaselineVerifyCommands(
+      '[STEP_1 | TITLE: RG Pre Probe]\n[PROBE_1: rg --pre sh ok34 probeFile34.js]\n[VERIFY_1: node -c probeFile34.js]',
+      tmpWs34
+    );
+    assert.strictEqual(rgPreProbeRes.ok, false, 'rg --pre probe must be rejected');
+    assert.ok(rgPreProbeRes.results.some(r => String(r.error || '').includes('BLOCKED_BY_NON_READONLY_PROBE')), 'rg --pre probe must emit BLOCKED_BY_NON_READONLY_PROBE');
+
+    const quotedPreloadRes = pgVerifier34.validateProbeReadOnly('node --check "--require" ./evil.js probeFile34.js', 1);
+    assert.strictEqual(quotedPreloadRes.ok, false, 'Quoted --require flag must be rejected');
+    assert.ok(quotedPreloadRes.errors.some(e => e.includes('BLOCKED_BY_NON_READONLY_PROBE')), 'Quoted --require flag must emit BLOCKED_BY_NON_READONLY_PROBE');
+
+    const quotedRgPreRes = pgVerifier34.validateProbeReadOnly('rg "--pre" sh ok34 probeFile34.js', 1);
+    assert.strictEqual(quotedRgPreRes.ok, false, 'Quoted --pre flag must be rejected');
+    assert.ok(quotedRgPreRes.errors.some(e => e.includes('BLOCKED_BY_NON_READONLY_PROBE')), 'Quoted --pre flag must emit BLOCKED_BY_NON_READONLY_PROBE');
+
+    const nestedCmdSubstRes = pgVerifier34.validateProbeReadOnly('node --check "\'$(id)\'"', 1);
+    assert.strictEqual(nestedCmdSubstRes.ok, false, 'Nested single-quoted $(...) inside double quotes must be rejected');
+    assert.ok(nestedCmdSubstRes.errors.some(e => e.includes('BLOCKED_BY_NON_READONLY_PROBE')), 'Nested $(...) must emit BLOCKED_BY_NON_READONLY_PROBE');
+
+    const nestedBacktickRes = pgVerifier34.validateProbeReadOnly('node --check "\'`id`\'"', 1);
+    assert.strictEqual(nestedBacktickRes.ok, false, 'Nested single-quoted backtick inside double quotes must be rejected');
+    assert.ok(nestedBacktickRes.errors.some(e => e.includes('BLOCKED_BY_NON_READONLY_PROBE')), 'Nested backtick must emit BLOCKED_BY_NON_READONLY_PROBE');
+
+    const unclosedQuoteRes = pgVerifier34.validateProbeReadOnly('node --check "probeFile34.js', 1);
+    assert.strictEqual(unclosedQuoteRes.ok, false, 'Unclosed quote in probe must be rejected');
+    assert.ok(unclosedQuoteRes.errors.some(e => e.includes('BLOCKED_BY_NON_READONLY_PROBE')), 'Unclosed quote must emit BLOCKED_BY_NON_READONLY_PROBE');
+
+    const multiProbeRes = pgVerifier34.probeBaselineVerifyCommands(
+      '[STEP_1 | TITLE: Multi Segment Clean Probe]\n[PROBE_1: node --check probeFile34.js && git status]\n[VERIFY_1: node -c probeFile34.js]',
+      tmpWs34
+    );
+    assert.strictEqual(multiProbeRes.ok, true, `Multi-segment shell-free probe must pass, got: ${JSON.stringify(multiProbeRes)}`);
+
+    const pgVerifierSrc34 = fs.readFileSync(path.join(path.dirname(SERVER_PATH), 'pg_verifier.js'), 'utf8');
+    assert.ok(pgVerifierSrc34.includes('shell: false') && pgVerifierSrc34.includes('execFileSync('), 'pg_verifier.js must run probes via shell-free execFileSync (shell: false)');
+    assert.ok(!pgVerifierSrc34.includes('execSync(prb.cmd'), 'pg_verifier.js must not invoke execSync(prb.cmd)');
+
+    // (2) applyCompiledPatches rejects out-of-workspace traversal
+    const escapePatchRes = pgCompiler34.applyCompiledPatches([
+      { stepNum: 1, opId: 'OP_1.1', relFile: '../../escape.txt', targetSlice: 'a', replacement: 'b' }
+    ], tmpWs34, 1);
+    assert.strictEqual(escapePatchRes.ok, false, 'Out-of-workspace compiled patch must fail');
+    assert.ok(String(escapePatchRes.error || '').includes('BLOCKED_BY_PATCH_PATH_TRAVERSAL'), `Expected BLOCKED_BY_PATCH_PATH_TRAVERSAL, got: ${escapePatchRes.error}`);
+
+    // (3) isTrustedTranscriptPath & live-stdio resolveLiveOrExplicitTranscript reject outside RESOLVED_BRAIN_DIR
+    const outsideTx34 = path.join(tmpWs34, 'transcript.jsonl');
+    const brainValidTx34 = path.join(pgState34.RESOLVED_BRAIN_DIR, '00000000-0000-4000-8000-000000000034', '.system_generated', 'logs', 'transcript.jsonl');
+    const badNameBrainTx34 = path.join(pgState34.RESOLVED_BRAIN_DIR, '00000000-0000-4000-8000-000000000034', 'notes.md');
+    assert.strictEqual(pgTelemetry34.isTrustedTranscriptPath(outsideTx34), false, 'Outside brain dir transcript path must be untrusted');
+    assert.strictEqual(pgTelemetry34.isTrustedTranscriptPath(badNameBrainTx34), false, 'Non-transcript filename inside brain dir must be untrusted');
+    assert.strictEqual(pgTelemetry34.isTrustedTranscriptPath(brainValidTx34), true, 'Valid brain dir transcript.jsonl path must be trusted');
+    global.__PLANNING_GUARD_STDIO_ACTIVE__ = true;
+    delete process.env.AGY_ALLOW_TEST_TRANSCRIPT_PATH;
+    try {
+      assert.strictEqual(pgTelemetry34.resolveLiveOrExplicitTranscript({ transcript_path: outsideTx34 }, tmpWs34), null, 'Live stdio must reject untrusted transcript_path');
+      assert.strictEqual(pgTelemetry34.resolveLiveOrExplicitTranscript({ transcript_path: brainValidTx34 }, tmpWs34), brainValidTx34, 'Live stdio must allow brain-confined transcript_path');
+    } finally {
+      if (prevStdioActive34 === undefined) delete global.__PLANNING_GUARD_STDIO_ACTIVE__;
+      else global.__PLANNING_GUARD_STDIO_ACTIVE__ = prevStdioActive34;
+      if (prevAllowTestTx34 === undefined) delete process.env.AGY_ALLOW_TEST_TRANSCRIPT_PATH;
+      else process.env.AGY_ALLOW_TEST_TRANSCRIPT_PATH = prevAllowTestTx34;
+    }
+
+    // (4) planning_step_complete rejects overrides_used=['reset_baseline'] with BLOCKED_BY_RECEIPT_OVERRIDE_TAINT
+    const plan34Path = path.join(tmpWs34, 'plan34.md');
+    fs.writeFileSync(plan34Path, [
+      '[ANIR_PLAN | VER: 4.1 | PROFILE: HYDROGEN]',
+      '[GROUNDING: VERIFIED]',
+      '[BLIND_SPOTS: BS_01: gate 34 reset_baseline taint verification]',
+      '[STEP_1 | MODEL: HYDROGEN_HIGH | TITLE: Update probeFile34]',
+      '[OP_1.1: EDIT probeFile34.js #L1-L2 | ANCHOR: "function ok34()" | SPEC: update]',
+      '[VERIFY_1: node -c probeFile34.js]'
+    ].join('\n'), 'utf8');
+    const cplan34 = srv34.handleToolCall('planning_cplan', {
+      feature: 'Gate 34 Taint Check',
+      plan_path: plan34Path,
+      executor_profile: 'hydrogen',
+      steps: ['Step 1: Update probeFile34 (probeFile34.js) [MODEL: HYDROGEN_HIGH]'],
+      bypass_model_gate: true,
+      workspace_path: tmpWs34
+    });
+    assert.ok(!cplan34.isError, `cplan34 failed: ${cplan34.content[0].text}`);
+    const unlock34 = srv34.handleToolCall('planning_approve_execution', {
+      developer_confirmation: 'sprint',
+      bypass_model_gate: true,
+      workspace_path: tmpWs34
+    });
+    assert.ok(!unlock34.isError, `unlock34 failed: ${unlock34.content[0].text}`);
+    fs.appendFileSync(path.join(tmpWs34, 'probeFile34.js'), '// gate34 edit\n', 'utf8');
+    pgState34.invalidateTreeHashCache(tmpWs34);
+    const currHash34 = srv34.getSanitisedTreeHash(tmpWs34);
+    const ts34 = new Date().toISOString();
+    const taintedSig34 = pgState34.computeReceiptSignature(wsKey34, currHash34, 'VERIFIED_PASS', 0, 1, 0, 'node test.js', ['reset_baseline'], ts34);
+    if (srv34.RECEIPTS_FILE) {
+      fs.mkdirSync(path.dirname(srv34.RECEIPTS_FILE), { recursive: true });
+      let rStore = {};
+      if (fs.existsSync(srv34.RECEIPTS_FILE)) rStore = JSON.parse(fs.readFileSync(srv34.RECEIPTS_FILE, 'utf8')) || {};
+      rStore[wsKey34] = {
+        status: 'VERIFIED_PASS',
+        exit_code: 0,
+        passed_count: 1,
+        failed_count: 0,
+        working_tree_hash: currHash34,
+        command: 'node test.js',
+        overrides_used: ['reset_baseline'],
+        receipt_sig: taintedSig34,
+        timestamp: ts34
+      };
+      fs.writeFileSync(srv34.RECEIPTS_FILE, JSON.stringify(rStore, null, 2), 'utf8');
+    }
+    const resetTaintRes = srv34.handleToolCall('planning_step_complete', {
+      step_number: 1,
+      step_summary: 'Completed step 1 with 1/1 tests passing',
+      require_verified_receipt: true,
+      bypass_model_gate: true,
+      workspace_path: tmpWs34
+    });
+    assert.ok(resetTaintRes && resetTaintRes.isError === true, 'reset_baseline receipt must be rejected');
+    assert.ok(resetTaintRes.content[0].text.includes('BLOCKED_BY_RECEIPT_OVERRIDE_TAINT'), `Expected BLOCKED_BY_RECEIPT_OVERRIDE_TAINT, got: ${resetTaintRes.content[0].text}`);
+
+    // (5) getSanitisedTreeHash detects .env & package-lock.json drift, matches workbench-guard, and verifyReceiptSignature rejects tampered timestamp
+    const wbPath34 = path.join(__dirname, '..', 'workbench-guard', 'server.js');
+    const wbSrv34 = fs.existsSync(wbPath34) ? require(wbPath34) : null;
+    pgState34.invalidateTreeHashCache(tmpWs34);
+    const hBasePg = pgState34.getSanitisedTreeHash(tmpWs34);
+    const hBaseWb = wbSrv34 ? wbSrv34.computeContentTreeHash(tmpWs34) : hBasePg;
+    assert.strictEqual(hBasePg, hBaseWb, `Baseline tree hash mismatch: pg=${hBasePg} wb=${hBaseWb}`);
+
+    fs.writeFileSync(path.join(tmpWs34, '.env'), 'API_SECRET=v1\n', 'utf8');
+    fs.writeFileSync(path.join(tmpWs34, 'package-lock.json'), '{"lockfileVersion":3,"v":1}\n', 'utf8');
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1050);
+    pgState34.invalidateTreeHashCache(tmpWs34);
+    const hCreatePg = pgState34.getSanitisedTreeHash(tmpWs34);
+    const hCreateWb = wbSrv34 ? wbSrv34.computeContentTreeHash(tmpWs34) : hCreatePg;
+    assert.notStrictEqual(hCreatePg, hBasePg, 'Creating ignored .env and package-lock.json must change getSanitisedTreeHash');
+    assert.strictEqual(hCreatePg, hCreateWb, `Post-create parity mismatch: pg=${hCreatePg} wb=${hCreateWb}`);
+
+    fs.writeFileSync(path.join(tmpWs34, 'package-lock.json'), '{"lockfileVersion":3,"v":2}\n', 'utf8');
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1050);
+    pgState34.invalidateTreeHashCache(tmpWs34);
+    const hMutPg = pgState34.getSanitisedTreeHash(tmpWs34);
+    const hMutWb = wbSrv34 ? wbSrv34.computeContentTreeHash(tmpWs34) : hMutPg;
+    assert.notStrictEqual(hMutPg, hCreatePg, 'Mutating package-lock.json must change getSanitisedTreeHash');
+    assert.strictEqual(hMutPg, hMutWb, `Post-mutation parity mismatch: pg=${hMutPg} wb=${hMutWb}`);
+
+    const validTsRec34 = {
+      status: 'VERIFIED_PASS',
+      exit_code: 0,
+      passed_count: 1,
+      failed_count: 0,
+      working_tree_hash: hMutPg,
+      command: 'node test.js',
+      timestamp: '2026-12-01T00:00:00.000Z',
+      receipt_sig: pgState34.computeReceiptSignature(wsKey34, hMutPg, 'VERIFIED_PASS', 0, 1, 0, 'node test.js', [], '2026-12-01T00:00:00.000Z')
+    };
+    assert.strictEqual(pgState34.verifyReceiptSignature(wsKey34, validTsRec34), true, 'Timestamp-bound receipt must verify');
+    assert.strictEqual(pgState34.verifyReceiptSignature(wsKey34, { ...validTsRec34, timestamp: '2026-12-01T00:01:00.000Z' }), false, 'Tampered timestamp must invalidate verifyReceiptSignature');
+
+    const g34Elapsed = Date.now() - g34Start;
+    results.push({ name: g34Name, status: 'PASSED', elapsed: g34Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${g34Name}... PASSED [OK] (${g34Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const g34Elapsed = Date.now() - g34Start;
+    results.push({ name: g34Name, status: 'FAILED', elapsed: g34Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${g34Name}... FAILED [ERR] (${g34Elapsed}ms): ${err.message}`);
+  } finally {
+    if (srv34.RECEIPTS_FILE && fs.existsSync(srv34.RECEIPTS_FILE)) {
+      try {
+        const rStore = JSON.parse(fs.readFileSync(srv34.RECEIPTS_FILE, 'utf8')) || {};
+        if (Object.prototype.hasOwnProperty.call(rStore, wsKey34)) {
+          delete rStore[wsKey34];
+          fs.writeFileSync(srv34.RECEIPTS_FILE, JSON.stringify(rStore, null, 2), 'utf8');
+        }
+      } catch (cleanupErr) { void cleanupErr; }
+    }
+    try { if (fs.existsSync(tmpWs34)) fs.rmSync(tmpWs34, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+    try { if (fs.existsSync(stateFile34)) fs.unlinkSync(stateFile34); } catch (cleanupErr) { void cleanupErr; }
+    try { if (manifestFile34 && fs.existsSync(manifestFile34)) fs.unlinkSync(manifestFile34); } catch (cleanupErr) { void cleanupErr; }
+    try { srv34.clearWorkspaceBackups(tmpWs34); } catch (cleanupErr) { void cleanupErr; }
+  }
+
   console.log('\n================================================================================');
   console.log(`TOTAL GATES: ${total} | PASSED: ${passed} | FAILED: ${total - passed} | SUCCESS RATE: ${((passed / total) * 100).toFixed(1)}%`);
   console.log('Sponsored by Biomed Systems Limited (UK) - Enterprise MCP Advisory (ENQ-AUDIT | ENQ-MCP | ENQ-FLEET)');

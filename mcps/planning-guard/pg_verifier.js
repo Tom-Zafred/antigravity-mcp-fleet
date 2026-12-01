@@ -7,7 +7,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { execSync, execFileSync } = require('node:child_process');
+const { execFileSync } = require('node:child_process');
 const pgState = require('./pg_state');
 
 function splitPipeAware(body) {
@@ -628,6 +628,307 @@ function verifyOpSpanCoverage(mdText, workspaceRoot = '') {
   return { ok: issues.length === 0, issues, checkedOps };
 }
 
+function consumeDoubleQuotedBackslashes(str, startIdx) {
+  let bsCount = 0;
+  while (startIdx + bsCount < str.length && str[startIdx + bsCount] === '\\') {
+    bsCount++;
+  }
+  const nextCh = str[startIdx + bsCount];
+  if (nextCh === '"') {
+    const outSlashes = '\\'.repeat(Math.floor(bsCount / 2));
+    if (bsCount % 2 === 1) {
+      return { text: outSlashes + '"', nextIdx: startIdx + bsCount, closeQuote: false };
+    }
+    return { text: outSlashes, nextIdx: startIdx + bsCount, closeQuote: true };
+  }
+  return { text: '\\'.repeat(bsCount), nextIdx: startIdx + bsCount - 1, closeQuote: false };
+}
+
+function hasUnsafeSubstOutsideSingleQuotes(raw) {
+  let inQuote = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inQuote === "'") {
+      if (ch === "'") inQuote = null;
+      continue;
+    }
+    if (inQuote === '"') {
+      if (ch === '\\') {
+        const consumed = consumeDoubleQuotedBackslashes(raw, i);
+        i = consumed.nextIdx;
+        if (consumed.closeQuote) inQuote = null;
+        continue;
+      }
+      if (ch === '`' || (ch === '$' && raw[i + 1] === '(')) return true;
+      if (ch === '"') inQuote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      inQuote = ch;
+      continue;
+    }
+    if (ch === '`' || (ch === '$' && raw[i + 1] === '(')) return true;
+  }
+  return false;
+}
+
+function extractUnquotedProbeText(raw) {
+  let out = '';
+  let inQuote = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inQuote === "'") {
+      if (ch === "'") inQuote = null;
+      out += ' ';
+      continue;
+    }
+    if (inQuote === '"') {
+      if (ch === '\\') {
+        const consumed = consumeDoubleQuotedBackslashes(raw, i);
+        i = consumed.nextIdx;
+        if (consumed.closeQuote) inQuote = null;
+        out += ' ';
+        continue;
+      }
+      if (ch === '"') inQuote = null;
+      out += ' ';
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      inQuote = ch;
+      out += ' ';
+      continue;
+    }
+    out += ch;
+  }
+  return { unquoted: out, unclosedQuote: inQuote !== null };
+}
+
+function splitUnquotedAnd(str) {
+  const parts = [];
+  let cur = '';
+  let inQuote = null;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (inQuote === "'") {
+      cur += ch;
+      if (ch === "'") inQuote = null;
+      continue;
+    }
+    if (inQuote === '"') {
+      if (ch === '\\') {
+        const consumed = consumeDoubleQuotedBackslashes(str, i);
+        cur += str.slice(i, consumed.nextIdx + 1);
+        i = consumed.nextIdx;
+        if (consumed.closeQuote) inQuote = null;
+        continue;
+      }
+      cur += ch;
+      if (ch === '"') inQuote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === '&' && str[i + 1] === '&') {
+      parts.push(cur.trim());
+      cur = '';
+      i++;
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim() || parts.length > 0) parts.push(cur.trim());
+  return parts;
+}
+
+function tokenizeProbeArgs(seg) {
+  const tokens = [];
+  let cur = '';
+  let inQuote = null;
+  let hasToken = false;
+  for (let i = 0; i < seg.length; i++) {
+    const ch = seg[i];
+    if (inQuote === "'") {
+      if (ch === "'") {
+        inQuote = null;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (inQuote === '"') {
+      if (ch === '\\') {
+        const consumed = consumeDoubleQuotedBackslashes(seg, i);
+        cur += consumed.text;
+        i = consumed.nextIdx;
+        if (consumed.closeQuote) inQuote = null;
+        continue;
+      }
+      if (ch === '"') {
+        inQuote = null;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(cur);
+        cur = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      inQuote = ch;
+      hasToken = true;
+      continue;
+    }
+    cur += ch;
+    hasToken = true;
+  }
+  if (inQuote !== null) {
+    return { ok: false, error: 'Unclosed quote in probe command.' };
+  }
+  if (hasToken) tokens.push(cur);
+  return { ok: true, tokens };
+}
+
+const MUTATING_PROBE_PATTERN = /^(?:rm|del|erase|rmdir|rd|mv|move|cp|copy|touch|mkdir|chmod|chown|svn\s+(?:revert|commit|delete|rm|mv|add|propset|propdel|update|up|switch|merge)|git\s+(?:reset|checkout|restore|clean|commit|push|pull|merge|rebase|stash|rm|mv|add)|npm\s+(?:install|i|ci|uninstall|update|run|exec)|npx|yarn|pnpm)\b/i;
+
+function validateParsedProbeSegment(bin, args, seg, stepNum) {
+  if (!bin || /[\\/]/.test(bin)) {
+    return `BLOCKED_BY_NON_READONLY_PROBE [Step ${stepNum}]: Probe command must start with an allowlisted bare read-only executable (node, python, git, svn, rg, fd): ${seg}`;
+  }
+  if (/^(?:pwsh|powershell)(?:\.exe)?$/i.test(bin)) {
+    return `BLOCKED_BY_NON_READONLY_PROBE [Step ${stepNum}]: Inline eval/shell command is disallowed in read-only [PROBE_${stepNum}]: ${seg}`;
+  }
+  if (/^node(?:\.exe)?$/i.test(bin)) {
+    if (args.some(a => /^(?:--(?:eval|print)(?:=|$)|-[A-Za-z]*[ep])/i.test(a))) {
+      return `BLOCKED_BY_NON_READONLY_PROBE [Step ${stepNum}]: Inline eval/shell command is disallowed in read-only [PROBE_${stepNum}]: ${seg}`;
+    }
+    if (args.some(a => /^(?:--require(?:=|$)|--import(?:=|$)|--loader(?:=|$)|--experimental-loader(?:=|$)|-[A-Za-z]*r)/i.test(a))) {
+      return `BLOCKED_BY_NON_READONLY_PROBE [Step ${stepNum}]: Node preload/loader flags (-r/--require/--import/--loader/--experimental-loader) are disallowed in [PROBE_${stepNum}].`;
+    }
+    if (args.length < 2 || (args[0] !== '--check' && args[0] !== '-c')) {
+      return `BLOCKED_BY_NON_READONLY_PROBE [Step ${stepNum}]: Probe command must start with an allowlisted read-only prefix (node --check/-c, python -m py_compile, git status/diff, svn status/diff, rg, fd): ${seg}`;
+    }
+    if (args.slice(1).some(a => !a || a.startsWith('-'))) {
+      return `BLOCKED_BY_NON_READONLY_PROBE [Step ${stepNum}]: Extra Node flags or empty file arguments are disallowed in read-only [PROBE_${stepNum}]: ${seg}`;
+    }
+    return null;
+  }
+  if (/^python(?:\d+(?:\.\d+)?)?(?:\.exe)?$/i.test(bin)) {
+    if (args.some(a => /^(?:--command(?:=|$)|-[A-Za-z]*c)/i.test(a))) {
+      return `BLOCKED_BY_NON_READONLY_PROBE [Step ${stepNum}]: Inline eval/shell command is disallowed in read-only [PROBE_${stepNum}]: ${seg}`;
+    }
+    if (args.length < 3 || args[0] !== '-m' || args[1] !== 'py_compile') {
+      return `BLOCKED_BY_NON_READONLY_PROBE [Step ${stepNum}]: Probe command must start with an allowlisted read-only prefix (node --check/-c, python -m py_compile, git status/diff, svn status/diff, rg, fd): ${seg}`;
+    }
+    if (args.slice(2).some(a => !a || a.startsWith('-'))) {
+      return `BLOCKED_BY_NON_READONLY_PROBE [Step ${stepNum}]: Extra Python flags or empty file arguments are disallowed in read-only [PROBE_${stepNum}]: ${seg}`;
+    }
+    return null;
+  }
+  if (/^git(?:\.exe)?$/i.test(bin)) {
+    const sub = String(args[0] || '').toLowerCase();
+    if (sub !== 'status' && sub !== 'diff') {
+      if (MUTATING_PROBE_PATTERN.test(`${bin} ${args[0] || ''}`.trim())) {
+        return `BLOCKED_BY_NON_READONLY_PROBE [Step ${stepNum}]: Mutating command is disallowed in read-only [PROBE_${stepNum}]: ${seg}`;
+      }
+      return `BLOCKED_BY_NON_READONLY_PROBE [Step ${stepNum}]: Probe command must start with an allowlisted read-only prefix (node --check/-c, python -m py_compile, git status/diff, svn status/diff, rg, fd): ${seg}`;
+    }
+    if (args.slice(1).some(a => /^--output(?:=|$)/i.test(a))) {
+      return `BLOCKED_BY_NON_READONLY_PROBE [Step ${stepNum}]: git diff --output is disallowed in [PROBE_${stepNum}].`;
+    }
+    if (args.slice(1).some(a => /^(?:--ext-diff|--exec-path(?:=|$)|--config-env(?:=|$)|--upload-pack(?:=|$)|--receive-pack(?:=|$)|-c)$/i.test(a))) {
+      return `BLOCKED_BY_NON_READONLY_PROBE [Step ${stepNum}]: Disallowed git execution/config flag in read-only [PROBE_${stepNum}]: ${seg}`;
+    }
+    return null;
+  }
+  if (/^svn(?:\.exe)?$/i.test(bin)) {
+    const sub = String(args[0] || '').toLowerCase();
+    if (sub !== 'status' && sub !== 'diff') {
+      if (MUTATING_PROBE_PATTERN.test(`${bin} ${args[0] || ''}`.trim())) {
+        return `BLOCKED_BY_NON_READONLY_PROBE [Step ${stepNum}]: Mutating command is disallowed in read-only [PROBE_${stepNum}]: ${seg}`;
+      }
+      return `BLOCKED_BY_NON_READONLY_PROBE [Step ${stepNum}]: Probe command must start with an allowlisted read-only prefix (node --check/-c, python -m py_compile, git status/diff, svn status/diff, rg, fd): ${seg}`;
+    }
+    if (args.slice(1).some(a => /^(?:--diff-cmd|--invoke-diff-cmd|--editor-cmd|--merge-cmd|--config-option)(?:=|$)/i.test(a))) {
+      return `BLOCKED_BY_NON_READONLY_PROBE [Step ${stepNum}]: Disallowed svn external command flag in read-only [PROBE_${stepNum}]: ${seg}`;
+    }
+    return null;
+  }
+  if (/^rg(?:\.exe)?$/i.test(bin)) {
+    if (args.some(a => /^(?:--pre|--pre-glob)(?:=|$)/i.test(a))) {
+      return `BLOCKED_BY_NON_READONLY_PROBE [Step ${stepNum}]: rg --pre preprocessor execution is disallowed in [PROBE_${stepNum}].`;
+    }
+    return null;
+  }
+  if (/^fd(?:\.exe)?$/i.test(bin)) {
+    if (args.some(a => /^(?:--exec(?:=|$)|--exec-batch(?:=|$)|-[A-Za-z]*[xX])/.test(a))) {
+      return `BLOCKED_BY_NON_READONLY_PROBE [Step ${stepNum}]: fd command execution flags (-x/-X/--exec) are disallowed in [PROBE_${stepNum}].`;
+    }
+    return null;
+  }
+  if (MUTATING_PROBE_PATTERN.test(`${bin} ${args[0] || ''}`.trim())) {
+    return `BLOCKED_BY_NON_READONLY_PROBE [Step ${stepNum}]: Mutating command is disallowed in read-only [PROBE_${stepNum}]: ${seg}`;
+  }
+  return `BLOCKED_BY_NON_READONLY_PROBE [Step ${stepNum}]: Probe command must start with an allowlisted read-only prefix (node --check/-c, python -m py_compile, git status/diff, svn status/diff, rg, fd): ${seg}`;
+}
+
+function validateProbeReadOnly(cmd, stepNum = 1) {
+  const raw = String(cmd || '').trim();
+  const errors = [];
+  if (!raw) return { ok: true, errors, parsedSegments: [] };
+
+  if (/[\r\n]/.test(raw) || hasUnsafeSubstOutsideSingleQuotes(raw)) {
+    errors.push(`BLOCKED_BY_NON_READONLY_PROBE [Step ${stepNum}]: Subshell substitution or multiline command is disallowed in [PROBE_${stepNum}].`);
+    return { ok: false, errors, parsedSegments: [] };
+  }
+  const { unquoted, unclosedQuote } = extractUnquotedProbeText(raw);
+  if (unclosedQuote) {
+    errors.push(`BLOCKED_BY_NON_READONLY_PROBE [Step ${stepNum}]: Unclosed quote is disallowed in [PROBE_${stepNum}].`);
+    return { ok: false, errors, parsedSegments: [] };
+  }
+  if (/[;|<>]/.test(unquoted) || /(?:^|[^&])&(?:[^&]|$)/.test(unquoted)) {
+    errors.push(`BLOCKED_BY_NON_READONLY_PROBE [Step ${stepNum}]: Shell chaining, piping, or redirection is disallowed in [PROBE_${stepNum}].`);
+    return { ok: false, errors, parsedSegments: [] };
+  }
+
+  const segments = splitUnquotedAnd(raw);
+  const parsedSegments = [];
+  for (const seg of segments) {
+    if (!seg) {
+      errors.push(`BLOCKED_BY_NON_READONLY_PROBE [Step ${stepNum}]: Empty subcommand in [PROBE_${stepNum}].`);
+      continue;
+    }
+    const tokRes = tokenizeProbeArgs(seg);
+    if (!tokRes.ok) {
+      errors.push(`BLOCKED_BY_NON_READONLY_PROBE [Step ${stepNum}]: ${tokRes.error}`);
+      continue;
+    }
+    const tokens = tokRes.tokens;
+    if (tokens.length === 0) {
+      errors.push(`BLOCKED_BY_NON_READONLY_PROBE [Step ${stepNum}]: Empty subcommand in [PROBE_${stepNum}].`);
+      continue;
+    }
+    const bin = tokens[0];
+    const args = tokens.slice(1);
+    const segErr = validateParsedProbeSegment(bin, args, seg, stepNum);
+    if (segErr) {
+      errors.push(segErr);
+      continue;
+    }
+    parsedSegments.push({ bin, args, raw: seg });
+  }
+
+  return { ok: errors.length === 0, errors, parsedSegments };
+}
+
 function probeBaselineVerifyCommands(mdText, workspaceRoot = '', opts = {}) {
   const steps = parsePlanStructure(mdText);
   const timeoutMs = Math.max(5000, Math.min(120000, Number(opts.timeoutMs) || 30000));
@@ -642,18 +943,34 @@ function probeBaselineVerifyCommands(mdText, workspaceRoot = '', opts = {}) {
         results.push({ stepNum, cmd: prb.cmd, ok: false, error: safe.errors.join('; ') });
         continue;
       }
-      try {
-        execSync(prb.cmd, {
-          cwd: workspaceRoot || process.cwd(),
-          encoding: 'utf8',
-          timeout: timeoutMs,
-          stdio: ['ignore', 'pipe', 'pipe'],
-          windowsHide: true
-        });
-        results.push({ stepNum, cmd: prb.cmd, ok: true });
-      } catch (err) {
+      const ro = validateProbeReadOnly(prb.cmd, stepNum);
+      if (!ro.ok) {
         allOk = false;
-        const msg = (err && (err.stderr || err.stdout || err.message)) ? String(err.stderr || err.stdout || err.message).trim().slice(0, 240) : 'Probe command failed';
+        results.push({ stepNum, cmd: prb.cmd, ok: false, error: ro.errors.join('; ') });
+        continue;
+      }
+      let execError = null;
+      for (const seg of ro.parsedSegments) {
+        const exe = /^node(?:\.exe)?$/i.test(seg.bin) ? process.execPath : seg.bin;
+        try {
+          execFileSync(exe, seg.args, {
+            cwd: workspaceRoot || process.cwd(),
+            encoding: 'utf8',
+            timeout: timeoutMs,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            shell: false,
+            windowsHide: true
+          });
+        } catch (err) {
+          execError = err;
+          break;
+        }
+      }
+      if (!execError) {
+        results.push({ stepNum, cmd: prb.cmd, ok: true });
+      } else {
+        allOk = false;
+        const msg = (execError && (execError.stderr || execError.stdout || execError.message)) ? String(execError.stderr || execError.stdout || execError.message).trim().slice(0, 240) : 'Probe command failed';
         results.push({ stepNum, cmd: prb.cmd, ok: false, error: msg });
       }
     }
@@ -737,6 +1054,7 @@ module.exports = {
   validateHygieneDirectiveStrict,
   validateSweepDirectiveStrict,
   validateVerifyCmdSafe,
+  validateProbeReadOnly,
   checkTargetFileHygienePreflight,
   verifyOpSpanCoverage,
   probeBaselineVerifyCommands,

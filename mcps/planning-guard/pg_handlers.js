@@ -564,7 +564,7 @@ function handleCplan(args, entry, state) {
         isError: true,
         content: [{
           type: 'text',
-          text: `[BLOCKED] **${plannerCheck.code}**: Active model ("${cplanTelemetry.rawLabel}") is not authorised for Stage 1/2 \`cplan\` blueprinting${retiredNote}.\n\n*Remediation*: Switch model selector to **${plannerCheck.expectedPrimary}** (opt-in escalation: **${plannerCheck.expectedSecondary}**) before calling \`planning_cplan\`, or pass \`bypass_model_gate: true\` if explicitly authorised.`
+          text: `[BLOCKED] **${plannerCheck.code}**: Active model ("${cplanTelemetry.rawLabel}") is not authorised for Stage 1/2 \`cplan\` blueprinting${retiredNote}.\n\n*Remediation*: Switch model selector to **${plannerCheck.expectedPrimary}** (opt-in escalation: **${plannerCheck.expectedSecondary}**) before calling \`planning_cplan\`.`
         }]
       };
     }
@@ -1428,7 +1428,7 @@ function handleStepComplete(args, entry, state) {
         isError: true,
         content: [{
           type: 'text',
-          text: `[BLOCKED] **BLOCKED_BY_GHOST_EDIT_GATE**: Step ${stepNum} targets (${unchangedFiles.join(', ')}) have 0 byte modifications on disk since step start.\n\n*Remediation*: Apply the planned code edits before calling \`planning_step_complete\`, or pass \`skip_delta_check: true\` if no file changes were required.`
+          text: `[BLOCKED] **BLOCKED_BY_GHOST_EDIT_GATE**: Step ${stepNum} targets (${unchangedFiles.join(', ')}) have 0 byte modifications on disk since step start.\n\n*Remediation*: Apply the planned code edits before calling \`planning_step_complete\`.`
         }]
       };
     }
@@ -1790,7 +1790,8 @@ function handleStepComplete(args, entry, state) {
         }).toString();
         const passM = out.match(/PASSED:\s*(\d+)/i) || out.match(/(\d+)\s+pass(?:ed|ing)/i);
         const passedCount = passM ? Math.max(1, parseInt(passM[1], 10)) : 1;
-        const sig = computeReceiptSignature(wsKey, currHash, 'VERIFIED_PASS', 0, passedCount, 0, cmdToVerify.trim());
+        const signedAt = new Date().toISOString();
+        const sig = computeReceiptSignature(wsKey, currHash, 'VERIFIED_PASS', 0, passedCount, 0, cmdToVerify.trim(), [], signedAt);
         const signedRec = {
           status: 'VERIFIED_PASS',
           exit_code: 0,
@@ -1799,7 +1800,7 @@ function handleStepComplete(args, entry, state) {
           command: cmdToVerify.trim(),
           working_tree_hash: currHash,
           receipt_sig: sig,
-          timestamp: new Date().toISOString()
+          timestamp: signedAt
         };
         if (RECEIPTS_FILE) {
           fs.mkdirSync(path.dirname(RECEIPTS_FILE), { recursive: true });
@@ -1905,12 +1906,12 @@ function handleStepComplete(args, entry, state) {
   const hasCodeTargets = planTargets.some(f => /\.(?:js|py|ts|cs|sql)$/i.test(f));
   const willBeAllDone = (completedList.length + batchSteps.filter(s => !completedList.some(c => c.step === s)).length) >= (state.plan ? (state.plan.total_steps || state.plan.steps.length) : 1);
   const isFinalCodeStep = hasCodeTargets && willBeAllDone && state.require_grounding !== false && currHash !== 'untracked' && !isMockWs;
-  if ((args.require_verified_receipt === true || claimsTestSuccess || isFinalCodeStep) && activeReceipt && Array.isArray(activeReceipt.overrides_used) && (activeReceipt.overrides_used.includes('allow_test_edits') || activeReceipt.overrides_used.includes('allow_empty_tests'))) {
+  if ((args.require_verified_receipt === true || claimsTestSuccess || isFinalCodeStep) && activeReceipt && Array.isArray(activeReceipt.overrides_used) && (activeReceipt.overrides_used.includes('allow_test_edits') || activeReceipt.overrides_used.includes('allow_empty_tests') || activeReceipt.overrides_used.includes('reset_baseline'))) {
     return {
       isError: true,
       content: [{
         type: 'text',
-        text: `[BLOCKED] **BLOCKED_BY_RECEIPT_OVERRIDE_TAINT**: Step ${stepNum} cites a receipt generated with permissive override flags (${activeReceipt.overrides_used.join(', ')}).\n\n*Remediation*: Re-run \`workbench_run_tests\` without \`allow_test_edits\` or \`allow_empty_tests\` before completing verification.`
+        text: `[BLOCKED] **BLOCKED_BY_RECEIPT_OVERRIDE_TAINT**: Step ${stepNum} cites a receipt generated with permissive override flags (${activeReceipt.overrides_used.join(', ')}).\n\n*Remediation*: Re-run \`workbench_run_tests\` without \`allow_test_edits\`, \`allow_empty_tests\`, or \`reset_baseline\` before completing verification.`
       }]
     };
   }

@@ -571,13 +571,50 @@ function checkSmartUpdates() {
 }
 
 // --- 7. REMOTE DOWNLOAD & ASSET STAGING ---
-function fetchHttpsText(url) {
+const ALLOWED_REMOTE_HOSTS = new Set(['gist.githubusercontent.com', 'github.com', 'raw.githubusercontent.com']);
+const MAX_REDIRECTS = 5;
+
+function assertAllowedRemoteUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || '').trim());
+  } catch (_) {
+    throw new Error(`BLOCKED_BY_DISALLOWED_REMOTE_HOST: Invalid remote URL (${rawUrl})`);
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`BLOCKED_BY_DISALLOWED_REMOTE_HOST: Non-HTTPS protocol rejected (${parsed.protocol}) for ${rawUrl}`);
+  }
+  const host = String(parsed.hostname || '').toLowerCase();
+  if (!ALLOWED_REMOTE_HOSTS.has(host)) {
+    throw new Error(`BLOCKED_BY_DISALLOWED_REMOTE_HOST: Host "${host}" is not allowlisted`);
+  }
+  return parsed;
+}
+
+function fetchHttpsText(url, redirectCount = 0) {
+  let parsedUrl;
+  try {
+    parsedUrl = assertAllowedRemoteUrl(url);
+  } catch (err) {
+    return Promise.reject(err);
+  }
   return new Promise((resolve, reject) => {
-    https.get(url, { headers: { 'User-Agent': 'Antigravity-Fleet-Installer/1.0.0' } }, (res) => {
+    https.get(parsedUrl.toString(), { headers: { 'User-Agent': 'Antigravity-Fleet-Installer/1.0.0' } }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-        return resolve(fetchHttpsText(res.headers.location));
+        res.resume();
+        if (redirectCount >= MAX_REDIRECTS) {
+          return reject(new Error(`BLOCKED_BY_TOO_MANY_REDIRECTS: Exceeded ${MAX_REDIRECTS} redirects for ${url}`));
+        }
+        let nextUrl;
+        try {
+          nextUrl = new URL(res.headers.location, parsedUrl).toString();
+        } catch (locErr) {
+          return reject(new Error(`BLOCKED_BY_DISALLOWED_REMOTE_HOST: Invalid redirect location (${res.headers.location})`));
+        }
+        return resolve(fetchHttpsText(nextUrl, redirectCount + 1));
       }
       if (res.statusCode !== 200) {
+        res.resume();
         return reject(new Error(`HTTP ${res.statusCode} from ${url}`));
       }
       let data = '';
@@ -590,6 +627,11 @@ function fetchHttpsText(url) {
 
 function sha256File(filePath) {
   return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+}
+
+function sha256NormalizedTextFile(filePath) {
+  const normalized = fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
+  return crypto.createHash('sha256').update(normalized, 'utf8').digest('hex');
 }
 
 function extractServerToolsViaStdio(serverPath, timeoutMs = 4000) {
@@ -634,9 +676,17 @@ async function stageGuardAssets(guardId, isLocalRepo = false, options = {}) {
   ensureDirSync(targetStagingDir);
 
   const revPin = String(options.rev || meta.gistRev || '').trim();
-  const expectedMap = (options.expectedSha256 && typeof options.expectedSha256 === 'object')
+  let expectedMap = (options.expectedSha256 && typeof options.expectedSha256 === 'object')
     ? options.expectedSha256
     : (meta.sha256 && typeof meta.sha256 === 'object' ? meta.sha256 : null);
+  let checksumNormalizedLf = false;
+
+  const localToRemote = new Map();
+  for (const item of meta.files) {
+    const remoteName = typeof item === 'string' ? item : item.remote;
+    const localName = typeof item === 'string' ? item : item.local;
+    localToRemote.set(localName, remoteName);
+  }
 
   if (isLocalRepo) {
     // Copy directly from local repository mcps/
@@ -654,6 +704,27 @@ async function stageGuardAssets(guardId, isLocalRepo = false, options = {}) {
       }
     }
   } else {
+    // Auto-load checksums.json into expectedMap when expectedSha256 is omitted
+    if (!expectedMap && process.env.AGY_ALLOW_UNVERIFIED_REMOTE !== '1') {
+      const checksumUrl = revPin
+        ? `https://gist.githubusercontent.com/Tom-Zafred/${meta.gistId}/raw/${encodeURIComponent(revPin)}/checksums.json`
+        : `https://gist.githubusercontent.com/Tom-Zafred/${meta.gistId}/raw/checksums.json`;
+      const rawChecksums = await fetchHttpsText(checksumUrl);
+      let parsedChecksums;
+      try {
+        parsedChecksums = JSON.parse(rawChecksums);
+      } catch (parseErr) {
+        throw new Error(`CHECKSUM_MISMATCH: Invalid checksums.json for ${guardId}: ${parseErr.message}`);
+      }
+      expectedMap = (parsedChecksums && typeof parsedChecksums === 'object' && parsedChecksums.files && typeof parsedChecksums.files === 'object')
+        ? parsedChecksums.files
+        : parsedChecksums;
+      if (!expectedMap || typeof expectedMap !== 'object') {
+        throw new Error(`CHECKSUM_MISMATCH: Missing files map in checksums.json for ${guardId}`);
+      }
+      checksumNormalizedLf = !parsedChecksums.algorithm || String(parsedChecksums.algorithm).toLowerCase().includes('lf');
+    }
+
     // Fetch from GitHub Gist via Bounded Parallel Pipeline (Option A Performance Acceleration)
     const optionalRemoteFiles = new Set(['package.json', 'verify.js', 'instructions.md']);
     const downloadTasks = meta.files.map(item => async () => {
@@ -684,27 +755,32 @@ async function stageGuardAssets(guardId, isLocalRepo = false, options = {}) {
     await Promise.all(workers);
   }
 
-  // Compute SHA-256 digest map and enforce optional manifest/override checksums
+  // Compute SHA-256 digest map and enforce manifest/checksums.json/override checksums
   const digests = {};
   for (const fileName of fs.readdirSync(targetStagingDir)) {
     const fullPath = path.join(targetStagingDir, fileName);
     if (!fs.statSync(fullPath).isFile()) continue;
     const actualHash = sha256File(fullPath);
     digests[fileName] = actualHash;
-    if (expectedMap && Object.prototype.hasOwnProperty.call(expectedMap, fileName)) {
-      const expectedHash = String(expectedMap[fileName] || '').trim().toLowerCase();
-      if (!expectedHash || actualHash !== expectedHash) {
-        throw new Error(`CHECKSUM_MISMATCH for ${guardId}/${fileName}: expected ${expectedHash || '(empty)'}, got ${actualHash}`);
+    if (expectedMap) {
+      const lookupKey = Object.prototype.hasOwnProperty.call(expectedMap, fileName)
+        ? fileName
+        : (localToRemote.get(fileName) || fileName);
+      if (Object.prototype.hasOwnProperty.call(expectedMap, lookupKey) || checksumNormalizedLf) {
+        const expectedHash = String(expectedMap[lookupKey] || '').trim().toLowerCase();
+        const verifiedHash = checksumNormalizedLf ? sha256NormalizedTextFile(fullPath) : actualHash;
+        if (!expectedHash || verifiedHash !== expectedHash) {
+          throw new Error(`CHECKSUM_MISMATCH for ${guardId}/${fileName}: expected ${expectedHash || '(empty)'}, got ${verifiedHash}`);
+        }
       }
     }
   }
 
-  // Pre-flight syntax validation (node -c)
+  // Pre-flight syntax validation (node -c, shell-free)
   const serverPath = path.join(targetStagingDir, meta.serverFile);
   if (fs.existsSync(serverPath)) {
-    try {
-      execSync(`node -c "${serverPath}"`, { stdio: 'ignore' });
-    } catch (e) {
+    const chk = spawnSync(process.execPath, ['-c', serverPath], { stdio: 'ignore', windowsHide: true });
+    if (chk.error || chk.status !== 0) {
       throw new Error(`Syntax validation failed for ${guardId}/${meta.serverFile}`);
     }
   }
@@ -1214,8 +1290,11 @@ async function main() {
     // PHASE 5: Active Daemon Interception & Staged Asset Download
     // -------------------------------------------------------------
     console.log('\n[1/4] Intercepting running background server daemons...');
-    const killed = terminateActiveDaemons();
-    if (killed > 0) {
+    const skipMcpRefresh = process.env.AGY_SKIP_MCP_REFRESH === '1';
+    const killed = skipMcpRefresh ? 0 : terminateActiveDaemons();
+    if (skipMcpRefresh) {
+      console.log(`  ${GLYPHS.pass} Preserved active MCP server daemons (AGY_SKIP_MCP_REFRESH=1).`);
+    } else if (killed > 0) {
       console.log(`  ${GLYPHS.pass} Terminated ${killed} active server process(es) to prevent Windows EBUSY locking.`);
     } else {
       console.log(`  ${GLYPHS.pass} Zero process conflicts detected.`);
@@ -1405,6 +1484,8 @@ module.exports = {
   createSafetySnapshot,
   restoreLatestSnapshot,
   sha256File,
+  assertAllowedRemoteUrl,
+  fetchHttpsText,
   extractServerToolsViaStdio,
   stageGuardAssets,
   updateIdeConfig,

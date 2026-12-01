@@ -27,6 +27,7 @@ const {
   QUICK_FIX_TRAILING_CLI_LINE_REGEX,
   QUICK_FIX_USER_COMMIT_INTENT_REGEX,
   QUICK_FIX_USER_SYNC_INTENT_REGEX,
+  RESOLVED_BRAIN_DIR,
   SERVER_VERSION,
   STAGE1_READ_SENTRY_LIMIT,
   USER_HOME,
@@ -364,8 +365,62 @@ function isConversationLineageHandoff(ownerConvId, incomingConvId, workspaceRoot
   return { ok: false, reason: 'no_lineage_match' };
 }
 
+function resolveCanonicalTranscriptCandidate(targetPath) {
+  let cur = path.resolve(targetPath);
+  const suffixParts = [];
+  for (let depth = 0; depth < 32; depth++) {
+    try {
+      const real = fs.realpathSync(cur);
+      return suffixParts.length > 0 ? path.join(real, ...suffixParts) : real;
+    } catch (_) {
+      try {
+        const lst = fs.lstatSync(cur);
+        if (lst.isSymbolicLink()) {
+          const linkTarget = fs.readlinkSync(cur);
+          cur = path.resolve(path.dirname(cur), linkTarget);
+          continue;
+        }
+      } catch (_) {}
+      const parent = path.dirname(cur);
+      if (parent === cur) return path.join(cur, ...suffixParts);
+      suffixParts.unshift(path.basename(cur));
+      cur = parent;
+    }
+  }
+  return path.resolve(targetPath);
+}
+
+function isTrustedTranscriptPath(candidatePath) {
+  const raw = String(candidatePath || '').trim();
+  if (!raw || !RESOLVED_BRAIN_DIR) return false;
+  const base = path.basename(raw);
+  if (base !== 'transcript.jsonl' && base !== 'transcript_full.jsonl') return false;
+  try {
+    const resolvedRoot = path.resolve(RESOLVED_BRAIN_DIR);
+    const canonRoot = fs.existsSync(resolvedRoot) ? fs.realpathSync(resolvedRoot) : resolvedRoot;
+    const canonCand = resolveCanonicalTranscriptCandidate(raw);
+    const canonBase = path.basename(canonCand);
+    if (canonBase !== 'transcript.jsonl' && canonBase !== 'transcript_full.jsonl') return false;
+    const cmpRoot = process.platform === 'win32' ? canonRoot.toLowerCase() : canonRoot;
+    const cmpCand = process.platform === 'win32' ? canonCand.toLowerCase() : canonCand;
+    const rel = path.relative(cmpRoot, cmpCand);
+    return Boolean(rel) && rel !== '..' && !rel.startsWith('..' + path.sep) && !rel.startsWith('../') && !path.isAbsolute(rel);
+  } catch (_) {
+    return false;
+  }
+}
+
 function resolveLiveOrExplicitTranscript(args = {}, wsRoot = '', fallbackPlanPath = '') {
-  if (args && args.transcript_path) return args.transcript_path;
+  if (args && args.transcript_path) {
+    if (
+      global.__PLANNING_GUARD_STDIO_ACTIVE__ === true &&
+      process.env.AGY_ALLOW_TEST_TRANSCRIPT_PATH !== '1' &&
+      !isTrustedTranscriptPath(args.transcript_path)
+    ) {
+      return null;
+    }
+    return args.transcript_path;
+  }
   if (args && args.conversation_id) return resolveActiveTranscriptPath(args.conversation_id);
   if (
     global.__PLANNING_GUARD_STDIO_ACTIVE__ === true &&
@@ -1501,6 +1556,7 @@ module.exports = {
   extractConversationIdFromBrainPath,
   resolveIncomingConversationId,
   isConversationLineageHandoff,
+  isTrustedTranscriptPath,
   resolveLiveOrExplicitTranscript,
   scanTranscriptBloatTelemetry,
   classifyStepModelTier,

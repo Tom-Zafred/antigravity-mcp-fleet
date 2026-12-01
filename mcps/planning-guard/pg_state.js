@@ -385,6 +385,9 @@ function extractModifiedTestFilesFromStatus(vcsStatusObj) {
   return Array.from(new Set(out));
 }
 
+const ROOT_SENSITIVE_CONFIG_REGEX = /^\.(?:env|governance|arc-contract|auth-policy)(?:\.[a-zA-Z0-9_-]+)?$/i;
+const ROOT_MANIFEST_LOCKFILE_REGEX = /^(?:package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|requirements\.txt|pyproject\.toml|packages\.config|[^\/\\]+\.csproj)$/i;
+
 function getSanitisedTreeHash(workspaceRoot, extraTargetPaths = [], precomputedVcsStatus = null) {
   try {
     const root = findVcsRootUpwards(workspaceRoot) || path.resolve(workspaceRoot || '.');
@@ -424,12 +427,26 @@ function getSanitisedTreeHash(workspaceRoot, extraTargetPaths = [], precomputedV
           return isCodebaseDir && /\.(?:js|py|ts|cs|sql|json|md)$/i.test(rel);
         }
         return !/^\?\s+/.test(l);
-      })
-      .sort();
+      });
+
+    const trackedRelSet = new Set(entries.map(e => e.replace(/^(?:[A-Z?!~+]{1,2}\s+(?:\+\s+)?)/, '').trim().replace(/\\/g, '/').toLowerCase()));
+    try {
+      const rootDirents = fs.readdirSync(root, { withFileTypes: true });
+      for (const d of rootDirents) {
+        if (!d || (!d.isFile() && !d.isSymbolicLink())) continue;
+        const name = d.name;
+        if (!ROOT_SENSITIVE_CONFIG_REGEX.test(name) && !ROOT_MANIFEST_LOCKFILE_REGEX.test(name)) continue;
+        if (trackedRelSet.has(name.toLowerCase())) continue;
+        try {
+          if (d.isSymbolicLink() && !fs.statSync(path.join(root, name)).isFile()) continue;
+        } catch (_) { continue; }
+        entries.push(`C       ${name}`);
+        trackedRelSet.add(name.toLowerCase());
+      }
+    } catch (_) {}
 
     // RFC-003 v3.7.0 (BS-03): Include declared [OP_k.m] target paths (even in unversioned tests/ or nested */docs/ directories)
     if (extrasNorm.length > 0) {
-      const trackedRelSet = new Set(entries.map(e => e.replace(/^[A-Z?!~+\s]+/, '').trim().replace(/\\/g, '/').toLowerCase()));
       for (const targetSpec of extrasNorm) {
         const full = path.isAbsolute(targetSpec) ? path.resolve(targetSpec) : path.resolve(workspaceRoot || root, targetSpec);
         const relFromRoot = path.relative(root, full).replace(/\\/g, '/');
@@ -445,11 +462,11 @@ function getSanitisedTreeHash(workspaceRoot, extraTargetPaths = [], precomputedV
           } catch (_) {}
         }
       }
-      entries.sort();
     }
+    entries.sort();
 
     const enriched = entries.map(e => {
-      const rel = e.replace(/^[A-Z?!~+\s]+/, '').trim();
+      const rel = e.replace(/^(?:[A-Z?!~+]{1,2}\s+(?:\+\s+)?)/, '').trim();
       const full = path.resolve(root, rel);
       try {
         if (fs.existsSync(full)) {
@@ -534,10 +551,12 @@ function timingSafeHexEqual(actualHex, expectedHex) {
   return crypto.timingSafeEqual(a, b);
 }
 
-function computeReceiptSignature(wsKey, treeHash, status, exitCode, passed, failed, cmdKey, overridesUsed) {
+function computeReceiptSignature(wsKey, treeHash, status, exitCode, passed, failed, cmdKey, overridesUsed, timestamp = '') {
   const key = getReceiptSecretKey();
   const ovSuffix = Array.isArray(overridesUsed) && overridesUsed.length > 0 ? `|${overridesUsed.join(',')}` : '';
-  const payload = `AGY_RECEIPT_V2|${wsKey}|${treeHash}|${status}|${exitCode}|${passed}|${failed}|${cmdKey}${ovSuffix}`;
+  const tsTrimmed = String(timestamp || '').trim();
+  const tsSuffix = tsTrimmed ? `|ts=${tsTrimmed}` : '';
+  const payload = `AGY_RECEIPT_V2|${wsKey}|${treeHash}|${status}|${exitCode}|${passed}|${failed}|${cmdKey}${ovSuffix}${tsSuffix}`;
   return crypto.createHmac('sha256', key)
     .update(payload)
     .digest('hex');
@@ -553,7 +572,8 @@ function verifyReceiptSignature(wsKey, receipt) {
     Number(receipt.passed_count || 0),
     Number(receipt.failed_count || 0),
     String(receipt.command || 'default').trim(),
-    receipt.overrides_used
+    receipt.overrides_used,
+    String(receipt.timestamp || '').trim()
   );
   return timingSafeHexEqual(receipt.receipt_sig, expected);
 }

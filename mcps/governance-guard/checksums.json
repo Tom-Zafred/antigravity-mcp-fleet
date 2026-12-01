@@ -6,14 +6,14 @@
     "Antigravity_RFC_Enterprise_Rule_Governance_Engine.md": "1e3e30d5298ea208c16761ec662ed7fd6fb63e2ddf56a9c300d06c9b8391c2ff",
     "LICENSE": "a86c56ae1cb16fed0db8fa14805154ceea4121f0289f8a316a5abc62fb47f51e",
     "NOTICE": "e4a443a997d410d32a9d7f326b85006832c6f2fd9e3ea7ae6cb073be1244767f",
-    "README.md": "c06fa8e067fb6181cc686dd53f631431c399e09d0c3fbba2ac6bb545a17ee463",
+    "README.md": "0e9f8dd2e5ba8d806e470183e3c8c0618498c486bf8beb1607fdfc8bb3cabfa1",
     "governance-cli.js": "1d2f2faa1ffcb4c92e6751ba1e2355d9949ab12360bbcc8a5c0aea57a119bc57",
     "governance-engine.js": "b4e3e920017960396ed29c065a18a3f533b103821a8adb720b24e46c839d1762",
     "governance-guard.js": "35a0368ff97f54704e28cec39f77dcc85493e5610392a1c1511c6daf634462f1",
     "install.js": "fe4526d04aa71e0d4c24d1b072121ae3c92c8ec5e00879521e54d03996b96f3d",
     "instructions.md": "4555d369305b55dc03d45940c210d03329c7f9c94bfef362c8e65ed224f20464",
     "package.json": "23d39362c82731677b1ceca4ff3567852983c4b92f2263a78e3c42e12cef0e39",
-    "uninstall.js": "4aba742c4e3fcccc619cd3a630555d94d609a5679c242ac3c8dfc770aea2f8de",
+    "uninstall.js": "8697153e9506433633975954b46bcff3a3e9c4d01bff828557c8ea28129da05b",
     "verify.js": "c485d800a78460c82d9326432af35dc67bca84a147cbadd7587e2bb83762c019",
     "verify_all.js": "97d2034a3d53f229081e63de5b85752473d547a630c35279d2af0c65ba4a4d18"
   }

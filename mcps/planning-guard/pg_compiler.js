@@ -90,6 +90,58 @@ function getPatchSignatureKey(p, idx) {
   return `${p.stepNum}:${p.opId || 'NOP'}:${p.relFile}:${idx}`;
 }
 
+function resolveCanonicalWithExistingAncestor(targetPath) {
+  let cur = path.resolve(targetPath);
+  const suffixParts = [];
+  for (let depth = 0; depth < 32; depth++) {
+    try {
+      const real = fs.realpathSync(cur);
+      return suffixParts.length > 0 ? path.join(real, ...suffixParts) : real;
+    } catch {
+      try {
+        const lst = fs.lstatSync(cur);
+        if (lst.isSymbolicLink()) {
+          const linkTarget = fs.readlinkSync(cur);
+          cur = path.resolve(path.dirname(cur), linkTarget);
+          continue;
+        }
+      } catch {
+        // Entry does not exist; walk up to nearest existing ancestor
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) return path.join(cur, ...suffixParts);
+      suffixParts.unshift(path.basename(cur));
+      cur = parent;
+    }
+  }
+  return path.resolve(targetPath);
+}
+
+function assertPatchInsideWorkspace(fullPath, workspaceRoot) {
+  if (!workspaceRoot) return { ok: true, canonicalPath: path.resolve(fullPath) };
+  const resolvedRoot = path.resolve(workspaceRoot);
+  let canonRoot = resolvedRoot;
+  try {
+    if (fs.existsSync(resolvedRoot)) canonRoot = fs.realpathSync(resolvedRoot);
+  } catch (err) {
+    return {
+      ok: false,
+      error: `BLOCKED_BY_PATCH_PATH_TRAVERSAL: Cannot resolve workspace root (${err.message})`
+    };
+  }
+  const canonTarget = resolveCanonicalWithExistingAncestor(fullPath);
+  const cmpRoot = process.platform === 'win32' ? canonRoot.toLowerCase() : canonRoot;
+  const cmpTarget = process.platform === 'win32' ? canonTarget.toLowerCase() : canonTarget;
+  const rel = path.relative(cmpRoot, cmpTarget);
+  if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || rel.startsWith('../') || path.isAbsolute(rel)) {
+    return {
+      ok: false,
+      error: `BLOCKED_BY_PATCH_PATH_TRAVERSAL: Patch target escapes workspace boundary (${fullPath})`
+    };
+  }
+  return { ok: true, canonicalPath: canonTarget };
+}
+
 function applyCompiledPatches(patches, workspaceRoot, stepNumFilter = null, options = {}) {
   const indexed = (Array.isArray(patches) ? patches : []).map((p, idx) => ({ p, idx }));
   const filtered = Number.isInteger(stepNumFilter)
@@ -103,7 +155,10 @@ function applyCompiledPatches(patches, workspaceRoot, stepNumFilter = null, opti
   const preImages = new Map(), stagedWrites = new Map();
   const appliedOpIds = new Set(), appliedKeys = [];
   for (const { p, idx } of activeItems) {
-    const full = p.fullPath || (workspaceRoot ? path.resolve(workspaceRoot, p.relFile) : path.resolve(p.relFile));
+    const rawFull = p.fullPath ? path.resolve(p.fullPath) : (workspaceRoot ? path.resolve(workspaceRoot, p.relFile) : path.resolve(p.relFile));
+    const containment = assertPatchInsideWorkspace(rawFull, workspaceRoot);
+    if (!containment.ok) return { ok: false, error: containment.error };
+    const full = containment.canonicalPath;
     if (!fs.existsSync(full)) return { ok: false, error: `Patch target missing: ${p.relFile}` };
     const raw = stagedWrites.has(full) ? stagedWrites.get(full) : fs.readFileSync(full, 'utf8');
     if (!preImages.has(full)) preImages.set(full, raw);

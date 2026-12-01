@@ -122,6 +122,8 @@ const SPINE_DIR = path.join(USER_HOME, '.gemini', 'antigravity', 'spine');
 const RECEIPTS_FILE = path.join(SPINE_DIR, 'execution_receipts.json');
 
 const contentTreeHashCache = new Map();
+const ROOT_SENSITIVE_CONFIG_REGEX = /^\.(?:env|governance|arc-contract|auth-policy)(?:\.[a-zA-Z0-9_-]+)?$/i;
+const ROOT_MANIFEST_LOCKFILE_REGEX = /^(?:package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|requirements\.txt|pyproject\.toml|packages\.config|[^\/\\]+\.csproj)$/i;
 
 function computeContentTreeHash(workspaceRoot) {
   try {
@@ -140,13 +142,29 @@ function computeContentTreeHash(workspaceRoot) {
       if (/(?:^|[\\\/])(?:scratch|temp|_tmp_|__mock_|\.system_generated|\.gemini)[\\\/]/i.test(l)) return false;
       if (/^(?:\?|\?\?)\s+/.test(l)) {
         const rel = l.replace(/^(?:\?|\?\?)\s+/, '').trim().replace(/\\/g, '/');
-        const isCodebaseDir = /^(?:mcps|tools|tests|rfcs|docs|scripts)\//i.test(rel);
+        const isCodebaseDir = /^(?:mcps|tools|tests|rfcs|docs|scripts|bundle)\//i.test(rel);
         return isCodebaseDir && /\.(?:js|py|ts|cs|sql|json|md)$/i.test(rel);
       }
       return !/^\?\s+/.test(l);
-    }).sort();
+    });
+    const trackedRelSet = new Set(entries.map(e => e.replace(/^(?:[A-Z?!~+]{1,2}\s+(?:\+\s+)?)/, '').trim().replace(/\\/g, '/').toLowerCase()));
+    try {
+      const rootDirents = fs.readdirSync(root, { withFileTypes: true });
+      for (const d of rootDirents) {
+        if (!d || (!d.isFile() && !d.isSymbolicLink())) continue;
+        const name = d.name;
+        if (!ROOT_SENSITIVE_CONFIG_REGEX.test(name) && !ROOT_MANIFEST_LOCKFILE_REGEX.test(name)) continue;
+        if (trackedRelSet.has(name.toLowerCase())) continue;
+        try {
+          if (d.isSymbolicLink() && !fs.statSync(path.join(root, name)).isFile()) continue;
+        } catch (_) { continue; }
+        entries.push(`C       ${name}`);
+        trackedRelSet.add(name.toLowerCase());
+      }
+    } catch (_) {}
+    entries.sort();
     const enriched = entries.map(e => {
-      const rel = e.replace(/^[A-Z?!~+\s]+/, '').trim();
+      const rel = e.replace(/^(?:[A-Z?!~+]{1,2}\s+(?:\+\s+)?)/, '').trim();
       const full = path.resolve(root, rel);
       try {
         if (fs.existsSync(full)) {
@@ -215,10 +233,12 @@ function timingSafeHexEqual(actualHex, expectedHex) {
   return crypto.timingSafeEqual(a, b);
 }
 
-function computeReceiptSignature(wsKey, treeHash, status, exitCode, passed, failed, cmdKey, overridesUsed) {
+function computeReceiptSignature(wsKey, treeHash, status, exitCode, passed, failed, cmdKey, overridesUsed, timestamp = '') {
   const key = getReceiptSecretKey();
   const ovSuffix = Array.isArray(overridesUsed) && overridesUsed.length > 0 ? `|${overridesUsed.join(',')}` : '';
-  const payload = `AGY_RECEIPT_V2|${wsKey}|${treeHash}|${status}|${exitCode}|${passed}|${failed}|${cmdKey}${ovSuffix}`;
+  const tsTrimmed = String(timestamp || '').trim();
+  const tsSuffix = tsTrimmed ? `|ts=${tsTrimmed}` : '';
+  const payload = `AGY_RECEIPT_V2|${wsKey}|${treeHash}|${status}|${exitCode}|${passed}|${failed}|${cmdKey}${ovSuffix}${tsSuffix}`;
   return crypto.createHmac('sha256', key)
     .update(payload)
     .digest('hex');
@@ -342,8 +362,9 @@ function writeExecutionReceipt(workspaceRoot, payload = {}) {
       status = 'VERIFIED_PASS';
     }
     const treeHash = payload.working_tree_hash || computeContentTreeHash(root);
-    const receiptSig = computeReceiptSignature(wsKey, treeHash, status, exitCode, passed, failed, cmdKey, overridesUsed);
-    const record = { receipt_id: crypto.randomBytes(4).toString('hex'), receipt_sig: receiptSig, working_tree_hash: treeHash, command: cmdKey, exit_code: exitCode, passed_count: passed, failed_count: failed, falsification_flags: flags, overrides_used: overridesUsed, status, baselines, unresolved_failures: unresolvedFailures, timestamp: new Date().toISOString() };
+    const ts = new Date().toISOString();
+    const receiptSig = computeReceiptSignature(wsKey, treeHash, status, exitCode, passed, failed, cmdKey, overridesUsed, ts);
+    const record = { receipt_id: crypto.randomBytes(4).toString('hex'), receipt_sig: receiptSig, working_tree_hash: treeHash, command: cmdKey, exit_code: exitCode, passed_count: passed, failed_count: failed, falsification_flags: flags, overrides_used: overridesUsed, status, baselines, unresolved_failures: unresolvedFailures, timestamp: ts };
     store[wsKey] = record;
     fs.writeFileSync(RECEIPTS_FILE, JSON.stringify(store, null, 2), 'utf8');
     return record;
@@ -3979,7 +4000,7 @@ function runPreCommitGate(args, callback) {
       const store = JSON.parse(fs.readFileSync(RECEIPTS_FILE, 'utf8')) || {};
       const rec = store[rootKey];
       if (rec) {
-        const expectedSig = computeReceiptSignature(rootKey, rec.working_tree_hash || '', rec.status || '', Number(rec.exit_code ?? 0), Number(rec.passed_count || 0), Number(rec.failed_count || 0), String(rec.command || 'default').trim(), rec.overrides_used);
+        const expectedSig = computeReceiptSignature(rootKey, rec.working_tree_hash || '', rec.status || '', Number(rec.exit_code ?? 0), Number(rec.passed_count || 0), Number(rec.failed_count || 0), String(rec.command || 'default').trim(), rec.overrides_used, String(rec.timestamp || '').trim());
         if (rec.status === 'VERIFIED_FAIL' || rec.status === 'PARTIAL') {
           results.receiptAndParityPassed = false;
           results.issues.push(`Active Execution Receipt is ${rec.status} (${(rec.falsification_flags || []).join(', ') || 'test failure'}). Run workbench_run_tests cleanly before committing.`);

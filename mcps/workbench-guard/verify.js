@@ -238,8 +238,10 @@ runGate('1.13 Execution Receipts & ANIR Intelligence Default Parity', () => {
     const legacyPayload = `AGY_RECEIPT_V2|${legacySalt}|${mockWsKey}|${r1.working_tree_hash}|VERIFIED_PASS|0|5|0|node test.js`;
     const legacySha16 = crypto.createHash('sha256').update(legacyPayload).digest('hex').substring(0, 16);
     const legacySha64 = crypto.createHash('sha256').update(legacyPayload).digest('hex');
-    const expectedHmac = srv.computeReceiptSignature(mockWsKey, r1.working_tree_hash, 'VERIFIED_PASS', 0, 5, 0, 'node test.js', r1.overrides_used);
+    const expectedHmac = srv.computeReceiptSignature(mockWsKey, r1.working_tree_hash, 'VERIFIED_PASS', 0, 5, 0, 'node test.js', r1.overrides_used, r1.timestamp);
     assert.strictEqual(r1.receipt_sig, expectedHmac, 'computeReceiptSignature must reproduce r1.receipt_sig deterministically');
+    const tamperedTsHmac = srv.computeReceiptSignature(mockWsKey, r1.working_tree_hash, 'VERIFIED_PASS', 0, 5, 0, 'node test.js', r1.overrides_used, '1999-01-01T00:00:00.000Z');
+    assert.notStrictEqual(r1.receipt_sig, tamperedTsHmac, 'Mutating receipt timestamp must invalidate HMAC-SHA-256 signature');
     assert.notStrictEqual(expectedHmac, legacySha16, '256-bit HMAC must not match legacy 16-char HOME-salted SHA-256');
     assert.notStrictEqual(expectedHmac, legacySha64, '256-bit HMAC must not match unkeyed 64-char HOME-salted SHA-256');
 
@@ -1367,9 +1369,64 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
     assert.notStrictEqual(bogusEnvRun.res.status, 0, 'AGY_WORKBENCH_PROFILE=bogus must exit non-zero');
   });
 
+  runGate('1.21 Adversarial Hardening (Root Dotfiles/Manifests, Remote Host Allowlist & Shell-Free Calls)', () => {
+    const srv = require(SERVER_PATH);
+    const tmpRepo = path.join(os.tmpdir(), `wb_gate21_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`);
+    try {
+      fs.mkdirSync(tmpRepo, { recursive: true });
+      fs.writeFileSync(path.join(tmpRepo, 'app.js'), 'module.exports = 1;\n', 'utf8');
+      fs.writeFileSync(path.join(tmpRepo, '.gitignore'), '.env\npackage-lock.json\n', 'utf8');
+      cp.execFileSync('git', ['init'], { cwd: tmpRepo, stdio: 'pipe', windowsHide: true });
+      cp.execFileSync('git', ['config', 'user.name', 'Runner'], { cwd: tmpRepo, stdio: 'pipe', windowsHide: true });
+      cp.execFileSync('git', ['config', 'user.email', 'runner.local'], { cwd: tmpRepo, stdio: 'pipe', windowsHide: true });
+      cp.execFileSync('git', ['add', '.'], { cwd: tmpRepo, stdio: 'pipe', windowsHide: true });
+      cp.execFileSync('git', ['commit', '-m', 'init'], { cwd: tmpRepo, stdio: 'pipe', windowsHide: true });
+
+      const h0 = srv.computeContentTreeHash(tmpRepo);
+      assert.ok(h0 && h0 !== 'untracked', `Expected valid baseline tree hash, got ${h0}`);
+
+      fs.writeFileSync(path.join(tmpRepo, '.env'), 'TOKEN=alpha\n', 'utf8');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1050);
+      const h1 = srv.computeContentTreeHash(tmpRepo);
+      assert.notStrictEqual(h1, h0, 'Creating gitignored .env must change computeContentTreeHash');
+
+      fs.writeFileSync(path.join(tmpRepo, 'package-lock.json'), '{"lockfileVersion":3}\n', 'utf8');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1050);
+      const h2 = srv.computeContentTreeHash(tmpRepo);
+      assert.notStrictEqual(h2, h1, 'Creating gitignored package-lock.json must change computeContentTreeHash');
+
+      fs.writeFileSync(path.join(tmpRepo, 'package-lock.json'), '{"lockfileVersion":3,"tamper":true}\n', 'utf8');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1050);
+      const h3 = srv.computeContentTreeHash(tmpRepo);
+      assert.notStrictEqual(h3, h2, 'Mutating gitignored package-lock.json must change computeContentTreeHash');
+    } finally {
+      try { if (fs.existsSync(tmpRepo)) fs.rmSync(tmpRepo, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+    }
+
+    const bundleInstPath = path.resolve(__dirname, '..', '..', 'bundle', 'install.js');
+    if (fs.existsSync(bundleInstPath)) {
+      const bundleInst = require(bundleInstPath);
+      const bundleSrc = fs.readFileSync(bundleInstPath, 'utf8');
+      assert.throws(() => bundleInst.assertAllowedRemoteUrl('http://gist.githubusercontent.com/Tom-Zafred/test/raw/a.js'), /BLOCKED_BY_DISALLOWED_REMOTE_HOST/);
+      assert.throws(() => bundleInst.assertAllowedRemoteUrl('https://evil.example/payload.js'), /BLOCKED_BY_DISALLOWED_REMOTE_HOST/);
+      const okParsed = bundleInst.assertAllowedRemoteUrl('https://gist.githubusercontent.com/Tom-Zafred/test/raw/a.js');
+      assert.strictEqual(okParsed.hostname, 'gist.githubusercontent.com', 'assertAllowedRemoteUrl must allow gist.githubusercontent.com over HTTPS');
+      assert.ok(!/execSync\(`node -c/.test(bundleSrc), 'bundle/install.js must not invoke shell-interpolated node -c');
+      assert.ok(!/node -c "/.test(bundleSrc), 'bundle/install.js must have zero shell-interpolated node -c strings');
+      assert.ok(bundleSrc.includes("AGY_SKIP_MCP_REFRESH === '1'"), 'bundle/install.js must guard terminateActiveDaemons behind AGY_SKIP_MCP_REFRESH === 1');
+    }
+
+    const govUninstallPath = path.resolve(__dirname, '..', 'governance-guard', 'uninstall.js');
+    if (fs.existsSync(govUninstallPath)) {
+      const uninstallSrc = fs.readFileSync(govUninstallPath, 'utf8');
+      assert.ok(!/execSync\(`pgrep -f/.test(uninstallSrc) && !/pgrep -f "/.test(uninstallSrc), 'governance-guard/uninstall.js must not invoke shell-interpolated pgrep');
+      assert.ok(uninstallSrc.includes("execFileSync('pgrep', ['-f', serverName]"), 'governance-guard/uninstall.js must use execFileSync for pgrep');
+    }
+  });
+
   console.log('\n================================================================================');
   console.log(`TOTAL GATES: ${total} | PASSED: ${passed} | FAILED: ${total - passed} | SUCCESS RATE: ${((passed / total) * 100).toFixed(1)}%`);
-  console.log('Sponsored by Biomed Systems Limited (UK) · Enterprise MCP Advisory (ENQ-AUDIT | ENQ-MCP | ENQ-FLEET)');
+  console.log('Sponsored by Biomed Systems Limited (UK) - Enterprise MCP Advisory (ENQ-AUDIT | ENQ-MCP | ENQ-FLEET)');
   console.log('Direct 1-Click Commercial Dispatch via https://biobanking.co.uk/contact');
   console.log('================================================================================\n');
 

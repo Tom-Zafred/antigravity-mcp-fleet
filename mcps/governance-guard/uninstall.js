@@ -14,7 +14,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const readline = require('node:readline');
-const { execSync } = require('node:child_process');
+const { execSync, execFileSync } = require('node:child_process');
 
 const SERVER_NAME = 'governance-guard';
 
@@ -176,7 +176,7 @@ function terminateTargetProcesses(serverName, serverDir) {
     }
   } else {
     try {
-      const pgrep = execSync(`pgrep -f "${serverName}"`, { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] });
+      const pgrep = execFileSync('pgrep', ['-f', serverName], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] });
       const pids = pgrep.split(/\s+/).map(p => parseInt(p.trim(), 10)).filter(Boolean);
       for (const pid of pids) {
         if (pid === process.pid) continue;
