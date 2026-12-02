@@ -46,12 +46,24 @@ jobs:
           elif [[ "$RUNNER_OS" == "Windows" ]]; then
             choco install -y --no-progress svn
             SVN_BIN_DIR=""
-            for d in "/c/ProgramData/chocolatey/bin" "/c/Program Files/SlikSvn/bin" "/c/Program Files/Subversion/bin"; do
+            for d in "/c/Program Files (x86)/Subversion/bin" "/c/Program Files/Subversion/bin" "/c/Program Files/SlikSvn/bin" "/c/Program Files (x86)/SlikSvn/bin" "/c/ProgramData/chocolatey/bin"; do
               if [[ -x "$d/svn.exe" && -x "$d/svnadmin.exe" ]]; then
                 SVN_BIN_DIR="$d"
                 break
               fi
             done
+            if [[ -z "$SVN_BIN_DIR" ]]; then
+              WIN_MACHINE_PATH="$(powershell.exe -NoProfile -Command "[Environment]::GetEnvironmentVariable('Path','Machine')" 2>/dev/null || true)"
+              IFS=';' read -ra WIN_PATHS <<< "${WIN_MACHINE_PATH//$'\r'/}"
+              for wp in "${WIN_PATHS[@]}"; do
+                [[ -z "$wp" ]] && continue
+                up="$(cygpath -u "$wp" 2>/dev/null || true)"
+                if [[ -n "$up" && -x "$up/svn.exe" && -x "$up/svnadmin.exe" ]]; then
+                  SVN_BIN_DIR="$up"
+                  break
+                fi
+              done
+            fi
             if [[ -z "$SVN_BIN_DIR" ]]; then
               FOUND_ADMIN="$(find /c/ProgramData/chocolatey/lib -maxdepth 6 -iname svnadmin.exe 2>/dev/null | head -n 1 || true)"
               if [[ -n "$FOUND_ADMIN" ]]; then
