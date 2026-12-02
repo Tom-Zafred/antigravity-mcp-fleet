@@ -3349,45 +3349,8 @@ function runAstLint(args, callback) {
     }
   }
 
-  // 2. Pure native anti-pattern tripwires (with lexical masking of comments, strings, and regex literals)
-  const maskedChars = [];
-  let inBlock = false, inLine = false, inStr = null, inRx = false, inRxClass = false, prevNonWs = '';
-  for (let i = 0; i < code.length; i++) {
-    const ch = code[i], next = code[i + 1];
-    if (ch === '\n' || ch === '\r') {
-      if (inLine) inLine = false;
-      if (inRx) { inRx = false; inRxClass = false; }
-      maskedChars.push(ch);
-      continue;
-    }
-    if (inBlock) {
-      if (ch === '*' && next === '/') { inBlock = false; i++; maskedChars.push('  '); }
-      else maskedChars.push(' ');
-      continue;
-    }
-    if (inLine) { maskedChars.push(' '); continue; }
-    if (inStr) {
-      if (ch === '\\' && next) { i++; maskedChars.push('  '); }
-      else if (ch === inStr) { inStr = null; maskedChars.push(ch); prevNonWs = ch; }
-      else maskedChars.push(' ');
-      continue;
-    }
-    if (inRx) {
-      if (ch === '\\' && next) { i++; maskedChars.push('  '); }
-      else if (ch === '[') { inRxClass = true; maskedChars.push(' '); }
-      else if (ch === ']') { inRxClass = false; maskedChars.push(' '); }
-      else if (ch === '/' && !inRxClass) { inRx = false; maskedChars.push('/'); prevNonWs = '/'; }
-      else maskedChars.push(' ');
-      continue;
-    }
-    if (ch === '/' && next === '*') { inBlock = true; i++; maskedChars.push('  '); continue; }
-    if (ch === '/' && next === '/') { inLine = true; i++; maskedChars.push('  '); continue; }
-    if (ch === '"' || ch === "'" || ch === '`') { inStr = ch; maskedChars.push(ch); continue; }
-    if (ch === '/' && REGEX_PRECEDING_CHARS.has(prevNonWs)) { inRx = true; inRxClass = false; maskedChars.push('/'); continue; }
-    if (ch !== ' ' && ch !== '\t') prevNonWs = ch;
-    maskedChars.push(ch);
-  }
-  const lines = maskedChars.join('').split(/\r?\n/);
+  // 2. Pure native anti-pattern tripwires (with lexical masking of comments, strings, regexes, and template static text)
+  const lines = maskJsNonCodeLiterals(code).split(/\r?\n/);
   const antiPatterns = [];
 
   lines.forEach((line, idx) => {
@@ -3468,6 +3431,226 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
 const REGEX_PRECEDING_CHARS = new Set([
   '', '(', ',', '=', ':', '[', '!', '&', '|', '?', '{', '}', ';', '+', '-', '*', '%', '~', '^', '<', '>'
 ]);
+
+function maskJsNonCodeLiterals(code) {
+  const src = String(code || '');
+  const len = src.length;
+  const maskedChars = [];
+  let inBlock = false;
+  let inLine = false;
+  let inStr = null;
+  let inRx = false;
+  let inRxClass = false;
+  let prevNonWs = '';
+  let currentWord = '';
+  let lastWord = '';
+  let wordAfterDot = false;
+  const templateBraces = [];
+
+  for (let i = 0; i < len; i++) {
+    const ch = src[i];
+    const next = i + 1 < len ? src[i + 1] : '';
+
+    if (ch === '\n' || ch === '\r') {
+      if (inLine) inLine = false;
+      if (inRx) { inRx = false; inRxClass = false; }
+      if (currentWord) {
+        lastWord = wordAfterDot ? '' : currentWord;
+        currentWord = '';
+        wordAfterDot = false;
+      }
+      maskedChars.push(ch);
+      continue;
+    }
+
+    if (inBlock) {
+      if (ch === '*' && next === '/') {
+        inBlock = false;
+        i++;
+        maskedChars.push('  ');
+      } else {
+        maskedChars.push(' ');
+      }
+      continue;
+    }
+
+    if (inLine) {
+      maskedChars.push(' ');
+      continue;
+    }
+
+    if (inStr) {
+      if (ch === '\\' && next) {
+        if (next === '\n' || next === '\r') {
+          maskedChars.push(' ');
+        } else {
+          i++;
+          maskedChars.push('  ');
+        }
+      } else if (inStr === '`' && ch === '$' && next === '{') {
+        templateBraces.push(0);
+        inStr = null;
+        prevNonWs = '{';
+        currentWord = '';
+        lastWord = '';
+        wordAfterDot = false;
+        i++;
+        maskedChars.push('  ');
+      } else if (ch === inStr) {
+        inStr = null;
+        maskedChars.push(ch);
+        prevNonWs = ch;
+        currentWord = '';
+        lastWord = '';
+        wordAfterDot = false;
+      } else {
+        maskedChars.push(' ');
+      }
+      continue;
+    }
+
+    if (inRx) {
+      if (ch === '\\' && next) {
+        if (next === '\n' || next === '\r') {
+          maskedChars.push(' ');
+        } else {
+          i++;
+          maskedChars.push('  ');
+        }
+      } else if (ch === '[') {
+        inRxClass = true;
+        maskedChars.push(' ');
+      } else if (ch === ']') {
+        inRxClass = false;
+        maskedChars.push(' ');
+      } else if (ch === '/' && !inRxClass) {
+        inRx = false;
+        maskedChars.push('/');
+        prevNonWs = '/';
+        currentWord = '';
+        lastWord = '';
+        wordAfterDot = false;
+      } else {
+        maskedChars.push(' ');
+      }
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      if (currentWord) {
+        lastWord = wordAfterDot ? '' : currentWord;
+        currentWord = '';
+        wordAfterDot = false;
+      }
+      inBlock = true;
+      i++;
+      maskedChars.push('  ');
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      if (currentWord) {
+        lastWord = wordAfterDot ? '' : currentWord;
+        currentWord = '';
+        wordAfterDot = false;
+      }
+      inLine = true;
+      i++;
+      maskedChars.push('  ');
+      continue;
+    }
+
+    if (ch === '"' || ch === "'" || ch === '`') {
+      if (currentWord) {
+        lastWord = wordAfterDot ? '' : currentWord;
+        currentWord = '';
+        wordAfterDot = false;
+      }
+      inStr = ch;
+      maskedChars.push(ch);
+      continue;
+    }
+
+    if (ch === '/') {
+      const prevWord = currentWord ? (wordAfterDot ? '' : currentWord) : lastWord;
+      if (REGEX_PRECEDING_CHARS.has(prevNonWs) || REGEX_PRECEDING_KEYWORDS.has(prevWord)) {
+        inRx = true;
+        inRxClass = false;
+        currentWord = '';
+        lastWord = '';
+        wordAfterDot = false;
+        maskedChars.push('/');
+        continue;
+      }
+    }
+
+    if (ch === '{') {
+      if (templateBraces.length > 0) templateBraces[templateBraces.length - 1]++;
+      currentWord = '';
+      lastWord = '';
+      wordAfterDot = false;
+      prevNonWs = '{';
+      maskedChars.push('{');
+      continue;
+    }
+
+    if (ch === '}') {
+      if (templateBraces.length > 0) {
+        if (templateBraces[templateBraces.length - 1] > 0) {
+          templateBraces[templateBraces.length - 1]--;
+          currentWord = '';
+          lastWord = '';
+          wordAfterDot = false;
+          prevNonWs = '}';
+          maskedChars.push('}');
+        } else {
+          templateBraces.pop();
+          inStr = '`';
+          currentWord = '';
+          lastWord = '';
+          wordAfterDot = false;
+          prevNonWs = '}';
+          maskedChars.push(' ');
+        }
+        continue;
+      }
+      currentWord = '';
+      lastWord = '';
+      wordAfterDot = false;
+      prevNonWs = '}';
+      maskedChars.push('}');
+      continue;
+    }
+
+    if (ch === ' ' || ch === '\t' || ch === '\uFEFF') {
+      if (currentWord) {
+        lastWord = wordAfterDot ? '' : currentWord;
+        currentWord = '';
+        wordAfterDot = false;
+      }
+      maskedChars.push(ch);
+      continue;
+    }
+
+    if (/[A-Za-z0-9_$]/.test(ch)) {
+      if (!currentWord) {
+        wordAfterDot = (prevNonWs === '.');
+      }
+      currentWord += ch;
+      prevNonWs = ch;
+      maskedChars.push(ch);
+      continue;
+    }
+
+    currentWord = '';
+    lastWord = '';
+    wordAfterDot = false;
+    prevNonWs = ch;
+    maskedChars.push(ch);
+  }
+
+  return maskedChars.join('');
+}
 
 function nativeMinifySource(sourceContent, ext, preserveNewlines = false) {
   const len = sourceContent.length;
@@ -3935,8 +4118,15 @@ function runPreCommitGate(args, callback) {
             results.issues.push(`JavaScript syntax error in ${file}: ${err.message}`);
           }
         }
+        const maskedFull = maskJsNonCodeLiterals(code);
+        let jqScanCode = maskedFull;
+        if (diffOnly && diffInfo.isTrackedModified) {
+          const maskedLines = maskedFull.split(/\r?\n/);
+          const addedNums = Array.isArray(diffInfo.addedLineNumbers) ? diffInfo.addedLineNumbers : [];
+          jqScanCode = addedNums.map(n => maskedLines[n - 1] || '').join('\n');
+        }
         const fileJQ = new RegExp('(?:^|[^\\w$])(?:\\$|j' + 'Query)\\s*\\(|\\$\\.[a-zA-Z]+', 'g');
-        const codeWithoutPs = patternScanCode.replace(/\$\(\$_\.[a-zA-Z0-9_]+\)/g, '');
+        const codeWithoutPs = jqScanCode.replace(/\$\(\$_\.[a-zA-Z0-9_]+\)/g, '');
         const isGuardDefinition = (baseName === 'server.js' || baseName === 'verify.js' || baseName === 'install.js' || baseName === 'uninstall.js') && (file.includes('workbench-guard') || file.includes('session-guard') || file.includes('planning-guard') || file.includes('governance-guard'));
         if (fileJQ.test(codeWithoutPs) && !isGuardDefinition) {
           results.syntaxPassed = false;
@@ -6729,6 +6919,83 @@ function runEncyclopediaGaps(args, callback) {
   }
 }
 
+function detectWorkspaceEncodingPolicy(wsRoot) {
+  let requireUtf8Bom = false;
+  let requireCrlf = false;
+  if (!wsRoot) return { requireUtf8Bom, requireCrlf };
+  const rootDir = path.resolve(wsRoot);
+  for (const mdName of ['GEMINI.md', 'AGENTS.md']) {
+    const mdPath = path.join(rootDir, mdName);
+    if (!fs.existsSync(mdPath)) continue;
+    try {
+      const mdText = fs.readFileSync(mdPath, 'utf8').replace(/^\uFEFF/, '');
+      if (/(?:^|[^!\w])ENCODING_UTF8_WITH_BOM(?![\w])/i.test(mdText)) requireUtf8Bom = true;
+      if (/(?:^|[^!\w])ENCODING_CRLF(?![\w])/i.test(mdText)) requireCrlf = true;
+    } catch (_) {}
+  }
+  const ecPath = path.join(rootDir, '.editorconfig');
+  if (fs.existsSync(ecPath)) {
+    try {
+      const ecText = fs.readFileSync(ecPath, 'utf8').replace(/^\uFEFF/, '');
+      let inGlobalSection = false;
+      let ecCharset = '';
+      let ecEol = '';
+      for (const rawLine of ecText.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line[0] === '#' || line[0] === ';') continue;
+        const secMatch = line.match(/^\[(.*)\]$/);
+        if (secMatch) {
+          const glob = secMatch[1].trim();
+          inGlobalSection = (glob === '*' || glob === '*.*');
+          continue;
+        }
+        if (!inGlobalSection) continue;
+        const kvMatch = line.match(/^([A-Za-z0-9_]+)\s*=\s*(.+)$/);
+        if (!kvMatch) continue;
+        const key = kvMatch[1].toLowerCase();
+        const val = kvMatch[2].split(/\s+[#;]/)[0].trim().toLowerCase();
+        if (key === 'charset') ecCharset = val;
+        else if (key === 'end_of_line') ecEol = val;
+      }
+      if (ecCharset === 'utf-8-bom') requireUtf8Bom = true;
+      if (ecEol === 'crlf') requireCrlf = true;
+    } catch (_) {}
+  }
+  return { requireUtf8Bom, requireCrlf };
+}
+
+function collectBatchedSvnAddedLines(vcsRoot) {
+  try {
+    const diffOut = execFileSync('svn', ['diff'], {
+      cwd: vcsRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      maxBuffer: 16 * 1024 * 1024,
+      timeout: 8000,
+      windowsHide: true
+    });
+    const byFile = new Map();
+    const sections = String(diffOut || '').split(/^Index: /m);
+    for (const rawSection of sections) {
+      if (!rawSection || !rawSection.trim()) continue;
+      const nlIdx = rawSection.search(/\r?\n/);
+      if (nlIdx === -1) continue;
+      const relPath = rawSection.slice(0, nlIdx).trim();
+      if (!relPath) continue;
+      const parsed = parseUnifiedDiffAddedLines(`Index: ${relPath}${rawSection.slice(nlIdx)}`);
+      const absKey = path.resolve(vcsRoot, relPath).toLowerCase();
+      byFile.set(absKey, {
+        isTrackedModified: true,
+        addedText: parsed.addedText,
+        addedLineNumbers: parsed.addedLineNumbers
+      });
+    }
+    return byFile;
+  } catch (_) {
+    return null;
+  }
+}
+
 // --- 5.25 workbench_xplan_audit (1-Call Deterministic Post-Sprint Diff Audit) ---
 function runXplanAudit(args, callback) {
   const startTime = Date.now();
@@ -6780,18 +7047,24 @@ function runXplanAudit(args, callback) {
   );
 
   const rawUnversionedEntries = [];
+  const svnModifiedNormSet = new Set();
   let vcsError = null;
   if (vcs && vcs.vcsType === 'svn') {
     try {
       const stOut = execFileSync('svn', ['status'], execOpts).toString('utf8');
       for (const ln of stOut.split(/\r?\n/)) {
         if (!ln || !ln.trim()) continue;
+        if (ln.startsWith('---') || ln.startsWith('>') || /^Summary of conflicts:/i.test(ln) || ln.length < 9) continue;
         const code = ln[0];
+        const propCode = ln[1];
         const rel = ln.slice(8).trim().replace(/\\/g, '/');
         if (!rel) continue;
         if (code === '?') {
           rawUnversionedEntries.push(rel);
           continue;
+        }
+        if (code === 'M' || propCode === 'M') {
+          svnModifiedNormSet.add(path.resolve(vcsRoot, rel).toLowerCase());
         }
         if ((code === 'M' || code === 'A') && !hasScopedTargets) {
           const full = path.resolve(vcsRoot, rel);
@@ -6982,6 +7255,12 @@ function runXplanAudit(args, callback) {
   ];
   const secretScanExtRx = /\.(?:js|mjs|cjs|ts|tsx|jsx|py|json|yml|yaml|env|ini|cfg|conf|config|xml|cs|ps1|sh|sql|md|txt)$/i;
   const singleBomExtRx = /\.(?:js|mjs|cjs|py|json|ts)$/i;
+  const bomRequiredExtRx = /\.(?:js|css|cs|aspx|ashx|sql)$/i;
+  const textCrlfExtRx = /\.(?:js|mjs|cjs|ts|tsx|jsx|css|cs|aspx|ashx|ascx|master|sql|py|json|xml|config|yml|yaml|md|txt)$/i;
+  const encodingPolicy = detectWorkspaceEncodingPolicy(wsRoot);
+  const batchedSvnDiffs = (vcs && vcs.vcsType === 'svn' && sprintFiles.length > 0)
+    ? collectBatchedSvnAddedLines(vcsRoot)
+    : null;
 
   for (const file of sprintFiles) {
     if (!fs.existsSync(file) || !fs.statSync(file).isFile()) continue;
@@ -6991,7 +7270,23 @@ function runXplanAudit(args, callback) {
     const rawBuf = fs.readFileSync(file);
     const code = rawBuf.toString('utf8');
     const needsDiffInfo = ext === '.js' || ext === '.mjs' || ext === '.cjs' || ext === '.py' || secretScanExtRx.test(ext) || /^\.env/i.test(baseName);
-    const dInfo = needsDiffInfo ? extractAddedDiffLinesForFile(file) : { isTrackedModified: false, addedText: '' };
+    let dInfo = { isTrackedModified: false, addedText: '', addedLineNumbers: [] };
+    if (needsDiffInfo) {
+      if (vcs && vcs.vcsType === 'svn' && batchedSvnDiffs instanceof Map) {
+        const absKey = path.resolve(file).toLowerCase();
+        if (batchedSvnDiffs.has(absKey)) {
+          dInfo = batchedSvnDiffs.get(absKey);
+        } else {
+          const relFromVcs = path.relative(vcsRoot, absKey);
+          const insideVcs = relFromVcs && !relFromVcs.startsWith('..') && !path.isAbsolute(relFromVcs);
+          if (!insideVcs || svnModifiedNormSet.has(absKey)) {
+            dInfo = extractAddedDiffLinesForFile(file);
+          }
+        }
+      } else {
+        dInfo = extractAddedDiffLinesForFile(file);
+      }
+    }
     const scanText = dInfo.isTrackedModified ? dInfo.addedText : code;
 
     if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
@@ -7002,8 +7297,14 @@ function runXplanAudit(args, callback) {
           diffLintFails.push(`${rel}:syntax(${synErr.message.slice(0, 60)})`);
         }
       }
+      const maskedFull = maskJsNonCodeLiterals(code);
+      let jqScanText = maskedFull;
+      if (dInfo.isTrackedModified && Array.isArray(dInfo.addedLineNumbers)) {
+        const maskedLines = maskedFull.split(/\r?\n/);
+        jqScanText = dInfo.addedLineNumbers.map(n => maskedLines[n - 1] || '').join('\n');
+      }
       const isGuard = (baseName === 'server.js' || baseName === 'verify.js' || baseName === 'install.js') && /(?:workbench|session|planning|governance)-guard/i.test(file);
-      if (!isGuard && jqRx.test(scanText.replace(/\$\(\$_\.[a-zA-Z0-9_]+\)/g, ''))) {
+      if (!isGuard && jqRx.test(jqScanText.replace(/\$\(\$_\.[a-zA-Z0-9_]+\)/g, ''))) {
         diffLintFails.push(`${rel}:jQuery`);
       }
     } else if (ext === '.json') {
@@ -7033,18 +7334,36 @@ function runXplanAudit(args, callback) {
     if (checkHygiene) {
       const hasDoubleBom = rawBuf.length >= 6 && rawBuf[0] === 0xEF && rawBuf[1] === 0xBB && rawBuf[2] === 0xBF && rawBuf[3] === 0xEF && rawBuf[4] === 0xBB && rawBuf[5] === 0xBF;
       const hasSingleBom = !hasDoubleBom && rawBuf.length >= 3 && rawBuf[0] === 0xEF && rawBuf[1] === 0xBB && rawBuf[2] === 0xBF;
-      if (hasDoubleBom) hygieneFails.push(`${rel}:DOUBLE_BOM`);
-      else if (hasSingleBom && singleBomExtRx.test(ext)) hygieneFails.push(`${rel}:SINGLE_BOM`);
+      if (hasDoubleBom) {
+        hygieneFails.push(`${rel}:DOUBLE_BOM`);
+      } else if (!encodingPolicy.requireUtf8Bom) {
+        if (hasSingleBom && singleBomExtRx.test(ext)) hygieneFails.push(`${rel}:SINGLE_BOM`);
+      } else {
+        if (hasSingleBom && ext === '.json') hygieneFails.push(`${rel}:SINGLE_BOM`);
+        else if (!hasSingleBom && rawBuf.length > 0 && bomRequiredExtRx.test(ext)) hygieneFails.push(`${rel}:MISSING_BOM`);
+      }
       if (/\.(?:js|mjs|cjs|ts|cs|sql|py|json)$/i.test(ext) && code.includes('\u2014')) {
         hygieneFails.push(`${rel}:EMDASH`);
       }
-      if ((ext === '.js' || ext === '.css') && !baseName.endsWith(`.min${ext}`)) {
-        const minSibling = path.join(path.dirname(file), `${path.basename(file, ext)}.min${ext}`);
-        if (fs.existsSync(minSibling)) {
-          const srcSt = fs.statSync(file);
-          const minSt = fs.statSync(minSibling);
-          if (minSt.mtimeMs + 5 < srcSt.mtimeMs) {
-            freshnessFails.push(`${path.basename(minSibling)}<${baseName}`);
+      if (encodingPolicy.requireCrlf && textCrlfExtRx.test(ext) && /(?:^|[^\r])\n/.test(code)) {
+        hygieneFails.push(`${rel}:BARE_LF`);
+      }
+      if ((ext === '.js' || ext === '.css') && !/(?:\.min|-mini)\.(?:js|css)$/i.test(baseName)) {
+        const stem = path.basename(file, ext);
+        const dir = path.dirname(file);
+        const siblingCandidates = [`${stem}.min${ext}`, `${stem}-mini${ext}`];
+        if (stem.length > 6 && /Origin$/i.test(stem)) {
+          const originBase = stem.slice(0, -6);
+          siblingCandidates.push(`${originBase}-mini${ext}`, `${originBase}.min${ext}`);
+        }
+        const srcSt = fs.statSync(file);
+        for (const sibName of siblingCandidates) {
+          const minSibling = path.join(dir, sibName);
+          if (fs.existsSync(minSibling)) {
+            const minSt = fs.statSync(minSibling);
+            if (minSt.mtimeMs + 5 < srcSt.mtimeMs) {
+              freshnessFails.push(`${sibName}<${baseName}`);
+            }
           }
         }
       }
@@ -7628,6 +7947,9 @@ if (typeof module !== 'undefined') {
     runEncyclopediaLearn,
     runEncyclopediaGaps,
     runXplanAudit,
+    maskJsNonCodeLiterals,
+    detectWorkspaceEncodingPolicy,
+    collectBatchedSvnAddedLines,
     extractAddedDiffLinesForFile,
     parseProtoWireFields,
     protobufAuditCache,

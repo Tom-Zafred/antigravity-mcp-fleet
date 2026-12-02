@@ -20,7 +20,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-const { execFile, execSync } = require("child_process");
+const { execFile, spawnSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 const readline = require("readline");
@@ -2491,40 +2491,66 @@ function handleReanchorConstraints(args, callback) {
 // Passive VCS check with conflict tripwire
 function detectVcs(wsPath, onComplete) {
   const vcs = findVcsRoot(wsPath);
+  const ioOpts = { cwd: vcs.root, timeout: 4000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 };
   if (vcs.system === "svn") {
-    execFile("svn", ["status"], { cwd: vcs.root, timeout: 4000 }, (err, stdout) => {
+    execFile("svn", ["status"], ioOpts, (err, stdout, stderr) => {
       const modified = [];
       const conflicted = [];
       const unversioned = [];
+      const stderrText = String(stderr || "").trim();
+      const vcsError = (err || /\b(?:W155007|E155007)\b|is not a working copy/i.test(stderrText))
+        ? (stderrText || (err ? (err.message || String(err)) : "svn status error"))
+        : "";
       if (stdout) {
-        const lines = stdout.trim().split(/\r?\n/).filter(Boolean);
+        const VALID_COL0 = new Set([" ", "A", "D", "M", "R", "C", "X", "I", "?", "!", "~"]);
+        const VALID_COL1 = new Set([" ", "M", "C"]);
+        const VALID_COL6 = new Set([" ", "C"]);
+        const lines = String(stdout).split(/\r?\n/);
         for (const l of lines) {
-          const flag = l.charAt(0);
+          if (!l || l.length < 9 || l.charAt(7) !== " ") continue;
+          if (l.startsWith("---") || l.startsWith(">") || /^Summary of conflicts:/i.test(l) || /^\s*(?:Text|Tree|Property|Skipped)\s+conflicts:/i.test(l)) continue;
+          const col0 = l.charAt(0);
+          const col1 = l.charAt(1);
+          const col6 = l.charAt(6);
+          if (!VALID_COL0.has(col0) || !VALID_COL1.has(col1) || !VALID_COL6.has(col6)) continue;
           const file = l.substring(8).trim();
-          if (flag === "C") conflicted.push(file);
-          else if (flag === "?" || flag === "I") unversioned.push(file);
-          else if (flag !== " ") modified.push(file);
+          if (!file) continue;
+          if (col0 === "C" || col1 === "C" || col6 === "C") conflicted.push(file);
+          else if (col0 === "?" || col0 === "I") unversioned.push(file);
+          else if (col0 !== " " || col1 !== " ") modified.push(file);
         }
       }
-      onComplete({
+      const res = {
         system: "svn",
         root: vcs.root,
         files_under_test: modified,
         conflicted_files: conflicted,
         unversioned_files: unversioned,
-        has_conflicts: conflicted.length > 0
-      });
+        modified_count: modified.length,
+        unversioned_count: unversioned.length,
+        conflicted_count: conflicted.length,
+        has_conflicts: conflicted.length > 0,
+        is_dirty: Boolean(modified.length > 0 || unversioned.length > 0 || conflicted.length > 0)
+      };
+      if (vcsError) res.vcs_error = vcsError;
+      onComplete(res);
     });
   } else if (vcs.system === "git") {
-    execFile("git", ["status", "--porcelain"], { cwd: vcs.root, timeout: 4000 }, (err, stdout) => {
+    execFile("git", ["status", "--porcelain"], ioOpts, (err, stdout, stderr) => {
       const modified = [];
       const conflicted = [];
       const unversioned = [];
+      const stderrText = String(stderr || "").trim();
+      const vcsError = (err || /\bfatal:|not a git repository/i.test(stderrText))
+        ? (stderrText || (err ? (err.message || String(err)) : "git status error"))
+        : "";
       if (stdout) {
-        const lines = stdout.trim().split(/\r?\n/).filter(Boolean);
+        const lines = String(stdout).split(/\r?\n/).filter(Boolean);
         for (const l of lines) {
+          if (l.length < 4) continue;
           const xy = l.substring(0, 2);
           const file = l.substring(3).trim();
+          if (!file) continue;
           if (xy === "UU" || xy === "AA" || xy === "DD" || xy.includes("U")) {
             conflicted.push(file);
           } else if (xy === "??") {
@@ -2534,14 +2560,20 @@ function detectVcs(wsPath, onComplete) {
           }
         }
       }
-      onComplete({
+      const res = {
         system: "git",
         root: vcs.root,
         files_under_test: modified,
         conflicted_files: conflicted,
         unversioned_files: unversioned,
-        has_conflicts: conflicted.length > 0
-      });
+        modified_count: modified.length,
+        unversioned_count: unversioned.length,
+        conflicted_count: conflicted.length,
+        has_conflicts: conflicted.length > 0,
+        is_dirty: Boolean(modified.length > 0 || unversioned.length > 0 || conflicted.length > 0)
+      };
+      if (vcsError) res.vcs_error = vcsError;
+      onComplete(res);
     });
   } else {
     onComplete({
@@ -2550,7 +2582,11 @@ function detectVcs(wsPath, onComplete) {
       files_under_test: [],
       conflicted_files: [],
       unversioned_files: [],
-      has_conflicts: false
+      modified_count: 0,
+      unversioned_count: 0,
+      conflicted_count: 0,
+      has_conflicts: false,
+      is_dirty: false
     });
   }
 }
@@ -2718,12 +2754,15 @@ function computeSanitisedWorkingTreeHash(wsPath) {
     const vcs = findVcsRoot(wsPath);
     if (!vcs || (vcs.system !== "svn" && vcs.system !== "git")) return "untracked";
     const root = vcs.root;
-    let rawStatus = "";
-    if (vcs.system === "svn") {
-      rawStatus = execSync("svn status", { cwd: root, stdio: ["ignore", "pipe", "ignore"], timeout: 2000, windowsHide: true }).toString();
-    } else {
-      rawStatus = execSync("git status --porcelain", { cwd: root, stdio: ["ignore", "pipe", "ignore"], timeout: 2000, windowsHide: true }).toString();
+    const spawnOpts = { cwd: root, encoding: "utf8", timeout: 2000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 };
+    const statusRes = vcs.system === "svn"
+      ? spawnSync("svn", ["status"], spawnOpts)
+      : spawnSync("git", ["status", "--porcelain"], spawnOpts);
+    const stderrText = String(statusRes.stderr || "");
+    if (statusRes.error || statusRes.status !== 0 || /\b(?:W155007|E155007)\b|is not a working copy|not a git repository/i.test(stderrText)) {
+      return "untracked";
     }
+    const rawStatus = String(statusRes.stdout || "");
     const entries = rawStatus
       .split(/\r?\n/)
       .map(l => l.trim())
@@ -2782,8 +2821,23 @@ function compileToAnirTuples(packet) {
   const mod = sanitizeAnirToken(packet.module_name || "GENERAL", 4);
   const parentId = packet.parent_conversation_id ? packet.parent_conversation_id.slice(0, 8) : "NONE";
   const vcsSys = (packet.vcs_status?.system || "NONE").toUpperCase();
-  const modFiles = packet.vcs_status?.files_under_test?.length || 0;
-  const conflicts = packet.vcs_status?.has_conflicts ? "CONFLICTS_DETECTED" : "CLEAN";
+  const modFiles = Number.isFinite(Number(packet.vcs_status?.modified_count))
+    ? Number(packet.vcs_status.modified_count)
+    : (packet.vcs_status?.files_under_test?.length || 0);
+  const unvFiles = Number.isFinite(Number(packet.vcs_status?.unversioned_count))
+    ? Number(packet.vcs_status.unversioned_count)
+    : (packet.vcs_status?.unversioned_files?.length || 0);
+  const hasConflicts = Boolean(
+    packet.vcs_status?.has_conflicts ||
+    Number(packet.vcs_status?.conflicted_count || 0) > 0 ||
+    (packet.vcs_status?.conflicted_files?.length || 0) > 0
+  );
+  const hasVcsError = Boolean(packet.vcs_status?.vcs_error);
+  const vcsState = hasConflicts
+    ? "CONFLICTS_DETECTED"
+    : (hasVcsError
+      ? "VCS_ERROR"
+      : (modFiles > 0 ? "DIRTY" : (unvFiles > 0 ? `DIRTY(UNVERSIONED:${unvFiles})` : "CLEAN")));
 
   const milestones = (packet.completed_milestones || []).map(m => {
     const str = String(m || "");
@@ -2808,7 +2862,7 @@ function compileToAnirTuples(packet) {
   const lines = [
     `# --- ANIR SESSION STATE (v${SERVER_VERSION}) ---`,
     `[STATE: MODULE := ${mod} | STATUS := ${packet.status || "PENDING_RESUMPTION"} | PARENT := ${parentId}]`,
-    `[VCS: SYSTEM := ${vcsSys} | FILES_UNDER_TEST := ${modFiles} | ${conflicts}]`,
+    `[VCS: SYSTEM := ${vcsSys} | FILES_UNDER_TEST := ${modFiles} | ${vcsState}]`,
     `[RECEIPT_STATE: ${recState}]`,
     `[MILESTONES: ${milestoneTuple}]`,
     `[CONSTRAINTS: ${constraints}]`,
@@ -2838,6 +2892,8 @@ function parseAnirTuples(anirText) {
     parent_conversation_id: "",
     vcs_system: "",
     files_under_test: 0,
+    vcs_state: "CLEAN",
+    is_dirty: false,
     has_conflicts: false,
     completed_milestones: [],
     active_constraints: [],
@@ -2857,7 +2913,10 @@ function parseAnirTuples(anirText) {
   if (vcsMatch) {
     result.vcs_system = vcsMatch[1].trim();
     result.files_under_test = parseInt(vcsMatch[2].trim(), 10) || 0;
-    result.has_conflicts = vcsMatch[3].trim().includes("CONFLICTS_DETECTED");
+    const rawVcsState = vcsMatch[3].trim();
+    result.vcs_state = rawVcsState;
+    result.has_conflicts = rawVcsState.includes("CONFLICTS_DETECTED");
+    result.is_dirty = rawVcsState.startsWith("DIRTY") || result.has_conflicts || result.files_under_test > 0;
   }
 
   const milestoneMatch = anirText.match(/\[MILESTONES:\s*([^\]]+)\]/i);
@@ -3148,9 +3207,26 @@ function handleExportState(args, callback) {
     let serialized = JSON.stringify(packet, null, 2);
     if (Buffer.byteLength(serialized, "utf8") > MAX_HANDOFF_BYTES) {
       if (packet.vcs_status) {
+        const modCount = Number.isFinite(Number(packet.vcs_status.modified_count))
+          ? Number(packet.vcs_status.modified_count)
+          : (packet.vcs_status.files_under_test || []).length;
+        const unvCount = Number.isFinite(Number(packet.vcs_status.unversioned_count))
+          ? Number(packet.vcs_status.unversioned_count)
+          : (packet.vcs_status.unversioned_files || []).length;
+        const confCount = Number.isFinite(Number(packet.vcs_status.conflicted_count))
+          ? Number(packet.vcs_status.conflicted_count)
+          : (packet.vcs_status.conflicted_files || []).length;
+        const isDirty = packet.vcs_status.is_dirty !== undefined
+          ? Boolean(packet.vcs_status.is_dirty)
+          : Boolean(modCount > 0 || unvCount > 0 || confCount > 0 || packet.vcs_status.has_conflicts);
         packet.vcs_status = {
           system: packet.vcs_status.system || "none",
           has_conflicts: Boolean(packet.vcs_status.has_conflicts),
+          modified_count: modCount,
+          unversioned_count: unvCount,
+          conflicted_count: confCount,
+          is_dirty: isDirty,
+          ...(packet.vcs_status.vcs_error ? { vcs_error: packet.vcs_status.vcs_error } : {}),
           conflicted_files: (packet.vcs_status.conflicted_files || []).slice(0, 5),
           files_under_test: (packet.vcs_status.files_under_test || []).slice(0, 8),
           unversioned_files: []
@@ -3168,7 +3244,26 @@ function handleExportState(args, callback) {
     if (Buffer.byteLength(serialized, "utf8") > MAX_HANDOFF_BYTES) {
       packet.completed_milestones = (packet.completed_milestones || []).slice(-3).map(m => redactBeforeTruncate(String(m), 80));
       packet.pending_tasks = (packet.pending_tasks || []).slice(0, 4).map(t => redactBeforeTruncate(String(t), 96));
-      if (packet.vcs_status) packet.vcs_status.files_under_test = [];
+      if (packet.vcs_status) {
+        if (!Number.isFinite(Number(packet.vcs_status.modified_count))) {
+          packet.vcs_status.modified_count = (packet.vcs_status.files_under_test || []).length;
+        }
+        if (!Number.isFinite(Number(packet.vcs_status.unversioned_count))) {
+          packet.vcs_status.unversioned_count = (packet.vcs_status.unversioned_files || []).length;
+        }
+        if (!Number.isFinite(Number(packet.vcs_status.conflicted_count))) {
+          packet.vcs_status.conflicted_count = (packet.vcs_status.conflicted_files || []).length;
+        }
+        if (packet.vcs_status.is_dirty === undefined) {
+          packet.vcs_status.is_dirty = Boolean(
+            packet.vcs_status.modified_count > 0 ||
+            packet.vcs_status.unversioned_count > 0 ||
+            packet.vcs_status.conflicted_count > 0 ||
+            packet.vcs_status.has_conflicts
+          );
+        }
+        packet.vcs_status.files_under_test = [];
+      }
       packet.anir_state = compileToAnirTuples(packet);
       serialized = JSON.stringify(packet);
     }
@@ -4236,6 +4331,7 @@ module.exports = {
   redactBeforeTruncate,
   compileToAnirTuples,
   parseAnirTuples,
+  detectVcs,
   TOOLS,
   WIN32_IDE_IMAGES,
   WIN32_LSP_IMAGES,

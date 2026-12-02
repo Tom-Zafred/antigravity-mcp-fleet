@@ -964,6 +964,176 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
     let bomCsJson = null;
     srv.runXplanAudit({ workspace_path: xplanWs, files: [bomCs], format: 'json' }, res => { bomCsJson = JSON.parse(res.content[0].text); });
     assert.strictEqual(bomCsJson.hygiene, 'OK', `UTF-8 BOM on .cs must remain allowed, got: ${bomCsJson.hygiene}`);
+    assert.strictEqual(bomCsJson.verdict, 'PASS', `UTF-8 BOM on .cs must PASS in non-BOM workspace, got: ${JSON.stringify(bomCsJson)}`);
+
+    // Adversarial JS lexical masking: PowerShell $($...) strings & anti-jQuery regexes PASS; genuine $('#real') & template ${...} FAIL
+    const psSafeJs = path.join(xplanWs, 'ps_safe.js');
+    fs.writeFileSync(psSafeJs, [
+      'const psDeny = "powershell -c \'$($denyAfter - $denyBefore)\'";',
+      'const psCount = "if ($($types.Count) -gt 0) { Write-Output 1 }";',
+      'const antiJqRx1 = /\\$\\(|jQuery/;',
+      'const antiJqRx2 = /jQuery\\(/;',
+      '// $(\'#comment_ignored\')',
+      ''
+    ].join('\n'), 'utf8');
+    let psSafeJson = null;
+    srv.runXplanAudit({ workspace_path: xplanWs, files: [psSafeJs], format: 'json' }, res => { psSafeJson = JSON.parse(res.content[0].text); });
+    assert.strictEqual(psSafeJson.verdict, 'PASS', `PowerShell $($...) strings and anti-jQuery regexes must PASS, got: ${JSON.stringify(psSafeJson)}`);
+    assert.strictEqual(psSafeJson.diff_lint, 'OK');
+    assert.strictEqual(psSafeJson.hygiene, 'OK', `Bare LF must PASS by default without CRLF policy, got: ${JSON.stringify(psSafeJson)}`);
+
+    const prodJqJs = path.join(xplanWs, 'prod_jq.js');
+    const prodTplJs = path.join(xplanWs, 'prod_tpl.js');
+    const testsDir18 = path.join(xplanWs, 'tests');
+    fs.mkdirSync(testsDir18, { recursive: true });
+    const testsJqJs = path.join(testsDir18, 'test_jq_leak.js');
+    fs.writeFileSync(prodJqJs, "function run() { $('#real').hide(); }\n", 'utf8');
+    fs.writeFileSync(prodTplJs, "const out = `val=${$('#real').val()}`;\n", 'utf8');
+    fs.writeFileSync(testsJqJs, "const a = $('#real');\nconst b = `x=${$('#real').val()}`;\n", 'utf8');
+    for (const [label, targetFile] of [['prod $(\'#real\')', prodJqJs], ['prod template ${$(\'#real\').val()}', prodTplJs], ['tests/ $(\'#real\') + template', testsJqJs]]) {
+      let jqRes = null;
+      srv.runXplanAudit({ workspace_path: xplanWs, files: [targetFile], format: 'json' }, res => { jqRes = JSON.parse(res.content[0].text); });
+      assert.strictEqual(jqRes.verdict, 'FAIL', `${label} must FAIL`);
+      assert.ok(jqRes.diff_lint.startsWith('DIFF_LINT_FAIL('), `${label} must report DIFF_LINT_FAIL, got: ${jqRes.diff_lint}`);
+      assert.ok(jqRes.findings.some(f => f.includes('jQuery')), `${label} must emit jQuery finding, got: ${JSON.stringify(jqRes.findings)}`);
+    }
+
+    // ENCODING_UTF8_WITH_BOM workspace policy calibration
+    const bomWs = path.join(tmp18, 'xplan_bom_ws');
+    fs.mkdirSync(bomWs, { recursive: true });
+    fs.writeFileSync(path.join(bomWs, 'GEMINI.md'), '# Policy\n[ENCODING_UTF8_WITH_BOM]\n', 'utf8');
+    const bomWsOkJs = path.join(bomWs, 'bom_ok.js');
+    const bomWsMissingJs = path.join(bomWs, 'missing_bom.js');
+    const bomWsDoubleJs = path.join(bomWs, 'double_bom.js');
+    const bomWsBadJson = path.join(bomWs, 'bom_bad.json');
+    fs.writeFileSync(bomWsOkJs, Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from('const ok = 1;\n', 'utf8')]));
+    fs.writeFileSync(bomWsMissingJs, 'const missing = 1;\n', 'utf8');
+    fs.writeFileSync(bomWsDoubleJs, Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF, 0xEF, 0xBB, 0xBF]), Buffer.from('const dbl = 1;\n', 'utf8')]));
+    fs.writeFileSync(bomWsBadJson, Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from('{"ok":true}\n', 'utf8')]));
+
+    let bomWsOkRes = null;
+    srv.runXplanAudit({ workspace_path: bomWs, files: [bomWsOkJs], format: 'json' }, res => { bomWsOkRes = JSON.parse(res.content[0].text); });
+    assert.strictEqual(bomWsOkRes.verdict, 'PASS', `ENCODING_UTF8_WITH_BOM must accept single-BOM .js, got: ${JSON.stringify(bomWsOkRes)}`);
+    assert.strictEqual(bomWsOkRes.hygiene, 'OK');
+
+    let bomWsMissingRes = null;
+    srv.runXplanAudit({ workspace_path: bomWs, files: [bomWsMissingJs], format: 'json' }, res => { bomWsMissingRes = JSON.parse(res.content[0].text); });
+    assert.strictEqual(bomWsMissingRes.verdict, 'FAIL', 'ENCODING_UTF8_WITH_BOM must reject .js without BOM');
+    assert.ok(bomWsMissingRes.findings.some(f => f.includes('MISSING_BOM')), `Expected MISSING_BOM finding, got: ${JSON.stringify(bomWsMissingRes.findings)}`);
+
+    let bomWsDoubleRes = null;
+    srv.runXplanAudit({ workspace_path: bomWs, files: [bomWsDoubleJs], format: 'json' }, res => { bomWsDoubleRes = JSON.parse(res.content[0].text); });
+    assert.strictEqual(bomWsDoubleRes.verdict, 'FAIL', 'DOUBLE_BOM must always FAIL');
+    assert.ok(bomWsDoubleRes.findings.some(f => f.includes('DOUBLE_BOM')), `Expected DOUBLE_BOM finding, got: ${JSON.stringify(bomWsDoubleRes.findings)}`);
+
+    let bomWsJsonRes = null;
+    srv.runXplanAudit({ workspace_path: bomWs, files: [bomWsBadJson], format: 'json' }, res => { bomWsJsonRes = JSON.parse(res.content[0].text); });
+    assert.strictEqual(bomWsJsonRes.verdict, 'FAIL', 'SINGLE_BOM on .json must FAIL even in ENCODING_UTF8_WITH_BOM repo');
+    assert.ok(bomWsJsonRes.findings.some(f => f.includes('SINGLE_BOM')), `Expected SINGLE_BOM on .json, got: ${JSON.stringify(bomWsJsonRes.findings)}`);
+
+    // Freshness checks for -mini siblings and Origin -> -mini mapping
+    const freshWs = path.join(tmp18, 'xplan_fresh_ws');
+    fs.mkdirSync(freshWs, { recursive: true });
+    const labDiaryJs = path.join(freshWs, 'LabDiary.js');
+    const labDiaryMiniJs = path.join(freshWs, 'LabDiary-mini.js');
+    const labDiaryCss = path.join(freshWs, 'LabDiary.css');
+    const labDiaryMiniCss = path.join(freshWs, 'LabDiary-mini.css');
+    const adminOriginJs = path.join(freshWs, 'AdminOrigin.js');
+    const adminMiniJs = path.join(freshWs, 'Admin-mini.js');
+    fs.writeFileSync(labDiaryMiniJs, 'var a=1;\n', 'utf8');
+    fs.writeFileSync(labDiaryMiniCss, 'body{margin:0}\n', 'utf8');
+    fs.writeFileSync(adminMiniJs, 'var b=1;\n', 'utf8');
+    fs.utimesSync(labDiaryMiniJs, oldSec, oldSec);
+    fs.utimesSync(labDiaryMiniCss, oldSec, oldSec);
+    fs.utimesSync(adminMiniJs, oldSec, oldSec);
+    fs.writeFileSync(labDiaryJs, 'const a = 1;\n', 'utf8');
+    fs.writeFileSync(labDiaryCss, 'body { margin: 0; }\n', 'utf8');
+    fs.writeFileSync(adminOriginJs, 'const b = 1;\n', 'utf8');
+
+    for (const [srcPath, expectSib] of [
+      [labDiaryJs, 'LabDiary-mini.js<LabDiary.js'],
+      [labDiaryCss, 'LabDiary-mini.css<LabDiary.css'],
+      [adminOriginJs, 'Admin-mini.js<AdminOrigin.js']
+    ]) {
+      let fRes = null;
+      srv.runXplanAudit({ workspace_path: freshWs, files: [srcPath], format: 'json' }, res => { fRes = JSON.parse(res.content[0].text); });
+      assert.strictEqual(fRes.verdict, 'FAIL', `Stale ${expectSib} must FAIL`);
+      assert.ok(fRes.freshness.startsWith('FRESHNESS_FAIL('), `Expected FRESHNESS_FAIL for ${expectSib}, got: ${fRes.freshness}`);
+      assert.ok(fRes.findings.some(f => f.includes(expectSib)), `Expected finding ${expectSib}, got: ${JSON.stringify(fRes.findings)}`);
+    }
+    let miniSkipRes = null;
+    srv.runXplanAudit({ workspace_path: freshWs, files: [labDiaryMiniJs], format: 'json' }, res => { miniSkipRes = JSON.parse(res.content[0].text); });
+    assert.strictEqual(miniSkipRes.freshness, 'OK', `LabDiary-mini.js itself must not fail freshness, got: ${JSON.stringify(miniSkipRes)}`);
+
+    // Opt-in BARE_LF only when .editorconfig sets end_of_line=crlf
+    const crlfWs = path.join(tmp18, 'xplan_crlf_ws');
+    fs.mkdirSync(crlfWs, { recursive: true });
+    fs.writeFileSync(path.join(crlfWs, '.editorconfig'), '[*]\r\nend_of_line = crlf\r\n', 'utf8');
+    const bareLfJs = path.join(crlfWs, 'bare_lf.js');
+    const crlfOkJs = path.join(crlfWs, 'crlf_ok.js');
+    fs.writeFileSync(bareLfJs, 'const x = 1;\n', 'utf8');
+    fs.writeFileSync(crlfOkJs, 'const x = 1;\r\n', 'utf8');
+
+    let bareLfRes = null;
+    srv.runXplanAudit({ workspace_path: crlfWs, files: [bareLfJs], format: 'json' }, res => { bareLfRes = JSON.parse(res.content[0].text); });
+    assert.strictEqual(bareLfRes.verdict, 'FAIL', 'Bare LF must FAIL when .editorconfig sets end_of_line=crlf');
+    assert.ok(bareLfRes.findings.some(f => f.includes('BARE_LF')), `Expected BARE_LF finding, got: ${JSON.stringify(bareLfRes.findings)}`);
+
+    let crlfOkRes = null;
+    srv.runXplanAudit({ workspace_path: crlfWs, files: [crlfOkJs], format: 'json' }, res => { crlfOkRes = JSON.parse(res.content[0].text); });
+    assert.strictEqual(crlfOkRes.verdict, 'PASS', `CRLF file must PASS under .editorconfig end_of_line=crlf, got: ${JSON.stringify(crlfOkRes)}`);
+    assert.strictEqual(crlfOkRes.hygiene, 'OK');
+
+    // Extension-scoped .editorconfig sections ([*.cs], [*.bat]) must not trigger global BOM/CRLF policy
+    const scopedEcWs = path.join(tmp18, 'xplan_scoped_ec_ws');
+    fs.mkdirSync(scopedEcWs, { recursive: true });
+    fs.writeFileSync(path.join(scopedEcWs, '.editorconfig'), [
+      'root = true',
+      '# [*.txt] comment ignored',
+      '[*]',
+      'charset = utf-8',
+      'end_of_line = lf',
+      '[*.cs]',
+      'charset = utf-8-bom',
+      '[*.bat]',
+      'end_of_line = crlf',
+      ''
+    ].join('\n'), 'utf8');
+    assert.deepStrictEqual(
+      srv.detectWorkspaceEncodingPolicy(scopedEcWs),
+      { requireUtf8Bom: false, requireCrlf: false },
+      'Scoped [*.cs] / [*.bat] rules must not toggle workspace-wide BOM/CRLF policy'
+    );
+    const scopedJs = path.join(scopedEcWs, 'scoped_ok.js');
+    fs.writeFileSync(scopedJs, 'const ok = 1;\n', 'utf8');
+    let scopedEcRes = null;
+    srv.runXplanAudit({ workspace_path: scopedEcWs, files: [scopedJs], format: 'json' }, res => { scopedEcRes = JSON.parse(res.content[0].text); });
+    assert.strictEqual(scopedEcRes.verdict, 'PASS', `BOM-free bare-LF .js must PASS when BOM/CRLF are only in [*.cs]/[*.bat], got: ${JSON.stringify(scopedEcRes)}`);
+    assert.strictEqual(scopedEcRes.hygiene, 'OK');
+
+    // Later [*] override and [*.*] global section support
+    const overrideEcWs = path.join(tmp18, 'xplan_override_ec_ws');
+    fs.mkdirSync(overrideEcWs, { recursive: true });
+    fs.writeFileSync(path.join(overrideEcWs, '.editorconfig'), [
+      '[*]',
+      'charset = utf-8-bom',
+      'end_of_line = crlf',
+      '[*]',
+      'charset = utf-8',
+      'end_of_line = lf',
+      ''
+    ].join('\n'), 'utf8');
+    assert.deepStrictEqual(
+      srv.detectWorkspaceEncodingPolicy(overrideEcWs),
+      { requireUtf8Bom: false, requireCrlf: false },
+      'Later [*] section must override earlier [*] charset/end_of_line'
+    );
+    fs.writeFileSync(path.join(overrideEcWs, '.editorconfig'), '[*.*]\ncharset = utf-8-bom\n', 'utf8');
+    assert.deepStrictEqual(
+      srv.detectWorkspaceEncodingPolicy(overrideEcWs),
+      { requireUtf8Bom: true, requireCrlf: false },
+      '[*.*] global section must set requireUtf8Bom: true'
+    );
 
     // Corrupt & missing manifest / plan fail-closed
     const corruptManifest = path.join(xplanWs, 'corrupt_manifest.json');

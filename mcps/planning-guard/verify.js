@@ -5281,8 +5281,8 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
 
     // (3) isTrustedTranscriptPath & live-stdio resolveLiveOrExplicitTranscript reject outside RESOLVED_BRAIN_DIR
     const outsideTx34 = path.join(tmpWs34, 'transcript.jsonl');
-    const brainValidTx34 = path.join(pgState34.RESOLVED_BRAIN_DIR, '00000000-0000-4000-8000-000000000034', '.system_generated', 'logs', 'transcript.jsonl');
-    const badNameBrainTx34 = path.join(pgState34.RESOLVED_BRAIN_DIR, '00000000-0000-4000-8000-000000000034', 'notes.md');
+    const brainValidTx34 = path.join(pgState34.RESOLVED_BRAIN_DIR, 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', '.system_generated', 'logs', 'transcript.jsonl');
+    const badNameBrainTx34 = path.join(pgState34.RESOLVED_BRAIN_DIR, 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', 'notes.md');
     assert.strictEqual(pgTelemetry34.isTrustedTranscriptPath(outsideTx34), false, 'Outside brain dir transcript path must be untrusted');
     assert.strictEqual(pgTelemetry34.isTrustedTranscriptPath(badNameBrainTx34), false, 'Non-transcript filename inside brain dir must be untrusted');
     assert.strictEqual(pgTelemetry34.isTrustedTranscriptPath(brainValidTx34), true, 'Valid brain dir transcript.jsonl path must be trusted');
@@ -5415,6 +5415,131 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     try { if (fs.existsSync(stateFile34)) fs.unlinkSync(stateFile34); } catch (cleanupErr) { void cleanupErr; }
     try { if (manifestFile34 && fs.existsSync(manifestFile34)) fs.unlinkSync(manifestFile34); } catch (cleanupErr) { void cleanupErr; }
     try { srv34.clearWorkspaceBackups(tmpWs34); } catch (cleanupErr) { void cleanupErr; }
+  }
+
+  // Gate 35: planning_amend_step Preserves Existing step_file_baselines & cplan_file_baselines for Already-Edited Files
+  total++;
+  const g35Start = Date.now();
+  const g35Name = 'Gate 35: planning_amend_step Baseline Preservation After Pre-Amend Edit';
+  const srv35 = require(SERVER_PATH);
+  const pgState35 = require(path.join(path.dirname(SERVER_PATH), 'pg_state.js'));
+  const os35 = require('node:os');
+  const crypto35 = require('node:crypto');
+  const tmpWs35 = path.join(os35.tmpdir(), `pg_gate35_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`);
+  const wsKey35 = tmpWs35.toLowerCase().replace(/\\/g, '/');
+  const wsHash35 = crypto35.createHash('sha256').update(wsKey35).digest('hex').substring(0, 16);
+  const stateFile35 = path.join(pgState35.WORKSPACE_STATES_DIR, `workspace-${wsHash35}.json`);
+  const manifestFile35 = srv35.getSprintManifestPath(tmpWs35);
+  try {
+    fs.mkdirSync(path.join(tmpWs35, 'src'), { recursive: true });
+    const appPath35 = path.join(tmpWs35, 'src', 'app.js');
+    const extraPath35 = path.join(tmpWs35, 'src', 'extra.js');
+    const planPath35 = path.join(tmpWs35, 'plan35.md');
+    fs.writeFileSync(appPath35, 'function compute35(x) { return x + 1; }\nmodule.exports = { compute35 };\n', 'utf8');
+    fs.writeFileSync(extraPath35, 'function helper35() { return 42; }\nmodule.exports = { helper35 };\n', 'utf8');
+
+    const planText35 = [
+      '[ANIR_PLAN | VER: 4.2 | PROFILE: HYDROGEN]',
+      '[GROUNDING: VERIFIED]',
+      '[META: FEATURE := Amend Baseline Preservation | WORKSPACE := ' + tmpWs35.replace(/\\/g, '/') + ' | ROLLBACK: restore backup]',
+      '[BLIND_SPOTS: BS_01: Preserve pre-amend file baselines when adding target files mid-step]',
+      '',
+      '[STEP_1 | MODEL: HYDROGEN_HIGH | FILES: 1 | TITLE: Update compute35 in src/app.js]',
+      '[OP_1.1: EDIT src/app.js #L1-L2 | ANCHOR: "function compute35(x)" | SPEC: Return x + 2]',
+      '[CONTRACT_1: compute35(x) -> number]',
+      '[HYGIENE_1: file=src/app.js | BOM=0 | !EMDASH]',
+      '[ASSERT_1: CONTAINS("src/app.js", "return x + 2")]',
+      '[VERIFY_1: node -c src/app.js]',
+      '[COMPLETE_1: planning_step_complete(step_number=1, auto_verify=true, verify_cmd="node -c src/app.js")]'
+    ].join('\n');
+    fs.writeFileSync(planPath35, planText35, 'utf8');
+
+    const cplan35 = srv35.handleToolCall('planning_cplan', {
+      feature: 'Amend Baseline Preservation',
+      plan_path: planPath35,
+      steps: ['Update compute35 in src/app.js'],
+      bypass_model_gate: true,
+      workspace_path: tmpWs35
+    });
+    assert.ok(!cplan35.isError, `Gate 35 cplan failed: ${cplan35.content[0].text}`);
+
+    const unlock35 = srv35.handleToolCall('planning_approve_execution', {
+      developer_confirmation: 'sprint',
+      bypass_model_gate: true,
+      workspace_path: tmpWs35
+    });
+    assert.ok(!unlock35.isError, `Gate 35 approve failed: ${unlock35.content[0].text}`);
+
+    const stBeforeAmend35 = JSON.parse(fs.readFileSync(stateFile35, 'utf8'));
+    const origStepAppSha35 = stBeforeAmend35.step_file_baselines['1']['src/app.js'].sha256;
+    const origCplanAppSha35 = stBeforeAmend35.cplan_file_baselines['1']['src/app.js'].sha256;
+    assert.ok(origStepAppSha35 && origCplanAppSha35, 'Original pre-amend baseline hashes must be recorded');
+
+    // Mutate BOTH planned src/app.js and newly discovered src/extra.js BEFORE calling planning_amend_step
+    fs.writeFileSync(appPath35, 'function compute35(x) { return x + 2; }\nmodule.exports = { compute35 };\n', 'utf8');
+    fs.writeFileSync(extraPath35, 'function helper35() { return 99; }\nmodule.exports = { helper35 };\n', 'utf8');
+    const postEditAppSha35 = crypto35.createHash('sha256').update(fs.readFileSync(appPath35)).digest('hex').substring(0, 16);
+    assert.notStrictEqual(postEditAppSha35, origStepAppSha35, 'Pre-amend edit must change src/app.js hash');
+
+    const amend35 = srv35.handleToolCall('planning_amend_step', {
+      step_number: 1,
+      add_target_files: ['src/extra.js', 'SRC/APP.JS'],
+      reason: 'Include extra helper discovered after editing src/app.js',
+      workspace_path: tmpWs35
+    });
+    assert.ok(!amend35.isError, `Gate 35 amend failed: ${amend35.content[0].text}`);
+
+    const stAfterAmend35 = JSON.parse(fs.readFileSync(stateFile35, 'utf8'));
+    assert.strictEqual(
+      stAfterAmend35.step_file_baselines['1']['src/app.js'].sha256,
+      origStepAppSha35,
+      'handleAmendStep must preserve original step_file_baselines sha256 for already-edited src/app.js'
+    );
+    assert.strictEqual(
+      stAfterAmend35.cplan_file_baselines['1']['src/app.js'].sha256,
+      origCplanAppSha35,
+      'handleAmendStep must preserve original cplan_file_baselines sha256 for already-edited src/app.js'
+    );
+    assert.strictEqual(
+      Object.prototype.hasOwnProperty.call(stAfterAmend35.step_file_baselines['1'], 'SRC/APP.JS'),
+      false,
+      'handleAmendStep must not inject duplicate case-variant baseline key for already-tracked file'
+    );
+    assert.strictEqual(
+      stAfterAmend35.step_file_baselines['1']['src/extra.js'] && stAfterAmend35.step_file_baselines['1']['src/extra.js'].existed,
+      true,
+      'handleAmendStep must record baseline for newly added src/extra.js'
+    );
+    assert.strictEqual(
+      stAfterAmend35.cplan_file_baselines['1']['src/extra.js'] && stAfterAmend35.cplan_file_baselines['1']['src/extra.js'].existed,
+      true,
+      'handleAmendStep must record cplan baseline for newly added src/extra.js'
+    );
+
+    // Completing Step 1 without further edits must succeed (no false-positive BLOCKED_BY_GHOST_EDIT_GATE)
+    const done35 = srv35.handleToolCall('planning_step_complete', {
+      step_number: 1,
+      step_summary: 'Completed step 1 after pre-amend edit and bounded scope addition',
+      auto_verify: true,
+      verify_cmd: 'node -c src/app.js',
+      bypass_model_gate: true,
+      workspace_path: tmpWs35
+    });
+    assert.ok(!done35.isError, `Gate 35 step_complete must not falsely trigger BLOCKED_BY_GHOST_EDIT_GATE: ${done35.content[0].text}`);
+
+    const g35Elapsed = Date.now() - g35Start;
+    results.push({ name: g35Name, status: 'PASSED', elapsed: g35Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${g35Name}... PASSED [OK] (${g35Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const g35Elapsed = Date.now() - g35Start;
+    results.push({ name: g35Name, status: 'FAILED', elapsed: g35Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${g35Name}... FAILED [ERR] (${g35Elapsed}ms): ${err.message}`);
+  } finally {
+    try { if (fs.existsSync(tmpWs35)) fs.rmSync(tmpWs35, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+    try { if (fs.existsSync(stateFile35)) fs.unlinkSync(stateFile35); } catch (cleanupErr) { void cleanupErr; }
+    try { if (manifestFile35 && fs.existsSync(manifestFile35)) fs.unlinkSync(manifestFile35); } catch (cleanupErr) { void cleanupErr; }
+    try { srv35.clearWorkspaceBackups(tmpWs35); } catch (cleanupErr) { void cleanupErr; }
   }
 
   console.log('\n================================================================================');

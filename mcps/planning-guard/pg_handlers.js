@@ -2552,6 +2552,27 @@ function handleResetDiscussion(args, entry, state) {
   };
 }
 
+function mergeStepBaselinesPreservingExisting(existing, refreshed) {
+  const merged = {};
+  const seenLower = new Set();
+  if (existing && typeof existing === 'object') {
+    for (const [k, v] of Object.entries(existing)) {
+      merged[k] = v;
+      seenLower.add(String(k).replace(/\\/g, '/').toLowerCase());
+    }
+  }
+  if (refreshed && typeof refreshed === 'object') {
+    for (const [k, v] of Object.entries(refreshed)) {
+      const norm = String(k).replace(/\\/g, '/').toLowerCase();
+      if (!seenLower.has(norm)) {
+        merged[k] = v;
+        seenLower.add(norm);
+      }
+    }
+  }
+  return merged;
+}
+
 function handleAmendStep(args, entry, state) {
   if (state.stage !== 'STAGE_2_EXECUTION' || !state.plan) {
     return {
@@ -2784,8 +2805,16 @@ function handleAmendStep(args, entry, state) {
     }
     const refreshedStepBaseline = snapshotStepTargetFiles(entry.workspaceRoot, state.plan.anir_ops_by_step[stepNum]);
     if (!state.step_file_baselines) state.step_file_baselines = {};
-    state.step_file_baselines[stepNum] = refreshedStepBaseline;
-    if (state.cplan_file_baselines) state.cplan_file_baselines[stepNum] = refreshedStepBaseline;
+    state.step_file_baselines[stepNum] = mergeStepBaselinesPreservingExisting(
+      state.step_file_baselines[stepNum],
+      refreshedStepBaseline
+    );
+    if (state.cplan_file_baselines) {
+      state.cplan_file_baselines[stepNum] = mergeStepBaselinesPreservingExisting(
+        state.cplan_file_baselines[stepNum],
+        refreshedStepBaseline
+      );
+    }
   }
   if (parsedSweeps) {
     if (!state.plan.step_sweeps) state.plan.step_sweeps = {};

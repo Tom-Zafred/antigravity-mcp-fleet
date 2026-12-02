@@ -2018,6 +2018,148 @@ async function runGate(name, fn) {
     }
   });
 
+  // Gate 19: VCS Dirty-State Accuracy, 6KB Truncation Preservation & W155007 Hash Guard
+  await runGate('1.19 VCS Dirty-State Accuracy (ANIR Tuples, 6KB Truncation & W155007 Hash Guard)', async () => {
+    const srv = require(SERVER_PATH);
+    const tmpCfg19 = fs.mkdtempSync(path.join(os.tmpdir(), 'sg_vcs_g19_'));
+    const prevCfg = process.env.SESSION_GUARD_CONFIG_DIR;
+    process.env.SESSION_GUARD_CONFIG_DIR = tmpCfg19;
+
+    const toFileUri = (dirPath) => {
+      const resolved = path.resolve(dirPath).replace(/\\/g, '/');
+      return resolved.startsWith('/') ? `file://${resolved}` : `file:///${resolved}`;
+    };
+    const runSvnSync = (args, cwd) => {
+      const res = cp.spawnSync('svn', args, { cwd, encoding: 'utf8', windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
+      if (res.error) throw res.error;
+      assert.strictEqual(res.status, 0, `svn ${args.join(' ')} failed (${res.status}): ${res.stderr}`);
+      return res;
+    };
+
+    try {
+      // 19a. compileToAnirTuples / parseAnirTuples matrix across 5 VCS states
+      const cases = [
+        {
+          label: 'CLEAN',
+          vcs_status: { system: 'svn', modified_count: 0, unversioned_count: 0, files_under_test: [], has_conflicts: false },
+          expectedLine: '[VCS: SYSTEM := SVN | FILES_UNDER_TEST := 0 | CLEAN]',
+          expectedState: 'CLEAN', expectedCount: 0, expectedDirty: false, expectedConf: false
+        },
+        {
+          label: 'DIRTY (30 mod)',
+          vcs_status: {
+            system: 'svn', modified_count: 30, unversioned_count: 0,
+            files_under_test: Array.from({ length: 8 }, (_, idx) => `file_${idx + 1}.js`),
+            has_conflicts: false
+          },
+          expectedLine: '[VCS: SYSTEM := SVN | FILES_UNDER_TEST := 30 | DIRTY]',
+          expectedState: 'DIRTY', expectedCount: 30, expectedDirty: true, expectedConf: false
+        },
+        {
+          label: 'DIRTY(UNVERSIONED:3)',
+          vcs_status: { system: 'svn', modified_count: 0, unversioned_count: 3, files_under_test: [], has_conflicts: false },
+          expectedLine: '[VCS: SYSTEM := SVN | FILES_UNDER_TEST := 0 | DIRTY(UNVERSIONED:3)]',
+          expectedState: 'DIRTY(UNVERSIONED:3)', expectedCount: 0, expectedDirty: true, expectedConf: false
+        },
+        {
+          label: 'CONFLICTS_DETECTED',
+          vcs_status: { system: 'svn', modified_count: 2, conflicted_count: 1, has_conflicts: true },
+          expectedLine: '[VCS: SYSTEM := SVN | FILES_UNDER_TEST := 2 | CONFLICTS_DETECTED]',
+          expectedState: 'CONFLICTS_DETECTED', expectedCount: 2, expectedDirty: true, expectedConf: true
+        },
+        {
+          label: 'VCS_ERROR',
+          vcs_status: { system: 'svn', modified_count: 0, unversioned_count: 0, vcs_error: 'svn: warning: W155007', has_conflicts: false },
+          expectedLine: '[VCS: SYSTEM := SVN | FILES_UNDER_TEST := 0 | VCS_ERROR]',
+          expectedState: 'VCS_ERROR', expectedCount: 0, expectedDirty: false, expectedConf: false
+        }
+      ];
+
+      for (const tc of cases) {
+        const compiled = srv.compileToAnirTuples({ module_name: 'VcsStateGate', vcs_status: tc.vcs_status });
+        assert.ok(compiled.includes(tc.expectedLine), `${tc.label}: expected ${tc.expectedLine}, got:\n${compiled}`);
+        const parsed = srv.parseAnirTuples(compiled);
+        assert.strictEqual(parsed.vcs_state, tc.expectedState, `${tc.label}: vcs_state mismatch`);
+        assert.strictEqual(parsed.files_under_test, tc.expectedCount, `${tc.label}: files_under_test count mismatch`);
+        assert.strictEqual(parsed.is_dirty, tc.expectedDirty, `${tc.label}: is_dirty mismatch`);
+        assert.strictEqual(parsed.has_conflicts, tc.expectedConf, `${tc.label}: has_conflicts mismatch`);
+      }
+
+      // 19b. computeSanitisedWorkingTreeHash returns 'untracked' on non-WC and W155007 fake-.svn temp dirs
+      const nonWcDir = path.join(tmpCfg19, 'non-wc-plain');
+      const fakeSvnDir = path.join(tmpCfg19, 'non-wc-fake-svn');
+      fs.mkdirSync(nonWcDir, { recursive: true });
+      fs.mkdirSync(path.join(fakeSvnDir, '.svn'), { recursive: true });
+      fs.writeFileSync(path.join(nonWcDir, 'readme.txt'), 'not tracked\n', 'utf8');
+      fs.writeFileSync(path.join(fakeSvnDir, 'readme.txt'), 'broken wc\n', 'utf8');
+      assert.strictEqual(srv.computeSanitisedWorkingTreeHash(nonWcDir), 'untracked', 'Plain non-WC dir must return untracked');
+      assert.strictEqual(srv.computeSanitisedWorkingTreeHash(fakeSvnDir), 'untracked', 'Fake .svn dir triggering W155007 must fail closed as untracked');
+
+      const fakeVcsRes = await new Promise((resolve) => srv.detectVcs(fakeSvnDir, resolve));
+      assert.ok(fakeVcsRes.vcs_error && /W155007|is not a working copy/i.test(fakeVcsRes.vcs_error), `Expected detectVcs vcs_error on W155007, got ${JSON.stringify(fakeVcsRes)}`);
+
+      // 19c. Provision temporary local svnadmin repo with 30 modified files (including col-1 ' M') & verify 6KB export preservation
+      const svnRepo = path.join(tmpCfg19, 'svn-repo');
+      const svnWc = path.join(tmpCfg19, 'svn-wc');
+      const adminOut = cp.spawnSync('svnadmin', ['create', svnRepo], { encoding: 'utf8', windowsHide: true });
+      if (adminOut.error) throw adminOut.error;
+      assert.strictEqual(adminOut.status, 0, `svnadmin create failed: ${adminOut.stderr}`);
+
+      runSvnSync(['checkout', toFileUri(svnRepo), svnWc], tmpCfg19);
+      const trackedNames = [];
+      for (let i = 1; i <= 30; i++) {
+        const fname = `tracked_module_file_${String(i).padStart(2, '0')}.js`;
+        trackedNames.push(fname);
+        fs.writeFileSync(path.join(svnWc, fname), `const v${i} = ${i};\n`, 'utf8');
+      }
+      runSvnSync(['add', ...trackedNames], svnWc);
+      runSvnSync(['commit', '-m', 'Baseline 30 tracked files', '--username', 'tester'], svnWc);
+
+      // Modify 29 file contents ('M') and 1 property-only (' M' with leading col-0 space)
+      for (let i = 0; i < 29; i++) {
+        fs.appendFileSync(path.join(svnWc, trackedNames[i]), '// dirty edit\n', 'utf8');
+      }
+      runSvnSync(['propset', 'laba:audit', 'prop-dirty', trackedNames[29]], svnWc);
+
+      const detected = await new Promise((resolve) => srv.detectVcs(svnWc, resolve));
+      assert.strictEqual(detected.system, 'svn', 'detectVcs must report svn');
+      assert.strictEqual(detected.modified_count, 30, `Expected modified_count 30 (including col-1 prop-only ' M'), got ${detected.modified_count}`);
+      assert.strictEqual(detected.is_dirty, true, 'detectVcs must mark 30-mod WC dirty');
+      assert.ok(!detected.vcs_error, `Unexpected vcs_error on valid SVN WC: ${detected.vcs_error}`);
+
+      await new Promise((resolve, reject) => {
+        srv.handleExportState({
+          conversation_id: `vcs-6kb-${Date.now()}`,
+          workspace_path: svnWc,
+          module_name: 'VcsTruncationTest',
+          completed_milestones: Array.from({ length: 20 }, (_, i) => `Completed milestone ${i + 1} `.padEnd(210, 'm')),
+          pending_tasks: Array.from({ length: 12 }, (_, i) => `Pending task ${i + 1} `.padEnd(210, 'p')),
+          active_constraints: Array.from({ length: 12 }, (_, i) => `!CONSTRAINT_NO_${i + 1}_${'X'.repeat(80)}`),
+          format: 'anir'
+        }, (res) => {
+          if (res && res.isError) return reject(new Error(res.content[0].text));
+          resolve(res);
+        });
+      });
+
+      const exportedPacket = JSON.parse(fs.readFileSync(path.join(tmpCfg19, 'latest.json'), 'utf8'));
+      const pktBytes = fs.statSync(path.join(tmpCfg19, 'latest.json')).size;
+      assert.ok(pktBytes <= 6144, `Truncated handoff packet must stay <= 6144 bytes, got ${pktBytes}`);
+      assert.strictEqual(exportedPacket.vcs_status.modified_count, 30, `Truncated packet must preserve modified_count=30, got ${exportedPacket.vcs_status.modified_count}`);
+      assert.strictEqual(exportedPacket.vcs_status.is_dirty, true, 'Truncated packet must preserve is_dirty=true');
+      assert.ok(exportedPacket.vcs_status.files_under_test.length <= 8, '6KB truncation must cap files_under_test array length <= 8');
+      assert.ok(exportedPacket.anir_state.includes('FILES_UNDER_TEST := 30 | DIRTY'), `Expected FILES_UNDER_TEST := 30 | DIRTY after 6KB truncation, got:\n${exportedPacket.anir_state}`);
+      const reparsed = srv.parseAnirTuples(exportedPacket.anir_state);
+      assert.strictEqual(reparsed.files_under_test, 30);
+      assert.strictEqual(reparsed.vcs_state, 'DIRTY');
+      assert.strictEqual(reparsed.is_dirty, true);
+    } finally {
+      if (prevCfg === undefined) delete process.env.SESSION_GUARD_CONFIG_DIR;
+      else process.env.SESSION_GUARD_CONFIG_DIR = prevCfg;
+      try { fs.rmSync(tmpCfg19, { recursive: true, force: true }); } catch (rmErr) { void rmErr; }
+    }
+  });
+
   try { fs.rmSync(SANDBOX_CONFIG_DIR, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
 
   console.log('\n================================================================================');

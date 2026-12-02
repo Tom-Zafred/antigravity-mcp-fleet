@@ -12,12 +12,12 @@
     "package.json": "06f3b765f28778d7f3c9e9bc7aa2cde426ab53d97fb3194f9f197f65941649d5",
     "pg_compiler.js": "de4968be3b507ae7cd1cc3e9000f6153e70f961022b20b897403894830365d0a",
     "pg_defects.js": "6912bcd93095a5289712ea27a44fbd23f35f53c46b6e794d676a694999c4e2af",
-    "pg_handlers.js": "e52277e781f84f8e91aa4d72b1a1ebe46d30ebfad4bedb3cf151baf007e1dd01",
+    "pg_handlers.js": "9d88aabed37fdd2e857416a04a0f66468b9dc8dcb5a5dc66f7f72f1c471a45ba",
     "pg_state.js": "2b28c66fe8fb5d29b0ba21f56440890aeb8cb95e9e5a9f593efa1aee5ea7347c",
     "pg_telemetry.js": "946890c82dd153089b6f8edbfd890b1ddde9376025c6ec298210e550d4b7a4b0",
     "pg_verifier.js": "a5e34ff57ec83fe56ebccf46ab80adfde408bb3fe8c52e1e043f0e338395d832",
     "server.js": "2c07c3883cc79d34680e917b04c996ec044c3a7d06524f87e3651f608c6d012c",
     "uninstall.js": "2d4b78b4618fa53910d2ee6373a3163f49ba92d915beb447b75c9645afcb53a1",
-    "verify.js": "dd803338137663939e5518ca650cd830a1c3466bd9bc1894e71d1499622ab853"
+    "verify.js": "493fee9487c8380c0ea70f36933262dcd0f31ef0522641de3d99b34e5b70b6d7"
   }
 }
