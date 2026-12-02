@@ -2086,6 +2086,8 @@ async function runGate(name, fn) {
       }
 
       // 19b. computeSanitisedWorkingTreeHash returns 'untracked' on non-WC and W155007 fake-.svn temp dirs
+      const hasSvn = cp.spawnSync('svn', ['--version', '--quiet'], { encoding: 'utf8', windowsHide: true }).status === 0;
+      const hasSvnAdmin = cp.spawnSync('svnadmin', ['--version', '--quiet'], { encoding: 'utf8', windowsHide: true }).status === 0;
       const nonWcDir = path.join(tmpCfg19, 'non-wc-plain');
       const fakeSvnDir = path.join(tmpCfg19, 'non-wc-fake-svn');
       fs.mkdirSync(nonWcDir, { recursive: true });
@@ -2096,41 +2098,78 @@ async function runGate(name, fn) {
       assert.strictEqual(srv.computeSanitisedWorkingTreeHash(fakeSvnDir), 'untracked', 'Fake .svn dir triggering W155007 must fail closed as untracked');
 
       const fakeVcsRes = await new Promise((resolve) => srv.detectVcs(fakeSvnDir, resolve));
-      assert.ok(fakeVcsRes.vcs_error && /W155007|is not a working copy/i.test(fakeVcsRes.vcs_error), `Expected detectVcs vcs_error on W155007, got ${JSON.stringify(fakeVcsRes)}`);
-
-      // 19c. Provision temporary local svnadmin repo with 30 modified files (including col-1 ' M') & verify 6KB export preservation
-      const svnRepo = path.join(tmpCfg19, 'svn-repo');
-      const svnWc = path.join(tmpCfg19, 'svn-wc');
-      const adminOut = cp.spawnSync('svnadmin', ['create', svnRepo], { encoding: 'utf8', windowsHide: true });
-      if (adminOut.error) throw adminOut.error;
-      assert.strictEqual(adminOut.status, 0, `svnadmin create failed: ${adminOut.stderr}`);
-
-      runSvnSync(['checkout', toFileUri(svnRepo), svnWc], tmpCfg19);
-      const trackedNames = [];
-      for (let i = 1; i <= 30; i++) {
-        const fname = `tracked_module_file_${String(i).padStart(2, '0')}.js`;
-        trackedNames.push(fname);
-        fs.writeFileSync(path.join(svnWc, fname), `const v${i} = ${i};\n`, 'utf8');
+      if (hasSvn) {
+        assert.ok(fakeVcsRes.vcs_error && /W155007|is not a working copy/i.test(fakeVcsRes.vcs_error), `Expected detectVcs vcs_error on W155007, got ${JSON.stringify(fakeVcsRes)}`);
+      } else {
+        assert.ok(fakeVcsRes.vcs_error && /ENOENT|not found|not recognized/i.test(fakeVcsRes.vcs_error), `Expected detectVcs vcs_error when svn is absent, got ${JSON.stringify(fakeVcsRes)}`);
       }
-      runSvnSync(['add', ...trackedNames], svnWc);
-      runSvnSync(['commit', '-m', 'Baseline 30 tracked files', '--username', 'tester'], svnWc);
 
-      // Modify 29 file contents ('M') and 1 property-only (' M' with leading col-0 space)
-      for (let i = 0; i < 29; i++) {
-        fs.appendFileSync(path.join(svnWc, trackedNames[i]), '// dirty edit\n', 'utf8');
+      // 19c. Provision temporary local repo with 30 modified files & verify 6KB export preservation (SVN primary, Git fallback when svn/svnadmin absent)
+      let testWc = '';
+      if (hasSvn && hasSvnAdmin) {
+        const svnRepo = path.join(tmpCfg19, 'svn-repo');
+        const svnWc = path.join(tmpCfg19, 'svn-wc');
+        const adminOut = cp.spawnSync('svnadmin', ['create', svnRepo], { encoding: 'utf8', windowsHide: true });
+        if (adminOut.error) throw adminOut.error;
+        assert.strictEqual(adminOut.status, 0, `svnadmin create failed: ${adminOut.stderr}`);
+
+        runSvnSync(['checkout', toFileUri(svnRepo), svnWc], tmpCfg19);
+        const trackedNames = [];
+        for (let i = 1; i <= 30; i++) {
+          const fname = `tracked_module_file_${String(i).padStart(2, '0')}.js`;
+          trackedNames.push(fname);
+          fs.writeFileSync(path.join(svnWc, fname), `const v${i} = ${i};\n`, 'utf8');
+        }
+        runSvnSync(['add', ...trackedNames], svnWc);
+        runSvnSync(['commit', '-m', 'Baseline 30 tracked files', '--username', 'tester'], svnWc);
+
+        // Modify 29 file contents ('M') and 1 property-only (' M' with leading col-0 space)
+        for (let i = 0; i < 29; i++) {
+          fs.appendFileSync(path.join(svnWc, trackedNames[i]), '// dirty edit\n', 'utf8');
+        }
+        runSvnSync(['propset', 'laba:audit', 'prop-dirty', trackedNames[29]], svnWc);
+
+        const detected = await new Promise((resolve) => srv.detectVcs(svnWc, resolve));
+        assert.strictEqual(detected.system, 'svn', 'detectVcs must report svn');
+        assert.strictEqual(detected.modified_count, 30, `Expected modified_count 30 (including col-1 prop-only ' M'), got ${detected.modified_count}`);
+        assert.strictEqual(detected.is_dirty, true, 'detectVcs must mark 30-mod WC dirty');
+        assert.ok(!detected.vcs_error, `Unexpected vcs_error on valid SVN WC: ${detected.vcs_error}`);
+        testWc = svnWc;
+      } else {
+        const gitWc = path.join(tmpCfg19, 'git-wc');
+        fs.mkdirSync(gitWc, { recursive: true });
+        const runGitSync = (args) => {
+          const res = cp.spawnSync('git', args, { cwd: gitWc, encoding: 'utf8', windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
+          if (res.error) throw res.error;
+          assert.strictEqual(res.status, 0, `git ${args.join(' ')} failed (${res.status}): ${res.stderr}`);
+          return res;
+        };
+        runGitSync(['init']);
+        runGitSync(['config', 'user.email', 'runner.local']);
+        runGitSync(['config', 'user.name', 'CI Verify']);
+        const trackedNames = [];
+        for (let i = 1; i <= 30; i++) {
+          const fname = `tracked_module_file_${String(i).padStart(2, '0')}.js`;
+          trackedNames.push(fname);
+          fs.writeFileSync(path.join(gitWc, fname), `const v${i} = ${i};\n`, 'utf8');
+        }
+        runGitSync(['add', '.']);
+        runGitSync(['commit', '-m', 'Baseline 30 tracked files']);
+        for (let i = 0; i < 30; i++) {
+          fs.appendFileSync(path.join(gitWc, trackedNames[i]), '// dirty edit\n', 'utf8');
+        }
+        const detected = await new Promise((resolve) => srv.detectVcs(gitWc, resolve));
+        assert.strictEqual(detected.system, 'git', 'detectVcs must report git in svn-absent fallback');
+        assert.strictEqual(detected.modified_count, 30, `Expected modified_count 30 in git fallback, got ${detected.modified_count}`);
+        assert.strictEqual(detected.is_dirty, true, 'detectVcs must mark 30-mod Git WC dirty');
+        assert.ok(!detected.vcs_error, `Unexpected vcs_error on valid Git WC: ${detected.vcs_error}`);
+        testWc = gitWc;
       }
-      runSvnSync(['propset', 'laba:audit', 'prop-dirty', trackedNames[29]], svnWc);
-
-      const detected = await new Promise((resolve) => srv.detectVcs(svnWc, resolve));
-      assert.strictEqual(detected.system, 'svn', 'detectVcs must report svn');
-      assert.strictEqual(detected.modified_count, 30, `Expected modified_count 30 (including col-1 prop-only ' M'), got ${detected.modified_count}`);
-      assert.strictEqual(detected.is_dirty, true, 'detectVcs must mark 30-mod WC dirty');
-      assert.ok(!detected.vcs_error, `Unexpected vcs_error on valid SVN WC: ${detected.vcs_error}`);
 
       await new Promise((resolve, reject) => {
         srv.handleExportState({
           conversation_id: `vcs-6kb-${Date.now()}`,
-          workspace_path: svnWc,
+          workspace_path: testWc,
           module_name: 'VcsTruncationTest',
           completed_milestones: Array.from({ length: 20 }, (_, i) => `Completed milestone ${i + 1} `.padEnd(210, 'm')),
           pending_tasks: Array.from({ length: 12 }, (_, i) => `Pending task ${i + 1} `.padEnd(210, 'p')),

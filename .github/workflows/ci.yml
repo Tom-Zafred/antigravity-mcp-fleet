@@ -28,12 +28,43 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Node.js ${{ matrix.node }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: ${{ matrix.node }}
+
+      - name: Install Subversion (svn and svnadmin)
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq subversion
+          elif [[ "$RUNNER_OS" == "macOS" ]]; then
+            brew install subversion
+          elif [[ "$RUNNER_OS" == "Windows" ]]; then
+            choco install -y --no-progress svn
+            SVN_BIN_DIR=""
+            for d in "/c/ProgramData/chocolatey/bin" "/c/Program Files/SlikSvn/bin" "/c/Program Files/Subversion/bin"; do
+              if [[ -x "$d/svn.exe" && -x "$d/svnadmin.exe" ]]; then
+                SVN_BIN_DIR="$d"
+                break
+              fi
+            done
+            if [[ -z "$SVN_BIN_DIR" ]]; then
+              FOUND_ADMIN="$(find /c/ProgramData/chocolatey/lib -maxdepth 6 -iname svnadmin.exe 2>/dev/null | head -n 1 || true)"
+              if [[ -n "$FOUND_ADMIN" ]]; then
+                SVN_BIN_DIR="$(dirname "$FOUND_ADMIN")"
+              fi
+            fi
+            if [[ -n "$SVN_BIN_DIR" ]]; then
+              echo "$(cygpath -w "$SVN_BIN_DIR")" >> "$GITHUB_PATH"
+              export PATH="$SVN_BIN_DIR:$PATH"
+            fi
+          fi
+          svn --version --quiet
+          svnadmin --version --quiet
 
       - name: Initialise isolated CI HOME and USERPROFILE
         shell: bash
