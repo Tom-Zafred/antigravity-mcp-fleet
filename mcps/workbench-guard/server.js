@@ -2483,7 +2483,7 @@ function parsePruneCliArgs(argv) {
   else if (args.includes('--schedule-prune')) action = 'schedule';
   else if (args.includes('--unschedule-prune')) action = 'unschedule';
 
-  let retentionDays = action === 'schedule' ? 14 : 30;
+  let retentionDays = action === 'schedule' ? 60 : 30;
   let purge = false;
   let deleteColdArchive = false;
   let includeBrain = false;
@@ -2556,7 +2556,7 @@ function registerPruneSchedule(opts) {
   };
   const psDay = dayMap[String(o.day || 'FRI').toUpperCase()] || 'Friday';
   const time = /^\d{2}:\d{2}$/.test(String(o.time || '')) ? String(o.time) : '03:00';
-  const retentionDays = Math.max(1, Number(o.retentionDays) || 14);
+  const retentionDays = Math.max(1, Number(o.retentionDays) || 60);
   const scriptPath = o.scriptPath ? path.resolve(o.scriptPath) : __filename;
 
   const taskArgs = [`"${scriptPath}"`, '--prune-conversations', `--days=${retentionDays}`];
@@ -7679,7 +7679,7 @@ if (require.main === module) {
     console.log('    --notify               Dispatch Windows Action Centre toast notification');
     console.log('    --dry-run              Preview reclaimable files without modifying disk');
     console.log('  --schedule-prune         Register weekly Windows Task Scheduler prune task');
-    console.log('    --day=<FRI> --time=<03:00> --days=<14>');
+    console.log('    --day=<FRI> --time=<03:00> --days=<60>');
     console.log('  --unschedule-prune       Unregister AntigravityWorkbenchPrune scheduled task');
     process.exit(0);
   }

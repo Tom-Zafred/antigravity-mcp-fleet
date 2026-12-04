@@ -294,10 +294,10 @@ call_mcp_tool({
 Reclaim gigabytes of conversation/brain storage without cold-archive bloat while automatically protecting open tabs (`annotations/<uuid>.pbtxt` `last_user_view_time`) and explicitly pinned sessions (`exclude_ids` / `--exclude`):
 ```powershell
 # Execute direct purge (with optional runtime --exclude UUID pinning & Windows Action Centre toast)
-node "$HOME\.gemini\mcp-servers\workbench-guard\server.js" --prune-conversations --days=14 --purge --delete-cold-archive --include-brain --notify
+node "$HOME\.gemini\mcp-servers\workbench-guard\server.js" --prune-conversations --days=60 --purge --delete-cold-archive --include-brain --notify
 
 # Register zero-token weekly Friday 03:00 maintenance task (StartWhenAvailable)
-node "$HOME\.gemini\mcp-servers\workbench-guard\server.js" --schedule-prune --days=14 --purge --delete-cold-archive --include-brain --notify --day=FRI --time=03:00
+node "$HOME\.gemini\mcp-servers\workbench-guard\server.js" --schedule-prune --days=60 --purge --delete-cold-archive --include-brain --notify --day=FRI --time=03:00
 
 # Remove scheduled maintenance task cleanly
 node "$HOME\.gemini\mcp-servers\workbench-guard\server.js" --unschedule-prune
