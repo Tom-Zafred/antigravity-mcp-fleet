@@ -6964,6 +6964,47 @@ function detectWorkspaceEncodingPolicy(wsRoot) {
   return { requireUtf8Bom, requireCrlf };
 }
 
+/**
+ * Resolves the encoding policy for a target file, scoping out-of-workspace manifest
+ * files to their owning repository or marker root rather than the audited workspace.
+ */
+function resolveEncodingPolicyForFile(filePath, wsRoot, wsPolicy, policyCache) {
+  const fallbackPolicy = wsPolicy || { requireUtf8Bom: false, requireCrlf: false };
+  if (!filePath || !wsRoot) return fallbackPolicy;
+  const absFile = path.resolve(filePath);
+  const absWs = path.resolve(wsRoot);
+  const relFromWs = path.relative(absWs, absFile);
+  const isInsideWs = relFromWs === '' || (relFromWs !== '..' && !relFromWs.startsWith('..' + path.sep) && !relFromWs.startsWith('../') && !path.isAbsolute(relFromWs));
+  if (isInsideWs) return fallbackPolicy;
+
+  const startDir = path.dirname(absFile);
+  const cacheKey = process.platform === 'win32' ? startDir.toLowerCase() : startDir;
+  if (policyCache && policyCache.has(cacheKey)) return policyCache.get(cacheKey);
+
+  let curDir = startDir;
+  let nearestMarkerDir = null;
+  let vcsRootDir = null;
+  for (let depth = 0; depth < 16 && curDir; depth++) {
+    if (!nearestMarkerDir && (fs.existsSync(path.join(curDir, 'GEMINI.md')) || fs.existsSync(path.join(curDir, 'AGENTS.md')) || fs.existsSync(path.join(curDir, '.editorconfig')))) {
+      nearestMarkerDir = curDir;
+    }
+    if (fs.existsSync(path.join(curDir, '.svn')) || fs.existsSync(path.join(curDir, '.git'))) {
+      vcsRootDir = curDir;
+      break;
+    }
+    const parent = path.dirname(curDir);
+    if (!parent || parent === curDir) break;
+    curDir = parent;
+  }
+
+  const ownerRoot = nearestMarkerDir || vcsRootDir;
+  const resolved = ownerRoot
+    ? detectWorkspaceEncodingPolicy(ownerRoot)
+    : { requireUtf8Bom: false, requireCrlf: false };
+  if (policyCache) policyCache.set(cacheKey, resolved);
+  return resolved;
+}
+
 function collectBatchedSvnAddedLines(vcsRoot) {
   try {
     const diffOut = execFileSync('svn', ['diff'], {
@@ -7258,6 +7299,7 @@ function runXplanAudit(args, callback) {
   const bomRequiredExtRx = /\.(?:js|css|cs|aspx|ashx|sql)$/i;
   const textCrlfExtRx = /\.(?:js|mjs|cjs|ts|tsx|jsx|css|cs|aspx|ashx|ascx|master|sql|py|json|xml|config|yml|yaml|md|txt)$/i;
   const encodingPolicy = detectWorkspaceEncodingPolicy(wsRoot);
+  const filePolicyCache = new Map();
   const batchedSvnDiffs = (vcs && vcs.vcsType === 'svn' && sprintFiles.length > 0)
     ? collectBatchedSvnAddedLines(vcsRoot)
     : null;
@@ -7332,20 +7374,22 @@ function runXplanAudit(args, callback) {
     }
 
     if (checkHygiene) {
+      const fileEncodingPolicy = resolveEncodingPolicyForFile(file, wsRoot, encodingPolicy, filePolicyCache);
       const hasDoubleBom = rawBuf.length >= 6 && rawBuf[0] === 0xEF && rawBuf[1] === 0xBB && rawBuf[2] === 0xBF && rawBuf[3] === 0xEF && rawBuf[4] === 0xBB && rawBuf[5] === 0xBF;
       const hasSingleBom = !hasDoubleBom && rawBuf.length >= 3 && rawBuf[0] === 0xEF && rawBuf[1] === 0xBB && rawBuf[2] === 0xBF;
+      const isEncryptedSql = ext === '.sql' && /(?:^|[-_])encrypted\.sql$/i.test(baseName);
       if (hasDoubleBom) {
         hygieneFails.push(`${rel}:DOUBLE_BOM`);
-      } else if (!encodingPolicy.requireUtf8Bom) {
-        if (hasSingleBom && singleBomExtRx.test(ext)) hygieneFails.push(`${rel}:SINGLE_BOM`);
+      } else if (!fileEncodingPolicy.requireUtf8Bom) {
+        if (hasSingleBom && (singleBomExtRx.test(ext) || isEncryptedSql)) hygieneFails.push(`${rel}:SINGLE_BOM`);
       } else {
-        if (hasSingleBom && ext === '.json') hygieneFails.push(`${rel}:SINGLE_BOM`);
-        else if (!hasSingleBom && rawBuf.length > 0 && bomRequiredExtRx.test(ext)) hygieneFails.push(`${rel}:MISSING_BOM`);
+        if (hasSingleBom && (ext === '.json' || isEncryptedSql)) hygieneFails.push(`${rel}:SINGLE_BOM`);
+        else if (!hasSingleBom && rawBuf.length > 0 && bomRequiredExtRx.test(ext) && !isEncryptedSql) hygieneFails.push(`${rel}:MISSING_BOM`);
       }
-      if (/\.(?:js|mjs|cjs|ts|cs|sql|py|json)$/i.test(ext) && code.includes('\u2014')) {
+      if (/\.(?:js|mjs|cjs|ts|cs|sql|py|json)$/i.test(ext) && !isEncryptedSql && code.includes('\u2014')) {
         hygieneFails.push(`${rel}:EMDASH`);
       }
-      if (encodingPolicy.requireCrlf && textCrlfExtRx.test(ext) && /(?:^|[^\r])\n/.test(code)) {
+      if (fileEncodingPolicy.requireCrlf && textCrlfExtRx.test(ext) && !isEncryptedSql && /(?:^|[^\r])\n/.test(code)) {
         hygieneFails.push(`${rel}:BARE_LF`);
       }
       if ((ext === '.js' || ext === '.css') && !/(?:\.min|-mini)\.(?:js|css)$/i.test(baseName)) {
@@ -7957,6 +8001,7 @@ if (typeof module !== 'undefined') {
     runXplanAudit,
     maskJsNonCodeLiterals,
     detectWorkspaceEncodingPolicy,
+    resolveEncodingPolicyForFile,
     collectBatchedSvnAddedLines,
     extractAddedDiffLinesForFile,
     parseProtoWireFields,

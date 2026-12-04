@@ -1031,6 +1031,67 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
     assert.strictEqual(bomWsJsonRes.verdict, 'FAIL', 'SINGLE_BOM on .json must FAIL even in ENCODING_UTF8_WITH_BOM repo');
     assert.ok(bomWsJsonRes.findings.some(f => f.includes('SINGLE_BOM')), `Expected SINGLE_BOM on .json, got: ${JSON.stringify(bomWsJsonRes.findings)}`);
 
+    // Encrypted ASCII SQL bundles must be exempt from MISSING_BOM and reject SINGLE_BOM
+    const bomWsEncSqlDash = path.join(bomWs, 'Storedproc_improvements-encrypted.sql');
+    const bomWsEncSqlUnder = path.join(bomWs, 'table_update_encrypted.sql');
+    const bomWsEncSqlBadBom = path.join(bomWs, 'corrupt-encrypted.sql');
+    const bomWsPlainSqlNoBom = path.join(bomWs, 'plain_missing.sql');
+    fs.writeFileSync(bomWsEncSqlDash, 'U2FsdGVkX19ASCIIBase64Ciphertext==', 'ascii');
+    fs.writeFileSync(bomWsEncSqlUnder, 'U2FsdGVkX19ASCIIBase64Ciphertext==', 'ascii');
+    fs.writeFileSync(bomWsEncSqlBadBom, Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from('U2FsdGVkX19==', 'ascii')]));
+    fs.writeFileSync(bomWsPlainSqlNoBom, 'SELECT 1;\r\n', 'utf8');
+
+    let bomWsEncOkRes = null;
+    srv.runXplanAudit({ workspace_path: bomWs, files: [bomWsEncSqlDash, bomWsEncSqlUnder], format: 'json' }, res => { bomWsEncOkRes = JSON.parse(res.content[0].text); });
+    assert.strictEqual(bomWsEncOkRes.verdict, 'PASS', `Encrypted ASCII SQL bundles must PASS without BOM, got: ${JSON.stringify(bomWsEncOkRes)}`);
+    assert.strictEqual(bomWsEncOkRes.hygiene, 'OK');
+
+    let bomWsEncBomRes = null;
+    srv.runXplanAudit({ workspace_path: bomWs, files: [bomWsEncSqlBadBom], format: 'json' }, res => { bomWsEncBomRes = JSON.parse(res.content[0].text); });
+    assert.strictEqual(bomWsEncBomRes.verdict, 'FAIL', 'Encrypted SQL with UTF-8 BOM must FAIL with SINGLE_BOM');
+    assert.ok(bomWsEncBomRes.findings.some(f => f.includes('SINGLE_BOM')), `Expected SINGLE_BOM on encrypted SQL, got: ${JSON.stringify(bomWsEncBomRes.findings)}`);
+
+    let bomWsPlainSqlRes = null;
+    srv.runXplanAudit({ workspace_path: bomWs, files: [bomWsPlainSqlNoBom], format: 'json' }, res => { bomWsPlainSqlRes = JSON.parse(res.content[0].text); });
+    assert.strictEqual(bomWsPlainSqlRes.verdict, 'FAIL', 'Plain SQL without BOM must still FAIL in ENCODING_UTF8_WITH_BOM repo');
+    assert.ok(bomWsPlainSqlRes.findings.some(f => f.includes('MISSING_BOM')), `Expected MISSING_BOM on plain SQL, got: ${JSON.stringify(bomWsPlainSqlRes.findings)}`);
+
+    // No-BOM workspace branch for encrypted SQL (!encodingPolicy.requireUtf8Bom)
+    const noBomEncOkSql = path.join(xplanWs, 'Store-encrypted.sql');
+    const noBomEncBadSql = path.join(xplanWs, 'corrupt_encrypted.sql');
+    fs.writeFileSync(noBomEncOkSql, 'U2FsdGVkX19ASCIIBase64Ciphertext==', 'ascii');
+    fs.writeFileSync(noBomEncBadSql, Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from('U2FsdGVkX19==', 'ascii')]));
+    let noBomEncOkRes = null;
+    srv.runXplanAudit({ workspace_path: xplanWs, files: [noBomEncOkSql], format: 'json' }, res => { noBomEncOkRes = JSON.parse(res.content[0].text); });
+    assert.strictEqual(noBomEncOkRes.verdict, 'PASS', `No-BOM encrypted ASCII SQL must PASS, got: ${JSON.stringify(noBomEncOkRes)}`);
+    assert.strictEqual(noBomEncOkRes.hygiene, 'OK');
+    let noBomEncBadRes = null;
+    srv.runXplanAudit({ workspace_path: xplanWs, files: [noBomEncBadSql], format: 'json' }, res => { noBomEncBadRes = JSON.parse(res.content[0].text); });
+    assert.strictEqual(noBomEncBadRes.verdict, 'FAIL', 'No-BOM encrypted SQL with UTF-8 BOM must FAIL with SINGLE_BOM');
+    assert.ok(noBomEncBadRes.findings.some(f => f.includes('SINGLE_BOM')), `Expected SINGLE_BOM on encrypted SQL in no-BOM ws, got: ${JSON.stringify(noBomEncBadRes.findings)}`);
+
+    // Cross-workspace manifest scoping: out-of-workspace files use their own workspace policy
+    const sibNoBomWs = path.join(tmp18, 'xplan_sib_nobom_ws');
+    const sibNoBomSub = path.join(sibNoBomWs, 'sub');
+    fs.mkdirSync(sibNoBomSub, { recursive: true });
+    fs.writeFileSync(path.join(sibNoBomWs, 'AGENTS.md'), '# Sibling No-BOM Repo\n', 'utf8');
+    const sibNoBomJs = path.join(sibNoBomSub, 'tool.js');
+    fs.writeFileSync(sibNoBomJs, 'const tool = 1;\n', 'utf8');
+    let crossNoBomRes = null;
+    srv.runXplanAudit({ workspace_path: bomWs, files: [sibNoBomJs], format: 'json' }, res => { crossNoBomRes = JSON.parse(res.content[0].text); });
+    assert.strictEqual(crossNoBomRes.verdict, 'PASS', `Out-of-workspace no-BOM repo .js must PASS when audited under bomWs, got: ${JSON.stringify(crossNoBomRes)}`);
+    assert.strictEqual(crossNoBomRes.hygiene, 'OK');
+
+    const sibBomWs = path.join(tmp18, 'xplan_sib_bom_ws');
+    fs.mkdirSync(sibBomWs, { recursive: true });
+    fs.writeFileSync(path.join(sibBomWs, 'GEMINI.md'), '# Policy\n[ENCODING_UTF8_WITH_BOM]\n', 'utf8');
+    const sibBomMissingJs = path.join(sibBomWs, 'sib_missing.js');
+    fs.writeFileSync(sibBomMissingJs, 'const missing = 1;\n', 'utf8');
+    let crossBomRes = null;
+    srv.runXplanAudit({ workspace_path: bomWs, files: [sibBomMissingJs], format: 'json' }, res => { crossBomRes = JSON.parse(res.content[0].text); });
+    assert.strictEqual(crossBomRes.verdict, 'FAIL', 'Out-of-workspace BOM repo .js missing BOM must still FAIL under bomWs');
+    assert.ok(crossBomRes.findings.some(f => f.includes('MISSING_BOM')), `Expected MISSING_BOM on sibling BOM repo, got: ${JSON.stringify(crossBomRes.findings)}`);
+
     // Freshness checks for -mini siblings and Origin -> -mini mapping
     const freshWs = path.join(tmp18, 'xplan_fresh_ws');
     fs.mkdirSync(freshWs, { recursive: true });
