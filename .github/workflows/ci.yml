@@ -9,6 +9,10 @@ on:
       - main
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 permissions:
   contents: read
 
@@ -16,6 +20,7 @@ jobs:
   verify-fleet:
     name: Verify Fleet (${{ matrix.os }} / Node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -44,7 +49,7 @@ jobs:
           elif [[ "$RUNNER_OS" == "macOS" ]]; then
             brew install subversion
           elif [[ "$RUNNER_OS" == "Windows" ]]; then
-            choco install -y --no-progress svn
+            choco install -y --no-progress svn || (sleep 5 && choco install -y --no-progress svn)
             SVN_BIN_DIR=""
             for d in "/c/Program Files (x86)/Subversion/bin" "/c/Program Files/Subversion/bin" "/c/Program Files/SlikSvn/bin" "/c/Program Files (x86)/SlikSvn/bin" "/c/ProgramData/chocolatey/bin"; do
               if [[ -x "$d/svn.exe" && -x "$d/svnadmin.exe" ]]; then
@@ -85,6 +90,25 @@ jobs:
           echo "HOME=$ISOLATED_HOME" >> "$GITHUB_ENV"
           echo "USERPROFILE=$ISOLATED_HOME" >> "$GITHUB_ENV"
           echo "AGY_SKIP_MCP_REFRESH=1" >> "$GITHUB_ENV"
+
+      - name: Pre-warm Python stdlib interpreter
+        shell: bash
+        run: |
+          PREWARMED=0
+          CANDIDATES="python3 python"
+          if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
+            CANDIDATES="python python3"
+          fi
+          for cand in $CANDIDATES; do
+            PY_BIN="$(command -v "$cand" 2>/dev/null || true)"
+            if [[ -n "$PY_BIN" ]] && "$PY_BIN" -S -c "import ast, json, sys; print('Pre-warmed Python ' + sys.version.split()[0])" 2>/dev/null; then
+              PREWARMED=1
+              break
+            fi
+          done
+          if [[ "$PREWARMED" -ne 1 ]]; then
+            echo "Working Python interpreter not found on PATH (non-fatal)"
+          fi
 
       - name: Syntax check all MCP servers, bundle installers, and scripts
         shell: bash

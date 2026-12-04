@@ -15,9 +15,9 @@
     "pg_handlers.js": "9d88aabed37fdd2e857416a04a0f66468b9dc8dcb5a5dc66f7f72f1c471a45ba",
     "pg_state.js": "2b28c66fe8fb5d29b0ba21f56440890aeb8cb95e9e5a9f593efa1aee5ea7347c",
     "pg_telemetry.js": "946890c82dd153089b6f8edbfd890b1ddde9376025c6ec298210e550d4b7a4b0",
-    "pg_verifier.js": "a5e34ff57ec83fe56ebccf46ab80adfde408bb3fe8c52e1e043f0e338395d832",
+    "pg_verifier.js": "e651e36eefca44b7bd3c968b0cf347431eb753af783f0c13546a9733f18f10ea",
     "server.js": "2c07c3883cc79d34680e917b04c996ec044c3a7d06524f87e3651f608c6d012c",
     "uninstall.js": "2d4b78b4618fa53910d2ee6373a3163f49ba92d915beb447b75c9645afcb53a1",
-    "verify.js": "493fee9487c8380c0ea70f36933262dcd0f31ef0522641de3d99b34e5b70b6d7"
+    "verify.js": "2b4cf442c912573b98bae7adb85257aa380e2e2a44de528eebe43bbe84959858"
   }
 }

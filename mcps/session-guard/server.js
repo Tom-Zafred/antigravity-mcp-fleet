@@ -2491,7 +2491,7 @@ function handleReanchorConstraints(args, callback) {
 // Passive VCS check with conflict tripwire
 function detectVcs(wsPath, onComplete) {
   const vcs = findVcsRoot(wsPath);
-  const ioOpts = { cwd: vcs.root, timeout: 4000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 };
+  const ioOpts = { cwd: vcs.root, timeout: 15000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 };
   if (vcs.system === "svn") {
     execFile("svn", ["status"], ioOpts, (err, stdout, stderr) => {
       const modified = [];
@@ -2754,7 +2754,7 @@ function computeSanitisedWorkingTreeHash(wsPath) {
     const vcs = findVcsRoot(wsPath);
     if (!vcs || (vcs.system !== "svn" && vcs.system !== "git")) return "untracked";
     const root = vcs.root;
-    const spawnOpts = { cwd: root, encoding: "utf8", timeout: 2000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 };
+    const spawnOpts = { cwd: root, encoding: "utf8", timeout: 15000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 };
     const statusRes = vcs.system === "svn"
       ? spawnSync("svn", ["status"], spawnOpts)
       : spawnSync("git", ["status", "--porcelain"], spawnOpts);

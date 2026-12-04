@@ -105,21 +105,43 @@ function validatePatchedBuffersSyntax(memFiles, workspaceRoot = '') {
       'sys.stdout.write(json.dumps(errs))'
     ].join('\n');
     try {
-      const out = execFileSync('python', ['-c', pyScript], {
+      const pyExecOpts = {
         input: JSON.stringify(pyBatch),
         cwd: workspaceRoot || process.cwd(),
         encoding: 'utf8',
-        timeout: 15000,
+        timeout: 30000,
         windowsHide: true
-      });
-      const pyErrs = JSON.parse(String(out || '[]').trim() || '[]');
-      for (const pe of pyErrs) {
-        errors.push(`BLOCKED_BY_PATCH_SYNTAX_ERROR [${pe}]`);
+      };
+      const pyCandidates = [
+        ['python', ['-S', '-c', pyScript]],
+        ['python3', ['-S', '-c', pyScript]],
+        ['py', ['-3', '-S', '-c', pyScript]]
+      ];
+      let out = '';
+      let lastPyErr = null;
+      for (const [pyBin, pyArgs] of pyCandidates) {
+        try {
+          out = execFileSync(pyBin, pyArgs, pyExecOpts);
+          lastPyErr = null;
+          break;
+        } catch (candErr) {
+          lastPyErr = candErr;
+          if (!candErr || candErr.code !== 'ENOENT') throw candErr;
+        }
+      }
+      if (!lastPyErr) {
+        const pyErrs = JSON.parse(String(out || '[]').trim() || '[]');
+        for (const pe of pyErrs) {
+          errors.push(`BLOCKED_BY_PATCH_SYNTAX_ERROR [${pe}]`);
+        }
       }
     } catch (pyExecErr) {
-      // Only treat missing python gracefully; surface syntax failures
+      // Only degrade gracefully on ENOENT (no python installed); fail closed on timeout or SyntaxError
+      const errCode = pyExecErr && pyExecErr.code ? String(pyExecErr.code) : '';
       const stderr = pyExecErr && pyExecErr.stderr ? String(pyExecErr.stderr) : '';
-      if (stderr && /SyntaxError/i.test(stderr)) {
+      if (errCode === 'ETIMEDOUT') {
+        errors.push('BLOCKED_BY_PATCH_SYNTAX_ERROR [python_timeout]: Python AST syntax verifier timed out after 30000ms');
+      } else if (stderr && /SyntaxError/i.test(stderr)) {
         errors.push(`BLOCKED_BY_PATCH_SYNTAX_ERROR [python]: ${stderr.trim().slice(0, 200)}`);
       }
     }

@@ -64,7 +64,7 @@ runGate('1.2 Server Metadata (v3.10.0) & 11-Tool Manifest Parity', () => {
   const res = cp.spawnSync(process.execPath, [SERVER_PATH], {
     input: `${initReq}\n${listReq}\n`,
     encoding: 'utf8',
-    timeout: 4000,
+    timeout: 15000,
     maxBuffer: 10 * 1024 * 1024,
     windowsHide: true,
     env: { ...process.env, AGY_SKIP_MCP_REFRESH: '1' }
@@ -671,9 +671,9 @@ runGate('1.15 ANIR Plan Compiler, Tree-Hash Parity & Anti-Falsification Gate', (
       fs.mkdirSync(behavWs, { recursive: true });
       if (srv.getSanitisedTreeHash(behavWs) === 'untracked') {
         if (fs.existsSync(behavSvnRepo)) fs.rmSync(behavSvnRepo, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
-        cp.execFileSync('svnadmin', ['create', behavSvnRepo], { stdio: 'ignore', timeout: 5000, windowsHide: true });
+        cp.execFileSync('svnadmin', ['create', behavSvnRepo], { stdio: 'ignore', timeout: 20000, windowsHide: true });
         const repoUrl = require('node:url').pathToFileURL(behavSvnRepo).href;
-        cp.execFileSync('svn', ['checkout', repoUrl, behavWs], { stdio: 'ignore', timeout: 5000, windowsHide: true });
+        cp.execFileSync('svn', ['checkout', repoUrl, behavWs], { stdio: 'ignore', timeout: 20000, windowsHide: true });
       }
       fs.writeFileSync(behavTarget, 'const x = 1;\n', 'utf8');
       fs.writeFileSync(behavPlan, [

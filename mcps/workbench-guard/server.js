@@ -136,7 +136,7 @@ function computeContentTreeHash(workspaceRoot) {
     const isSvn = fs.existsSync(path.join(root, '.svn'));
     const isGit = fs.existsSync(path.join(root, '.git'));
     if (!isSvn && !isGit) return 'untracked';
-    const raw = execFileSync(isSvn ? 'svn' : 'git', isSvn ? ['status'] : ['status', '--porcelain'], { cwd: root, stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }).toString();
+    const raw = execFileSync(isSvn ? 'svn' : 'git', isSvn ? ['status'] : ['status', '--porcelain'], { cwd: root, stdio: ['ignore', 'pipe', 'ignore'], timeout: 15000 }).toString();
     const entries = raw.split(/\r?\n/).map(l => l.trim()).filter(l => {
       if (!l) return false;
       if (/(?:^|[\\\/])(?:scratch|temp|_tmp_|__mock_|\.system_generated|\.gemini)[\\\/]/i.test(l)) return false;
@@ -255,7 +255,7 @@ function auditTestSuiteMutations(workspaceRoot, rawDiffOverride) {
       const isGit = fs.existsSync(path.join(root, '.git'));
       if (isSvn || isGit) {
         const diffArgs = isSvn ? ['diff', '-x', '--ignore-eol-style'] : ['diff', '--ignore-space-at-eol'];
-        diffText = execFileSync(isSvn ? 'svn' : 'git', diffArgs, { cwd: root, stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000, maxBuffer: 10 * 1024 * 1024 }).toString();
+        diffText = execFileSync(isSvn ? 'svn' : 'git', diffArgs, { cwd: root, stdio: ['ignore', 'pipe', 'ignore'], timeout: 15000, maxBuffer: 10 * 1024 * 1024 }).toString();
       }
     }
     if (!diffText) return flags;
@@ -4028,7 +4028,7 @@ function extractAddedDiffLinesForFile(filePath) {
     const absFile = path.resolve(filePath);
     const vcs = findVcsRoot(path.dirname(absFile));
     if (!vcs || !vcs.vcsRoot) return { isTrackedModified: false, addedText: '', addedLineNumbers: [] };
-    const execOpts = { cwd: vcs.vcsRoot, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 8 * 1024 * 1024, timeout: 5000, windowsHide: true };
+    const execOpts = { cwd: vcs.vcsRoot, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 8 * 1024 * 1024, timeout: 15000, windowsHide: true };
     if (vcs.vcsType === 'svn') {
       const st = execFileSync('svn', ['status', absFile], execOpts).toString('utf8');
       if (!/^M/m.test(st)) return { isTrackedModified: false, addedText: '', addedLineNumbers: [] };
@@ -7026,7 +7026,7 @@ function runXplanAudit(args, callback) {
 
   const vcs = findVcsRoot(wsRoot);
   const vcsRoot = (vcs && vcs.vcsRoot) || wsRoot;
-  const execOpts = { cwd: vcsRoot, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 8 * 1024 * 1024, timeout: 5000, windowsHide: true };
+  const execOpts = { cwd: vcsRoot, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 8 * 1024 * 1024, timeout: 15000, windowsHide: true };
 
   // 1. Collect sprint diff targets & raw unversioned VCS candidates
   const targetSet = new Set();
@@ -7442,17 +7442,25 @@ function runXplanAudit(args, callback) {
       'print(json.dumps(fails))'
     ].join('\n');
     try {
-      const pyExecOpts = { input: JSON.stringify(pyLintTargets), encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, timeout: 10000, windowsHide: true };
+      const pyExecOpts = { input: JSON.stringify(pyLintTargets), encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, timeout: 30000, windowsHide: true };
+      const pyCandidates = [
+        ['python', ['-S', '-c', pyBatchScript]],
+        ['python3', ['-S', '-c', pyBatchScript]],
+        ['py', ['-3', '-S', '-c', pyBatchScript]]
+      ];
       let pyOut = '';
-      try {
-        pyOut = execFileSync('python', ['-c', pyBatchScript], pyExecOpts);
-      } catch (firstErr) {
-        if (firstErr && firstErr.code === 'ENOENT') {
-          pyOut = execFileSync('py', ['-3', '-c', pyBatchScript], pyExecOpts);
-        } else {
-          throw firstErr;
+      let lastPyErr = null;
+      for (const [pyBin, pyArgs] of pyCandidates) {
+        try {
+          pyOut = execFileSync(pyBin, pyArgs, pyExecOpts);
+          lastPyErr = null;
+          break;
+        } catch (candErr) {
+          lastPyErr = candErr;
+          if (!candErr || candErr.code !== 'ENOENT') throw candErr;
         }
       }
+      if (lastPyErr) throw lastPyErr;
       const parsedPyFails = JSON.parse((pyOut || '[]').trim() || '[]');
       if (Array.isArray(parsedPyFails)) {
         for (const pf of parsedPyFails) diffLintFails.push(pf);

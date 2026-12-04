@@ -56,7 +56,7 @@ runGate('1.2 Server Metadata & 27-Tool Manifest Parity (Stdio tools/list)', () =
   const res = cp.spawnSync(process.execPath, [SERVER_PATH], {
     input: `${initReq}\n${listReq}\n`,
     encoding: 'utf8',
-    timeout: 4000,
+    timeout: 15000,
     maxBuffer: 10 * 1024 * 1024,
     windowsHide: true,
     env: { ...process.env, AGY_SKIP_MCP_REFRESH: '1' }
@@ -1475,7 +1475,7 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
       const res = cp.spawnSync(process.execPath, [SERVER_PATH, ...args], {
         input,
         encoding: 'utf8',
-        timeout: 6000,
+        timeout: 15000,
         maxBuffer: 10 * 1024 * 1024,
         windowsHide: true,
         env

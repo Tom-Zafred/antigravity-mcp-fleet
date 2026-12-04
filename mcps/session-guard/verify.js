@@ -61,7 +61,7 @@ async function runGate(name, fn) {
     const res = cp.spawnSync(process.execPath, [SERVER_PATH], {
       input: `${initReq}\n${listReq}\n`,
       encoding: 'utf8',
-      timeout: 4000,
+      timeout: 15000,
       maxBuffer: 10 * 1024 * 1024,
       windowsHide: true,
       env: { ...process.env, AGY_SKIP_MCP_REFRESH: '1' }
@@ -513,7 +513,7 @@ async function runGate(name, fn) {
 
       // 7. JSON-RPC initialize serverInfo.version parity
       const initReq = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n';
-      const initOut = cp.execFileSync(process.execPath, [SERVER_PATH], { input: initReq, encoding: 'utf8', timeout: 5000 });
+      const initOut = cp.execFileSync(process.execPath, [SERVER_PATH], { input: initReq, encoding: 'utf8', timeout: 15000 });
       const initResp = JSON.parse(initOut.trim().split(/\r?\n/)[0]);
       assert.strictEqual(initResp.result.serverInfo.version, '2.6.1', 'MCP initialize must report serverInfo.version === 2.6.1');
     } finally {
@@ -1300,7 +1300,7 @@ async function runGate(name, fn) {
       const closeRes = cp.spawnSync(process.execPath, [SERVER_PATH], {
         input: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n',
         encoding: 'utf8',
-        timeout: 4000
+        timeout: 15000
       });
       assert.strictEqual(closeRes.status, 0, 'require.main rl.on("close") must exit cleanly with status 0');
 
