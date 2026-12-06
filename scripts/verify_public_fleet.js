@@ -53,7 +53,7 @@ const SERVER_SPECS = [
   {
     name: 'planning-guard',
     serverRel: 'mcps/planning-guard/server.js',
-    expectedTools: 11,
+    expectedTools: 12,
     docRels: ['mcps/planning-guard/README.md', 'rfcs/Antigravity_RFC_Two_Stage_Planning_and_Alignment.md']
   },
   {
@@ -112,6 +112,7 @@ const STANDALONE_PACKAGES = [
       'Antigravity_RFC_Two_Stage_Planning_and_Alignment.md': path.join(ROOT_DIR, 'rfcs', 'Antigravity_RFC_Two_Stage_Planning_and_Alignment.md'),
       'install.js': 'install.js',
       'uninstall.js': 'uninstall.js',
+      'pg_db.js': 'pg_db.js',
       'pg_state.js': 'pg_state.js',
       'pg_telemetry.js': 'pg_telemetry.js',
       'pg_defects.js': 'pg_defects.js',
@@ -262,12 +263,12 @@ function gate1LiveToolCountsVsDocs() {
       );
     }
   }
-  assert.strictEqual(totalTools, 67, `Expected 67 total fleet tools (27+7+11+22), got ${totalTools}`);
+  assert.strictEqual(totalTools, 68, `Expected 68 total fleet tools (27+7+12+22), got ${totalTools}`);
   for (const fleetRel of ['bundle/README.md', 'rfcs/Antigravity_Universal_Fleet_Suite.md']) {
     const fleetText = fs.readFileSync(path.join(ROOT_DIR, fleetRel), 'utf8');
     assert.ok(
-      fleetText.includes('`67`') || /\b67\s+(?:registered|total)\s+tools\b/i.test(fleetText),
-      `${fleetRel} must accurately state 67 total tools`
+      fleetText.includes('`68`') || /\b68\s+(?:registered|total)\s+tools\b/i.test(fleetText),
+      `${fleetRel} must accurately state 68 total tools`
     );
     for (const spec of SERVER_SPECS) {
       assert.ok(
@@ -276,7 +277,7 @@ function gate1LiveToolCountsVsDocs() {
       );
     }
   }
-  return `67 live stdio tools (27/7/11/22) + workbench-guard --profile=core (${coreCount} tools) verified`;
+  return `68 live stdio tools (27/7/12/22) + workbench-guard --profile=core (${coreCount} tools) verified`;
 }
 
 function gate2ZeroEvalCalls() {
@@ -409,12 +410,13 @@ function gate7StandaloneChecksumsAndTamperRejection() {
   return '4/4 checksums.json LF-normalised SHA-256 parity and 1-byte tamper CHECKSUM_MISMATCH rejection verified';
 }
 
-function gate8PlanningGuardExact89Exports() {
+function gate8PlanningGuardExact112Exports() {
   const pgServer = require(path.join(ROOT_DIR, 'mcps/planning-guard/server.js'));
   const exportCount = Object.keys(pgServer).length;
-  assert.strictEqual(exportCount, 89, `Expected exact 89 exports in mcps/planning-guard/server.js, got ${exportCount}`);
-  return 'Exact 89 exports verified in mcps/planning-guard/server.js';
+  assert.strictEqual(exportCount, 112, `Expected exact 112 exports in mcps/planning-guard/server.js, got ${exportCount}`);
+  return 'Exact 112 exports verified in mcps/planning-guard/server.js';
 }
+const gate8PlanningGuardExact103Exports = gate8PlanningGuardExact112Exports;
 
 function gate9CiWorkflowMatrixCheck() {
   const candidates = ['.github/workflows/ci.yml', 'public_repo/ci.yml'];
@@ -453,7 +455,7 @@ function runPublicFleetVerification() {
     ['Gate 5 (Threat Model in All Public Docs)', gate5ThreatModelPresentInAllPublicDocs],
     ['Gate 6 (Fixture Ephemeral CSPRNG Secret Hygiene)', gate6FixtureSecretHygiene],
     ['Gate 7 (4/4 Checksums & 1-Byte Tamper Rejection)', gate7StandaloneChecksumsAndTamperRejection],
-    ['Gate 8 (Exact 89 Planning-Guard Exports)', gate8PlanningGuardExact89Exports],
+    ['Gate 8 (Exact 112 Planning-Guard Exports)', gate8PlanningGuardExact112Exports],
     ['Gate 9 (3-OS CI Workflow Matrix)', gate9CiWorkflowMatrixCheck]
   ];
 
@@ -487,6 +489,7 @@ module.exports = {
   gate5ThreatModelPresentInAllPublicDocs,
   gate6FixtureSecretHygiene,
   gate7StandaloneChecksumsAndTamperRejection,
-  gate8PlanningGuardExact89Exports,
+  gate8PlanningGuardExact112Exports,
+  gate8PlanningGuardExact103Exports,
   gate9CiWorkflowMatrixCheck
 };

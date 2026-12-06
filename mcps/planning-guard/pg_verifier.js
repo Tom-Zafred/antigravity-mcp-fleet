@@ -1,6 +1,6 @@
 /**
- * planning-guard v3.10.0 - L1 Deterministic Blueprint & Patch Verifier (pg_verifier.js)
- * Architecture: Flat 7-File Acyclic DAG (L1: imports ./pg_state + Node builtins only)
+ * planning-guard v5.0.0 - L1 Deterministic Blueprint & Patch Verifier (pg_verifier.js)
+ * Architecture: Flat 8-File Acyclic DAG (L1: imports ./pg_state + Node builtins only)
  * Author: Tom Zafred (Biomed Systems Limited)
  */
 
@@ -231,7 +231,7 @@ function validateSweepDirectiveStrict(rawBody, workspaceRoot = '', stepNum = 1) 
     if (key === 'dir' || key === 'path' || key === 'scope') {
       parsed.dir = stripWrappingQuotes(rawVal).replace(/\\/g, '/');
       hasDir = true;
-    } else if (key === 'pattern') {
+    } else if (key === 'pattern' || key === 'regex' || key === 'match') {
       const rxMatch = rawVal.match(/^\/((?:\\.|[^/])+)\/([gimsuy]*)$/);
       if (rxMatch) {
         parsed.pattern = rxMatch[1];
@@ -241,21 +241,21 @@ function validateSweepDirectiveStrict(rawBody, workspaceRoot = '', stepNum = 1) 
       }
     } else if (key === 'flags') {
       parsed.flags = stripWrappingQuotes(rawVal);
-    } else if (key === 'expect_max' || key === 'expect') {
+    } else if (key === 'expect_max' || key === 'expect' || key === 'max') {
       const n = Number(stripWrappingQuotes(rawVal));
       if (!Number.isFinite(n) || n < 0) {
         errors.push(`BLOCKED_BY_INVALID_SWEEP_DIRECTIVE [Step ${stepNum}]: Invalid ${key}=${rawVal}.`);
       } else {
         parsed.expectMax = n;
       }
-    } else if (key === 'expect_min') {
+    } else if (key === 'expect_min' || key === 'min') {
       const n = Number(stripWrappingQuotes(rawVal));
       if (!Number.isFinite(n) || n < 0) {
-        errors.push(`BLOCKED_BY_INVALID_SWEEP_DIRECTIVE [Step ${stepNum}]: Invalid expect_min=${rawVal}.`);
+        errors.push(`BLOCKED_BY_INVALID_SWEEP_DIRECTIVE [Step ${stepNum}]: Invalid ${key}=${rawVal}.`);
       } else {
         parsed.expectMin = n;
       }
-    } else if (key === 'glob') {
+    } else if (key === 'glob' || key === 'ext') {
       parsed.glob = stripWrappingQuotes(rawVal);
     } else {
       unknownKeys.push(key);
@@ -264,7 +264,7 @@ function validateSweepDirectiveStrict(rawBody, workspaceRoot = '', stepNum = 1) 
 
   if (unknownKeys.length > 0) {
     errors.push(
-      `BLOCKED_BY_INVALID_SWEEP_DIRECTIVE [Step ${stepNum}]: Unknown key(s) in [SWEEP_${stepNum}]: ${unknownKeys.join(', ')}. Allowed keys: dir, path, scope, pattern, flags, expect_max, expect, expect_min, glob.`
+      `BLOCKED_BY_INVALID_SWEEP_DIRECTIVE [Step ${stepNum}]: Unknown key(s) in [SWEEP_${stepNum}]: ${unknownKeys.join(', ')}. Allowed keys: dir, path, scope, pattern, regex, match, flags, expect_max, expect, max, expect_min, min, glob, ext.`
     );
   }
   if (!parsed.pattern) {
@@ -336,6 +336,21 @@ function validateVerifyCmdSafe(cmd, stepNum = 1) {
   return { ok: errors.length === 0, errors };
 }
 
+function parseStepDepsTokensVerifier(rawStr, bucket) {
+  const s = String(rawStr || '').trim();
+  if (!s || /^(?:none|nil|null|-)$/i.test(s)) return;
+  const tokens = s.split(/[\s,;|]+/).map(t => t.replace(/^\[|\]$/g, '').trim()).filter(Boolean);
+  for (const tok of tokens) {
+    const m = tok.match(/^S?(-?\d+)$/i);
+    if (m) {
+      const n = parseInt(m[1], 10);
+      if (!bucket.deps.includes(n)) bucket.deps.push(n);
+    } else {
+      bucket.invalidDeps.push(tok);
+    }
+  }
+}
+
 function parsePlanStructure(mdText) {
   const lines = String(mdText || '').split(/\r?\n/);
   const steps = new Map();
@@ -350,6 +365,8 @@ function parsePlanStructure(mdText) {
         steps.set(curStep, {
           stepNum: curStep,
           header: line,
+          deps: [],
+          invalidDeps: [],
           ops: [],
           cmds: [],
           hygiene: [],
@@ -358,20 +375,94 @@ function parsePlanStructure(mdText) {
           probes: []
         });
       }
+      const depsInlineM = stepM[2].match(/\b(?:DEPS|DEPENDS_ON)\s*:\s*([^|\]]+)/i);
+      if (depsInlineM) {
+        parseStepDepsTokensVerifier(depsInlineM[1], steps.get(curStep));
+      }
       continue;
     }
     if (!curStep) continue;
     const bucket = steps.get(curStep);
 
-    // Classic v4.1 OP format: [OP_k.m: EDIT|WRITE file #Lstart-Lend | ANCHOR: "..." | SPEC: ...]
-    const opV41 = line.match(/^\[(OP_\d+\.\d+):\s+(EDIT|WRITE|DELETE)\s+([^\s\]|]+)(?:\s+#L(\d+)-L(\d+))?(.*)$/i);
+    const depsTagM = line.match(/^\[(?:DEPS|DEPENDS_ON)_(\d+)\s*:\s*(.+)\]$/i);
+    if (depsTagM) {
+      const targetStep = Number(depsTagM[1]);
+      const targetBucket = steps.get(targetStep) || bucket;
+      parseStepDepsTokensVerifier(depsTagM[2], targetBucket);
+      continue;
+    }
+
+    // Machine v5.0 ISA_OP format: [ISA_OP|seq|S<k>|VERB|file|locator|Lstart-end|SHA:hex|SPEC:...]
+    const isaWrapM = line.match(/^(?:[-*+]\s*)?`?\[ISA_OP\|(.+)\]`?$/i);
+    if (isaWrapM) {
+      const body = isaWrapM[1];
+      const specIdx = body.search(/\|SPEC\s*:/i);
+      const headStr = specIdx >= 0 ? body.slice(0, specIdx) : body;
+      let specText = specIdx >= 0 ? body.slice(specIdx).replace(/^\|SPEC\s*:\s*/i, '').trim() : '';
+      const parts = headStr.split('|').map(p => p.trim());
+      if (parts.length >= 4) {
+        const rawSeq = parts[0];
+        const stepMatch = parts[1].match(/^S?(\d+)$/i);
+        const verbMatch = parts[2].match(/^(EDIT|WRITE|CREATE|DELETE)$/i);
+        const relFile = parts[3].replace(/\\/g, '/').trim();
+        if (stepMatch && verbMatch && relFile) {
+          const targetStepNum = Number(stepMatch[1]);
+          const targetBucket = steps.get(targetStepNum) || bucket;
+          const normSeq = rawSeq.replace(/^OP_/i, '').trim();
+          const opId = normSeq.includes('.') ? `OP_${normSeq}` : `OP_${targetStepNum}.${normSeq || '1'}`;
+          let anchor = null;
+          let startLine = null;
+          let endLine = null;
+          let shaPrefix = null;
+          for (let j = 4; j < parts.length; j++) {
+            const tok = parts[j];
+            if (!tok) continue;
+            const lineM = tok.match(/^L(\d+)(?:-L?(\d+))?$/i);
+            if (lineM && startLine === null) {
+              startLine = Number(lineM[1]);
+              endLine = lineM[2] ? Number(lineM[2]) : startLine;
+              continue;
+            }
+            const shaM = tok.match(/^SHA\s*:\s*([a-f0-9]{6,64})$/i);
+            if (shaM && shaPrefix === null) {
+              shaPrefix = shaM[1].toLowerCase();
+              continue;
+            }
+            if (j === 4 && anchor === null) {
+              const unquoted = tok.replace(/^"([\s\S]*)"$/, '$1').trim();
+              anchor = unquoted || null;
+              continue;
+            }
+            specText = specText ? `${specText} | ${tok}` : tok;
+          }
+          const rawVerb50 = verbMatch[1].toUpperCase();
+          targetBucket.ops.push({
+            opId,
+            verb: rawVerb50 === 'CREATE' ? 'WRITE' : rawVerb50,
+            file: relFile,
+            anchor,
+            startLine,
+            endLine,
+            shaPrefix,
+            spec: specText,
+            allowLargeRefactor: /\bALLOW_LARGE_REFACTOR\b/i.test(line),
+            planLine: i + 1
+          });
+          continue;
+        }
+      }
+    }
+
+    // Classic v4.1 OP format: [OP_k.m: EDIT|WRITE|CREATE|DELETE file #Lstart-Lend | ANCHOR: "..." | SPEC: ...]
+    const opV41 = line.match(/^\[(OP_\d+\.\d+):\s+(EDIT|WRITE|CREATE|DELETE)\s+([^\s\]|]+)(?:\s+#L(\d+)-L(\d+))?(.*)$/i);
     if (opV41) {
       const rest = opV41[6] || '';
       const anchorM = rest.match(/\|\s*ANCHOR:\s*"((?:\\.|[^"])*)"/i);
       const specM = rest.match(/\|\s*SPEC:\s*(.+?)\]$/i);
+      const rawVerb41 = opV41[2].toUpperCase();
       bucket.ops.push({
         opId: opV41[1],
-        verb: opV41[2].toUpperCase(),
+        verb: rawVerb41 === 'CREATE' ? 'WRITE' : rawVerb41,
         file: opV41[3].replace(/\\/g, '/'),
         startLine: opV41[4] ? Number(opV41[4]) : null,
         endLine: opV41[5] ? Number(opV41[5]) : null,
@@ -384,11 +475,12 @@ function parsePlanStructure(mdText) {
     }
 
     // Machine v4.2 pipe format: [OP_k.m|EDIT|file|@sym:fn|L10-25|SHA:8]
-    const opV42 = line.match(/^\[(OP_\d+\.\d+)\|(EDIT|WRITE|DELETE)\|([^|\]]+)(?:\|([^|\]]*))?(?:\|L(\d+)-(\d+))?(?:\|SHA:([a-f0-9]{6,64}))?.*\]$/i);
+    const opV42 = line.match(/^\[(OP_\d+\.\d+)\|(EDIT|WRITE|CREATE|DELETE)\|([^|\]]+)(?:\|([^|\]]*))?(?:\|L(\d+)-(\d+))?(?:\|SHA:([a-f0-9]{6,64}))?.*\]$/i);
     if (opV42) {
+      const rawVerb42 = opV42[2].toUpperCase();
       bucket.ops.push({
         opId: opV42[1],
-        verb: opV42[2].toUpperCase(),
+        verb: rawVerb42 === 'CREATE' ? 'WRITE' : rawVerb42,
         file: opV42[3].trim().replace(/\\/g, '/'),
         anchor: opV42[4] ? opV42[4].trim() : null,
         startLine: opV42[5] ? Number(opV42[5]) : null,
@@ -440,77 +532,160 @@ function isLineCoveredBySpans(lineNum, spans) {
   return false;
 }
 
+function parseHygieneExemptions(mdText) {
+  const exemptAll = { bom: false, emdash: false, all: false, files: new Set() };
+  const matches = String(mdText || '').matchAll(/\[HYGIENE_EXEMPT\s*:\s*([^\]]+)\]/gi);
+  for (const m of matches) {
+    const body = String(m[1] || '').trim();
+    if (!body) continue;
+    const tokens = body.split(/[\s,|;]+/).map(t => t.trim()).filter(Boolean);
+    let sawSpecificToken = false;
+    for (const tok of tokens) {
+      if (/^(?:ALL|\*)$/i.test(tok)) {
+        exemptAll.all = true;
+        sawSpecificToken = true;
+      } else if (/^BOM$/i.test(tok)) {
+        exemptAll.bom = true;
+        sawSpecificToken = true;
+      } else if (/^!?(?:EMDASH|U\+2014)$/i.test(tok)) {
+        exemptAll.emdash = true;
+        sawSpecificToken = true;
+      } else if (/[A-Za-z0-9_.\-\/\\]+\.[A-Za-z0-9]+/.test(tok)) {
+        const norm = tok.replace(/^['"`]+|['"`]+$/g, '').replace(/\\/g, '/').toLowerCase();
+        exemptAll.files.add(norm);
+        exemptAll.files.add(path.basename(norm));
+        sawSpecificToken = true;
+      }
+    }
+    if (!sawSpecificToken) {
+      exemptAll.all = true;
+    }
+  }
+  return exemptAll;
+}
+
 function checkTargetFileHygienePreflight(mdText, workspaceRoot = '') {
   const issues = [];
   if (!workspaceRoot) return { ok: true, issues };
   const steps = parsePlanStructure(mdText);
+  const exemptions = parseHygieneExemptions(mdText);
+  const defaultHygieneExtRx = /\.(?:js|mjs|cjs|ts|cs|py|json|md)$/i;
+
+  // Track files explicitly configured with BOM=1 anywhere in the plan so implicit BOM=0 does not contradict BOM=1
+  const bom1DeclaredFiles = new Set();
+  for (const [stepNum, bucket] of steps.entries()) {
+    const stepOpTargets = bucket.ops.filter(op => op.verb !== 'DELETE').map(op => op.file);
+    for (const h of bucket.hygiene) {
+      const check = validateHygieneDirectiveStrict(h.raw, stepNum);
+      if (!check.ok || check.parsed.bom !== 1) continue;
+      const targets = check.parsed.file ? [check.parsed.file] : stepOpTargets;
+      for (const t of targets) bom1DeclaredFiles.add(String(t || '').replace(/\\/g, '/').toLowerCase());
+    }
+  }
+
+  const seenIssues = new Set();
+  const pushIssue = (msg) => {
+    if (!seenIssues.has(msg)) {
+      seenIssues.add(msg);
+      issues.push(msg);
+    }
+  };
 
   for (const [stepNum, bucket] of steps.entries()) {
-    if (bucket.hygiene.length === 0) continue;
-
-    // Group EDIT spans per file for this step
     const spansByFile = new Map();
+    const nonDeleteFiles = [];
+    const seenFilesInStep = new Set();
     for (const op of bucket.ops) {
-      if (op.verb === 'WRITE') continue;
+      if (op.verb === 'DELETE') continue;
       const list = spansByFile.get(op.file) || [];
-      list.push({ start: op.startLine, end: op.endLine });
+      if (op.verb === 'WRITE') {
+        list.push({ start: null, end: null });
+      } else {
+        list.push({ start: op.startLine, end: op.endLine });
+      }
       spansByFile.set(op.file, list);
+      if (!seenFilesInStep.has(op.file)) {
+        seenFilesInStep.add(op.file);
+        nonDeleteFiles.push(op.file);
+      }
     }
 
+    const inspectFileRule = (relFile, rule) => {
+      const normRelLower = String(relFile || '').replace(/\\/g, '/').toLowerCase();
+      if (exemptions.all || exemptions.files.has(normRelLower) || exemptions.files.has(path.basename(normRelLower))) {
+        return;
+      }
+      const absFile = path.isAbsolute(relFile) ? relFile : path.resolve(workspaceRoot, relFile);
+      if (!fs.existsSync(absFile)) return;
+      let buf;
+      try {
+        buf = fs.readFileSync(absFile);
+      } catch (_) {
+        return;
+      }
+      const spans = spansByFile.get(relFile) || [];
+      const hasBom = buf.length >= 3 && buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF;
+      if (rule.bom === 0 && !exemptions.bom && hasBom && !isLineCoveredBySpans(1, spans)) {
+        pushIssue(`PREFLIGHT_HYGIENE [Step ${stepNum} | ${relFile}]: Pre-existing UTF-8 BOM outside planned spans.`);
+      }
+      const txt = buf.toString('utf8');
+      const hasCrlf = /\r\n/.test(txt);
+      const lines = txt.split(/\r?\n/);
+      if (rule.eol === 'LF' && hasCrlf) {
+        const coversWhole = spans.some(sp => (sp.start === null && sp.end === null) || (sp.start === 1 && sp.end >= lines.length));
+        if (!coversWhole) {
+          pushIssue(`PREFLIGHT_HYGIENE [Step ${stepNum} | ${relFile}]: Pre-existing CRLF line endings outside planned spans.`);
+        }
+      }
+      if (rule.noEmdash && !exemptions.emdash) {
+        const uncoveredEm = [];
+        for (let li = 0; li < lines.length; li++) {
+          if (lines[li].includes('\u2014') && !isLineCoveredBySpans(li + 1, spans)) {
+            uncoveredEm.push(li + 1);
+          }
+        }
+        if (uncoveredEm.length > 0) {
+          pushIssue(`PREFLIGHT_HYGIENE [Step ${stepNum} | ${relFile}]: Pre-existing U+2014 em-dash(es) outside planned spans at line(s) ${uncoveredEm.slice(0, 8).join(', ')}.`);
+        }
+      }
+      if (rule.noNonAscii) {
+        const uncoveredNonAscii = [];
+        for (let li = 0; li < lines.length; li++) {
+          if (/[^\x00-\x7F]/.test(lines[li]) && !isLineCoveredBySpans(li + 1, spans)) {
+            uncoveredNonAscii.push(li + 1);
+          }
+        }
+        if (uncoveredNonAscii.length > 0) {
+          pushIssue(`PREFLIGHT_HYGIENE [Step ${stepNum} | ${relFile}]: Pre-existing non-ASCII char(s) outside planned spans at line(s) ${uncoveredNonAscii.slice(0, 8).join(', ')}.`);
+        }
+      }
+    };
+
+    const explicitRuleFiles = new Set();
     for (const h of bucket.hygiene) {
       const check = validateHygieneDirectiveStrict(h.raw, stepNum);
       if (!check.ok) continue;
       const rule = check.parsed;
-      const targetFiles = rule.file
-        ? [rule.file]
-        : Array.from(spansByFile.keys());
-
+      const targetFiles = rule.file ? [rule.file] : Array.from(spansByFile.keys());
       for (const relFile of targetFiles) {
-        const absFile = path.isAbsolute(relFile) ? relFile : path.resolve(workspaceRoot, relFile);
-        if (!fs.existsSync(absFile)) continue;
-        let buf;
-        try {
-          buf = fs.readFileSync(absFile);
-        } catch (_) {
-          continue;
-        }
-        const spans = spansByFile.get(relFile) || [];
-        const hasBom = buf.length >= 3 && buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF;
-        if (rule.bom === 0 && hasBom && !isLineCoveredBySpans(1, spans)) {
-          issues.push(`PREFLIGHT_HYGIENE [Step ${stepNum} | ${relFile}]: Pre-existing UTF-8 BOM outside planned spans.`);
-        }
-        const txt = buf.toString('utf8');
-        const hasCrlf = /\r\n/.test(txt);
-        const lines = txt.split(/\r?\n/);
-        if (rule.eol === 'LF' && hasCrlf) {
-          const coversWhole = spans.some(sp => sp.start === 1 && sp.end >= lines.length);
-          if (!coversWhole) {
-            issues.push(`PREFLIGHT_HYGIENE [Step ${stepNum} | ${relFile}]: Pre-existing CRLF line endings outside planned spans.`);
-          }
-        }
-        if (rule.noEmdash) {
-          const uncoveredEm = [];
-          for (let li = 0; li < lines.length; li++) {
-            if (lines[li].includes('\u2014') && !isLineCoveredBySpans(li + 1, spans)) {
-              uncoveredEm.push(li + 1);
-            }
-          }
-          if (uncoveredEm.length > 0) {
-            issues.push(`PREFLIGHT_HYGIENE [Step ${stepNum} | ${relFile}]: Pre-existing U+2014 em-dash(es) outside planned spans at line(s) ${uncoveredEm.slice(0, 8).join(', ')}.`);
-          }
-        }
-        if (rule.noNonAscii) {
-          const uncoveredNonAscii = [];
-          for (let li = 0; li < lines.length; li++) {
-            if (/[^\x00-\x7F]/.test(lines[li]) && !isLineCoveredBySpans(li + 1, spans)) {
-              uncoveredNonAscii.push(li + 1);
-            }
-          }
-          if (uncoveredNonAscii.length > 0) {
-            issues.push(`PREFLIGHT_HYGIENE [Step ${stepNum} | ${relFile}]: Pre-existing non-ASCII char(s) outside planned spans at line(s) ${uncoveredNonAscii.slice(0, 8).join(', ')}.`);
-          }
-        }
+        explicitRuleFiles.add(relFile);
+        inspectFileRule(relFile, rule);
       }
+    }
+
+    // Full-file !BOM & !EMDASH preflight for all non-deleted [OP] code/doc targets even when [HYGIENE_k] is omitted
+    for (const relFile of nonDeleteFiles) {
+      if (!defaultHygieneExtRx.test(relFile)) continue;
+      if (explicitRuleFiles.has(relFile)) continue;
+      const isBom1 = bom1DeclaredFiles.has(String(relFile || '').replace(/\\/g, '/').toLowerCase());
+      inspectFileRule(relFile, {
+        stepNum,
+        file: relFile,
+        bom: isBom1 ? 1 : 0,
+        eol: null,
+        noEmdash: true,
+        noNonAscii: false
+      });
     }
   }
 
@@ -1016,8 +1191,18 @@ function verifyBlueprintDeterministic(mdText, workspaceRoot = '', opts = {}) {
   }
 
   let totalCmds = 0;
+  let maxStepNum = 0;
+  const runtimeTargetFiles = [];
+  const runtimeTargetRx = /\.(?:config|asax|ashx|js)$/i;
+  const authCsRx = /(?:^|[\\\/])(?:auth|login|session|token|security|account|identity)[^\\\/]*\.cs$/i;
   for (const [stepNum, bucket] of steps.entries()) {
+    if (stepNum > maxStepNum) maxStepNum = stepNum;
     totalCmds += bucket.cmds.length;
+    for (const op of bucket.ops) {
+      if (op && op.file && (runtimeTargetRx.test(op.file) || authCsRx.test(op.file))) {
+        runtimeTargetFiles.push(op.file);
+      }
+    }
     if (bucket.ops.length === 0 && bucket.cmds.length === 0 && bucket.verifyCmds.length === 0) {
       blockers.push(`STEP_ZERO_OPS [Step ${stepNum}]: Step declares zero [OP], [CMD], and [VERIFY] directives.`);
     }
@@ -1039,6 +1224,21 @@ function verifyBlueprintDeterministic(mdText, workspaceRoot = '', opts = {}) {
     }
   }
 
+  const smokeExempt = /\[SMOKE_EXEMPT\s*:[^\]]*\]/i.test(text);
+  if (runtimeTargetFiles.length > 0 && !smokeExempt && maxStepNum > 0) {
+    const finalBucket = steps.get(maxStepNum);
+    const finalVerifies = finalBucket ? (finalBucket.verifyCmds || []) : [];
+    const hasBehaviouralVerify = finalVerifies.some(v => {
+      const c = String((v && v.cmd) || '').trim();
+      if (!c) return false;
+      const parts = splitUnquotedAnd(c);
+      return parts.some(seg => !/^\s*node(?:\.exe)?\s+--check\b/i.test(seg));
+    });
+    if (!hasBehaviouralVerify) {
+      warnings.push(`SMOKE_PROBE_ADVISORY: Plan targets runtime/UI/config/auth file(s) (${runtimeTargetFiles.slice(0, 3).join(', ')}) without a final-step behavioural [VERIFY_${maxStepNum}] or [SMOKE_EXEMPT: reason].`);
+    }
+  }
+
   const spanRes = verifyOpSpanCoverage(text, workspaceRoot);
   if (!spanRes.ok) blockers.push(...spanRes.issues);
   if (spanRes.checkedOps === 0 && totalCmds === 0) {
@@ -1047,6 +1247,136 @@ function verifyBlueprintDeterministic(mdText, workspaceRoot = '', opts = {}) {
 
   const preHyg = checkTargetFileHygienePreflight(text, workspaceRoot);
   if (!preHyg.ok) blockers.push(...preHyg.issues);
+
+  // Pre-CCPLAN Check (a): [CMD_k] side-effect & private-asset firewall
+  const cmdFirewallExempt = /\[CMD_FIREWALL_EXEMPT\b/i.test(text);
+  if (!cmdFirewallExempt) {
+    const privPathRx = /(?:^|[\s"'`=,(])(?:\.\/)?(?:private[\\\/]|secrets[\\\/]|\.env(?:\.[a-z0-9_-]+)?(?=$|[\s"'`,)\r\n])|credentials(?:\.(?:json|ya?ml|xml|txt|env|ini|cfg))?(?=$|[\s"'`,)\/\\\r\n]))/i;
+    const redirRx = /(?:^|\s)[12]?>>?\s*[^\s&|;]+/;
+    const rootDestRx = /\brm\s+-rf\s+(?:\/|[A-Za-z]:\\|\.\s*$|\.\.)|Remove-Item\b[^\r\n]*-Recurse[^\r\n]*(?:\/|[A-Za-z]:\\)/i;
+    const driveRootWriteRx = /(?:^|[\s"'`(])(?:[A-Za-z]:\\(?:\s|$|['"`])|\/(?:etc|usr|var|bin|sbin|root)\/)/;
+    for (const [stepNum, bucket] of steps.entries()) {
+      const declaredStepFiles = new Set(bucket.ops.map(o => String(o.file || '').replace(/\\/g, '/').toLowerCase()));
+      for (const cmdObj of bucket.cmds) {
+        const rawCmd = String((cmdObj && cmdObj.cmd) || '').trim();
+        if (!rawCmd) continue;
+        const unquotedCmd = stripQuotedStrings(rawCmd);
+        if (privPathRx.test(rawCmd)) {
+          blockers.push(`CMD_FIREWALL_BLOCKED [Step ${stepNum} | ${cmdObj.cmdId}]: [CMD] references restricted private/credential path (private/, .env, secrets/, or credentials).`);
+        }
+        if (redirRx.test(unquotedCmd) || rootDestRx.test(rawCmd) || driveRootWriteRx.test(rawCmd)) {
+          blockers.push(`CMD_FIREWALL_BLOCKED [Step ${stepNum} | ${cmdObj.cmdId}]: [CMD] performs unguarded shell redirection or root filesystem write.`);
+        }
+        const fsWriteMatch = rawCmd.match(/fs\.(?:writeFileSync|writeFile|appendFileSync)\s*\(\s*['"]([^'"]+)['"]/i);
+        if (fsWriteMatch) {
+          const targetArg = fsWriteMatch[1].replace(/\\/g, '/').replace(/^\.\//, '');
+          const isRootSingle = !targetArg.includes('/') && !declaredStepFiles.has(targetArg.toLowerCase());
+          if (isRootSingle || path.isAbsolute(targetArg)) {
+            blockers.push(`CMD_FIREWALL_BLOCKED [Step ${stepNum} | ${cmdObj.cmdId}]: [CMD] writes to undeclared root/absolute path "${targetArg}".`);
+          }
+        }
+      }
+    }
+  }
+
+  // Pre-CCPLAN Check (b): Manifest parity when WRITE creates mcps/planning-guard/pg_*.js
+  if (!/\[MANIFEST_PARITY_EXEMPT\b/i.test(text)) {
+    const createdPgModules = [];
+    const allPlannedTargets = new Set();
+    for (const bucket of steps.values()) {
+      for (const op of bucket.ops) {
+        if (!op || !op.file) continue;
+        const normFile = String(op.file).replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+        if (op.verb !== 'DELETE') allPlannedTargets.add(normFile);
+        if (op.verb === 'WRITE' && /^mcps\/planning-guard\/pg_[a-z0-9_]+\.js$/i.test(normFile)) {
+          createdPgModules.push(op.file);
+        }
+      }
+    }
+    if (createdPgModules.length > 0) {
+      const missingManifestFiles = [];
+      if (!allPlannedTargets.has('mcps/planning-guard/server.js')) missingManifestFiles.push('mcps/planning-guard/server.js');
+      if (!allPlannedTargets.has('mcps/planning-guard/install.js')) missingManifestFiles.push('mcps/planning-guard/install.js');
+      if (missingManifestFiles.length > 0) {
+        blockers.push(`MANIFEST_PARITY_MISSING: Blueprint creates ${createdPgModules.join(', ')} via WRITE without updating ${missingManifestFiles.join(' and ')} (or declaring [MANIFEST_PARITY_EXEMPT]).`);
+      }
+    }
+  }
+
+  // Pre-CCPLAN Check (c): Open-defect closure check when opts.openDefects is non-empty
+  const openDefectsList = Array.isArray(opts.openDefects)
+    ? opts.openDefects.filter(d => d && String(d.status || 'OPEN').toUpperCase() !== 'RESOLVED')
+    : [];
+  if (openDefectsList.length > 0) {
+    const allOps = [];
+    const allStepsArr = [];
+    const allCmds = [];
+    for (const bucket of steps.values()) {
+      allStepsArr.push(bucket);
+      for (const op of bucket.ops) {
+        if (op) allOps.push({ op, bucket });
+      }
+      for (const cmdObj of (bucket.cmds || [])) {
+        if (cmdObj && cmdObj.cmd) allCmds.push({ cmdObj, bucket });
+      }
+    }
+    const matchCmdFile = (normCmd, target) => {
+      if (!normCmd || !target) return false;
+      if (normCmd.includes(target)) return true;
+      const base = target.split('/').pop();
+      if (base && base.length >= 4) {
+        const escaped = base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (new RegExp(`(?:^|[^a-z0-9_./-])${escaped}(?:$|[^a-z0-9_.-])`, 'i').test(normCmd)) return true;
+      }
+      return false;
+    };
+    const unaddressed = [];
+    for (const def of openDefectsList) {
+      const defId = String(def.id || def.defect_id || '').trim();
+      const defFileRaw = String(def.file || def.target_file || '').trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+      const summaryFiles = [];
+      if (!defFileRaw && def.summary) {
+        const mFiles = String(def.summary).match(/\b[A-Za-z0-9_.\-\/\\]+\.(?:js|mjs|cjs|ts|cs|sql|py|json|md)\b/gi) || [];
+        for (const mf of mFiles) summaryFiles.push(mf.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase());
+      }
+      const matchFile = (opFile, target) => {
+        if (!opFile || !target) return false;
+        const a = opFile.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+        return a === target || a.endsWith('/' + target) || target.endsWith('/' + a);
+      };
+      const isFileless = !defFileRaw && summaryFiles.length === 0;
+      const remediationRx = /\b(?:remediat\w*|fix(?:ing|ed)?|defect|regression|bug)\b/i;
+      const isAddressed = allOps.some(({ op, bucket }) => {
+        if (defId && ((op.spec && op.spec.includes(defId)) || (op.anchor && op.anchor.includes(defId)) || (bucket.header && bucket.header.includes(defId)))) {
+          return true;
+        }
+        if (defFileRaw && matchFile(op.file, defFileRaw)) return true;
+        if (summaryFiles.some(sf => matchFile(op.file, sf))) return true;
+        if (isFileless) {
+          if (def.step != null && Number(def.step) === Number(bucket.stepNum)) return true;
+          if ((op.spec && remediationRx.test(op.spec)) || (bucket.header && remediationRx.test(bucket.header))) return true;
+        }
+        return false;
+      }) || allCmds.some(({ cmdObj, bucket }) => {
+        const rawCmd = String(cmdObj.cmd || '');
+        const normCmd = rawCmd.replace(/\\+/g, '/').toLowerCase();
+        if (defId && rawCmd.includes(defId)) return true;
+        if (defFileRaw && matchCmdFile(normCmd, defFileRaw)) return true;
+        if (summaryFiles.some(sf => matchCmdFile(normCmd, sf))) return true;
+        if (isFileless) {
+          if (def.step != null && Number(def.step) === Number(bucket.stepNum)) return true;
+          if ((bucket.header && remediationRx.test(bucket.header)) || remediationRx.test(rawCmd)) return true;
+        }
+        return false;
+      }) || (defId && allStepsArr.some(b => b.header && b.header.includes(defId)));
+      if (!isAddressed) {
+        unaddressed.push(defId || String(def.summary || 'OPEN_DEFECT').slice(0, 60));
+      }
+    }
+    if (unaddressed.length > 0) {
+      blockers.push(`BLOCKED_BY_UNADDRESSED_OPEN_DEFECTS: Open workspace defect(s) unaddressed by planned [OP]s: ${unaddressed.join(', ')}.`);
+    }
+  }
 
   let probeResults = [];
   if (opts.probeBaseline === true) {
@@ -1059,11 +1389,112 @@ function verifyBlueprintDeterministic(mdText, workspaceRoot = '', opts = {}) {
     }
   }
 
+  // Deterministic step_deps DAG cycle, self-dep, and invalid-step verification
+  const adj = new Map();
+  const sortedStepNums = Array.from(steps.keys()).sort((a, b) => a - b);
+  for (const sNum of sortedStepNums) {
+    const bucket = steps.get(sNum);
+    for (const badTok of (bucket.invalidDeps || [])) {
+      blockers.push(`BLOCKED_BY_STEP_DAG_CYCLE [Step ${sNum}]: Invalid dependency reference "${badTok}".`);
+    }
+    adj.set(sNum, [...(bucket.deps || [])]);
+  }
+  const addStepDepsInput = (stepKey, rawDeps) => {
+    const skClean = String(stepKey === null || stepKey === undefined ? '' : stepKey).trim();
+    const sNum = parseInt(skClean.replace(/^S/i, ''), 10);
+    if (!Number.isFinite(sNum)) {
+      if (skClean) {
+        blockers.push(`BLOCKED_BY_STEP_DAG_CYCLE: Invalid source step key "${skClean}" in stepDeps.`);
+      }
+      return;
+    }
+    if (!adj.has(sNum)) adj.set(sNum, []);
+    const arr = adj.get(sNum);
+    const parsedBucket = { deps: [], invalidDeps: [] };
+    if (Array.isArray(rawDeps)) {
+      for (const d of rawDeps) {
+        if (d === null || d === undefined) continue;
+        parseStepDepsTokensVerifier(String(d), parsedBucket);
+      }
+    } else if (rawDeps !== null && rawDeps !== undefined) {
+      parseStepDepsTokensVerifier(String(rawDeps), parsedBucket);
+    }
+    for (const badTok of parsedBucket.invalidDeps) {
+      blockers.push(`BLOCKED_BY_STEP_DAG_CYCLE [Step ${sNum}]: Invalid dependency reference "${badTok}".`);
+    }
+    for (const dn of parsedBucket.deps) {
+      if (!arr.includes(dn)) arr.push(dn);
+    }
+  };
+  if (opts.stepDeps && typeof opts.stepDeps === 'object') {
+    if (opts.stepDeps instanceof Map) {
+      for (const [k, v] of opts.stepDeps.entries()) addStepDepsInput(k, v);
+    } else if (Array.isArray(opts.stepDeps)) {
+      for (const row of opts.stepDeps) {
+        if (Array.isArray(row) && row.length >= 2) {
+          const depsVal = (row.length === 2 && Array.isArray(row[1])) ? row[1] : row.slice(1);
+          addStepDepsInput(row[0], depsVal);
+        } else if (row && typeof row === 'object') {
+          const sk = row.step ?? row.stepNum ?? row.step_num;
+          const dv = row.deps ?? row.depends_on ?? row.dependsOn ?? [];
+          if (sk !== undefined && sk !== null) addStepDepsInput(sk, dv);
+        }
+      }
+    } else {
+      for (const [k, v] of Object.entries(opts.stepDeps)) addStepDepsInput(k, v);
+    }
+  }
+  for (const [sNum, depNums] of adj.entries()) {
+    if (!Number.isFinite(sNum) || sNum < 1 || !steps.has(sNum)) {
+      blockers.push(`BLOCKED_BY_STEP_DAG_CYCLE [Step ${sNum}]: Step dependency entry references invalid or non-existent step "${sNum}".`);
+    }
+    for (const depNum of depNums) {
+      if (!Number.isFinite(depNum) || depNum < 1 || !steps.has(depNum)) {
+        blockers.push(`BLOCKED_BY_STEP_DAG_CYCLE [Step ${sNum}]: Dependency references invalid or non-existent step "${depNum}".`);
+      } else if (depNum === sNum) {
+        blockers.push(`BLOCKED_BY_STEP_DAG_CYCLE [Step ${sNum}]: Self-dependency detected (S${sNum} -> S${sNum}).`);
+      }
+    }
+  }
+  const dfsState = new Map();
+  const dfsStack = [];
+  const reportedCycles = new Set();
+  const visitDag = (u) => {
+    dfsState.set(u, 1);
+    dfsStack.push(u);
+    const deps = adj.get(u) || [];
+    for (const v of deps) {
+      if (!steps.has(v) || v === u) continue;
+      const st = dfsState.get(v) || 0;
+      if (st === 1) {
+        const idx = dfsStack.indexOf(v);
+        const chain = [...dfsStack.slice(idx), v].map(n => `S${n}`).join(' -> ');
+        if (!reportedCycles.has(chain)) {
+          reportedCycles.add(chain);
+          blockers.push(`BLOCKED_BY_STEP_DAG_CYCLE: Cyclic step dependency detected (${chain}).`);
+        }
+      } else if (st === 0) {
+        visitDag(v);
+      }
+    }
+    dfsStack.pop();
+    dfsState.set(u, 2);
+  };
+  for (const sNum of sortedStepNums) {
+    if ((dfsState.get(sNum) || 0) === 0) {
+      visitDag(sNum);
+    }
+  }
+
   const ok = blockers.length === 0;
+  const blockersAnir = blockers
+    .slice(0, 12)
+    .map((b, idx) => `[BLOCKER_${idx + 1}: ${String(b || '').replace(/\s+/g, ' ').trim().slice(0, 220)}]`);
   const summaryAnir = `[VERIFY_BLUEPRINT | STATUS: ${ok ? 'PASS' : 'FAIL'} | OPS: ${spanRes.checkedOps} | BLOCKERS: ${blockers.length} | WARNINGS: ${warnings.length}]`;
   return {
     ok,
     blockers,
+    blockersAnir,
     warnings,
     checkedOps: spanRes.checkedOps,
     probeResults,

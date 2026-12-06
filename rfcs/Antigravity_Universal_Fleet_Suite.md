@@ -1,7 +1,7 @@
 # Antigravity Universal Fleet Suite (/agyfleet)
 
 **Document Identifier**: `RFC-AGY-2026-UNIVERSAL-FLEET-SUITE`  
-**Version**: `2.1.0`  
+**Version**: `2.4.0`  
 **Author**: Tom Zafred  
 **Originating Research Sponsor**: Biomed Systems Limited (UK)  
 **Status**: Implemented & Operational  
@@ -18,10 +18,10 @@ This component is part of the **Google Antigravity Enterprise Architecture Fleet
 
 | Component | Focus / Architecture | Version | Standalone Gist | Turnkey 1-Line Remote Bootstrap |
 | :--- | :--- | :---: | :---: | :--- |
-| **Universal Fleet Suite** | Full Fleet Orchestrator (`/agyfleet`) | `v2.1.0` | [`e8529ed3`](https://gist.github.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d/raw/install.js \| node` |
-| **RFC-001: workbench-guard** | Fast Toolchain, Diff-Scoped Gate & 1-Call XPLAN Audit | `v1.9.0` | [`770b1de8`](https://gist.github.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7/raw/install.js \| node` |
-| **RFC-002: session-guard** | Live Token Context Watchdog, SEP-1865 Cockpit & Handoff | `v2.6.1` | [`fd61ce85`](https://gist.github.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6/raw/install.js \| node` |
-| **RFC-003: planning-guard** | Flat 7-File Modular Runtime, Machine Verifier, Zero-Roundtrip Auto-CCPLAN & Defect Ledger | `v3.10.0` | [`8b9baeb3`](https://gist.github.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e/raw/install.js \| node` |
+| **Universal Fleet Suite** | Full Fleet Orchestrator (`/agyfleet`) | `v2.4.0` | [`e8529ed3`](https://gist.github.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d/raw/install.js \| node` |
+| **RFC-001: workbench-guard** | Fast Toolchain, Diff-Scoped Gate & Multi-Wave XPLAN Audit | `v1.11.0` | [`770b1de8`](https://gist.github.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7/raw/install.js \| node` |
+| **RFC-002: session-guard** | Live Token Context Watchdog, SEP-1865 Cockpit, Wave Handoff & SQLite WAL Reader | `v2.9.0` | [`fd61ce85`](https://gist.github.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6/raw/install.js \| node` |
+| **RFC-003: planning-guard** | Flat 8-File SQLite `plans.db` v3 & ANIR-ISA v5.0 Plan VM, Step DAG, FTS5 Defect Memory & 12 Tools | `v5.0.0` | [`8b9baeb3`](https://gist.github.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e/raw/install.js \| node` |
 | **RFC-004: governance-guard** | 3-Tier Enterprise ANIR Rule Engine | `v1.8.0` | [`7be8e3ef`](https://gist.github.com/Tom-Zafred/7be8e3efcf9b76d27945eaa3dc44ae49) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/7be8e3efcf9b76d27945eaa3dc44ae49/raw/install.js \| node` |
 
 ---
@@ -36,10 +36,10 @@ As autonomous AI coding agents operating within Google Antigravity and the broad
 3. **Aimless Execution Drift**: Agents executing unaligned, non-deterministic tasks without human-in-the-loop review, or falsifying synthetic test approval.
 4. **Governance & Multi-Repository Drift**: In multi-repository enterprise environments, prompt rules drift, hardlinks sever upon Git branch checkout, and deterministic, attributable audit trails across distributed engineering teams are lost.
 
-To solve this four-part crisis, the **Antigravity Defensive Fleet** was engineered as four specialised, standalone Model Context Protocol servers operating as a **deterministic control plane wrapping a probabilistic LLM** (`67` registered tools total):
+To solve this four-part crisis, the **Antigravity Defensive Fleet** was engineered as four specialised, standalone Model Context Protocol servers operating as a **deterministic control plane wrapping a probabilistic LLM** (`68` registered tools total):
 - **`workbench-guard` (RFC-001, `27` tools)**: Sub-millisecond LRU search caching, compiler gating, heuristic/structural symbol scanning, asset minification, and 256-bit HMAC execution receipts.
 - **`session-guard` (RFC-002, `7` tools)**: Real-time context watchdog, incremental delta byte scanning, SEP-1865 cockpit, and turnkey session continuity (`/migrate`).
-- **`planning-guard` (RFC-003, `11` tools)**: Deterministic two-stage planning gate, cascading DAG rollbacks, defect ledger, and 256-bit HMAC receipt enforcement.
+- **`planning-guard` (RFC-003, `12` tools)**: Deterministic two-stage planning gate with flat 8-file SQLite `plans.db` (`pg_db.js`), `112` exports, cascading DAG rollbacks, defect ledger, 256-bit HMAC receipt enforcement, and automatic post-job `VACUUM`.
 - **`governance-guard` (RFC-004, `22` tools)**: Multi-repository ANIR rule compilation, hardlink synchronisation, and zero-touch pre-commit sentinels.
 
 The **Universal `/agyfleet` Suite Engine** provides the unified, friction-free delivery pipeline, autonomous lifecycle management, and legal protection framework for the entire fleet in a single 1-line turnkey command.
@@ -157,7 +157,7 @@ Unlike naive scripts that overwrite files indiscriminately, `/agyfleet update` i
 
 The `/agyfleet doctor` diagnostic pipeline executes five deterministic checks (failing truthfully with non-zero exit code when any check fails):
 1. **Daemon Connectivity**: Spawns each registered MCP via standard input/output (`stdio`) and requires a real JSON-RPC 2.0 `initialize` response (`responded === true`) within the handshake timeout.
-2. **Tool Schema Validation**: Validates deployed `.json` tool schemas (`name` + `parameters`) on disk against all registered tools declared in `FLEET_MANIFEST` (`67` tools across the four servers: `27` + `7` + `11` + `22`).
+2. **Tool Schema Validation**: Validates deployed `.json` tool schemas (`name` + `parameters`) on disk against all registered tools declared in `FLEET_MANIFEST` (`68` tools across the four servers: `27` + `7` + `12` + `22`).
 3. **Hardlink Integrity**: Inspects local `AGENTS.md` in the active working directory and fails if `nlink === 1` (standalone copy rather than hardlink); passes when hardlinked (`nlink > 1`) or unmanaged.
 4. **Developer Toolchain Path Audit**: Verifies Node.js runtime `>= v18` (required) and checks system `PATH` for optional `rg` (Ripgrep, with native Node fallback if absent).
 5. **Config JSON Sanitisation**: Verifies that `mcp_config.json` exists, parses as valid JSON without corruption, and has at least one registered Fleet Guard (`registered.length > 0`).
@@ -192,9 +192,9 @@ curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/e8529ed33c82a4831912de1
 
 The software in this Gist is provided **100% free and open-source under the MIT Licence**. For engineering organisations worldwide (UK, EU, US & APAC) requiring bespoke integration or dedicated architectural support across **Google Antigravity, Claude, Cursor, and Enterprise MCP environments**, **Biomed Systems Limited** provides fixed-scope commercial engagement packages:
 
-1. **[Package A — Agentic Workflow & Token-Efficiency Audit · `ENQ-AUDIT`](https://biobanking.co.uk/contact)**: Forensic analysis of agentic IDE workflows, eliminating timeout stalls and context bloat, compiling sprawling instruction files into deterministic ANIR rule hierarchies (`governance-guard`), and deploying two-stage execution guardrails (`planning-guard`).
-2. **[Package B — Turnkey Custom MCP Server Engineering · `ENQ-MCP`](https://biobanking.co.uk/contact)**: Fixed-scope, zero-dependency Node.js (`stdio` JSON-RPC 2.0) Model Context Protocol servers connecting autonomous coding agents safely to internal databases, proprietary APIs, and enterprise build pipelines with mechanical execution gates.
-3. **[Package C — Private Enterprise Fleet Customisation & Multi-Repo Rollout · `ENQ-FLEET`](https://biobanking.co.uk/contact)**: Custom multi-repository governance policies, pre-commit sentinels, and tailored turnkey team installers (`install.js` / `uninstall.js`) for internal engineering teams.
+1. **[Package A - Agentic Workflow & Token-Efficiency Audit · `ENQ-AUDIT`](https://biobanking.co.uk/contact)**: Forensic analysis of agentic IDE workflows, eliminating timeout stalls and context bloat, compiling sprawling instruction files into deterministic ANIR rule hierarchies (`governance-guard`), and deploying two-stage execution guardrails (`planning-guard`).
+2. **[Package B - Turnkey Custom MCP Server Engineering · `ENQ-MCP`](https://biobanking.co.uk/contact)**: Fixed-scope, zero-dependency Node.js (`stdio` JSON-RPC 2.0) Model Context Protocol servers connecting autonomous coding agents safely to internal databases, proprietary APIs, and enterprise build pipelines with mechanical execution gates.
+3. **[Package C - Private Enterprise Fleet Customisation & Multi-Repo Rollout · `ENQ-FLEET`](https://biobanking.co.uk/contact)**: Custom multi-repository governance policies, pre-commit sentinels, and tailored turnkey team installers (`install.js` / `uninstall.js`) for internal engineering teams.
 
 > **Enquiry Routing Note**: Enquiries submit via **Biomed Systems Limited's** unified TLS-encrypted portal (`https://biobanking.co.uk/contact`, zero exposed email addresses). Quote **`ENQ-AUDIT`**, **`ENQ-MCP`**, or **`ENQ-FLEET`** in your message for priority architectural triage.
 
@@ -215,7 +215,7 @@ The software in this Gist is provided **100% free and open-source under the MIT 
 | :--- | :--- | :--- |
 | **"Why Exit Scripts Are Too Late"** | Why post-write exit hooks fail after context compaction, a Pre-Tool Gate blocking bad writes and config self-edits, and a `0.072ms` p50 Node.js compaction watchdog (`session-guard` `v2.5.0` & `planning-guard`). | [DEV.to #5084628](https://dev.to/tomzafred/why-exit-scripts-are-too-late-stopping-post-compaction-retry-spirals-in-coding-agents-41le) |
 | **"The Pink Elephant in the Token Window"** | Why Transformer self-attention and context compaction degrade negative `"DO NOT"` system-prompt rules, with deterministic out-of-band MCP guardrails and ANIR compilation (`governance-guard` & `session-guard`). | [DEV.to #4948418](https://dev.to/tomzafred/the-pink-elephant-in-the-token-window-why-transformer-self-attention-hates-your-do-not-rules-569a) |
-| **"All 42 Tests Passed" — And the Feature Didn't Work** | Eliminating vacuous 0-assertion test passes, inline eval spoofing, and synthetic agent verification theatre via cryptographic execution receipts (`workbench-guard` & `planning-guard`). | [Discuss AI Forum #195955](https://discuss.ai.google.dev/t/all-42-tests-passed-and-the-feature-didnt-work-how-i-stopped-my-coding-agent-from-faking-test-results/195955?u=dllhell) |
+| **"All 42 Tests Passed" - And the Feature Didn't Work** | Eliminating vacuous 0-assertion test passes, inline eval spoofing, and synthetic agent verification theatre via cryptographic execution receipts (`workbench-guard` & `planning-guard`). | [Discuss AI Forum #195955](https://discuss.ai.google.dev/t/all-42-tests-passed-and-the-feature-didnt-work-how-i-stopped-my-coding-agent-from-faking-test-results/195955?u=dllhell) |
 | **Desktop IDE Performance, WAL I/O & Memory Limits** | Mitigating 30 GiB/day SQLite WAL write amplification, LSP memory bloat, and silent context window compaction drift in long-running agentic sessions (`session-guard` & `governance-guard`). | [Discuss AI Forum #192071](https://discuss.ai.google.dev/t/desktop-app-performance-and-memory-limits/192071/2?u=dllhell) |
 | **Universal Fleet Suite (`/agyfleet`)** | Zero-dependency Node.js (`stdio` JSON-RPC 2.0) 1-line orchestrator for all 4 MCP governance & verification servers. | [Gist `e8529ed3`](https://gist.github.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d) |
 

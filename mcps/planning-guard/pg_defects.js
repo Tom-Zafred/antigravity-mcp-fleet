@@ -1,6 +1,6 @@
 /**
- * planning-guard v3.10.0 - L1 Persistent Defect Ledger & Boot-Hash Stale-MCP Sentinel (pg_defects.js)
- * Architecture: Flat 7-File Acyclic DAG (L1: imports ./pg_state + Node builtins only)
+ * planning-guard v5.0.0 - L1 Persistent Defect Ledger & Boot-Hash Stale-MCP Sentinel (pg_defects.js)
+ * Architecture: Flat 8-File Acyclic DAG (L1: imports ./pg_state + Node builtins only)
  * Author: Tom Zafred (Biomed Systems Limited)
  */
 
@@ -14,6 +14,7 @@ const DEFAULT_RUNTIME_MODULES = Object.freeze([
   'pg_telemetry.js',
   'pg_defects.js',
   'pg_verifier.js',
+  'pg_db.js',
   'pg_compiler.js',
   'pg_handlers.js',
   'server.js'
@@ -86,19 +87,40 @@ function readAllDefectRecords(ledgerPath = getDefectLedgerPath()) {
   return byId;
 }
 
+function extractDefectSeverity(text, explicitSeverity = null, fallbackSeverity = 'P1') {
+  const normExplicit = String(explicitSeverity || '').trim().toUpperCase();
+  if (/^P[012]$/.test(normExplicit)) return normExplicit;
+  if (/^(?:CRITICAL|BLOCKER|HIGHEST|SEV0)$/.test(normExplicit)) return 'P0';
+  if (/^(?:MAJOR|HIGH|SEV1)$/.test(normExplicit)) return 'P1';
+  if (/^(?:MINOR|NIT|LOW|COSMETIC|SEV2)$/.test(normExplicit)) return 'P2';
+  const rawText = String(text || '');
+  const tagMatch = rawText.match(/(?:^|[\s\[(|:])(P[012])(?:\b|[\]):|])/i);
+  if (tagMatch) return tagMatch[1].toUpperCase();
+  if (/(?:^|[\s\[(|:])(?:CRITICAL|BLOCKER)(?:\b|[\]):|])/i.test(rawText)) return 'P0';
+  if (/(?:^|[\s\[(|:])(?:NIT|MINOR|LOW)(?:\b|[\]):|])/i.test(rawText)) return 'P2';
+  const fb = String(fallbackSeverity || 'P1').trim().toUpperCase();
+  return /^P[012]$/.test(fb) ? fb : 'P1';
+}
+
 function normaliseDefectInput(item, opts = {}) {
   const wsHash = opts.workspaceHash || computeWorkspaceHash(opts.workspaceRoot);
   const nowIso = new Date().toISOString();
+  const optWave = opts.wave_num !== undefined ? opts.wave_num : opts.waveNum;
+  const optPass = opts.remediation_pass !== undefined ? opts.remediation_pass : opts.remediationPass;
   if (typeof item === 'string') {
     const summary = item.trim();
     if (!summary) return null;
     const id = 'DEF-' + crypto.createHash('sha256').update(`${wsHash}|${summary}`).digest('hex').slice(0, 8);
+    const waveNum = Number.isFinite(Number(optWave)) ? Math.max(1, parseInt(optWave, 10)) : null;
+    const remPass = Number.isFinite(Number(optPass)) ? Math.max(0, parseInt(optPass, 10)) : null;
     return {
       id,
       status: 'OPEN',
-      severity: opts.severity || 'P1',
+      severity: extractDefectSeverity(summary, null, opts.severity || 'P1'),
       step: opts.step != null ? Number(opts.step) : null,
       file: opts.file || null,
+      wave_num: waveNum,
+      remediation_pass: remPass,
       summary,
       source: opts.source || 'planning-guard',
       workspace_hash: wsHash,
@@ -114,12 +136,18 @@ function normaliseDefectInput(item, opts = {}) {
     const id = item.id
       ? String(item.id).trim()
       : 'DEF-' + crypto.createHash('sha256').update(`${itemWsHash}|${summary}`).digest('hex').slice(0, 8);
+    const rawWave = item.wave_num !== undefined ? item.wave_num : (item.waveNum !== undefined ? item.waveNum : optWave);
+    const rawPass = item.remediation_pass !== undefined ? item.remediation_pass : (item.remediationPass !== undefined ? item.remediationPass : optPass);
+    const waveNum = Number.isFinite(Number(rawWave)) && rawWave !== null ? Math.max(1, parseInt(rawWave, 10)) : null;
+    const remPass = Number.isFinite(Number(rawPass)) && rawPass !== null ? Math.max(0, parseInt(rawPass, 10)) : null;
     return {
       id,
       status: 'OPEN',
-      severity: String(item.severity || opts.severity || 'P1').toUpperCase(),
+      severity: extractDefectSeverity(summary, item.severity, opts.severity || 'P1'),
       step: item.step != null ? Number(item.step) : (opts.step != null ? Number(opts.step) : null),
       file: item.file || opts.file || null,
+      wave_num: waveNum,
+      remediation_pass: remPass,
       summary,
       source: item.source || opts.source || 'planning-guard',
       workspace_hash: itemWsHash,
@@ -233,12 +261,18 @@ function resolveDefectsByWorkspace(workspaceRoot, resolution = 'XPLAN_PASS', opt
 
 function formatDefectLedgerAnir(defects = []) {
   if (!Array.isArray(defects) || defects.length === 0) return '';
+  const counts = { P0: 0, P1: 0, P2: 0 };
+  for (const d of defects) {
+    const sev = String((d && d.severity) || 'P1').toUpperCase();
+    if (Object.prototype.hasOwnProperty.call(counts, sev)) counts[sev]++;
+    else counts.P1++;
+  }
   const preview = defects
     .slice(0, 5)
     .map(d => `${d.id}(${d.severity || 'P1'}):${String(d.summary || '').slice(0, 90)}`)
     .join(' ; ');
   const more = defects.length > 5 ? ` (+${defects.length - 5} more)` : '';
-  return `[DEFECT_LEDGER: ${defects.length} OPEN | ${preview}${more}]`;
+  return `[DEFECT_LEDGER: ${defects.length} OPEN | P0:${counts.P0} P1:${counts.P1} P2:${counts.P2} | ${preview}${more}]`;
 }
 
 function sha256File(absPath) {

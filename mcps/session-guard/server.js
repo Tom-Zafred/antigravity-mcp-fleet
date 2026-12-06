@@ -27,7 +27,7 @@ const readline = require("readline");
 const crypto = require("crypto");
 const { pathToFileURL } = require("url");
 
-const SERVER_VERSION = "2.6.1";
+const SERVER_VERSION = "2.9.0";
 const PARENT_PID_AT_BOOT = process.ppid;
 const HOST_MEMORY_TTL_MS = 60000;
 const HEAVY_CONTEXT_MIGRATE_BYTES = 160 * 1024;
@@ -1455,7 +1455,7 @@ function handleGetHealth(args, callback) {
         ? "compact"
         : (args.compact === false || args.compact === "false" ? "markdown" : "anir"));
 
-  const emitHealthWithOptionalResume = (baseText, resolvedConvId) => {
+  const emitHealthWithOptionalResume = (baseText, resolvedConvId, detectedTier) => {
     if (!wantResume) {
       callback({ content: [{ type: "text", text: baseText }] });
       return;
@@ -1464,6 +1464,7 @@ function handleGetHealth(args, callback) {
       workspace_path: args.workspace_path,
       channel_name: args.channel_name,
       resuming_conversation_id: args.resuming_conversation_id || (typeof args.conversation_id === "string" && args.conversation_id.trim()) || resolvedConvId,
+      active_tier: String(detectedTier || "UNK").toUpperCase(),
       format: (formatMode === "compact" || formatMode === "markdown") ? "json" : "anir"
     };
     handleResumeState(resumeArgs, (resumeRes) => {
@@ -1496,7 +1497,7 @@ function handleGetHealth(args, callback) {
       const staleCheck = checkMcpProcessStaleness();
       const staleTag = staleCheck.stale ? "|STALE_MCP" : "";
       const fallbackSg2 = `[SG2|ST:OK|M:UNK|T:1/70|KB:0/800|TOK:0/230000|PCT:0|V:4K|ETR:69|CMP:LOW|UP:OK|EST:$0.00${staleTag}|ACT:OK]`;
-      emitHealthWithOptionalResume(fallbackSg2, transcriptInfo.conversationId);
+      emitHealthWithOptionalResume(fallbackSg2, transcriptInfo.conversationId, "UNK");
       return;
     }
     callback({
@@ -2397,15 +2398,16 @@ function handleGetHealth(args, callback) {
       Boolean(args.toolSummary) ||
       modelInfo.tierCode !== "UNK"
     );
+    const detectedTier = (modelInfo && modelInfo.tierCode) || "UNK";
     if (shouldEmitAnir) {
-      emitHealthWithOptionalResume(sg2Line, transcriptInfo.conversationId);
+      emitHealthWithOptionalResume(sg2Line, transcriptInfo.conversationId, detectedTier);
       return;
     }
 
     if (isCompact) {
       const actionCode = retiredModel ? "SWITCH_MODEL" : (status === "HEALTHY" ? (apiEofStorm ? "MIGRATE_EOF" : "CONTINUE") : ((status === "MILESTONE_REACHED" || status === "PREFIX_TRUNCATED" || status === "WARNING_TIER_1") ? "MIGRATE_RECOMMENDED" : "MIGRATE_CRITICAL"));
       const compactLine = `[HEALTH: ${status} | Risk: ${compactionRisk} | Turn: ${userTurns}/${tier1Threshold} | Model: ${modelInfo.tierCode} | DB: ${storage.dbFormatted} | WAL: ${storage.walFormatted} | RSS: ${memory.rssFormatted} (Host: ${memory.ideFormatted} | LSP: ${memory.lspFormatted}) | Bloat: ~${toolBloatPercent}% | Checkpoint: ${latestCheckpointStep !== null ? `step ${latestCheckpointStep} (${reanchorRequired ? "REANCHOR_NEEDED" : "REANCHORED"})` : "NONE"} | Prefix: ${prefixTruncated ? `TRUNCATED(step ${firstStepIndex})` : "INTACT"} | Latency: ${elapsed}ms (${cacheStatus})${apiEofStorm ? ` | API:EOF_STORM(${eofStreak}/${eofErrorCount})` : ""}${staleCheck.stale ? " | STALE_MCP" : ""} | Action: ${actionCode}]`;
-      emitHealthWithOptionalResume(compactLine, transcriptInfo.conversationId);
+      emitHealthWithOptionalResume(compactLine, transcriptInfo.conversationId, detectedTier);
       return;
     }
 
@@ -2438,7 +2440,7 @@ function handleGetHealth(args, callback) {
       `Recommended Action: ${actionRecommendation}`
     ].join("\n");
 
-    emitHealthWithOptionalResume(report, transcriptInfo.conversationId);
+    emitHealthWithOptionalResume(report, transcriptInfo.conversationId, detectedTier);
   } catch (err) {
     callback({ content: [{ type: "text", text: `Health analysis failed: ${err.message}` }], isError: true });
   }
@@ -2681,6 +2683,121 @@ function resolveStageAwarePhaseDropdown(pgState) {
   return "Gemini 4 Hydrogen (XHigh / High)";
 }
 
+function formatWaveQueueTag(pgStateOrWp) {
+  const wp = (pgStateOrWp && pgStateOrWp.wave_program && typeof pgStateOrWp.wave_program === "object")
+    ? pgStateOrWp.wave_program
+    : pgStateOrWp;
+  if (!wp || !Array.isArray(wp.waves) || wp.waves.length === 0) return "";
+  const items = wp.waves.map(w => {
+    const wNum = Number(w && w.wave_num) || 1;
+    const label = String((w && w.label) || `Wave ${wNum}`).replace(/[\[\]|]/g, " ").trim();
+    const shortLabel = label.length > 36 ? `${label.slice(0, 33)}...` : label;
+    const passCount = Number(w && w.remediation_pass_count) || 0;
+    const passTag = passCount > 0 ? `,pass=${passCount}` : "";
+    return `W${wNum}=${(w && w.status) || "PENDING"}(${shortLabel}${passTag})`;
+  });
+  return `[WAVE_QUEUE: active=W${Number(wp.active_wave) || 1} | ${items.join(" | ")}]`;
+}
+
+function detectUnclosedStepWarning(pgState) {
+  if (!pgState || typeof pgState !== "object" || pgState.stage !== "STAGE_2_EXECUTION") return "";
+  const steps = (pgState.plan && Array.isArray(pgState.plan.steps)) ? pgState.plan.steps : [];
+  const totalSteps = steps.length;
+  const doneCount = Array.isArray(pgState.completed_steps)
+    ? pgState.completed_steps.filter(s => s && s.status !== "FAILED").length
+    : 0;
+  if (totalSteps > 0 && doneCount < totalSteps) {
+    const nextStep = (Number(pgState.next_step) > 0 && Number(pgState.next_step) <= totalSteps)
+      ? Number(pgState.next_step)
+      : Math.min(totalSteps, doneCount + 1);
+    return `STAGE_2_EXECUTION active with unclosed step ${nextStep}/${totalSteps} (${doneCount} completed) - run planning_step_complete(${nextStep}) before closing or resume step ${nextStep}`;
+  }
+  if (totalSteps === 0) {
+    return "STAGE_2_EXECUTION active with unclosed step gate - verify or complete active execution before handoff";
+  }
+  return "";
+}
+
+function resolveUnifiedNextDropdown(pendingTasks, options = {}) {
+  const pgState = options && options.pgState ? options.pgState : null;
+  const packet = options && options.packet ? options.packet : null;
+  const fallbackDropdown = options && options.fallbackDropdown ? String(options.fallbackDropdown).trim() : "";
+  const tasks = Array.isArray(pendingTasks)
+    ? pendingTasks
+    : (packet && Array.isArray(packet.pending_tasks) ? packet.pending_tasks : []);
+
+  if (pgState && typeof pgState === "object") {
+    const wfPhase = String(pgState.workflow_phase || "").toUpperCase();
+    const stage = String(pgState.stage || "").toUpperCase();
+    if (wfPhase === "AWAITING_XPLAN" || wfPhase === "XPLAN_PASSED") {
+      return "Gemini 4 Neon (High)";
+    }
+    if (stage === "STAGE_1_DISCUSSION") {
+      return "Gemini 4 Neon (High)";
+    }
+    if (stage === "STAGE_2_EXECUTION" || stage === "AWAITING_APPROVAL") {
+      const totalSteps = (pgState.plan && Array.isArray(pgState.plan.steps)) ? pgState.plan.steps.length : 0;
+      const doneCount = Array.isArray(pgState.completed_steps)
+        ? pgState.completed_steps.filter(s => s && s.status !== "FAILED").length
+        : 0;
+      if (totalSteps > 0 && doneCount >= totalSteps) {
+        return "Gemini 4 Neon (High)";
+      }
+      const phaseDropdown = resolveStageAwarePhaseDropdown(pgState);
+      if (phaseDropdown) return phaseDropdown;
+      const nextTierDropdown = mapStepModelTierToDropdown(pgState.next_step_model);
+      if (nextTierDropdown) return nextTierDropdown;
+      const approvedLabel = extractExecutorModelLabel(pgState.approved_executor_model);
+      if (approvedLabel) return approvedLabel;
+      return fallbackDropdown || "Gemini 4 Hydrogen (XHigh / High)";
+    }
+  }
+
+  if (packet && typeof packet === "object") {
+    if (packet.sprint_ready && packet.sprint_ready.recommended_dropdown) {
+      return String(packet.sprint_ready.recommended_dropdown).trim();
+    }
+    if (packet.model_routing && packet.model_routing.next_dropdown) {
+      return String(packet.model_routing.next_dropdown).trim();
+    }
+  }
+
+  if (fallbackDropdown) return fallbackDropdown;
+  if (tasks.length === 0) {
+    return "Gemini 4 Neon (High)";
+  }
+  const firstTask = String(tasks[0] || "");
+  if (/\b(?:cplan|stage\s*1|gemini\s*4\s*neon|neon_high)\b/i.test(firstTask)) {
+    return "Gemini 4 Neon (High)";
+  }
+  return "Gemini 4 Hydrogen (XHigh / High)";
+}
+
+function evaluateResumeModelCompatibility(activeTier, expectedDropdown) {
+  const rawActual = String(activeTier || "UNK").trim();
+  const upperActual = rawActual.toUpperCase();
+  const normalizedActual = ["UNK", "RET", "N4H", "N4X", "H4H", "H4X"].includes(upperActual)
+    ? upperActual
+    : classifyModelSelectionLabel(rawActual);
+  const expected = String(expectedDropdown || "").trim();
+  if (!normalizedActual || normalizedActual === "UNK") {
+    return { compatible: true, code: "OK", expected, actual: "UNK" };
+  }
+  if (normalizedActual === "RET") {
+    return { compatible: false, code: "TURN0_WRONG_MODEL_HALT", expected, actual: "RET" };
+  }
+  const expectedFamily = /\bneon\b/i.test(expected)
+    ? "NEON"
+    : (/\bhydrogen\b/i.test(expected) ? "HYDROGEN" : "");
+  const actualFamily = normalizedActual.startsWith("N4")
+    ? "NEON"
+    : (normalizedActual.startsWith("H4") ? "HYDROGEN" : "UNK");
+  if (expectedFamily && actualFamily !== "UNK" && actualFamily !== expectedFamily) {
+    return { compatible: false, code: "TURN0_WRONG_MODEL_HALT", expected, actual: normalizedActual };
+  }
+  return { compatible: true, code: "OK", expected, actual: normalizedActual };
+}
+
 function buildPgGateTag(pgState, fallbackDropdown) {
   if (!pgState || typeof pgState !== "object") {
     return `[PG_GATE: STAGE := STAGE_1_DISCUSSION | LOCK := LOCKED | STEP := 0/0 | NEXT := 0 | MODEL := ${fallbackDropdown || "Gemini 4 Neon (High)"} | NONCE := none]`;
@@ -2693,32 +2810,16 @@ function buildPgGateTag(pgState, fallbackDropdown) {
     ? pgState.completed_steps.filter(s => s && s.status !== "FAILED").length
     : 0;
   const nextStep = (totalSteps > 0 && doneCount < totalSteps) ? Math.min(totalSteps, doneCount + 1) : 0;
-  const phaseDropdown = resolveStageAwarePhaseDropdown(pgState);
-  const modelHint = (stage === "STAGE_1_DISCUSSION")
-    ? "Gemini 4 Neon (High)"
-    : (phaseDropdown || extractExecutorModelLabel(pgState.approved_executor_model) || fallbackDropdown || "Gemini 4 Hydrogen (XHigh)");
+  const modelHint = resolveUnifiedNextDropdown([], {
+    pgState,
+    fallbackDropdown: fallbackDropdown || "Gemini 4 Hydrogen (XHigh)"
+  });
   const nonce = pgState.plan_nonce || (pgState.plan && pgState.plan.plan_nonce) || "none";
   return `[PG_GATE: STAGE := ${stage} | LOCK := ${isUnlocked ? "UNLOCKED" : "LOCKED"} | STEP := ${doneCount}/${totalSteps} | NEXT := ${nextStep} | MODEL := ${modelHint} | NONCE := ${nonce}]`;
 }
 
 function resolveNextDropdownGuidance(pendingTasks, options = {}) {
-  const pgState = options && options.pgState ? options.pgState : null;
-  const tasks = Array.isArray(pendingTasks) ? pendingTasks : [];
-  if (pgState && (pgState.stage === "STAGE_2_EXECUTION" || pgState.stage === "AWAITING_APPROVAL")) {
-    const phaseDropdown = resolveStageAwarePhaseDropdown(pgState);
-    if (phaseDropdown) return phaseDropdown;
-  }
-  if (pgState && pgState.stage === "STAGE_1_DISCUSSION") {
-    return "Gemini 4 Neon (High)";
-  }
-  if (tasks.length === 0) {
-    return "Gemini 4 Neon (High)";
-  }
-  const firstTask = String(tasks[0] || "");
-  if (/\b(?:cplan|stage\s*1|gemini\s*4\s*neon|neon_high)\b/i.test(firstTask)) {
-    return "Gemini 4 Neon (High)";
-  }
-  return "Gemini 4 Hydrogen (XHigh / High)";
+  return resolveUnifiedNextDropdown(pendingTasks, options);
 }
 
 function resolveExportModelTier(conversationId, wsPath) {
@@ -2798,17 +2899,98 @@ function computeSanitisedWorkingTreeHash(wsPath) {
   }
 }
 
-function loadPlanningGuardWorkspaceState(wsPath) {
+let cachedSessionDatabaseSync = undefined;
+function getSessionSqliteDatabaseSync() {
+  if (cachedSessionDatabaseSync !== undefined) return cachedSessionDatabaseSync;
   try {
+    const mod = require("node:sqlite");
+    cachedSessionDatabaseSync = (mod && typeof mod.DatabaseSync === "function") ? mod.DatabaseSync : null;
+  } catch (_) {
+    cachedSessionDatabaseSync = null;
+  }
+  return cachedSessionDatabaseSync;
+}
+
+function resolvePlansDbPath(opts = {}) {
+  const override = opts.plansDbPath || opts.dbPath || process.env.PLANNING_GUARD_PLANS_DB;
+  if (override && String(override).trim()) {
+    return path.resolve(String(override).trim());
+  }
+  return USER_HOME ? path.join(USER_HOME, ".gemini", "antigravity", "planning-guard", "plans.db") : "";
+}
+
+function readPlanningStateFromSqlite(wsPath, opts = {}) {
+  try {
+    if (!wsPath || typeof wsPath !== "string") return null;
+    const plansDbPath = resolvePlansDbPath(opts);
+    if (!plansDbPath || !fs.existsSync(plansDbPath)) return null;
+    const DatabaseSync = getSessionSqliteDatabaseSync();
+    if (!DatabaseSync) return null;
+
+    const normLower = path.resolve(wsPath).toLowerCase().replace(/\\/g, "/");
     const wsHash = hashWorkspacePath(wsPath);
-    if (!wsHash || !USER_HOME) return null;
-    const pgFile = path.join(USER_HOME, ".gemini", "antigravity", "planning-guard", "workspaces", `workspace-${wsHash}.json`);
-    if (!fs.existsSync(pgFile)) return null;
-    const parsed = JSON.parse(fs.readFileSync(pgFile, "utf8"));
-    return (parsed && typeof parsed === "object") ? parsed : null;
+    let db = null;
+    try {
+      db = new DatabaseSync(plansDbPath, { readOnly: true });
+      const tbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'workspace_state'").get();
+      if (!tbl) return null;
+      const row = db.prepare(`
+        SELECT workspace_hash, workspace_root, state_json, updated_at
+        FROM workspace_state
+        WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
+        LIMIT 1
+      `).get(wsHash, normLower);
+      if (!row || !row.state_json) return null;
+      const parsed = JSON.parse(row.state_json);
+      if (!parsed || typeof parsed !== "object") return null;
+      if (parsed.allowed_steps === null && parsed.execution_mode === "BATCH_EXECUTION") {
+        parsed.allowed_steps = Infinity;
+      }
+      const updatedAt = row.updated_at || parsed.updated_at || "";
+      const updatedAtMs = updatedAt ? (Date.parse(updatedAt) || 0) : 0;
+      return { state: parsed, updatedAt, updatedAtMs };
+    } finally {
+      if (db) {
+        try { db.close(); } catch (_) {}
+      }
+    }
   } catch (_) {
     return null;
   }
+}
+
+function loadPlanningGuardWorkspaceState(wsPath, opts = {}) {
+  let jsonState = null;
+  let jsonUpdatedMs = 0;
+  let jsonMtimeMs = 0;
+  try {
+    const wsHash = hashWorkspacePath(wsPath);
+    if (wsHash && USER_HOME) {
+      const pgFile = path.join(USER_HOME, ".gemini", "antigravity", "planning-guard", "workspaces", `workspace-${wsHash}.json`);
+      if (fs.existsSync(pgFile)) {
+        const st = fs.statSync(pgFile);
+        jsonMtimeMs = Number(st.mtimeMs) || 0;
+        const parsed = JSON.parse(fs.readFileSync(pgFile, "utf8"));
+        if (parsed && typeof parsed === "object") {
+          jsonState = parsed;
+          jsonUpdatedMs = parsed.updated_at ? (Date.parse(parsed.updated_at) || 0) : jsonMtimeMs;
+        }
+      }
+    }
+  } catch (_) {
+    jsonState = null;
+  }
+
+  const sqlRes = readPlanningStateFromSqlite(wsPath, opts);
+  if (sqlRes && sqlRes.state) {
+    if (!jsonState) return sqlRes.state;
+    const sqlTs = sqlRes.updatedAtMs || 0;
+    const jsonRefTs = Math.max(jsonUpdatedMs, jsonMtimeMs > sqlTs + 100 ? jsonMtimeMs : 0);
+    if (sqlTs >= jsonRefTs) {
+      return sqlRes.state;
+    }
+  }
+  return jsonState;
 }
 
 function buildSprintReadyTag(sr) {
@@ -2877,10 +3059,17 @@ function compileToAnirTuples(packet) {
   if (packet.sprint_ready) {
     lines.push(buildSprintReadyTag(packet.sprint_ready));
   }
+  const waveQueueTuple = formatWaveQueueTag(packet.wave_program);
+  if (waveQueueTuple) {
+    lines.push(waveQueueTuple);
+  }
+  if (packet.unclosed_step_warning) {
+    lines.push(`[UNCLOSED_STEP_WARNING: ${String(packet.unclosed_step_warning)}]`);
+  }
   if (packet.eof_escape && Number(packet.eof_escape.count || 0) >= 2) {
     lines.push(`[EOF_ESCAPE: COUNT=${Number(packet.eof_escape.count)} | Prefer Hydrogen (High) or <=2 edit_file/turn on resume]`);
   }
-  lines.push(`# -----------------------------------`);
+  lines.push(`# ---`);
   return lines.join("\n");
 }
 
@@ -2972,37 +3161,112 @@ function parseAnirTuples(anirText) {
   return result;
 }
 
-// Read bounded tail of planning-guard defect_ledger.jsonl without cross-MCP require coupling (v2.6.1)
+// Read planning-guard open defects from plans.db (readOnly WAL mode) merged with defect_ledger.jsonl fallback
 function readOpenPlanningDefects(wsPath, opts = {}) {
-  const override = opts.ledgerPath || process.env.SESSION_GUARD_DEFECT_LEDGER;
-  const ledgerPath = (override && String(override).trim())
-    ? path.resolve(String(override).trim())
-    : (USER_HOME ? path.join(USER_HOME, ".gemini", "antigravity", "planning-guard", "defect_ledger.jsonl") : "");
-  if (!ledgerPath || !fs.existsSync(ledgerPath)) return [];
-
-  let raw = "";
-  try {
-    const MAX_TAIL_BYTES = 256 * 1024;
-    const st = fs.statSync(ledgerPath);
-    if (st.size <= MAX_TAIL_BYTES) {
-      raw = fs.readFileSync(ledgerPath, "utf8");
-    } else {
-      const fd = fs.openSync(ledgerPath, "r");
-      try {
-        const buf = Buffer.alloc(MAX_TAIL_BYTES);
-        const bytesRead = fs.readSync(fd, buf, 0, MAX_TAIL_BYTES, st.size - MAX_TAIL_BYTES);
-        raw = buf.toString("utf8", 0, bytesRead);
-        const firstNl = raw.indexOf("\n");
-        if (firstNl >= 0) raw = raw.slice(firstNl + 1);
-      } finally {
-        fs.closeSync(fd);
-      }
-    }
-  } catch (_) {
-    return [];
-  }
+  const safeOpts = (opts && typeof opts === "object") ? opts : {};
+  const explicitLedgerOpt = (safeOpts.ledgerPath && String(safeOpts.ledgerPath).trim())
+    ? String(safeOpts.ledgerPath).trim()
+    : "";
+  const envLedgerOverride = (process.env.SESSION_GUARD_DEFECT_LEDGER && String(process.env.SESSION_GUARD_DEFECT_LEDGER).trim())
+    ? String(process.env.SESSION_GUARD_DEFECT_LEDGER).trim()
+    : "";
+  const explicitDbOpt = (safeOpts.plansDbPath && String(safeOpts.plansDbPath).trim())
+    ? String(safeOpts.plansDbPath).trim()
+    : ((safeOpts.dbPath && String(safeOpts.dbPath).trim()) ? String(safeOpts.dbPath).trim() : "");
+  const envDbOverride = (process.env.PLANNING_GUARD_PLANS_DB && String(process.env.PLANNING_GUARD_PLANS_DB).trim())
+    ? String(process.env.PLANNING_GUARD_PLANS_DB).trim()
+    : "";
+  const hasIsolatedDbOverride = Boolean(explicitDbOpt || envDbOverride);
+  // Explicit opts.plansDbPath/opts.dbPath takes precedence over ambient process.env.SESSION_GUARD_DEFECT_LEDGER;
+  // isolated plans.db overrides never fall back to workstation defect_ledger.jsonl unless opts.ledgerPath is supplied.
+  const ledgerOverride = explicitLedgerOpt || (!explicitDbOpt ? envLedgerOverride : "");
+  const ledgerPath = ledgerOverride
+    ? path.resolve(ledgerOverride)
+    : (!hasIsolatedDbOverride && USER_HOME
+      ? path.join(USER_HOME, ".gemini", "antigravity", "planning-guard", "defect_ledger.jsonl")
+      : "");
 
   const byId = new Map();
+  const sqliteAuthoritativeIds = new Set();
+  const sgWsHash = wsPath ? hashWorkspacePath(wsPath) : null;
+  const pgWsHash = wsPath
+    ? crypto.createHash("sha256").update(path.resolve(String(wsPath)).toLowerCase()).digest("hex").slice(0, 12)
+    : null;
+  const normWsRoot = wsPath ? path.resolve(String(wsPath)).toLowerCase().replace(/\\/g, "/") : null;
+
+  const shouldQuerySqlite = Boolean(explicitDbOpt || !ledgerOverride);
+  if (shouldQuerySqlite) {
+    const plansDbPath = resolvePlansDbPath(safeOpts);
+    if (plansDbPath && fs.existsSync(plansDbPath)) {
+      const DatabaseSync = getSessionSqliteDatabaseSync();
+      if (DatabaseSync) {
+        let db = null;
+        try {
+          db = new DatabaseSync(plansDbPath, { readOnly: true });
+          const tbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'defects'").get();
+          if (tbl) {
+            const sqlRows = db.prepare(`
+              SELECT d.defect_id AS id, d.severity, d.status, d.wave_num, d.step_num AS step,
+                     d.target_file AS file, d.summary, d.source, d.workspace_hash,
+                     p.workspace_root, d.created_at
+              FROM defects d
+              LEFT JOIN programs p ON p.program_id = d.program_id
+              WHERE (? IS NULL OR d.workspace_hash = ? OR LOWER(REPLACE(p.workspace_root, '\\', '/')) = ?)
+              ORDER BY d.severity ASC, d.defect_id ASC
+            `).all(normWsRoot, sgWsHash, normWsRoot);
+            for (const row of sqlRows) {
+              if (!row || !row.id) continue;
+              byId.set(row.id, {
+                id: row.id,
+                severity: row.severity || "P1",
+                status: String(row.status || "OPEN").toUpperCase(),
+                wave_num: row.wave_num,
+                step: row.step,
+                file: row.file,
+                summary: row.summary || "",
+                source: row.source || "planning-guard",
+                workspace_hash: row.workspace_hash,
+                workspace_root: row.workspace_root,
+                created_at: row.created_at
+              });
+              sqliteAuthoritativeIds.add(row.id);
+            }
+          }
+        } catch (_) {
+          // Graceful fallback to JSONL below
+        } finally {
+          if (db) {
+            try { db.close(); } catch (_) {}
+          }
+        }
+      }
+    }
+  }
+
+  let raw = "";
+  if (ledgerPath && fs.existsSync(ledgerPath)) {
+    try {
+      const MAX_TAIL_BYTES = 256 * 1024;
+      const st = fs.statSync(ledgerPath);
+      if (st.size <= MAX_TAIL_BYTES) {
+        raw = fs.readFileSync(ledgerPath, "utf8");
+      } else {
+        const fd = fs.openSync(ledgerPath, "r");
+        try {
+          const buf = Buffer.alloc(MAX_TAIL_BYTES);
+          const bytesRead = fs.readSync(fd, buf, 0, MAX_TAIL_BYTES, st.size - MAX_TAIL_BYTES);
+          raw = buf.toString("utf8", 0, bytesRead);
+          const firstNl = raw.indexOf("\n");
+          if (firstNl >= 0) raw = raw.slice(firstNl + 1);
+        } finally {
+          fs.closeSync(fd);
+        }
+      }
+    } catch (_) {
+      raw = "";
+    }
+  }
+
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -3012,17 +3276,11 @@ function readOpenPlanningDefects(wsPath, opts = {}) {
       if (rec.status === "RESOLVED") {
         const prev = byId.get(rec.id) || { id: rec.id };
         byId.set(rec.id, { ...prev, status: "RESOLVED" });
-      } else {
+      } else if (!sqliteAuthoritativeIds.has(rec.id)) {
         byId.set(rec.id, { ...rec, status: rec.status || "OPEN" });
       }
     } catch (_) {}
   }
-
-  const sgWsHash = wsPath ? hashWorkspacePath(wsPath) : null;
-  const pgWsHash = wsPath
-    ? crypto.createHash("sha256").update(path.resolve(String(wsPath)).toLowerCase()).digest("hex").slice(0, 12)
-    : null;
-  const normWsRoot = wsPath ? path.resolve(String(wsPath)).toLowerCase().replace(/\\/g, "/") : null;
 
   const open = [];
   for (const rec of byId.values()) {
@@ -3112,9 +3370,7 @@ function handleExportState(args, callback) {
       const totalSteps = pgState.plan.steps.length;
       if (doneCount < totalSteps) {
         const nextStep = Math.min(totalSteps, doneCount + 1);
-        const phaseModel = resolveStageAwarePhaseDropdown(pgState) ||
-          extractExecutorModelLabel(pgState.approved_executor_model) ||
-          resolveNextDropdownGuidance(pendingTasksList, { pgState });
+        const phaseModel = resolveUnifiedNextDropdown(pendingTasksList, { pgState });
         const liveTree = computeSanitisedWorkingTreeHash(wsPath);
         const effectiveTree = (liveTree && liveTree !== "untracked")
           ? liveTree
@@ -3132,7 +3388,23 @@ function handleExportState(args, callback) {
       }
     }
 
-    const nextDropdown = sprintReady ? sprintReady.recommended_dropdown : resolveNextDropdownGuidance(pendingTasksList, { pgState });
+    const nextDropdown = resolveUnifiedNextDropdown(pendingTasksList, { pgState });
+    if (sprintReady) {
+      sprintReady.recommended_dropdown = nextDropdown;
+    }
+    let waveProgramSummary = null;
+    if (pgState && pgState.wave_program && Array.isArray(pgState.wave_program.waves) && pgState.wave_program.waves.length > 0) {
+      waveProgramSummary = {
+        active_wave: Number(pgState.wave_program.active_wave) || 1,
+        waves: pgState.wave_program.waves.slice(0, 8).map(w => ({
+          wave_num: Number(w && w.wave_num) || 1,
+          status: String((w && w.status) || "PENDING"),
+          label: redactBeforeTruncate(String((w && w.label) || `Wave ${(w && w.wave_num) || 1}`), 40),
+          ...(Number(w && w.remediation_pass_count) > 0 ? { remediation_pass_count: Number(w.remediation_pass_count) } : {})
+        }))
+      };
+    }
+    const unclosedStepWarning = detectUnclosedStepWarning(pgState);
     let exportEofCount = 0;
     try {
       const snapEntry = args.conversation_id ? latestHealthSnapshotByConv.get(args.conversation_id) : null;
@@ -3195,6 +3467,8 @@ function handleExportState(args, callback) {
         next_dropdown: nextDropdown
       },
       sprint_ready: sprintReady,
+      ...(waveProgramSummary ? { wave_program: waveProgramSummary } : {}),
+      ...(unclosedStepWarning ? { unclosed_step_warning: unclosedStepWarning } : {}),
       ...(exportEofCount >= 2 ? { eof_escape: { count: exportEofCount } } : {}),
       vcs_status: vcsResult,
       status: "PENDING_RESUMPTION"
@@ -3235,6 +3509,15 @@ function handleExportState(args, callback) {
       packet.completed_milestones = (packet.completed_milestones || []).slice(-6).map(m => redactBeforeTruncate(String(m), 140));
       packet.pending_tasks = (packet.pending_tasks || []).slice(0, 8).map(t => redactBeforeTruncate(String(t), 160));
       packet.active_constraints = (packet.active_constraints || []).slice(0, 10).map(c => redactBeforeTruncate(String(c), 120));
+      if (packet.wave_program && Array.isArray(packet.wave_program.waves)) {
+        packet.wave_program.waves = packet.wave_program.waves.slice(0, 6).map(w => ({
+          ...w,
+          label: redactBeforeTruncate(String(w.label || ""), 18)
+        }));
+      }
+      if (packet.unclosed_step_warning) {
+        packet.unclosed_step_warning = redactBeforeTruncate(String(packet.unclosed_step_warning), 120);
+      }
       packet.anir_state = compileToAnirTuples(packet);
       serialized = JSON.stringify(packet, null, 2);
     }
@@ -3244,6 +3527,16 @@ function handleExportState(args, callback) {
     if (Buffer.byteLength(serialized, "utf8") > MAX_HANDOFF_BYTES) {
       packet.completed_milestones = (packet.completed_milestones || []).slice(-3).map(m => redactBeforeTruncate(String(m), 80));
       packet.pending_tasks = (packet.pending_tasks || []).slice(0, 4).map(t => redactBeforeTruncate(String(t), 96));
+      if (packet.wave_program && Array.isArray(packet.wave_program.waves)) {
+        packet.wave_program.waves = packet.wave_program.waves.slice(0, 4).map(w => ({
+          wave_num: w.wave_num,
+          status: w.status,
+          label: String(w.label || "").slice(0, 10)
+        }));
+      }
+      if (packet.unclosed_step_warning) {
+        packet.unclosed_step_warning = String(packet.unclosed_step_warning).slice(0, 88);
+      }
       if (packet.vcs_status) {
         if (!Number.isFinite(Number(packet.vcs_status.modified_count))) {
           packet.vcs_status.modified_count = (packet.vcs_status.files_under_test || []).length;
@@ -3305,6 +3598,7 @@ function handleExportState(args, callback) {
         ? `\n⚠️ CAUTION: Unresolved merge conflicts detected in ${vcsResult.conflicted_files.length} file(s)!\n  Conflicted: ${vcsResult.conflicted_files.join(", ")}`
         : "";
       const sprintLine = packet.sprint_ready ? `\n${buildSprintReadyTag(packet.sprint_ready)}` : "";
+      const unclosedLine = unclosedStepWarning ? `\n[UNCLOSED_STEP_WARNING: ${unclosedStepWarning}]` : "";
 
       let actionCard;
       if (format === "json") {
@@ -3319,7 +3613,7 @@ function handleExportState(args, callback) {
           `Module: ${args.module_name}`,
           `Pending Tasks Queued: ${packet.pending_tasks.length}`,
           `Recommended Next Dropdown: ${nextDropdown} (Exported from: ${activeTier})`,
-          `VCS Under Test: ${vcsResult.system} (${vcsResult.files_under_test.length} modified, ${vcsResult.unversioned_files.length} unversioned, ${vcsResult.conflicted_files.length} conflicted)${conflictWarning}${sprintLine}`,
+          `VCS Under Test: ${vcsResult.system} (${vcsResult.files_under_test.length} modified, ${vcsResult.unversioned_files.length} unversioned, ${vcsResult.conflicted_files.length} conflicted)${conflictWarning}${sprintLine}${unclosedLine}`,
           `State: PENDING_RESUMPTION`,
           ``,
           `--- NEXT STEPS FOR DEVELOPER ---`,
@@ -3331,22 +3625,11 @@ function handleExportState(args, callback) {
         ].join("\n");
       } else {
         actionCard = [
-          `================================================================================`,
-          `                 SESSION HAND-OFF PACKET EXPORTED (v${SERVER_VERSION} ANIR)                 `,
-          `================================================================================`,
-          `Packet Stored: ${targetFile} (${Buffer.byteLength(serialized)} bytes | ${elapsed}ms execution)`,
-          `Workspace Partition: ${wsHash ? `workspaces/${wsHash}.json` : "global"}`,
-          `Recommended Next Dropdown: ${nextDropdown}`,
-          `State: PENDING_RESUMPTION | Format: ANIR Machine Tuples (~88% token reduction)${conflictWarning}`,
-          ``,
+          `SESSION HAND-OFF PACKET EXPORTED (v${SERVER_VERSION} ANIR)`,
+          `Stored: ${targetFile} (${Buffer.byteLength(serialized)}B | ${elapsed}ms | ${wsHash ? `workspaces/${wsHash}.json` : "global"})`,
+          `Next Dropdown: ${nextDropdown} | State: PENDING_RESUMPTION${conflictWarning}`,
           `${packet.anir_state}`,
-          ``,
-          `--- NEXT STEPS FOR DEVELOPER ---`,
-          `1. Open a fresh Antigravity conversation tab.`,
-          `2. Select '${nextDropdown}' in Model Selection.`,
-          `3. Command: /resume (or activate session-guard).`,
-          `4. Turn 1 will rehydrate instantly with zero token waste!`,
-          `================================================================================`
+          `Next: New tab -> Select '${nextDropdown}' -> /resume`
         ].join("\n");
       }
 
@@ -3441,13 +3724,34 @@ function handleResumeState(args, callback) {
     const completedMilestones = Array.isArray(packet.completed_milestones) ? packet.completed_milestones : [];
     const evalWsPath = args.workspace_path || packet.workspace_path;
     const pgState = evalWsPath ? loadPlanningGuardWorkspaceState(evalWsPath) : null;
-    const nextDropdown = (packet.sprint_ready && packet.sprint_ready.recommended_dropdown) ||
-      (pgState ? resolveNextDropdownGuidance(pendingTasks, { pgState }) : null) ||
-      (packet.model_routing && packet.model_routing.next_dropdown) ||
-      resolveNextDropdownGuidance(pendingTasks, { pgState });
+    const nextDropdown = resolveUnifiedNextDropdown(pendingTasks, { pgState, packet });
     const roadmapLines = pendingTasks.map((t, idx) => `  ${idx + 1}. [ ] ${t}`).join("\n");
     const milestoneLines = completedMilestones.map((m, idx) => `  • ${m}`).join("\n");
-    const anirBlock = packet.anir_state || compileToAnirTuples(packet);
+    const rawAnirBlock = packet.anir_state || compileToAnirTuples(packet);
+    const strippedAnirLines = rawAnirBlock
+      .split(/\r?\n/)
+      .filter(line => !/^\[(WAVE_QUEUE|UNCLOSED_STEP_WARNING|SPRINT_READY|MODEL_ROUTING):/.test(line.trim()));
+    const routingActiveTier = String(
+      (args.active_tier && String(args.active_tier).toUpperCase() !== "UNK" ? args.active_tier : null) ||
+      (packet.model_routing && packet.model_routing.active_tier) ||
+      packet.active_tier ||
+      args.active_tier ||
+      "UNK"
+    ).toUpperCase();
+    const liveRoutingLine = `[MODEL_ROUTING: ACTIVE := ${routingActiveTier} | NEXT_DROPDOWN := ${nextDropdown}]`;
+    const anirLinesWithRouting = [];
+    let insertedRouting = false;
+    for (const ln of strippedAnirLines) {
+      if (!insertedRouting && ln.trim() === "# ---") {
+        anirLinesWithRouting.push(liveRoutingLine);
+        insertedRouting = true;
+      }
+      anirLinesWithRouting.push(ln);
+    }
+    if (!insertedRouting) {
+      anirLinesWithRouting.push(liveRoutingLine);
+    }
+    const anirBlock = anirLinesWithRouting.join("\n");
 
     const conflictNotice = packet.vcs_status && packet.vcs_status.has_conflicts
       ? `\n⚠️ WARNING: Predecessor session reported merge conflicts! Run 'svn status' or 'git status' before writing code.`
@@ -3456,7 +3760,9 @@ function handleResumeState(args, callback) {
     // BS-07 + v2.4.3 embedded [PG_GATE] verification against current planning-guard state & working tree
     const pgGateTag = buildPgGateTag(pgState, nextDropdown);
     let sprintNotice = `\n${pgGateTag}`;
-    const activeSprint = packet.sprint_ready || (pgState && pgState.stage === "STAGE_2_EXECUTION" && pgState.plan ? {
+    const liveWorkflowPhase = (pgState && pgState.workflow_phase) ? String(pgState.workflow_phase).toUpperCase() : "";
+    const isSprintClosedByLivePhase = liveWorkflowPhase === "AWAITING_XPLAN" || liveWorkflowPhase === "XPLAN_PASSED";
+    const rawSprint = packet.sprint_ready || (pgState && pgState.stage === "STAGE_2_EXECUTION" && pgState.plan ? {
       active_feature: pgState.active_feature || packet.module_name || "",
       stage: pgState.stage,
       next_step: Math.min((pgState.plan.steps || []).length, ((pgState.completed_steps || []).filter(s => s && s.status !== "FAILED").length) + 1),
@@ -3466,6 +3772,9 @@ function handleResumeState(args, callback) {
       working_tree_hash: pgState.working_tree_hash || "untracked",
       plan_nonce: pgState.plan_nonce || null
     } : null);
+    const activeSprint = isSprintClosedByLivePhase
+      ? null
+      : (rawSprint ? { ...rawSprint, recommended_dropdown: nextDropdown } : null);
 
     if (activeSprint) {
       const tag = buildSprintReadyTag(activeSprint);
@@ -3486,6 +3795,16 @@ function handleResumeState(args, callback) {
         ? `\n⚠️ [BS07_DRIFT_WARNING: ${driftReasons.join(" | ")} - verify workspace state before resuming execution!]`
         : "";
       sprintNotice += `\n${tag}${driftTag}`;
+    }
+    const liveWaveTag = formatWaveQueueTag(pgState) || formatWaveQueueTag(packet.wave_program);
+    if (liveWaveTag) {
+      sprintNotice += `\n${liveWaveTag}`;
+    }
+    const liveUnclosed = pgState
+      ? detectUnclosedStepWarning(pgState)
+      : (typeof packet.unclosed_step_warning === "string" ? packet.unclosed_step_warning : "");
+    if (liveUnclosed) {
+      sprintNotice += `\n[UNCLOSED_STEP_WARNING: ${liveUnclosed}]`;
     }
 
     let resumeCard;
@@ -3510,21 +3829,23 @@ function handleResumeState(args, callback) {
       ].join("\n");
     } else {
       resumeCard = [
-        `================================================================================`,
-        `             TURN 1 CONTEXT REHYDRATION: ANIR HIGH-DENSITY (v${SERVER_VERSION})             `,
-        `================================================================================`,
+        `TURN 1 CONTEXT REHYDRATION: ANIR HIGH-DENSITY (v${SERVER_VERSION})`,
         `Parent: [${packet.parent_conversation_id}](${packet.deep_link}) | Workspace: ${packet.workspace_path}`,
         `Status: ${isAlreadyConsumed ? `CONSUMED (Already hydrated at ${packet.consumed_at})` : "CONSUMED (State locked)"} | Model: ${nextDropdown} | Latency: ${elapsed}ms${conflictNotice}${sprintNotice}`,
-        ``,
         `${anirBlock}`,
-        ``,
-        `--- IMMEDIATE SPRINT ROADMAP ---`,
-        roadmapLines || "  (No pending tasks queued)",
-        `================================================================================`
+        `IMMEDIATE SPRINT ROADMAP:`,
+        roadmapLines || "  (No pending tasks queued)"
       ].join("\n");
     }
 
-    callback({ content: [{ type: "text", text: resumeCard }] });
+    const modelCompat = evaluateResumeModelCompatibility(args.active_tier || "UNK", nextDropdown);
+    const haltBanner = modelCompat && !modelCompat.compatible
+      ? `[BLOCKED] **TURN0_WRONG_MODEL_HALT**: Active model tier (${modelCompat.actual}) is incompatible with required ${modelCompat.expected}.\n` +
+        `[ACTION_REQUIRED]: Switch the IDE Model Selection dropdown to ${modelCompat.expected} and re-run /resume (do NOT read repository files or continue execution on this model).`
+      : "";
+    const finalResumeText = haltBanner ? `${haltBanner}\n${resumeCard}` : resumeCard;
+
+    callback({ content: [{ type: "text", text: finalResumeText }] });
   } catch (err) {
     callback({ content: [{ type: "text", text: `Resumption failed: ${err.message}` }], isError: true });
   }
@@ -4319,6 +4640,8 @@ module.exports = {
   COCKPIT_RESOURCE_URI,
   COCKPIT_MIME_TYPE,
   RESOURCES,
+  resolveUnifiedNextDropdown,
+  evaluateResumeModelCompatibility,
   resolveNextDropdownGuidance,
   resolveStageAwarePhaseDropdown,
   mapStepModelTierToDropdown,
@@ -4366,7 +4689,11 @@ module.exports = {
   atomicWriteFileSync,
   cleanupStaleTmpFilesSync,
   buildPgGateTag,
+  formatWaveQueueTag,
+  detectUnclosedStepWarning,
   resolveResumeCandidateFile,
+  readPlanningStateFromSqlite,
+  loadPlanningGuardWorkspaceState,
   readOpenPlanningDefects,
   checkMcpProcessStaleness,
   resetDiscoveryCache: () => { discoveryCache = { result: null, expiresAt: 0 }; }

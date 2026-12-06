@@ -2,7 +2,7 @@
 /**
  * planning-guard: Reference Implementation of RFC-AGY-2026-TWO-STAGE-PLANNING
  * An MCP server enforcing two-stage planning, physical execution gates, and high-performance RAM caching.
- * Zero-dependency pure Node.js stdio JSON-RPC 2.0 server (Flat 5-File Modular Facade).
+ * Zero-dependency pure Node.js stdio JSON-RPC 2.0 server (Flat 8-File Modular Facade).
  *
  * @license MIT
  * @author Tom Zafred
@@ -19,15 +19,17 @@ const pgState = require('./pg_state');
 const pgTelemetry = require('./pg_telemetry');
 const pgDefects = require('./pg_defects');
 const pgVerifier = require('./pg_verifier');
+const pgDb = require('./pg_db');
 const pgCompiler = require('./pg_compiler');
 const pgHandlers = require('./pg_handlers');
 
-const SERVER_VERSION = '3.10.0';
+const SERVER_VERSION = '5.0.0';
 const RUNTIME_MODULE_FILES = Object.freeze([
   'pg_state.js',
   'pg_telemetry.js',
   'pg_defects.js',
   'pg_verifier.js',
+  'pg_db.js',
   'pg_compiler.js',
   'pg_handlers.js',
   'server.js'
@@ -53,6 +55,8 @@ const TOOLS = [
         log_defect: { type: 'string', description: 'Append a defect summary to defect_ledger.jsonl' },
         resolve_defect: { type: 'string', description: 'Resolve an open defect ID in defect_ledger.jsonl' },
         defects_observed: { type: 'array', items: { type: 'string' }, description: 'Defects observed during xplan FAIL' },
+        register_waves: { description: 'Register or update wave queue (array or [WAVE_PROGRAM: ...] string)' },
+        wave_num: { type: 'integer', description: 'Target wave number (1-indexed)' },
         transcript_path: { type: 'string', description: 'Explicit transcript.jsonl path' },
         workspace_path: { type: 'string', description: 'Workspace root path' }
       },
@@ -129,10 +133,14 @@ const TOOLS = [
         require_grounding: { type: 'boolean', description: 'Require [GROUNDING: VERIFIED]' },
         enforce_preflight_audit: { type: 'boolean', description: 'Force preflight audit' },
         skip_preflight_audit: { type: 'boolean', description: 'Bypass preflight audit' },
-        plan_content: { type: 'string', description: 'ANIR-Plan v4.1 pure bytecode / Markdown content' },
+        plan_content: { type: 'string', description: 'ANIR-Plan v4.1/v4.2/v5.0 pure bytecode / Markdown content' },
+        ir_ops: { type: 'array', items: { type: 'object' }, description: 'Structured ANIR-ISA v5.0 operations' },
+        step_deps: { description: 'Step dependency DAG map or edge list (e.g. {"2":[1]})' },
         executor_profile: { type: 'string', enum: ['hydrogen', 'neon_high'], description: 'Executor profile' },
-        auto_ccplan: { type: 'boolean', description: 'Auto-verify and promote 0-blocker v4.1/v4.2 blueprints to CCPLAN_PASSED (default: true)' },
+        auto_ccplan: { type: 'boolean', description: 'Auto-verify and promote 0-blocker v4.1/v4.2/v5.0 blueprints to CCPLAN_PASSED (default: true)' },
         xplan_remediation: { type: 'boolean', description: 'xplan NEON_HIGH carry-over' },
+        wave_queue: { description: 'Wave queue specification (array or [WAVE_PROGRAM: ...] string)' },
+        wave_num: { type: 'integer', description: 'Target wave number (1-indexed)' },
         bypass_model_gate: { type: 'boolean', description: 'Bypass planner model sentry' },
         force_takeover: { type: 'boolean', description: 'Override active concurrent sprint lock' },
         transcript_path: { type: 'string', description: 'Explicit transcript.jsonl path' },
@@ -202,6 +210,7 @@ const TOOLS = [
         failure_reason: { type: 'string', description: 'Failure explanation' },
         diagnostic_log: { type: 'string', description: 'Diagnostic output excerpt' },
         rollback_action_taken: { type: 'string', description: 'Revert action taken' },
+        recoverable: { type: 'boolean', description: 'Keep Stage 2 unlocked on Strike #1 for 1 bounded self-heal retry' },
         transcript_path: { type: 'string', description: 'Explicit transcript.jsonl path' },
         workspace_path: { type: 'string', description: 'Workspace root path' }
       },
@@ -265,10 +274,23 @@ const TOOLS = [
       },
       required: ['step_number', 'reason']
     }
+  },
+  {
+    name: 'planning_get_step',
+    description: '[PG:STEP_MICRO] Returns compact ~400B ANIR step micro-payload (ops, companions, verify cmd, open defects) from SQLite plans.db.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        step_number: { type: 'integer', description: 'Step number (1-indexed)' },
+        step: { type: 'integer', description: 'Alias for step_number' },
+        workspace_path: { type: 'string', description: 'Workspace root path' }
+      },
+      required: []
+    }
   }
 ];
 
-// --- MODULE EXPORTS (81 Legacy Symbols + 8 v3.10.0 Defect/Verifier Symbols = 89) ---
+// --- MODULE EXPORTS (103 v3.11.0 Symbols + 9 v4.0.0/v5.0.0 SQLite/Companion/Step Symbols = 112) ---
 module.exports = {
   TOOLS,
   handleToolCall,
@@ -358,7 +380,30 @@ module.exports = {
   validatePatchedBuffersSyntax: pgVerifier.validatePatchedBuffersSyntax,
   validateHygieneDirectiveStrict: pgVerifier.validateHygieneDirectiveStrict,
   validateSweepDirectiveStrict: pgVerifier.validateSweepDirectiveStrict,
-  verifyBlueprintDeterministic: pgVerifier.verifyBlueprintDeterministic
+  verifyBlueprintDeterministic: pgVerifier.verifyBlueprintDeterministic,
+  RUNNERS_DIR: pgState.RUNNERS_DIR,
+  WAVE_MANIFESTS_DIR: pgState.WAVE_MANIFESTS_DIR,
+  QUICK_FIX_NATURAL_FIX_REGEX: pgState.QUICK_FIX_NATURAL_FIX_REGEX,
+  CROSS_MODEL_HANDOFF_BYTES: pgTelemetry.CROSS_MODEL_HANDOFF_BYTES,
+  resolveCompanionBundleSiblings: pgState.resolveCompanionBundleSiblings,
+  detectNewShellDebrisRootFiles: pgState.detectNewShellDebrisRootFiles,
+  getWorkspaceRunnerDir: pgState.getWorkspaceRunnerDir,
+  listWorkspaceRunners: pgState.listWorkspaceRunners,
+  getWaveManifestDir: pgState.getWaveManifestDir,
+  archiveWaveManifest: pgState.archiveWaveManifest,
+  listWaveManifests: pgState.listWaveManifests,
+  syncWaveProgramState: pgState.syncWaveProgramState,
+  formatWaveQueueAnir: pgState.formatWaveQueueAnir,
+  normalizeVerifyCmdForShell: pgCompiler.normalizeVerifyCmdForShell,
+  PLANS_DB_FILE: pgState.PLANS_DB_FILE,
+  resolvePackageCompanionFiles: pgState.resolvePackageCompanionFiles,
+  openPlansDb: pgDb.openPlansDb,
+  syncPlanToSqlite: pgDb.syncPlanToSqlite,
+  renderPlanViewMarkdown: pgDb.renderPlanViewMarkdown,
+  getStepMicroPayload: pgDb.getStepMicroPayload,
+  cleanupCompletedJob: pgDb.cleanupCompletedJob,
+  countOpenDefectsInSqlite: pgDb.countOpenDefectsInSqlite,
+  handleGetStep: pgHandlers.handleGetStep
 };
 
 // --- CLI ENGINE & JSON-RPC 2.0 PROTOCOL ENGINE ---

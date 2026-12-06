@@ -1,6 +1,6 @@
 /**
- * planning-guard v3.10.0 - L2 ANIR-Plan v4.1/v4.2 Compiler, Linter & Auto-Patcher Layer (pg_compiler.js)
- * Architecture: Flat 7-File Acyclic DAG (L2: imports strictly from ./pg_state, ./pg_telemetry, ./pg_verifier)
+ * planning-guard v5.0.0 - L2 ANIR-Plan v4.1/v4.2 Compiler, Linter & Auto-Patcher Layer (pg_compiler.js)
+ * Architecture: Flat 8-File Acyclic DAG (L2: imports strictly from ./pg_state, ./pg_telemetry, ./pg_verifier)
  * Author: Tom Zafred (Biomed Systems Limited)
  */
 
@@ -11,11 +11,14 @@ const {
   NEXT_STEP_CONTEXT_MAX_BYTES,
   NEXT_STEP_CONTEXT_MAX_LINES,
   PATCH_SLICE_MAX_LINES,
+  QUICK_FIX_MINIFIED_FILE_REGEX,
   USER_HOME,
   extractStepTargetRelPaths,
   findVcsRootUpwards,
   isSyntheticTestWorkspace,
   readVcsStatusRaw,
+  resolveCompanionBundleSiblings,
+  resolvePackageCompanionFiles,
   resolvePlanDiskPath
 } = require('./pg_state');
 const {
@@ -30,6 +33,10 @@ function preLoadDiskTargets(stepOps, workspaceRoot, profile = 'hydrogen', opts =
   const MAX_SLICE_BYTES = NEXT_STEP_CONTEXT_MAX_BYTES;
   const MAX_LINES_PER_OP = NEXT_STEP_CONTEXT_MAX_LINES;
   const seenSlices = new Set();
+  const sentSliceHashes = (opts && opts.sentSliceHashes instanceof Set) ? opts.sentSliceHashes : null;
+  const sliceCacheAdapter = (opts && opts.sliceCacheAdapter && typeof opts.sliceCacheAdapter.has === 'function')
+    ? opts.sliceCacheAdapter
+    : null;
   const outLines = [];
   let usedBytes = 0;
   let truncated = false;
@@ -59,22 +66,57 @@ function preLoadDiskTargets(stepOps, workspaceRoot, profile = 'hydrogen', opts =
         sLine = Math.max(0, lineIdx - 2);
         eLine = Math.min(lines.length - 1, lineIdx + radius, sLine + MAX_LINES_PER_OP - 1);
       }
-      const dedupeKey = `${relFile.replace(/\\/g, '/').toLowerCase()}:${sLine}:${eLine}`;
+      const normRel = relFile.replace(/\\/g, '/').toLowerCase();
+      const dedupeKey = `${normRel}:${sLine}:${eLine}`;
       if (seenSlices.has(dedupeKey)) continue;
       seenSlices.add(dedupeKey);
 
-      const headerLine = isSym
-        ? `[TARGET_SLICE: ${relFile} #L${sLine + 1}-L${eLine + 1} | ${anchorStr}]`
-        : `[TARGET_SLICE: ${relFile} #L${sLine + 1}-L${eLine + 1}]`;
-      const sliceLines = [headerLine, ...lines.slice(sLine, eLine + 1)];
-      for (const sl of sliceLines) {
-        const lineBytes = Buffer.byteLength(sl, 'utf8') + (outLines.length > 0 ? 1 : 0);
+      const bodySlice = lines.slice(sLine, eLine + 1);
+      const sliceHash = crypto.createHash('sha256').update(bodySlice.join('\n'), 'utf8').digest('hex').slice(0, 12);
+      const sessionKey = `${normRel}:${sLine + 1}:${eLine + 1}:${sliceHash}`;
+      const isSliceCached = Boolean(
+        (sentSliceHashes && sentSliceHashes.has(sessionKey)) ||
+        (sliceCacheAdapter && sliceCacheAdapter.has(sessionKey))
+      );
+      if (isSliceCached) {
+        if (sentSliceHashes) sentSliceHashes.add(sessionKey);
+        const cachedLine = `[SLICE_CACHED: ${relFile} #L${sLine + 1}-L${eLine + 1} (${sliceHash})]`;
+        const lineBytes = Buffer.byteLength(cachedLine, 'utf8') + (outLines.length > 0 ? 1 : 0);
         if (usedBytes + lineBytes > MAX_SLICE_BYTES) {
           truncated = true;
           break;
         }
+        outLines.push(cachedLine);
+        usedBytes += lineBytes;
+        continue;
+      }
+
+      const headerLine = isSym
+        ? `[TARGET_SLICE: ${relFile} #L${sLine + 1}-L${eLine + 1} | ${anchorStr}]`
+        : `[TARGET_SLICE: ${relFile} #L${sLine + 1}-L${eLine + 1}]`;
+      const sliceLines = [headerLine, ...bodySlice];
+      let sliceCompleted = true;
+      for (const sl of sliceLines) {
+        const lineBytes = Buffer.byteLength(sl, 'utf8') + (outLines.length > 0 ? 1 : 0);
+        if (usedBytes + lineBytes > MAX_SLICE_BYTES) {
+          truncated = true;
+          sliceCompleted = false;
+          break;
+        }
         outLines.push(sl);
         usedBytes += lineBytes;
+      }
+      if (sliceCompleted) {
+        if (sentSliceHashes) sentSliceHashes.add(sessionKey);
+        if (sliceCacheAdapter && typeof sliceCacheAdapter.add === 'function') {
+          sliceCacheAdapter.add({
+            sessionKey,
+            targetFile: relFile.replace(/\\/g, '/'),
+            startLine: sLine + 1,
+            endLine: eLine + 1,
+            sliceHash
+          });
+        }
       }
       if (truncated) break;
     } catch (readErr) {
@@ -160,12 +202,38 @@ function applyCompiledPatches(patches, workspaceRoot, stepNumFilter = null, opti
     if (!containment.ok) return { ok: false, error: containment.error };
     const full = containment.canonicalPath;
     if (!fs.existsSync(full)) return { ok: false, error: `Patch target missing: ${p.relFile}` };
-    const raw = stagedWrites.has(full) ? stagedWrites.get(full) : fs.readFileSync(full, 'utf8');
-    if (!preImages.has(full)) preImages.set(full, raw);
+    const diskRaw = fs.readFileSync(full, 'utf8');
+    const raw = stagedWrites.has(full) ? stagedWrites.get(full) : diskRaw;
+    if (!preImages.has(full)) preImages.set(full, diskRaw);
     const hasBom = raw.charCodeAt(0) === 0xFEFF, eol = raw.includes('\r\n') ? '\r\n' : '\n';
     const norm = (hasBom ? raw.slice(1) : raw).replace(/\r\n/g, '\n');
     const targetNorm = String(p.targetSlice || '').replace(/\r\n/g, '\n');
+    const expFileSha = p.expectedFileSha256 ? String(p.expectedFileSha256).trim().toLowerCase() : '';
+    if (expFileSha) {
+      const liveFileSha = crypto.createHash('sha256').update(diskRaw, 'utf8').digest('hex').toLowerCase();
+      const diskNorm = (diskRaw.charCodeAt(0) === 0xFEFF ? diskRaw.slice(1) : diskRaw).replace(/\r\n/g, '\n');
+      const liveNormSha = crypto.createHash('sha256').update(diskNorm, 'utf8').digest('hex').toLowerCase();
+      if (!liveFileSha.startsWith(expFileSha) && !liveNormSha.startsWith(expFileSha)) {
+        return { ok: false, error: `ERR_STALE_SLICE_SHA: ${p.relFile} drifted on disk (expectedFile=${expFileSha}, actual=${liveFileSha.slice(0, expFileSha.length)})` };
+      }
+    }
     const count = norm.split(targetNorm).length - 1;
+    const expSliceSha = p.expectedSha256 ? String(p.expectedSha256).trim().toLowerCase() : '';
+    if (expSliceSha) {
+      if (count === 0) {
+        let actualSliceSha = 'missing';
+        if (Number.isInteger(p.sliceStartLine) && Number.isInteger(p.sliceEndLine)) {
+          const diskLines = (diskRaw.charCodeAt(0) === 0xFEFF ? diskRaw.slice(1) : diskRaw).replace(/\r\n/g, '\n').split('\n');
+          const liveWindow = diskLines.slice(Math.max(0, p.sliceStartLine - 1), Math.max(0, p.sliceEndLine)).join('\n');
+          actualSliceSha = crypto.createHash('sha256').update(liveWindow, 'utf8').digest('hex').slice(0, expSliceSha.length);
+        }
+        return { ok: false, error: `ERR_STALE_SLICE_SHA: target slice in ${p.relFile} drifted on disk (expected=${expSliceSha}, actual=${actualSliceSha})` };
+      }
+      const sliceSha = crypto.createHash('sha256').update(targetNorm, 'utf8').digest('hex').toLowerCase();
+      if (!sliceSha.startsWith(expSliceSha)) {
+        return { ok: false, error: `ERR_STALE_SLICE_SHA: slice SHA mismatch in ${p.relFile} (expected=${expSliceSha}, actual=${sliceSha.slice(0, expSliceSha.length)})` };
+      }
+    }
     if (count !== 1) return { ok: false, error: `Patch target slice in ${p.relFile} is not unique (count=${count})` };
     const sIdx = norm.indexOf(targetNorm);
     const nextNorm = norm.slice(0, sIdx) + String(p.replacement || '').replace(/\r\n/g, '\n') + norm.slice(sIdx + targetNorm.length);
@@ -325,7 +393,7 @@ function detectProfileFromPlanContent(mdText, explicitProfile) {
   if (raw === 'argon' || raw === 'aplan') return 'argon';
   if (raw === 'flash_handoff' || raw === 'fplan') return 'flash_handoff';
   if (raw === 'flash_classic') return 'flash_classic';
-  const m = String(mdText || '').match(/\[ANIR_PLAN(?:\s+v(?:2\.[012]|3\.0|4\.[01]))?[^\]]*\bPROFILE:\s*(NEON_HIGH|NEON|NPLAN|HYDROGEN|ARGON|FLASH_HANDOFF|FLASH_CLASSIC|FPLAN)\b/i);
+  const m = String(mdText || '').match(/\[ANIR_PLAN(?:\s+v(?:2\.[012]|3\.0|4\.[012]|5\.0)|[^\]]*\bVER:\s*(?:4\.[012]|5\.0))?[^\]]*\bPROFILE:\s*(NEON_HIGH|NEON|NPLAN|HYDROGEN|ARGON|FLASH_HANDOFF|FLASH_CLASSIC|FPLAN)\b/i);
   if (m) {
     const pUp = m[1].toUpperCase();
     if (pUp === 'FPLAN') return 'flash_handoff';
@@ -659,6 +727,59 @@ function evaluateStepMachineAsserts(assertList = [], workspaceRoot = '', default
   return { ok: failures.length === 0, failures };
 }
 
+function countStepCodeFilesExcludingCompanions(matchedFiles = []) {
+  const uniqueEntries = new Map();
+  for (const raw of (matchedFiles || [])) {
+    const norm = String(raw || '').trim().replace(/\\/g, '/');
+    if (!norm) continue;
+    const baseKey = path.basename(norm).toLowerCase();
+    const normKey = norm.toLowerCase();
+    if (!uniqueEntries.has(baseKey)) {
+      uniqueEntries.set(baseKey, { norm, normKey, baseKey });
+    }
+  }
+  const nonMinEntries = new Map();
+  const minEntries = [];
+  const checksumCompanions = [];
+  for (const item of uniqueEntries.values()) {
+    if (QUICK_FIX_MINIFIED_FILE_REGEX.test(item.baseKey)) {
+      minEntries.push(item);
+    } else if (item.baseKey === 'checksums.json') {
+      checksumCompanions.push(item);
+    } else {
+      nonMinEntries.set(item.baseKey, item);
+    }
+  }
+  const result = new Set(nonMinEntries.keys());
+  for (const minItem of minEntries) {
+    const siblings = resolveCompanionBundleSiblings(minItem.norm);
+    const hasPairedSource = siblings.some(sib => {
+      const sibBase = path.basename(sib).toLowerCase();
+      const paired = nonMinEntries.get(sibBase);
+      if (!paired) return false;
+      const minDir = minItem.normKey.includes('/') ? path.dirname(minItem.normKey) : '';
+      const srcDir = paired.normKey.includes('/') ? path.dirname(paired.normKey) : '';
+      return !minDir || !srcDir || minDir === srcDir;
+    });
+    if (!hasPairedSource) {
+      result.add(minItem.baseKey);
+    }
+  }
+  for (const chkItem of checksumCompanions) {
+    const chkDir = chkItem.normKey.includes('/') ? path.dirname(chkItem.normKey) : '';
+    const hasPairedPkgFile = Array.from(nonMinEntries.values()).some(paired => {
+      const pkgComps = resolvePackageCompanionFiles(paired.norm);
+      if (pkgComps.some(c => c.toLowerCase() === chkItem.normKey)) return true;
+      const srcDir = paired.normKey.includes('/') ? path.dirname(paired.normKey) : '';
+      return !chkDir || !srcDir || chkDir === srcDir;
+    });
+    if (!hasPairedPkgFile) {
+      result.add(chkItem.baseKey);
+    }
+  }
+  return result;
+}
+
 function simulateFplanDryRun(mdText, workspaceRoot, profile = 'flash_handoff', executedSteps = new Set()) {
   const errors = [], patches = [];
   const stepBlocks = String(mdText || '').split(/(?=^\s*\[STEP_\d+\b|^\s*(?:[-*+]|\d+\.|#{1,6})\s*(?:\*\*)?Step\s+\d+\b)/m);
@@ -694,14 +815,14 @@ function simulateFplanDryRun(mdText, workspaceRoot, profile = 'flash_handoff', e
     const nonReplaceText = cleanBlk
       .replace(/<<<REPLACE\r?\n[\s\S]*?\r?\nREPLACE>>>/g, '')
       .replace(/^\s*\[(?:VERIFY|COMPLETE|CMD|CONTRACT|ASSERT|CALL|PROBE|HYGIENE|SWEEP|FAST_VERIFY|NO_COLLISION)_[^\]]*\]\s*$/gim, '');
-    const codeFiles = new Set((nonReplaceText.match(/\b[A-Za-z0-9_.\-\/\\]+\.(?:js|ts|cs|sql|py|json)\b/g) || []).map(x => path.basename(x).toLowerCase()));
+    const codeFiles = countStepCodeFilesExcludingCompanions(nonReplaceText.match(/\b[A-Za-z0-9_.\-\/\\]+\.(?:js|ts|cs|sql|py|json)\b/g) || []);
     if (profile === 'flash_handoff' && codeFiles.size > 1) {
       errors.push(`Step ${stepNum} (BLOCKED_BY_FPLAN_MULTI_FILE): fplan requires <=1 code file/step (found ${codeFiles.size})`);
     } else if ((profile === 'hydrogen' || profile === 'neon_high') && codeFiles.size > 3) {
       errors.push(`Step ${stepNum} (BLOCKED_BY_STEP_SIZING_GATE): ${profile} requires <=3 code files/step (found ${codeFiles.size})`);
     }
 
-    const defaultFileM = cleanBlk.match(/\bFILE:\s*`?([^\s|\]`]+)`?/i) || cleanBlk.match(/\[OP_[0-9.]+\s*:\s*(?:EDIT|WRITE)\s+`?([^\s\]#|`]+)`?/i);
+    const defaultFileM = cleanBlk.match(/\bFILE:\s*`?([^\s|\]`]+)`?/i) || cleanBlk.match(/\[OP_[0-9.]+\s*:\s*(?:EDIT|WRITE|CREATE)\s+`?([^\s\]#|`]+)`?/i);
     const defaultOpM = cleanBlk.match(/\[OP_([0-9.]+)\s*:([^\]]*)\]/i);
     let activeRelFile = defaultFileM ? defaultFileM[1].trim() : null;
     let activeOpId = defaultOpM ? `OP_${defaultOpM[1]}` : null;
@@ -749,7 +870,8 @@ function simulateFplanDryRun(mdText, workspaceRoot, profile = 'flash_handoff', e
       const full = workspaceRoot ? path.resolve(workspaceRoot, activeRelFile) : path.resolve(activeRelFile);
       const replacementNorm = repM[1].replace(/\r\n/g, '\n');
       if (stepExecDone) {
-        patches.push({ stepNum, opId: activeOpId, relFile: activeRelFile, fullPath: full, targetSlice: tStart, replacement: replacementNorm });
+        const doneSliceSha = crypto.createHash('sha256').update(tStart, 'utf8').digest('hex').slice(0, 12);
+        patches.push({ stepNum, opId: activeOpId, relFile: activeRelFile, fullPath: full, targetSlice: tStart, replacement: replacementNorm, expectedSha256: doneSliceSha });
         continue;
       }
       if (!fs.existsSync(full)) { errors.push(`Step ${stepNum}: target file not found (${activeRelFile})`); continue; }
@@ -834,7 +956,8 @@ function simulateFplanDryRun(mdText, workspaceRoot, profile = 'flash_handoff', e
         fileLineEdits.get(full).push({ origLine: mapCurrentToOrigLine(full, sliceStartLine), delta: lineDelta });
       }
       memFiles.set(full, (hasBom ? '\uFEFF' : '') + (eol === '\r\n' ? nextNorm.replace(/\n/g, '\r\n') : nextNorm));
-      patches.push({ stepNum, opId: activeOpId, relFile: activeRelFile, fullPath: full, targetSlice: slice, replacement: replacementNorm, sliceStartLine, sliceEndLine, sliceLineSpan });
+      const expectedSha256 = crypto.createHash('sha256').update(slice, 'utf8').digest('hex').slice(0, 12);
+      patches.push({ stepNum, opId: activeOpId, relFile: activeRelFile, fullPath: full, targetSlice: slice, replacement: replacementNorm, sliceStartLine, sliceEndLine, sliceLineSpan, expectedSha256 });
     }
   }
   if (memFiles.size > 0) {
@@ -854,6 +977,25 @@ function normalizeVerifyCmd(raw) {
   cleaned = cleaned.replace(/\s*\|\s*EXPECT\s*:[\s\S]*$/i, '');
   cleaned = cleaned.trim().replace(/^`([^`]+)`$/, '$1').trim();
   if (!cleaned || /^(?:none|n\/a|null|noop|skip|-|\u2014)$/i.test(cleaned)) return null;
+  return cleaned;
+}
+
+function normalizeVerifyCmdForShell(cmd, platform = process.platform) {
+  const cleaned = normalizeVerifyCmd(cmd);
+  if (!cleaned) return null;
+  if (platform !== 'win32') return cleaned;
+  if (/^(?:pwsh|powershell)(?:\.exe)?\b/i.test(cleaned)) return cleaned;
+
+  const hasPsCmdletOrVar = /(?:\$(?:env:|ErrorActionPreference\b|LASTEXITCODE\b|PSVersionTable\b|PSScriptRoot\b|PSCommandPath\b|null\b|true\b|false\b)|\b(?:Get|Select|Set|Where|ForEach|Out|New|Remove|Test|Write)-[A-Za-z]+)/i.test(cleaned);
+  const bareAmpersandDoubleQuoted = cleaned.match(/^&\s*("[^"]+"[^\r\n]*)$/);
+  if (bareAmpersandDoubleQuoted && !hasPsCmdletOrVar && !/[;\n|]/.test(cleaned)) {
+    return bareAmpersandDoubleQuoted[1].trim();
+  }
+  const hasPsCallSyntax = /^&\s*(?:"[^"]+"|'[^']+')/.test(cleaned);
+  if (hasPsCmdletOrVar || hasPsCallSyntax) {
+    const encoded = Buffer.from(cleaned, 'utf16le').toString('base64');
+    return `pwsh -NoProfile -EncodedCommand ${encoded}`;
+  }
   return cleaned;
 }
 
@@ -1187,8 +1329,236 @@ function queryEncyclopediaKnownTraps(featureTitle, targetFiles = []) {
   }
 }
 
+function parseIsaOpLine(line) {
+  const s = String(line || '').trim();
+  const isaWrapM = s.match(/^\s*(?:[-*+]\s*)?`?\[ISA_OP\|(.+)\]`?\s*$/i);
+  if (!isaWrapM) return null;
+  const body = isaWrapM[1];
+  const specIdx = body.search(/\|SPEC\s*:/i);
+  const headStr = specIdx >= 0 ? body.slice(0, specIdx) : body;
+  let specText = specIdx >= 0 ? body.slice(specIdx).replace(/^\|SPEC\s*:\s*/i, '').trim() : '';
+  const parts = headStr.split('|').map(p => p.trim());
+  if (parts.length < 4) return null;
+  const rawSeq = parts[0];
+  const stepMatch = parts[1].match(/^S?(\d+)$/i);
+  const verbMatch = parts[2].match(/^(EDIT|WRITE|CREATE|DELETE)$/i);
+  const relFile = parts[3].replace(/\\/g, '/').trim();
+  if (!stepMatch || !verbMatch || !relFile) return null;
+  const stepNum = parseInt(stepMatch[1], 10);
+  const normSeq = rawSeq.replace(/^OP_/i, '').trim();
+  const opId = normSeq.includes('.') ? normSeq : `${stepNum}.${normSeq || '1'}`;
+  let anchorText = null;
+  let startLine = null;
+  let endLine = null;
+  let expectedSha256 = null;
+  for (let i = 4; i < parts.length; i++) {
+    const tok = parts[i];
+    if (!tok) continue;
+    const lineM = tok.match(/^L(\d+)(?:-L?(\d+))?$/i);
+    if (lineM && startLine === null) {
+      startLine = parseInt(lineM[1], 10);
+      endLine = lineM[2] ? parseInt(lineM[2], 10) : startLine;
+      continue;
+    }
+    const shaM = tok.match(/^SHA\s*:\s*([a-f0-9]{6,64})$/i);
+    if (shaM && expectedSha256 === null) {
+      expectedSha256 = shaM[1].toLowerCase();
+      continue;
+    }
+    if (i === 4 && anchorText === null) {
+      const unquoted = tok.replace(/^"([\s\S]*)"$/, '$1').trim();
+      anchorText = unquoted || null;
+      continue;
+    }
+    specText = specText ? `${specText} | ${tok}` : tok;
+  }
+  return {
+    opId,
+    stepNum,
+    verb: verbMatch[1].toUpperCase(),
+    relFile,
+    startLine,
+    endLine,
+    anchorText,
+    expectedSha256,
+    specText
+  };
+}
+
+function parseStepDepsField(rawStr) {
+  const s = String(rawStr || '').trim();
+  if (!s || /^(?:none|nil|null|-)$/i.test(s)) return [];
+  const out = [];
+  const seen = new Set();
+  const rx = /(?:^|[\s,;|\[])S?(\d+)\b/gi;
+  let m;
+  while ((m = rx.exec(s)) !== null) {
+    const n = parseInt(m[1], 10);
+    if (Number.isFinite(n) && n >= 1 && !seen.has(n)) {
+      seen.add(n);
+      out.push(n);
+    }
+  }
+  return out;
+}
+
+function compileIrOpsToAnirPlan(irSpec, featureTitle = 'Structured ANIR-ISA v5.0 Blueprint', opts = {}) {
+  const isArr = Array.isArray(irSpec);
+  const specObj = isArr ? {} : ((irSpec && typeof irSpec === 'object') ? irSpec : {});
+  const rawOps = isArr ? irSpec : (specObj.ir_ops || specObj.irOps || specObj.ops || opts.ir_ops || opts.irOps || []);
+  const rawDeps = opts.step_deps || opts.stepDeps || specObj.step_deps || specObj.stepDeps || null;
+  const profileRaw = String(opts.profile || opts.executor_profile || specObj.profile || specObj.executor_profile || 'hydrogen').toUpperCase();
+  const profileLabel = profileRaw === 'NEON_HIGH' ? 'NEON_HIGH' : 'HYDROGEN';
+  const titleText = String(featureTitle || specObj.feature || 'Structured ANIR-ISA v5.0 Blueprint').replace(/[\r\n|\]]+/g, ' ').trim();
+  const wsPath = String(opts.workspace || specObj.workspace || '.').replace(/\\/g, '/');
+
+  const opsByStep = new Map();
+  const pushNormOp = (item, idx) => {
+    if (!item || typeof item !== 'object') return;
+    const rawStep = item.step ?? item.stepNum ?? item.step_num ?? 1;
+    const sNum = Math.max(1, parseInt(String(rawStep).replace(/^S/i, ''), 10) || 1);
+    if (!opsByStep.has(sNum)) opsByStep.set(sNum, []);
+    const bucket = opsByStep.get(sNum);
+    const seq = String(item.seq || item.opCode || item.op_code || `${sNum}.${bucket.length + 1}`).replace(/^OP_/i, '').trim();
+    const verb = String(item.verb || 'EDIT').toUpperCase();
+    const file = String(item.file || item.targetFile || item.target_file || '').trim().replace(/\\/g, '/');
+    if (!file) return;
+    const locator = String(item.locator ?? item.anchor ?? item.anchorText ?? item.anchor_text ?? '').trim().replace(/\|/g, '/');
+    let lineRange = '';
+    if (item.lines && /^L?\d+(?:-L?\d+)?$/i.test(String(item.lines).trim())) {
+      const cleanL = String(item.lines).trim().replace(/^L/i, '');
+      lineRange = `L${cleanL.replace(/-L/i, '-')}`;
+    } else if (Number.isFinite(Number(item.startLine ?? item.start_line))) {
+      const sL = parseInt(item.startLine ?? item.start_line, 10);
+      const eL = Number.isFinite(Number(item.endLine ?? item.end_line)) ? parseInt(item.endLine ?? item.end_line, 10) : sL;
+      lineRange = `L${sL}-${eL}`;
+    }
+    const shaVal = String(item.sha || item.expectedSha256 || item.expected_sha256 || '').trim().toLowerCase();
+    const specVal = String(item.spec || item.specText || item.spec_text || `Execute ${verb} on ${file}`).replace(/[\r\n\]]+/g, ' ').trim();
+    bucket.push({
+      seq: seq.includes('.') ? seq : `${sNum}.${seq || (bucket.length + 1)}`,
+      stepNum: sNum,
+      verb: /^(EDIT|WRITE|CREATE|DELETE)$/.test(verb) ? verb : 'EDIT',
+      file,
+      locator,
+      lineRange,
+      sha: /^[a-f0-9]{6,64}$/.test(shaVal) ? shaVal : '',
+      spec: specVal,
+      idx
+    });
+  };
+  if (Array.isArray(rawOps)) {
+    rawOps.forEach((op, idx) => pushNormOp(op, idx));
+  }
+
+  const depsByStep = new Map();
+  const addDeps = (k, val) => {
+    const sNum = parseInt(String(k).replace(/^S/i, ''), 10);
+    if (!Number.isFinite(sNum) || sNum < 1) return;
+    const list = Array.isArray(val) ? val : parseStepDepsField(String(val || ''));
+    if (!depsByStep.has(sNum)) depsByStep.set(sNum, []);
+    const arr = depsByStep.get(sNum);
+    for (const d of list) {
+      const dn = parseInt(String(d).replace(/^S/i, ''), 10);
+      if (Number.isFinite(dn) && !arr.includes(dn)) arr.push(dn);
+    }
+  };
+  if (rawDeps instanceof Map) {
+    for (const [k, v] of rawDeps.entries()) addDeps(k, v);
+  } else if (Array.isArray(rawDeps)) {
+    for (const row of rawDeps) {
+      if (Array.isArray(row) && row.length >= 2) addDeps(row[0], row.slice(1));
+      else if (row && typeof row === 'object') addDeps(row.step ?? row.stepNum ?? row.step_num, row.deps ?? row.depends_on ?? row.dependsOn ?? []);
+    }
+  } else if (rawDeps && typeof rawDeps === 'object') {
+    for (const [k, v] of Object.entries(rawDeps)) addDeps(k, v);
+  }
+
+  const stepsMetaInput = Array.isArray(opts.steps || specObj.steps) ? (opts.steps || specObj.steps) : [];
+  const maxOpStep = opsByStep.size > 0 ? Math.max(...Array.from(opsByStep.keys())) : 0;
+  const maxDepStep = depsByStep.size > 0 ? Math.max(...Array.from(depsByStep.keys())) : 0;
+  const totalSteps = Math.max(1, stepsMetaInput.length, maxOpStep, maxDepStep);
+
+  const lines = [
+    `[ANIR_PLAN | VER: 5.0 | PROFILE: ${profileLabel} | GROUNDING: VERIFIED]`,
+    `[META: FEATURE := ${titleText} | WORKSPACE := ${wsPath} | VCS := SVN]`
+  ];
+  const waveProg = opts.waveProgram || specObj.waveProgram || specObj.wave_program;
+  if (typeof waveProg === 'string' && waveProg.trim()) {
+    lines.push(waveProg.trim().startsWith('[') ? waveProg.trim() : `[WAVE_PROGRAM: ${waveProg.trim()}]`);
+  }
+  const bsList = Array.isArray(opts.blindSpots || specObj.blindSpots || specObj.blind_spots)
+    ? (opts.blindSpots || specObj.blindSpots || specObj.blind_spots)
+    : ['BS_01: Structured ISA v5.0 opcodes compiled deterministically with step_deps DAG cycle checks and line/anchor guards'];
+  lines.push(`[BLIND_SPOTS: ${bsList.map(x => String(x).replace(/[\r\n\]]+/g, ' ').trim()).join(' | ')}]`);
+
+  const verifyMap = opts.verifyByStep || specObj.verifyByStep || specObj.verify_by_step || {};
+  const contractMap = opts.contractByStep || specObj.contractByStep || specObj.contract_by_step || {};
+  const assertMap = opts.assertByStep || specObj.assertByStep || specObj.assert_by_step || {};
+  const hygieneMap = opts.hygieneByStep || specObj.hygieneByStep || specObj.hygiene_by_step || {};
+  const sweepMap = opts.sweepByStep || specObj.sweepByStep || specObj.sweep_by_step || {};
+  const probeMap = opts.probeByStep || specObj.probeByStep || specObj.probe_by_step || {};
+  const cmdMap = opts.cmdByStep || specObj.cmdByStep || specObj.cmd_by_step || {};
+  const completeMap = opts.completeByStep || specObj.completeByStep || specObj.complete_by_step || {};
+
+  for (let sNum = 1; sNum <= totalSteps; sNum++) {
+    const stepCfg = stepsMetaInput[sNum - 1];
+    const stepOpsList = opsByStep.get(sNum) || [];
+    const stepModel = (stepCfg && typeof stepCfg === 'object' && (stepCfg.model || stepCfg.modelTier))
+      ? String(stepCfg.model || stepCfg.modelTier).toUpperCase()
+      : (profileLabel === 'NEON_HIGH' ? 'NEON_HIGH' : 'HYDROGEN_HIGH');
+    let stepTitle = `Execute step ${sNum}`;
+    if (typeof stepCfg === 'string' && stepCfg.trim()) {
+      stepTitle = stepCfg.trim().replace(/^Step\s+\d+\s*:\s*/i, '');
+    } else if (stepCfg && typeof stepCfg === 'object' && stepCfg.title) {
+      stepTitle = String(stepCfg.title).trim();
+    } else if (stepOpsList.length > 0) {
+      stepTitle = `${stepOpsList[0].verb} ${stepOpsList.map(o => o.file).slice(0, 3).join(', ')}`;
+    }
+    const depsList = depsByStep.get(sNum) || [];
+    const depsSegment = depsList.length > 0 ? ` | DEPS: ${depsList.map(d => `S${d}`).join(', ')}` : '';
+    lines.push('');
+    lines.push(`[STEP_${sNum} | MODEL: ${stepModel} | TITLE: ${stepTitle.replace(/[\r\n|\]]+/g, ' ')}${depsSegment}]`);
+    for (const op of stepOpsList) {
+      const segs = [op.seq, `S${sNum}`, op.verb, op.file, op.locator || ''];
+      if (op.lineRange) segs.push(op.lineRange);
+      if (op.sha) segs.push(`SHA:${op.sha}`);
+      segs.push(`SPEC:${op.spec}`);
+      lines.push(`[ISA_OP|${segs.join('|')}]`);
+    }
+    const pushArr = (val, fn) => {
+      if (!val) return;
+      let outIdx = 0;
+      for (const item of (Array.isArray(val) ? val : [val])) {
+        const trimmed = (item !== null && item !== undefined) ? String(item).trim() : '';
+        if (trimmed) lines.push(fn(trimmed, outIdx++));
+      }
+    };
+    pushArr(contractMap[sNum], v => `[CONTRACT_${sNum}: ${v}]`);
+    pushArr(probeMap[sNum], v => `[PROBE_${sNum}: ${v}]`);
+    pushArr(hygieneMap[sNum], v => `[HYGIENE_${sNum}: ${v}]`);
+    pushArr(sweepMap[sNum], v => `[SWEEP_${sNum}: ${v}]`);
+    pushArr(assertMap[sNum], v => `[ASSERT_${sNum}: ${v}]`);
+    pushArr(cmdMap[sNum], (v, idx) => `[CMD_${sNum}.${idx + 1}: ${v}]`);
+    if (verifyMap[sNum]) {
+      lines.push(`[VERIFY_${sNum}: ${String(verifyMap[sNum]).trim()}]`);
+    } else if (stepOpsList.length > 0) {
+      const firstJs = stepOpsList.find(o => /\.js$/i.test(o.file) && o.verb !== 'DELETE');
+      if (firstJs) {
+        lines.push(`[VERIFY_${sNum}: node --check ${firstJs.file}]`);
+      }
+    }
+    if (completeMap[sNum]) {
+      lines.push(`[COMPLETE_${sNum}: ${String(completeMap[sNum]).trim()}]`);
+    } else {
+      lines.push(`[COMPLETE_${sNum}: auto_verify: true | verify_tree_change: true]`);
+    }
+  }
+  return lines.join('\n') + '\n';
+}
+
 function compilePlanToAnir(mdText, workspaceRoot, completedStepNums = new Set(), opts = {}) {
-  const ops = [], anchorErrors = [], stepOps = {};
+  const ops = [], anchorErrors = [], stepOps = {}, stepDeps = {};
   const stepVerifyCmds = {}, stepContracts = {}, stepAsserts = {}, stepMachineAsserts = {}, stepCompleteFlags = {}, stepCmds = {}, stepCalls = {};
   const stepProbes = {}, stepHygiene = {}, stepSweeps = {}, stepFastVerify = {}, stepNoCollisions = {};
   const opMetaList = [];
@@ -1196,6 +1566,14 @@ function compilePlanToAnir(mdText, workspaceRoot, completedStepNums = new Set(),
   const createdByStep = new Map();
   let metaBump = null;
   let deferGistSync = false;
+  const addStepDeps = (sNum, rawDeps) => {
+    const nums = parseStepDepsField(rawDeps);
+    if (nums.length === 0) return;
+    if (!stepDeps[sNum]) stepDeps[sNum] = [];
+    for (const n of nums) {
+      if (!stepDeps[sNum].includes(n)) stepDeps[sNum].push(n);
+    }
+  };
   let inFlightModifiedSet = null;
   const isFileInFlightMutated = (relPath) => {
     if (!opts || opts.preserveProgress !== true || !workspaceRoot) return false;
@@ -1214,7 +1592,7 @@ function compilePlanToAnir(mdText, workspaceRoot, completedStepNums = new Set(),
     }
     return inFlightModifiedSet.has(path.resolve(workspaceRoot, relPath).toLowerCase().replace(/\\/g, '/'));
   };
-  const verMatch = String(mdText || '').match(/\[ANIR_PLAN(?:\s+v(4\.[012])|[^\]]*\bVER:\s*(4\.[012]))\b/i);
+  const verMatch = String(mdText || '').match(/\[ANIR_PLAN(?:\s+v(4\.[012]|5\.0)|[^\]]*\bVER:\s*(4\.[012]|5\.0))\b/i);
   const planVersion = verMatch ? (verMatch[1] || verMatch[2]) : '4.0';
   const fileCache = new Map();
   const readCachedDiskFile = (fullPath) => {
@@ -1266,11 +1644,11 @@ function compilePlanToAnir(mdText, workspaceRoot, completedStepNums = new Set(),
   if (vcMatch) verifyCmd = normalizeVerifyCmd(vcMatch[1]);
   const stepHeaderRx = /^\s*(?:[-*+]|\d+\.|\#{1,6})\s*(?:\*\*)?Step\s+(\d+)\b[^:]*?(?:\[([A-Z_ ]+)\])?/i;
   const anirStepRx = /^\s*\[STEP_(\d+)\s*\|([^\]]+)\]/i;
-  const opRx = /^\s*(?:[-*+]\s*)?`?\[OP_([0-9.]+)\s*:\s*(EDIT|WRITE|DELETE)\s+`?([^\s\]#|`]+)`?(?:\s+#L(\d+)(?:-L?(\d+))?)?(?:\s*\|(.*))?\]`?\s*$/i;
-  const opPipeRx = /^\s*(?:[-*+]\s*)?`?\[OP_([0-9.]+)\|(EDIT|WRITE|DELETE)\|([^|\]]+)(?:\|([^|\]]*))?(?:\|L(\d+)(?:-L?(\d+))?)?(?:\|SHA:([a-f0-9]{6,64}))?(?:\|([^\]]*))?\]`?\s*$/i;
+  const opRx = /^\s*(?:[-*+]\s*)?`?\[OP_([0-9.]+)\s*:\s*(EDIT|WRITE|CREATE|DELETE)\s+`?([^\s\]#|`]+)`?(?:\s+#L(\d+)(?:-L?(\d+))?)?(?:\s*\|(.*))?\]`?\s*$/i;
+  const opPipeRx = /^\s*(?:[-*+]\s*)?`?\[OP_([0-9.]+)\|(EDIT|WRITE|CREATE|DELETE)\|([^|\]]+)(?:\|([^|\]]*))?(?:\|L(\d+)(?:-L?(\d+))?)?(?:\|SHA:([a-f0-9]{6,64}))?(?:\|([^\]]*))?\]`?\s*$/i;
   const anchorRx = /`?TARGET_ANCHOR`?\s*:\s*`([^`\n]+)`\s*\(?\s*in\s+`([^`\n]+)`\s*\)?/i;
   const metaRx = /^\s*\[META(?:\s*:|\s*\|)\s*(.+)\]\s*$/i;
-  const stepTagRx = /^\s*\[(VERIFY|CONTRACT|ASSERT|COMPLETE|CMD|CALL|PROBE|HYGIENE|SWEEP|FAST_VERIFY|NO_COLLISION)_(\d+)(?:\.(\d+))?\s*:\s*(.+)\]\s*$/i;
+  const stepTagRx = /^\s*\[(VERIFY|CONTRACT|ASSERT|COMPLETE|CMD|CALL|PROBE|HYGIENE|SWEEP|FAST_VERIFY|NO_COLLISION|DEPS|DEPENDS_ON)_(\d+)(?:\.(\d+))?\s*:\s*(.+)\]\s*$/i;
 
   for (let idx = 0; idx < lines.length; idx++) {
     const line = lines[idx];
@@ -1331,6 +1709,8 @@ function compilePlanToAnir(mdText, workspaceRoot, completedStepNums = new Set(),
         stepNoCollisions[sNum].push(parseNoCollisionDirective(body, sNum));
       } else if (tagKind === 'FAST_VERIFY') {
         stepFastVerify[sNum] = normalizeVerifyCmd(body);
+      } else if (tagKind === 'DEPS' || tagKind === 'DEPENDS_ON') {
+        addStepDeps(sNum, body);
       } else if (tagKind === 'COMPLETE') {
         const vtcM = body.match(/\bverify_tree_change\s*[:=]\s*(true|false)/i);
         const sdcM = body.match(/\bskip_delta_check\s*[:=]\s*(true|false)/i);
@@ -1352,13 +1732,16 @@ function compilePlanToAnir(mdText, workspaceRoot, completedStepNums = new Set(),
     if (asm) {
       currentStepNum = parseInt(asm[1], 10);
       const body = asm[2];
+      const depsInlineM = body.match(/\b(?:DEPS|DEPENDS_ON)\s*:\s*([^|\]]+)/i);
+      if (depsInlineM) addStepDeps(currentStepNum, depsInlineM[1]);
       const fM = body.match(/\bFILES?:\s*`?([^|`\]\n]+)`?/i);
       const isSingleFileSpec = /\bFILE:\s*`?([^\s|\]`]+)`?/i.test(body);
-      const opM = body.match(/\bOP:\s*(EDIT|WRITE|DELETE)/i);
+      const opM = body.match(/\bOP:\s*(EDIT|WRITE|CREATE|DELETE)/i);
       const ancM = body.match(/\bANCHOR:\s*(?:"((?:[^"\\]|\\.)+)"|`([^`]+)`)/i);
       const ancToken = ancM ? (ancM[1] ? ancM[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\') : ancM[2]) : null;
       if (isSingleFileSpec && fM) {
-        const relFile = fM[1].trim(), verb = opM ? opM[1].toUpperCase() : 'EDIT';
+        const rawAsmVerb = opM ? opM[1].toUpperCase() : 'EDIT';
+        const relFile = fM[1].trim(), verb = rawAsmVerb === 'CREATE' ? 'WRITE' : rawAsmVerb;
         const fullPath = workspaceRoot ? path.resolve(workspaceRoot, relFile) : path.resolve(relFile);
         if (verb === 'WRITE') {
           const rk = relFile.replace(/\\/g, '/').toLowerCase();
@@ -1389,29 +1772,42 @@ function compilePlanToAnir(mdText, workspaceRoot, completedStepNums = new Set(),
     }
     const opMatch = line.match(opRx);
     const opPipeMatch = !opMatch ? line.match(opPipeRx) : null;
-    if (opMatch || opPipeMatch) {
-      let opId, verb, relFile, lStart, lEnd, trailingMeta, inlineAnchor = null, pipeSha = null;
+    const isaOpMatch = (!opMatch && !opPipeMatch) ? parseIsaOpLine(line) : null;
+    if (opMatch || opPipeMatch || isaOpMatch) {
+      let opId, verb, relFile, lStart, lEnd, trailingMeta, inlineAnchor = null, pipeSha = null, explicitStepNum = null;
       if (opMatch) {
         [, opId, verb, relFile, lStart, lEnd, trailingMeta] = opMatch;
         const beforeSpec = trailingMeta ? trailingMeta.split(/\|\s*SPEC\s*:/i)[0] : '';
         const inlineAncM = beforeSpec.match(/\bANCHOR:\s*(?:"((?:[^"\\]|\\.)+)"|`([^`]+)`)/i);
         inlineAnchor = inlineAncM ? (inlineAncM[1] ? inlineAncM[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\') : inlineAncM[2]) : null;
-      } else {
+      } else if (opPipeMatch) {
         [, opId, verb, relFile, inlineAnchor, lStart, lEnd, pipeSha, trailingMeta] = opPipeMatch;
         relFile = relFile.trim();
         inlineAnchor = inlineAnchor && inlineAnchor.trim() ? inlineAnchor.trim() : null;
         pipeSha = pipeSha ? pipeSha.trim().toLowerCase() : null;
+      } else {
+        opId = isaOpMatch.opId;
+        verb = isaOpMatch.verb;
+        relFile = isaOpMatch.relFile;
+        inlineAnchor = isaOpMatch.anchorText;
+        lStart = isaOpMatch.startLine !== null ? String(isaOpMatch.startLine) : null;
+        lEnd = isaOpMatch.endLine !== null ? String(isaOpMatch.endLine) : null;
+        pipeSha = isaOpMatch.expectedSha256;
+        trailingMeta = isaOpMatch.specText;
+        explicitStepNum = isaOpMatch.stepNum;
       }
-      const stepIdx = parseInt(opId.split('.')[0], 10) || currentStepNum;
+      const stepIdx = explicitStepNum || parseInt(opId.split('.')[0], 10) || currentStepNum;
+      const rawOpVerb = verb.toUpperCase();
+      verb = rawOpVerb === 'CREATE' ? 'WRITE' : rawOpVerb;
       explicitOpSteps.add(stepIdx);
-      if (verb.toUpperCase() === 'WRITE') {
+      if (verb === 'WRITE') {
         const rk = relFile.replace(/\\/g, '/').toLowerCase();
         if (!createdByStep.has(rk) || stepIdx < createdByStep.get(rk)) createdByStep.set(rk, stepIdx);
       }
       const fullPath = workspaceRoot ? path.resolve(workspaceRoot, relFile) : path.resolve(relFile);
       let startNum = lStart ? parseInt(lStart, 10) : null, endNum = lEnd ? parseInt(lEnd, 10) : startNum;
       const fc = getFileContentAtStep(fullPath, stepIdx);
-      if (!executedSteps.has(stepIdx) && verb.toUpperCase() === 'EDIT' && fc !== null) {
+      if (!executedSteps.has(stepIdx) && verb === 'EDIT' && fc !== null) {
         const fcLines = fc.split(/\r?\n/);
         if (startNum) {
           const totalLines = fcLines.length;
@@ -1503,6 +1899,7 @@ function compilePlanToAnir(mdText, workspaceRoot, completedStepNums = new Set(),
     opMetaList,
     patchCoverage,
     stepOps,
+    stepDeps,
     stepVerifyCmds,
     stepContracts,
     stepAsserts,
@@ -1668,7 +2065,7 @@ function runAnirV4CcplanLinter(md, steps, anir, workspaceRoot, effectiveProfile 
     const sNum = parseInt(sm[1] || sm[2], 10);
     checkedStepNums.add(sNum);
     const nonDirectiveBlk = stripBlindspotSections(blk)
-      .replace(/^\s*\[(?:VERIFY|COMPLETE|CMD|CONTRACT|ASSERT|CALL|PROBE|HYGIENE|SWEEP|FAST_VERIFY|NO_COLLISION)_[^\]]*\]\s*$/gim, '');
+      .replace(/^\s*\[(?:VERIFY|COMPLETE|CMD|CONTRACT|ASSERT|CALL|PROBE|HYGIENE|SWEEP|FAST_VERIFY|NO_COLLISION|DEPS|DEPENDS_ON)_[^\]]*\]\s*$/gim, '');
     const filesZero = /\bFILES?\s*:\s*0\b/i.test(blk.split(/\r?\n/)[0]);
     const refsCode = /\b[A-Za-z0-9_.\-\/\\]+\.(?:js|ts|cs|sql|py|json)\b/i.test(nonDirectiveBlk);
     if (!filesZero && refsCode && !(anir.explicitOpSteps && anir.explicitOpSteps.has(sNum))) {
@@ -1690,9 +2087,10 @@ function runAnirV4CcplanLinter(md, steps, anir, workspaceRoot, effectiveProfile 
   let iovM;
   while ((iovM = invalidOpVerbRx.exec(strippedMd)) !== null) {
     const opId = iovM[1];
-    const verb = String(iovM[2] || '').toUpperCase();
+    const rawVerb = String(iovM[2] || '').toUpperCase();
+    const verb = rawVerb === 'CREATE' ? 'WRITE' : rawVerb;
     if (verb !== 'EDIT' && verb !== 'WRITE' && verb !== 'DELETE') {
-      issues.push(`- **Invalid ANIR OP Verb (` + '`BLOCKED_BY_INVALID_OP_VERB`' + `)**: \`[OP_${opId}: ${verb} ...]\` uses unsupported verb \`${verb}\`. Only \`EDIT\`, \`WRITE\`, and \`DELETE\` are valid for \`[OP_k.m]\`; use \`[CMD_k.m: ...]\` for shell commands.`);
+      issues.push(`- **Invalid ANIR OP Verb (` + '`BLOCKED_BY_INVALID_OP_VERB`' + `)**: \`[OP_${opId}: ${rawVerb} ...]\` uses unsupported verb \`${rawVerb}\`. Only \`EDIT\`, \`WRITE\`, and \`DELETE\` (plus lossless alias \`CREATE\`) are valid for \`[OP_k.m]\`; use \`[CMD_k.m: ...]\` for shell commands.`);
     }
   }
 
@@ -1912,8 +2310,8 @@ function runAnirV4CcplanLinter(md, steps, anir, workspaceRoot, effectiveProfile 
     }
   }
 
-  // 9. ANIR-Plan v4.1 Precision Gates (hard blocks on VER: 4.1; non-blocking advisories on legacy VER: 4.0)
-  const isV41 = Boolean(anir && anir.planVersion === '4.1');
+  // 9. ANIR-Plan v4.1/v4.2/v5.0 Precision Gates (hard blocks on VER: 4.1/4.2/5.0; non-blocking advisories on legacy VER: 4.0)
+  const isV41 = Boolean(anir && (anir.planVersion === '4.1' || anir.planVersion === '4.2' || anir.planVersion === '5.0'));
   const isCodeFileOp = (f) => /\.(?:js|mjs|cjs|ts|cs|sql|py|json)$/i.test(String(f || '')) && !/\.min\.(?:js|css)$/i.test(String(f || ''));
   const isTestFileOp = (f) => /(?:^|[\\/])(?:tests?|__tests__|spec)[\\/]|(?:verify|test_[^\\/]*|[^\\/]*[._-](?:test|spec))\.(?:js|ts|py|cs)$/i.test(String(f || ''));
   const testStepNumbers = new Set();
@@ -2057,7 +2455,7 @@ function auditBlueprintPreflight(steps, planPath, harvestedFiles, workspaceRoot,
   }
   for (let i = 0; i < steps.length; i++) {
     const s = String(steps[i] || '');
-    const filesInStep = new Set((s.match(/\b[A-Za-z0-9_.\-\/\\]+\.(?:js|ts|cs|sql|py|json)\b/g) || []).map(x => path.basename(x).toLowerCase()));
+    const filesInStep = countStepCodeFilesExcludingCompanions(s.match(/\b[A-Za-z0-9_.\-\/\\]+\.(?:js|ts|cs|sql|py|json)\b/g) || []);
     if (filesInStep.size > 3) {
       issues.push(`- **Step ${i + 1} (` + '`BLOCKED_BY_STEP_SIZING_GATE`' + `)**: Bundles ${filesInStep.size} distinct code files (${Array.from(filesInStep).join(', ')}). Split into smaller steps (<= 3 code files per step).`);
     }
@@ -2163,7 +2561,7 @@ function auditBlueprintPreflight(steps, planPath, harvestedFiles, workspaceRoot,
       }
     }
   }
-  const isAnirV4LinterActive = !isSyntheticTestWorkspace(workspaceRoot) || args.enforce_anir_v4 === true || /VER:\s*4\.[012]|ANIR_PLAN\s+v4\.[012]/i.test(md);
+  const isAnirV4LinterActive = !isSyntheticTestWorkspace(workspaceRoot) || args.enforce_anir_v4 === true || /VER:\s*(?:4\.[012]|5\.0)|ANIR_PLAN\s+v(?:4\.[012]|5\.0)/i.test(md);
   if (isAnirV4LinterActive && md) {
     issues.push(...runAnirV4CcplanLinter(md, steps, anir, workspaceRoot, effectiveProfile, { enforcePreflightAudit: args.enforce_preflight_audit === true }));
   }
@@ -2221,7 +2619,7 @@ function normalisePlanBritishEnglish(text) {
     return `\x00PG_SPAN_${idx}\x00`;
   };
   let working = text.replace(
-    /<<<REPLACE[\s\S]*?REPLACE>>>|\[PATCH:[\s\S]*?\[\/PATCH\]|\[(?:STEP_\d+|META|ANIR_PLAN|GROUNDING)[^\]]*\]|```[\s\S]*?```|`[^`\r\n]+`|\]\([^)\r\n]+\)|\b(?:https?|file|conversation|artifact__file):\/\/[^\s)\]>]+/g,
+    /<<<REPLACE[\s\S]*?REPLACE>>>|\[PATCH:[\s\S]*?\[\/PATCH\]|\[(?:STEP_\d+|META|ANIR_PLAN|GROUNDING)[^\]]*\]|\[(?:ISA_OP\||OP_[0-9.]+\s*(?::|\|)|(?:CMD|PROBE|VERIFY|FAST_VERIFY|SWEEP|ASSERT|HYGIENE|NO_COLLISION|CALL)_\d+(?:\.\d+)?\s*:)(?:\[[^\r\n\[\]]*\]|[^\r\n\]])*\]|```[\s\S]*?```|`[^`\r\n]+`|\]\([^)\r\n]+\)|\b(?:https?|file|conversation|artifact__file):\/\/[^\s)\]>]+/g,
     protect
   );
   const exactMap = {
@@ -2334,6 +2732,7 @@ module.exports = {
   evaluateStepMachineAsserts,
   simulateFplanDryRun,
   normalizeVerifyCmd,
+  normalizeVerifyCmdForShell,
   parseHygieneDirective,
   splitAnirSegments,
   parseSweepDirective,
@@ -2341,6 +2740,7 @@ module.exports = {
   evaluateStepHygieneChecks,
   evaluateStepSweepChecks,
   queryEncyclopediaKnownTraps,
+  compileIrOpsToAnirPlan,
   compilePlanToAnir,
   extractCallArgKeys,
   resolveMcpToolSchema,

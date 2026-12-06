@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Standalone Zero-Dependency Verification Harness for RFC-001 (workbench-guard v1.9.0)
+ * Standalone Zero-Dependency Verification Harness for RFC-001 (workbench-guard v1.11.0)
  * Author: Tom Zafred (Biomed Systems Limited)
  * Standard: British English (en-GB) | Pure 7-Bit ASCII Output
  */
@@ -14,7 +14,7 @@ const cp = require('node:child_process');
 const crypto = require('node:crypto');
 
 console.log('================================================================================');
-console.log('       STANDALONE VERIFICATION HARNESS: RFC-001 workbench-guard v1.9.0         ');
+console.log('       STANDALONE VERIFICATION HARNESS: RFC-001 workbench-guard v1.11.0        ');
 console.log('================================================================================\n');
 
 const SERVER_PATH = path.join(__dirname, 'server.js');
@@ -46,7 +46,7 @@ runGate('1.1 Zero-Syntax-Error Node.js Compilation', () => {
 // Gate 2: Server Version & Tool Manifest Count
 runGate('1.2 Server Metadata & 27-Tool Manifest Parity (Stdio tools/list)', () => {
   const content = fs.readFileSync(SERVER_PATH, 'utf8');
-  assert.ok(content.includes("version: '1.9.0'"), 'Expected version 1.9.0 in SERVER_INFO');
+  assert.ok(content.includes("version: '1.11.0'"), 'Expected version 1.11.0 in SERVER_INFO');
   const toolMatches = content.match(/name:\s*['"]workbench_[a-z_]+['"]/g) || [];
   assert.strictEqual(toolMatches.length, 27, `Expected 27 tools in TOOLS manifest, found ${toolMatches.length}`);
   const toolsBlockMatch = content.match(/const TOOLS = (\[[\s\S]*?\n\]);/);
@@ -631,7 +631,7 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
   const tmp17 = fs.mkdtempSync(path.join(os.tmpdir(), 'wbg-v183-'));
   try {
     const srv = require(SERVER_PATH);
-    assert.strictEqual(srv.SERVER_INFO.version, '1.9.0', 'SERVER_INFO.version must be 1.9.0');
+    assert.strictEqual(srv.SERVER_INFO.version, '1.11.0', 'SERVER_INFO.version must be 1.11.0');
     assert.strictEqual(typeof srv.readAnnotationLastViewMs, 'function');
     assert.strictEqual(typeof srv.getBrainEffectiveMtimeMs, 'function');
     assert.strictEqual(typeof srv.appendPruneLog, 'function');
@@ -1652,6 +1652,164 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
       const uninstallSrc = fs.readFileSync(govUninstallPath, 'utf8');
       assert.ok(!/execSync\(`pgrep -f/.test(uninstallSrc) && !/pgrep -f "/.test(uninstallSrc), 'governance-guard/uninstall.js must not invoke shell-interpolated pgrep');
       assert.ok(uninstallSrc.includes("execFileSync('pgrep', ['-f', serverName]"), 'governance-guard/uninstall.js must use execFileSync for pgrep');
+    }
+  });
+
+  runGate('1.22 v1.10.0 Cumulative Multi-Wave XPLAN Audit (all_waves), CREATE Parity & Root Debris', () => {
+    const srv = require(SERVER_PATH);
+    const tmp22 = fs.mkdtempSync(path.join(os.tmpdir(), 'wbg-gate22-'));
+    try {
+      const ws22 = path.join(tmp22, 'ws22');
+      const wavesDir = path.join(tmp22, 'waves_direct');
+      fs.mkdirSync(ws22, { recursive: true });
+      fs.mkdirSync(wavesDir, { recursive: true });
+
+      const w1File = path.join(ws22, 'wave1_mod.js');
+      const w2File = path.join(ws22, 'wave2_created.js');
+      const w2V42File = path.join(ws22, 'wave2_pipe_created.js');
+      fs.writeFileSync(w1File, "function brokenWave1() { $('#legacy_leak').hide(); }\n", 'utf8');
+      fs.writeFileSync(w2File, 'function okW2() { return 2; }\nmodule.exports = { okW2 };\n', 'utf8');
+      fs.writeFileSync(w2V42File, 'function okPipe() { return 3; }\nmodule.exports = { okPipe };\n', 'utf8');
+
+      const w2Plan = path.join(ws22, 'wave2_plan.md');
+      fs.writeFileSync(w2Plan, [
+        '[OP_1.1: CREATE wave2_created.js #L1-L2 | ANCHOR: "okW2" | SPEC: create]',
+        '[OP_1.2|CREATE|wave2_pipe_created.js|okPipe]'
+      ].join('\n'), 'utf8');
+
+      fs.writeFileSync(path.join(wavesDir, 'wave-1.json'), JSON.stringify({
+        wave_num: 1,
+        mutated_files: ['wave1_mod.js']
+      }), 'utf8');
+      fs.writeFileSync(path.join(wavesDir, 'wave-2.json'), JSON.stringify({
+        wave_num: 2,
+        mutated_files: ['wave2_created.js', 'wave2_pipe_created.js']
+      }), 'utf8');
+
+      // 1. Injected Wave 1 regression must fail cumulative all_waves audit with WAVES=2
+      let failAnir = '';
+      srv.runXplanAudit({ workspace_path: ws22, plan_path: w2Plan, all_waves: true, wave_manifests_dir: wavesDir, format: 'anir' }, res => { failAnir = res.content[0].text; });
+      assert.ok(failAnir.includes('WAVES=2'), `Expected WAVES=2 in ANIR output, got: ${failAnir}`);
+      assert.ok(failAnir.includes('VERDICT=FAIL'), `Expected VERDICT=FAIL on Wave 1 regression, got: ${failAnir}`);
+      assert.ok(failAnir.includes('PLAN_PARITY=OK'), `CREATE verbs must pass PLAN_PARITY, got: ${failAnir}`);
+
+      let failJson = null;
+      srv.runXplanAudit({ workspace_path: ws22, plan_path: w2Plan, all_waves: true, wave_manifests_dir: wavesDir, format: 'json' }, res => { failJson = JSON.parse(res.content[0].text); });
+      assert.strictEqual(failJson.waves_audited, 2, `Expected waves_audited=2, got: ${failJson.waves_audited}`);
+      assert.strictEqual(failJson.verdict, 'FAIL');
+      assert.ok(failJson.diff_lint.startsWith('DIFF_LINT_FAIL('), `Expected DIFF_LINT_FAIL for Wave 1 regression, got: ${failJson.diff_lint}`);
+
+      // 2. Fix Wave 1 regression -> cumulative audit must PASS with WAVES=2 and CREATE parity
+      fs.writeFileSync(w1File, 'function cleanWave1() { return 1; }\nmodule.exports = { cleanWave1 };\n', 'utf8');
+      let passAnir = '';
+      srv.runXplanAudit({ workspace_path: ws22, plan_path: w2Plan, all_waves: true, wave_manifests_dir: wavesDir, format: 'anir' }, res => { passAnir = res.content[0].text; });
+      assert.ok(passAnir.includes('WAVES=2') && passAnir.includes('VERDICT=PASS') && passAnir.includes('PLAN_PARITY=OK'), `Expected clean cumulative PASS, got: ${passAnir}`);
+
+      // 3. Nested wsHash directory lookup parity (sha256(resolvedLowerSlash).slice(0,16))
+      const hashBaseDir = path.join(tmp22, 'waves_base');
+      const expectedWsHash = crypto.createHash('sha256').update(path.resolve(ws22).toLowerCase().replace(/\\/g, '/')).digest('hex').slice(0, 16);
+      const nestedHashDir = path.join(hashBaseDir, expectedWsHash);
+      fs.mkdirSync(nestedHashDir, { recursive: true });
+      fs.copyFileSync(path.join(wavesDir, 'wave-1.json'), path.join(nestedHashDir, 'wave-1.json'));
+      fs.copyFileSync(path.join(wavesDir, 'wave-2.json'), path.join(nestedHashDir, 'wave-2.json'));
+      let nestedHashAnir = '';
+      srv.runXplanAudit({ workspace_path: ws22, plan_path: w2Plan, all_waves: true, wave_manifests_dir: hashBaseDir, format: 'anir' }, res => { nestedHashAnir = res.content[0].text; });
+      assert.ok(nestedHashAnir.includes('WAVES=2') && nestedHashAnir.includes('VERDICT=PASS'), `Nested wsHash lookup must pass with WAVES=2, got: ${nestedHashAnir}`);
+
+      // 4. Unversioned 0-byte and shell-redirection root debris detection
+      const zeroDebris = path.join(ws22, 'empty_debris.txt');
+      const redirDebris = path.join(ws22, '1');
+      fs.writeFileSync(zeroDebris, '', 'utf8');
+      fs.writeFileSync(redirDebris, 'stray stdout\n', 'utf8');
+      let debrisJson = null;
+      srv.runXplanAudit({ workspace_path: ws22, plan_path: w2Plan, all_waves: true, wave_manifests_dir: wavesDir, format: 'json' }, res => { debrisJson = JSON.parse(res.content[0].text); });
+      assert.strictEqual(debrisJson.verdict, 'FAIL', 'Root 0-byte / shell-redirection debris must FAIL');
+      assert.ok(debrisJson.unversioned.includes('empty_debris.txt') && debrisJson.unversioned.includes('1'), `Expected root debris flagged in unversioned, got: ${debrisJson.unversioned}`);
+      fs.unlinkSync(zeroDebris);
+      fs.unlinkSync(redirDebris);
+
+      // 5. Missing CREATE target must FAIL PLAN_PARITY
+      const missingCreatePlan = path.join(ws22, 'missing_create_plan.md');
+      fs.writeFileSync(missingCreatePlan, '[OP_1.1: CREATE never_written.js #L1-L2 | ANCHOR: "x" | SPEC: missing]\n', 'utf8');
+      let missCreateJson = null;
+      srv.runXplanAudit({ workspace_path: ws22, plan_path: missingCreatePlan, files: [w1File], format: 'json' }, res => { missCreateJson = JSON.parse(res.content[0].text); });
+      assert.strictEqual(missCreateJson.verdict, 'FAIL');
+      assert.ok(missCreateJson.plan_parity.startsWith('MISSING('), `Missing CREATE op must fail PLAN_PARITY, got: ${missCreateJson.plan_parity}`);
+
+      // 6. Declared plan target omitted from partial wave-2.json must still be audited for HYGIENE / DIFF_LINT when args.files is absent
+      const omittedDeclaredFile = path.join(ws22, 'wave2_omitted_declared.js');
+      fs.writeFileSync(omittedDeclaredFile, '// em-dash \u2014 defect\nfunction omittedW2() { return 4; }\nmodule.exports = { omittedW2 };\n', 'utf8');
+      const w2UnionPlan = path.join(ws22, 'wave2_union_plan.md');
+      fs.writeFileSync(w2UnionPlan, [
+        '[OP_1.1: CREATE wave2_created.js #L1-L2 | ANCHOR: "okW2" | SPEC: create]',
+        '[OP_1.2|CREATE|wave2_pipe_created.js|okPipe]',
+        '[OP_1.3: EDIT wave2_omitted_declared.js #L1-L3 | ANCHOR: "omittedW2" | SPEC: fix defect]'
+      ].join('\n'), 'utf8');
+      let unionFailAnir = '';
+      srv.runXplanAudit({ workspace_path: ws22, plan_path: w2UnionPlan, all_waves: true, wave_manifests_dir: wavesDir, format: 'anir' }, res => { unionFailAnir = res.content[0].text; });
+      assert.ok(unionFailAnir.includes('VERDICT=FAIL'), `Audit must union declared plan target omitted from wave-2.json and FAIL on em-dash hygiene defect, got: ${unionFailAnir}`);
+      assert.ok(unionFailAnir.includes('HYGIENE_FAIL(') && unionFailAnir.includes('wave2_omitted_declared.js:EMDASH'), `Expected EMDASH hygiene failure on omitted plan target, got: ${unionFailAnir}`);
+
+      fs.writeFileSync(omittedDeclaredFile, 'function omittedW2() { return 4; }\nmodule.exports = { omittedW2 };\n', 'utf8');
+      let unionPassAnir = '';
+      srv.runXplanAudit({ workspace_path: ws22, plan_path: w2UnionPlan, all_waves: true, wave_manifests_dir: wavesDir, format: 'anir' }, res => { unionPassAnir = res.content[0].text; });
+      assert.ok(unionPassAnir.includes('VERDICT=PASS') && unionPassAnir.includes('HYGIENE=OK'), `Expected clean PASS after fixing omitted plan target, got: ${unionPassAnir}`);
+    } finally {
+      try { fs.rmSync(tmp22, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+    }
+  });
+
+  runGate('1.23 v1.11.0 Full-File Markdown Em-Dash & BOM Hygiene Across BOM and Non-BOM Repos', () => {
+    const srv = require(SERVER_PATH);
+    const tmp23 = fs.mkdtempSync(path.join(os.tmpdir(), 'wbg-gate23-'));
+    try {
+      // 1. Non-BOM workspace: .md with U+2014 em-dash and .md with UTF-8 BOM must FAIL; clean ASCII .md must PASS
+      const wsNonBom = path.join(tmp23, 'ws_nonbom');
+      fs.mkdirSync(wsNonBom, { recursive: true });
+      const mdEm = path.join(wsNonBom, 'notes_em.md');
+      const mdBom = path.join(wsNonBom, 'notes_bom.md');
+      const mdClean = path.join(wsNonBom, 'notes_clean.md');
+      fs.writeFileSync(mdEm, '# Title\n\nLegacy \u2014 em-dash text.\n', 'utf8');
+      fs.writeFileSync(mdBom, Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from('# BOM Markdown\n\nClean body.\n', 'utf8')]));
+      fs.writeFileSync(mdClean, '# Clean Markdown\n\nPure ASCII - hyphen text.\n', 'utf8');
+
+      let nonBomEm = '';
+      srv.runXplanAudit({ workspace_path: wsNonBom, files: [mdEm], format: 'anir' }, res => { nonBomEm = res.content[0].text; });
+      assert.ok(nonBomEm.includes('VERDICT=FAIL') && nonBomEm.includes('notes_em.md:EMDASH'), `Non-BOM .md with U+2014 must FAIL EMDASH, got: ${nonBomEm}`);
+
+      let nonBomSig = '';
+      srv.runXplanAudit({ workspace_path: wsNonBom, files: [mdBom], format: 'anir' }, res => { nonBomSig = res.content[0].text; });
+      assert.ok(nonBomSig.includes('VERDICT=FAIL') && nonBomSig.includes('notes_bom.md:SINGLE_BOM'), `Non-BOM .md with UTF-8 BOM must FAIL SINGLE_BOM, got: ${nonBomSig}`);
+
+      let nonBomClean = '';
+      srv.runXplanAudit({ workspace_path: wsNonBom, files: [mdClean], format: 'anir' }, res => { nonBomClean = res.content[0].text; });
+      assert.ok(nonBomClean.includes('VERDICT=PASS') && nonBomClean.includes('HYGIENE=OK'), `Clean ASCII .md must PASS in non-BOM repo, got: ${nonBomClean}`);
+
+      // 2. BOM workspace (AGENTS.md sets ENCODING_UTF8_WITH_BOM): .md remains exempt from MISSING_BOM, rejects SINGLE_BOM and EMDASH
+      const wsBom = path.join(tmp23, 'ws_bom');
+      fs.mkdirSync(wsBom, { recursive: true });
+      const agentsMd = path.join(wsBom, 'AGENTS.md');
+      const bomMd = path.join(wsBom, 'bom_doc.md');
+      const emMd = path.join(wsBom, 'em_doc.md');
+      const cleanBomJs = path.join(wsBom, 'app.js');
+      fs.writeFileSync(agentsMd, '# Rules\n[ENCODING_UTF8_WITH_BOM]\n', 'utf8');
+      fs.writeFileSync(bomMd, Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from('# BOM Doc\n', 'utf8')]));
+      fs.writeFileSync(emMd, '# Em Doc\n\nContains \u2014 em-dash.\n', 'utf8');
+      fs.writeFileSync(cleanBomJs, Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from('function ok() { return 1; }\nmodule.exports = { ok };\n', 'utf8')]));
+
+      let bomRepoEm = '';
+      srv.runXplanAudit({ workspace_path: wsBom, files: [emMd], format: 'anir' }, res => { bomRepoEm = res.content[0].text; });
+      assert.ok(bomRepoEm.includes('VERDICT=FAIL') && bomRepoEm.includes('em_doc.md:EMDASH'), `BOM-repo .md with U+2014 must FAIL EMDASH, got: ${bomRepoEm}`);
+
+      let bomRepoSig = '';
+      srv.runXplanAudit({ workspace_path: wsBom, files: [bomMd], format: 'anir' }, res => { bomRepoSig = res.content[0].text; });
+      assert.ok(bomRepoSig.includes('VERDICT=FAIL') && bomRepoSig.includes('bom_doc.md:SINGLE_BOM'), `BOM-repo .md with UTF-8 BOM must FAIL SINGLE_BOM, got: ${bomRepoSig}`);
+
+      let bomRepoPass = '';
+      srv.runXplanAudit({ workspace_path: wsBom, files: [agentsMd, cleanBomJs], format: 'anir' }, res => { bomRepoPass = res.content[0].text; });
+      assert.ok(bomRepoPass.includes('VERDICT=PASS') && bomRepoPass.includes('HYGIENE=OK'), `BOM-repo clean .md (no BOM) must stay exempt from MISSING_BOM and PASS, got: ${bomRepoPass}`);
+    } finally {
+      try { fs.rmSync(tmp23, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
     }
   });
 

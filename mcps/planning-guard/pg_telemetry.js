@@ -1,6 +1,6 @@
 /**
- * planning-guard v3.9.0 - L1 Telemetry, Model Routing & Operator Intent Layer (pg_telemetry.js)
- * Architecture: Flat 5-File Acyclic DAG (L1: imports strictly from ./pg_state)
+ * planning-guard v5.0.0 - L1 Telemetry, Model Routing & Operator Intent Layer (pg_telemetry.js)
+ * Architecture: Flat 8-File Acyclic DAG (L1: imports strictly from ./pg_state)
  * Author: Tom Zafred (Biomed Systems Limited)
  */
 
@@ -22,6 +22,7 @@ const {
   QUICK_FIX_LEADING_FLAG_REGEX,
   QUICK_FIX_MAX_SOURCE_FILES,
   QUICK_FIX_MINIFIED_FILE_REGEX,
+  QUICK_FIX_NATURAL_FIX_REGEX,
   QUICK_FIX_PLAN_CMD_REGEX,
   QUICK_FIX_QUESTION_MARK_REGEX,
   QUICK_FIX_TRAILING_CLI_LINE_REGEX,
@@ -36,6 +37,8 @@ const {
   resolveActiveTranscriptPath,
   sleepMsNonSpinning
 } = require('./pg_state');
+
+const CROSS_MODEL_HANDOFF_BYTES = 96 * 1024;
 
 function scanModelSelectionInChunk(chunkText) {
   let latestModel = null;
@@ -675,7 +678,7 @@ function evaluateStepModelCompatibility(requiredTier, telemetry, opts = {}) {
   };
 }
 
-function formatFlightDeckHud({ phases = [], activeStepNum = 1, bloat = null, telemetry = null, actionCmd = '' } = {}) {
+function formatFlightDeckHud({ phases = [], activeStepNum = 1, bloat = null, telemetry = null, actionCmd = '', compact = false } = {}) {
   const activePhase = phases.find(p => p.stepNums && p.stepNums.includes(activeStepNum)) || phases[0] || {
     phaseIndex: 1,
     tier: 'HYDROGEN_HIGH',
@@ -697,6 +700,9 @@ function formatFlightDeckHud({ phases = [], activeStepNum = 1, bloat = null, tel
   const nextDirective = actionCmd || (alreadyOnTarget
     ? `Stay on "${activePhase.primaryDropdown}", then type "go" or "go ${activePhase.stepNums.length}".`
     : `Select "${activePhase.primaryDropdown}", then type "go" or "go ${activePhase.stepNums.length}".`);
+  if (compact) {
+    return `[HUD | FLIGHT_DECK v${SERVER_VERSION} | ACTIVE_MODEL: ${(telemetry && telemetry.rawLabel) || 'Unspecified'} | TARGET_STEP: S${activeStepNum} (${activePhase.tier}) | Volume=${effKb}KB | ${phaseSchedule} | NEXT: ${nextDirective}]`;
+  }
   return [
     `[HUD | FLIGHT_DECK v${SERVER_VERSION} | ACTIVE_MODEL: ${(telemetry && telemetry.rawLabel) || 'Unspecified'} | TARGET_STEP: S${activeStepNum} (${activePhase.tier})]`,
     `[HUD_PHASES]: ${phaseSchedule}`,
@@ -1057,11 +1063,12 @@ function verifyQuickFixOperatorIntent(transcriptPath, actionSummary = '') {
   }
   const hasLeadingFixFlag = QUICK_FIX_LEADING_FLAG_REGEX.test(probeText);
   const hasExplicitFixFlag = QUICK_FIX_EXPLICIT_FLAG_REGEX.test(probeText) && (hasLeadingFixFlag || !QUICK_FIX_TRAILING_CLI_LINE_REGEX.test(probeText));
-  if (!hasExplicitFixFlag) {
+  const hasNaturalFixImperative = !hasExplicitFixFlag && QUICK_FIX_NATURAL_FIX_REGEX.test(probeText);
+  if (!hasExplicitFixFlag && !hasNaturalFixImperative) {
     return {
       ok: false,
       code: 'BLOCKED_BY_QUICK_FIX_INTENT',
-      reason: `Operator prompt ("${probeText.slice(0, 100)}") does not include an explicit "--fix" (or "qfix" / "quick-fix") directive. Stay in Stage 1 discussion or author a cplan.`
+      reason: `Operator prompt ("${probeText.slice(0, 100)}") does not include an explicit "--fix" (or "qfix" / "quick-fix" / anchored natural fix imperative) directive. Stay in Stage 1 discussion or author a cplan.`
     };
   }
   const combinedText = `${latestUserText}\n${summaryStr}`;
@@ -1091,7 +1098,7 @@ function verifyQuickFixOperatorIntent(transcriptPath, actionSummary = '') {
   }
   return {
     ok: true,
-    matchedIntent: 'explicit_fix_flag',
+    matchedIntent: hasNaturalFixImperative ? 'natural_fix_imperative' : 'explicit_fix_flag',
     isOperational: true,
     allowCommit,
     allowGistApply,
@@ -1263,7 +1270,20 @@ function formatOperatorOptionsFooter(opts = {}) {
     doNotRun = 'Do not run /ccplan, sprint, go, or /xplan until a blueprint is locked.';
   }
 
-  return `\n[NEXT_STEP_GUIDE | Project: ${projectName} | Phase: ${phase} | Model: ${activeModel} -> ${targetModel} | Context: ${effKb}KB]\n- RECOMMENDED: ${recommended}\n- ALTERNATIVES: ${alternatives}\n- DO_NOT_RUN: ${doNotRun}\n[OPERATOR_OPTIONS: ${items.join(' | ')}]`;
+  const extras = [];
+  if (opts.waveNextBanner && String(opts.waveNextBanner).trim()) {
+    extras.push(String(opts.waveNextBanner).trim());
+  }
+  if (opts.runnersLine && String(opts.runnersLine).trim()) {
+    extras.push(String(opts.runnersLine).trim());
+  }
+  const extraBlock = extras.length > 0 ? `\n${extras.join('\n')}` : '';
+
+  if (opts.compact) {
+    return `\n[NEXT_STEP_GUIDE | Project: ${projectName} | Phase: ${phase} | Model: ${activeModel} -> ${targetModel} | Context: ${effKb}KB]\n- RECOMMENDED: ${recommended}${extraBlock}\n[OPERATOR_OPTIONS: ${items.join(' | ')}]`;
+  }
+
+  return `\n[NEXT_STEP_GUIDE | Project: ${projectName} | Phase: ${phase} | Model: ${activeModel} -> ${targetModel} | Context: ${effKb}KB]\n- RECOMMENDED: ${recommended}\n- ALTERNATIVES: ${alternatives}\n- DO_NOT_RUN: ${doNotRun}${extraBlock}\n[OPERATOR_OPTIONS: ${items.join(' | ')}]`;
 }
 
 function getTargetSqlAuditText(workspaceRoot, fullPath) {
@@ -1548,6 +1568,7 @@ function hasDisallowedSvnSwarmOrWorktreeCall(tText, lastApprovalStepIndex = -1, 
 }
 
 module.exports = {
+  CROSS_MODEL_HANDOFF_BYTES,
   scanModelSelectionInChunk,
   MODEL_TELEMETRY_CACHE,
   buildModelTelemetryFromLabel,

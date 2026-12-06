@@ -31,7 +31,7 @@ const { execSync, spawn, spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
 
 // --- 1. CONSTANTS & FLEET MANIFEST ---
-const FLEET_VERSION = '2.1.0';
+const FLEET_VERSION = '2.4.0';
 const SUITE_NAME = 'Antigravity Universal Fleet Suite';
 const PRIMARY_COMMAND = '/agyfleet';
 const LOOPBACK_ADDR_RX = /^(?:127\.0\.0\.1|localhost|\[::1\]):(\d{1,5})$/i;
@@ -145,9 +145,9 @@ const FLEET_MANIFEST = {
   'workbench-guard': {
     name: 'workbench-guard',
     rfc: 'RFC-001',
-    version: '1.9.0',
+    version: '1.11.0',
     gistId: '770b1de81b74670f778be1375a3322a7',
-    description: 'Sub-ms Search Caching, Codebase Studio, Diff-Scoped Pre-Commit Gate, BOM/CRLF Minimiser, Terse Test Receipts, 1-Call workbench_xplan_audit & 3-Zoom SQLite Encyclopaedia',
+    description: 'Sub-ms Search Caching, Codebase Studio, Diff-Scoped Pre-Commit Gate, BOM/CRLF Minimiser, Terse Test Receipts, Full-File Markdown Em-Dash/BOM XPLAN Audit & 3-Zoom SQLite Encyclopaedia',
     serverFile: 'server.js',
     toolCount: 27,
     files: ['server.js', 'context_telemetry.js', 'verify.js', 'package.json', 'install.js', 'uninstall.js', 'instructions.md', 'README.md', 'NOTICE', 'LICENSE']
@@ -155,9 +155,9 @@ const FLEET_MANIFEST = {
   'session-guard': {
     name: 'session-guard',
     rfc: 'RFC-002',
-    version: '2.6.1',
+    version: '2.9.0',
     gistId: 'fd61ce85b081e43de5c3d36fb976e5c6',
-    description: 'Pure-Google Neon/Hydrogen Live Prompt-Token Watchdog, SEP-1865 Session Cockpit, Anti-Zombie Channel Resurrection Guard, Defect Ledger Surfacing, Boot-Hash STALE_MCP Sentinel, Rolling-Median ETR, Mixed-Model EST:$ Telemetry & Eager /resume',
+    description: 'Pure-Google Neon/Hydrogen Live Prompt-Token Watchdog, SEP-1865 Session Cockpit, Read-Only SQLite plans.db WAL State & Defect Reader, Unified NEXT_DROPDOWN & Turn-0 Wrong-Model Halt, Wave Queue & Unclosed-Step Handoff, Anti-Zombie Channel Resurrection Guard, Boot-Hash STALE_MCP Sentinel & Eager /resume',
     serverFile: 'server.js',
     toolCount: 7,
     files: ['server.js', 'context_telemetry.js', 'cockpit.html', 'verify.js', 'package.json', 'install.js', 'uninstall.js', 'instructions.md', 'README.md', 'NOTICE', 'LICENSE']
@@ -165,12 +165,12 @@ const FLEET_MANIFEST = {
   'planning-guard': {
     name: 'planning-guard',
     rfc: 'RFC-003',
-    version: '3.10.0',
+    version: '5.0.0',
     gistId: '8b9baeb32cb2451c2c4d115a4e49ae8e',
-    description: 'Flat 7-File Modular Runtime (L0-L4 Acyclic DAG + 7-File Hot-Reload), Deterministic Blueprint Verifier, Zero-Roundtrip ccplan/xplan Auto-Promote, Persistent Defect Ledger, Bounded planning_amend_step (<=3/+3), ANIR-Plan v4.1/v4.2 & Token-Lean Sprint Engine',
+    description: 'Flat 8-File SQLite plans.db v3 & ANIR-ISA v5.0 Plan VM (Step DAG, FTS5 Defect Memory, STRICT Triggers, WAL Pool, plan_view.md & VACUUM), 12 Tools (planning_get_step), Turn-0 Model Halt, Auto-Companion Scope, Deterministic Blueprint Verifier, Zero-Nit P0/P1/P2 Gate, Wave Queue/Ledger, Adaptive 96KB Routing, Shift-Left Engine, Bounded planning_amend_step (<=3/+3), ANIR-Plan v4.1/v4.2/v5.0 & Quick-Fix Fast-Path',
     serverFile: 'server.js',
-    toolCount: 11,
-    files: ['pg_state.js', 'pg_telemetry.js', 'pg_defects.js', 'pg_verifier.js', 'pg_compiler.js', 'pg_handlers.js', 'server.js', 'verify.js', 'package.json', 'install.js', 'uninstall.js', 'instructions.md', 'README.md', 'NOTICE', 'LICENSE']
+    toolCount: 12,
+    files: ['pg_db.js', 'pg_state.js', 'pg_telemetry.js', 'pg_defects.js', 'pg_verifier.js', 'pg_compiler.js', 'pg_handlers.js', 'server.js', 'verify.js', 'package.json', 'install.js', 'uninstall.js', 'instructions.md', 'README.md', 'NOTICE', 'LICENSE']
   },
   'governance-guard': {
     name: 'governance-guard',

@@ -1,7 +1,7 @@
 {
   "name": "session-guard",
-  "version": "2.6.1",
-  "description": "Native Session Lifecycle Management, Tiered Context Health Watchdog & Automated Session Handoff MCP Server",
+  "version": "2.9.0",
+  "description": "Native Session Lifecycle Management, Tiered Context Health Watchdog, Unified NEXT_DROPDOWN Handoff, Turn-0 Wrong-Model Halt & Read-Only SQLite plans.db WAL State and Defect Reader MCP Server",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"

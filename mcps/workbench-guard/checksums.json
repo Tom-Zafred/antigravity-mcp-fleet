@@ -3,16 +3,16 @@
   "algorithm": "sha256-lf",
   "gistId": "770b1de81b74670f778be1375a3322a7",
   "files": {
-    "Antigravity_RFC_Autonomous_Developer_Workbench.md": "b8447dcb73b98b452c692b96c0a672a7ef9d07f25ed8d166c0a651cd1bc8df51",
+    "Antigravity_RFC_Autonomous_Developer_Workbench.md": "efab9959511592db202ad549f9ce39715662c754b85a48bc28ced1a83e6e0806",
     "LICENSE": "a86c56ae1cb16fed0db8fa14805154ceea4121f0289f8a316a5abc62fb47f51e",
     "NOTICE": "e4a443a997d410d32a9d7f326b85006832c6f2fd9e3ea7ae6cb073be1244767f",
-    "README.md": "94c60f04f802974d4a3a142b60af339e7a25d5035e06a8e699d7ebbf07e5e1c7",
+    "README.md": "d6227bd6b3092eb5a9f406a4e01f9e5bf885455aefd2e999b544b1196ebf662f",
     "context_telemetry.js": "c96763fdda4aa3259a6a5bc3937a3d5240db2fb5c337f1872507b7bd10310067",
-    "install.js": "646f20fd12420e788cb0f092604908c667e70cc5e8b4cfd6ded2b321250178e5",
-    "instructions.md": "b7c059587d596042b9b9673699f9816fa27e29d336c871ef4743e98f5f1ad588",
-    "package.json": "743c76a29060dd2b6ea2db42dc4b551f019cc2396172ca663c2c55f2d308163a",
-    "server.js": "3e7e1914256c40a96e97f1af2ae9626cbc224430914ac0642c85efa34e78156a",
+    "install.js": "23f4cc106957c35523a8e3153a64a18cba670f165d60d4efa9d134265b83b0d7",
+    "instructions.md": "47a12b5f861a97722bc297cd76acf7472eb4947329107940932417b2db5f25a4",
+    "package.json": "6e7ec29ec1eab7bc0163470a28ee26dc5c749c3aab60e7c4f8b26d8945904333",
+    "server.js": "da729015c4e15e402e2aab303fccfc1204826643251bd3cad502ef877e6fed90",
     "uninstall.js": "1796df3ae921d4535ff74aa72c94d91ff7d38e71548c7a1d2fde3e5a28080917",
-    "verify.js": "2556ea1a38a1fce424d4ac2280e95224e1f8681604000fa09b9db54cb4947219"
+    "verify.js": "5bc7138fcc7213f7025e121cf9b69bca2535f0643801e8d4955aafdeb773febf"
   }
 }

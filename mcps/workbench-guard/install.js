@@ -470,7 +470,7 @@ async function main() {
   console.log('\n================================================================');
   console.log(`       🎉 ${FRIENDLY_NAME.toUpperCase()} INSTALLED & OPERATIONAL!`);
   console.log('================================================================');
-  console.log('\nOperational Features (v1.9.0 · 27 Tools):');
+  console.log('\nOperational Features (v1.11.0 · 27 Tools):');
   console.log('  • workbench_extract_signatures: Sub-3ms polyglot AST-lite symbol extraction (< 300 tokens).');
   console.log('  • workbench_get_symbol_body / replace: Surgical function body extraction & safe syntax replacement.');
   console.log('  • workbench_analyze_impact: Cross-file symbol dependency mapping and 0-100 Refactoring Risk Score.');
@@ -481,7 +481,7 @@ async function main() {
   console.log('  • workbench_inspect_changes: High-performance Git/SVN working directory diff inspection.');
   console.log('  • workbench_map_dependencies: Static import/require dependency graph generator with cycle detection.');
   console.log('  • workbench_run_tests: Zero-dependency test runner with terse compact_pass receipts and timeout enforcement.');
-  console.log('  • workbench_xplan_audit: 1-Call deterministic post-sprint diff audit (plan parity, lint, hygiene, freshness).');
+  console.log('  • workbench_xplan_audit: 1-Call deterministic post-sprint diff audit with cumulative all_waves multi-wave regression checking.');
   console.log('  • workbench_encyclopedia_query / learn / gaps: Sub-0.5ms built-in node:sqlite 3-Zoom sovereign encyclopaedia.');
   console.log('\nVerify Installation:');
   console.log('  node "' + serverEntryPath + '" --version');

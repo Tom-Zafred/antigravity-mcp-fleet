@@ -405,7 +405,7 @@ async function main() {
   const localPkg = localCandidates.map(d => path.join(d, 'package.json')).find(p => fs.existsSync(p));
   const pkgContent = localPkg
     ? fs.readFileSync(localPkg, 'utf8')
-    : JSON.stringify({ name: SERVER_NAME, version: '2.6.1', description: 'Session Lifecycle & Context Watchdog MCP', main: 'server.js', license: 'MIT' }, null, 2) + '\n';
+    : JSON.stringify({ name: SERVER_NAME, version: '2.9.0', description: 'Session Lifecycle & Context Watchdog MCP', main: 'server.js', license: 'MIT' }, null, 2) + '\n';
   fs.writeFileSync(path.join(mcpServerDir, 'package.json'), pkgContent, 'utf8');
 
   function extractServerToolsViaStdio(serverPath, timeoutMs = 4000) {
@@ -472,7 +472,7 @@ async function main() {
     console.log(`  Registered in ${cfgPath}`);
   }
 
-  // 5. Deploy deterministic <=45-line ANIR /migrate & /resume chat-migrate skill (v2.6.1)
+  // 5. Deploy deterministic <=25-line ANIR /migrate & /resume chat-migrate skill (v2.9.0)
   console.log('[5/5] Deploying deterministic chat-migrate skill...');
   const skillFile = path.join(skillDir, 'SKILL.md');
   const bareSkillContent = buildChatMigrateSkillContent();
@@ -499,8 +499,8 @@ async function main() {
   console.log('================================================================');
   console.log('\nOperational Features:');
   console.log('  • Real-Time Watchdog: Single-pass PLANNER_RESPONSE.model + byte-0 cursor (<5ms delta).');
-  console.log('  • Live Token Budgets (v2.6.1): N4H (22T/180k), N4X (14T/160k), H4H (44T/230k), H4X (36T/220k), SEP-1865 Cockpit, TTL-Pause Attribution, Rolling-Median ETR, EST:$, V_OUT, ACT:MIGRATE_CACHE_RESET, M:RET, Anti-Zombie Resume, Defect Surfacing & STALE_MCP.');
-  console.log('  • Turnkey Sprint Baton Pass: 1-call Eager /resume with embedded [PG_GATE], stage-aware routing & <=45-line ANIR SKILL.md.');
+  console.log('  • Live Token Budgets (v2.9.0): N4H (22T/180k), N4X (14T/160k), H4H (44T/230k), H4X (36T/220k), SEP-1865 Cockpit, TTL-Pause Attribution, Rolling-Median ETR, EST:$, V_OUT, ACT:MIGRATE_CACHE_RESET, M:RET, Anti-Zombie Resume, Read-Only SQLite plans.db WAL State & Defect Reader, Wave Queue & Unclosed-Step Handoff, Unified NEXT_DROPDOWN, Turn-0 Wrong-Model Halt, AWAITING_XPLAN Neon Routing & STALE_MCP.');
+  console.log('  • Turnkey Sprint Baton Pass: 1-call Eager /resume with embedded [PG_GATE], stage-aware routing & <=25-line ANIR SKILL.md.');
   console.log('  • Crash-Amplifier Defence: Zero WAL locks, dead-PPID MCP reaper, EPERM-retried atomic writes, BOM/ledger self-heal & 64 KB + F-fatal LS tail trap.');
   console.log('  • Conversation DAG Lineage: Multi-session parent-child tree reconstruction.');
   console.log('\nVerify Installation:');
@@ -519,18 +519,18 @@ function buildChatMigrateSkillContent() {
     'description: "[SKILL:CHAT_MIGRATE] Trigger: /migrate or /resume. Zero-bloat ANIR session handoff."',
     '---',
     '',
-    '# Session Handoff (`/migrate` & `/resume` - `session-guard v2.6.1`)',
-    '[CONTRACT:HOST_RULES_IN_USER_RULES|EAGER:session_get_health,session_export_state|LAZY_FALLBACK:session_resume_state|!LEGACY_DISK_POLLING|!READ_GEMINI_INSTRUCTIONS]',
+    '# Session Handoff (`/migrate` & `/resume` - `session-guard v2.9.0`)',
+    '[CONTRACT:HOST_RULES_IN_USER_RULES|EAGER:session_get_health,session_export_state|LAZY_FALLBACK:session_resume_state|!LEGACY_DISK_POLLING|!READ_GEMINI_INSTRUCTIONS|!ASK_TO_PLAN|TURN0_WRONG_MODEL_HALT]',
     '',
     '## `/migrate` (On `ST:WARN` / `UP:MIGRATE` / `ACT:MIGRATE_CACHE_RESET`)',
     '1. `[PRE:DEFECT_FIRST]` Keep unpatched defects/tracebacks as Item #1 of `pending_tasks`; distil verified lessons via `workbench_encyclopedia_learn` (`!SILENT_BUG_LOSS`).',
-    '2. `[CALL]` `mcp_session-guard_session_export_state(conversation_id, workspace_path, module_name, completed_milestones, pending_tasks, format: "anir")` -> `<6 KB` packet, SVN state, `[MODEL_ROUTING]`, `[SPRINT_READY]`.',
-    '3. `[OUT:en-GB]` Report `NEXT_DROPDOWN` (`Gemini 4 Neon (High)` for Stage 1 / `[MODEL: NEON_HIGH]` / clean queue; `Gemini 4 Hydrogen (XHigh / High)` for Stage 2) and instruct: Archive -> New Chat -> `/resume`.',
+    '2. `[CALL]` `mcp_session-guard_session_export_state(conversation_id, workspace_path, module_name, completed_milestones, pending_tasks, format: "anir")` -> `<6 KB` packet, `[MODEL_ROUTING]`, `[SPRINT_READY]`, `[WAVE_QUEUE]`, `[UNCLOSED_STEP_WARNING]`.',
+    '3. `[OUT:en-GB]` Report `NEXT_DROPDOWN` (`Gemini 4 Neon (High)` for Stage 1 / `AWAITING_XPLAN` / `XPLAN_PASSED` / `[MODEL: NEON_HIGH]`; `Gemini 4 Hydrogen (XHigh / High)` for Stage 2) and surface any `[UNCLOSED_STEP_WARNING]`. Instruct: Archive -> New Chat -> `/resume`.',
     '',
     '## `/resume` (Turn 1 Successor Chat - 1-Call Fast-Path)',
-    '1. `[CALL:1]` `mcp_session-guard_session_get_health(conversation_id: "<Conversation-ID>", workspace_path: "<ActiveWorkspacePath>", resume: true, format: "anir")` -> `[SG2|...]` + `[ANIR:RESUME]` + `[PG_GATE]` + `[SPRINT_READY]` + `[BS07_DRIFT_WARNING]` (`<5 ms`).',
-    '2. `[SKIP]` Never call `planning_get_status()`, read `.gemini-instructions.md`, or scan `brain/`/`channels/` unless `session_get_health` fails or emits `[RESUME_NOTICE: ...]`.',
-    '3. `[OUT:en-GB]` Concise rehydration summary: parent link, milestones, roadmap, SVN status, `[PG_GATE]` lock & model routing.'
+    '1. `[TURN0_MODEL_GUARD+CALL:1]` Enforce Turn-0 wrong-model halt BEFORE any file read: check `Model Selection` vs expected stage (`Neon (High/XHigh)` for Stage 1 / `cplan` / `xplan`; `Hydrogen (High/XHigh)` for Stage 2 `sprint` unless `[MODEL: NEON_HIGH]`); on wrong model/effort emit `[BLOCKED] **TURN0_WRONG_MODEL_HALT**` and stop without reading repository files. Otherwise call `mcp_session-guard_session_get_health(conversation_id: "<Conversation-ID>", workspace_path: "<ActiveWorkspacePath>", resume: true, format: "anir")` -> `[SG2|...]` + `[ANIR:RESUME]` + `[PG_GATE]` + `[SPRINT_READY]` + `[WAVE_QUEUE]` + `[UNCLOSED_STEP_WARNING]` + `[BS07_DRIFT_WARNING]` (`<5 ms`).',
+    '2. `[AUTO_STAGE1_OR_SKIP]` `!ASK_TO_PLAN`: when user runs `/resume cplan` (or Stage-1 planning is queued in `pending_tasks`), immediately execute queued Stage-1 `cplan` (write blueprint + lock via `planning_cplan` + **STOP** in `AWAITING_APPROVAL`) without asking permission. Never call `planning_get_status()`, read `.gemini-instructions.md`, or scan `brain/`/`channels/` unless `session_get_health` fails or emits `[RESUME_NOTICE: ...]`.',
+    '3. `[OUT:en-GB]` Concise rehydration summary: parent link, milestones, roadmap, SVN status, `[PG_GATE]`, `[WAVE_QUEUE]`, unclosed-step notice & model routing.'
   ].join('\n') + '\n';
 }
 

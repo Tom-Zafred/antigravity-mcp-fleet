@@ -565,7 +565,7 @@ function printUsage() {
 
   console.log(`
 ================================================================
-         ANTIGRAVITY GOVERNANCE STUDIO (/gov) — RFC-004 v1.8.0
+         ANTIGRAVITY GOVERNANCE STUDIO (/gov) - RFC-004 v1.8.0
 ================================================================
 Author: @Tom-Zafred | Maintained by Biomed Systems Ltd (UK)
 Specification Standard: British English (en-GB)
@@ -699,7 +699,7 @@ async function executeAction(action, actionArgs = null) {
         const resolved = engine.resolveFamily(targetPath);
 
         console.log('\n================================================================');
-        console.log('        ANTIGRAVITY GOVERNANCE STATUS (/gov 1) — v1.8.0         ');
+        console.log('        ANTIGRAVITY GOVERNANCE STATUS (/gov 1) - v1.8.0         ');
         console.log('================================================================');
         console.log('Target Workspace: ', path.resolve(targetPath));
         console.log('Resolved Family:  ', resolved ? `${resolved.familyId} (${resolved.family ? resolved.family.name : 'Unknown'})` : 'Unregistered');
@@ -2040,7 +2040,7 @@ async function runInteractiveStudio() {
 
   console.log(`
 ================================================================
-         ANTIGRAVITY GOVERNANCE STUDIO (/gov) — RFC-004 v1.8.0
+         ANTIGRAVITY GOVERNANCE STUDIO (/gov) - RFC-004 v1.8.0
 ================================================================
 Author: @Tom-Zafred | Maintained by Biomed Systems Ltd (UK)
 Specification Standard: British English (en-GB)

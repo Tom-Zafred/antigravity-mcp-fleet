@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Standalone Zero-Dependency Verification Harness for RFC-002 (session-guard v2.6.1)
+ * Standalone Zero-Dependency Verification Harness for RFC-002 (session-guard v2.9.0)
  * Author: Tom Zafred (Biomed Systems Limited)
  * Standard: British English (en-GB) | Pure 7-Bit ASCII Output
  */
@@ -17,7 +17,7 @@ const SANDBOX_CONFIG_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'sg_verify_cfg_
 process.env.SESSION_GUARD_CONFIG_DIR = SANDBOX_CONFIG_DIR;
 
 console.log('================================================================================');
-console.log('       STANDALONE VERIFICATION HARNESS: RFC-002 session-guard v2.6.1           ');
+console.log('       STANDALONE VERIFICATION HARNESS: RFC-002 session-guard v2.9.0           ');
 console.log('================================================================================\n');
 
 const SERVER_PATH = path.join(__dirname, 'server.js');
@@ -50,7 +50,7 @@ async function runGate(name, fn) {
   // Gate 2: Server Version, 7-Tool Manifest Parity (5 Model + 2 App-Only) & Stdio JSON-RPC Introspection
   await runGate('1.2 Server Metadata, 7-Tool Manifest Parity (5 Model + 2 App-Only) & Stdio tools/list Parity', () => {
     const content = fs.readFileSync(SERVER_PATH, 'utf8');
-    assert.ok(content.includes('SERVER_VERSION = "2.6.1"'), 'Expected SERVER_VERSION "2.6.1" in server.js');
+    assert.ok(content.includes('SERVER_VERSION = "2.9.0"'), 'Expected SERVER_VERSION "2.9.0" in server.js');
     assert.ok(content.includes('version: SERVER_VERSION'), 'Expected initialize serverInfo.version bound to SERVER_VERSION');
     assert.ok(!content.includes('HEAVY_FLASH_PREFIX_BYTES'), 'Expected legacy HEAVY_FLASH_PREFIX_BYTES removed from server.js');
     assert.ok(!content.includes('PROMO_CUTOFF_MS'), 'Expected obsolete PROMO_CUTOFF_MS removed from server.js');
@@ -298,7 +298,7 @@ async function runGate(name, fn) {
   // Gate 8: ANIR-SG2 Pure Neon/Hydrogen Tiers, Carbon RET Tripwire, 160 KB UP:MIGRATE & Delta Cache Parity (v2.5.0)
   await runGate('1.8 Pure Neon/Hydrogen Tiers, Carbon RET Tripwire, Live Token Tiers & Delta Cache Parity', async () => {
     const srv = require(SERVER_PATH);
-    assert.strictEqual(srv.SERVER_VERSION, '2.6.1');
+    assert.strictEqual(srv.SERVER_VERSION, '2.9.0');
     assert.strictEqual(srv.PROMO_CUTOFF_MS, undefined, 'Obsolete PROMO_CUTOFF_MS must be removed from exports');
     assert.strictEqual(srv.HEAVY_CONTEXT_MIGRATE_BYTES, 160 * 1024, 'Must export HEAVY_CONTEXT_MIGRATE_BYTES = 160 KB');
     assert.strictEqual(srv.HEAVY_HYDROGEN_UPSHIFT_BYTES, 160 * 1024, 'Must export HEAVY_HYDROGEN_UPSHIFT_BYTES alias = 160 KB');
@@ -515,7 +515,7 @@ async function runGate(name, fn) {
       const initReq = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n';
       const initOut = cp.execFileSync(process.execPath, [SERVER_PATH], { input: initReq, encoding: 'utf8', timeout: 15000 });
       const initResp = JSON.parse(initOut.trim().split(/\r?\n/)[0]);
-      assert.strictEqual(initResp.result.serverInfo.version, '2.6.1', 'MCP initialize must report serverInfo.version === 2.6.1');
+      assert.strictEqual(initResp.result.serverInfo.version, '2.9.0', 'MCP initialize must report serverInfo.version === 2.9.0');
     } finally {
       for (const cid of convIds) {
         try { fs.rmSync(path.join(userHome, '.gemini', 'antigravity', 'brain', cid), { recursive: true, force: true }); } catch (_e) { /* ignore mock brain cleanup error */ }
@@ -1304,17 +1304,21 @@ async function runGate(name, fn) {
       });
       assert.strictEqual(closeRes.status, 0, 'require.main rl.on("close") must exit cleanly with status 0');
 
-      // 13g. install.js <=45-line ANIR v2.6.1 SKILL.md + workstation .tmp & mock lineage_ledger self-heal
+      // 13g. install.js <=25-line ANIR v2.9.0 SKILL.md + workstation .tmp & mock lineage_ledger self-heal
       const skillText = installer.buildChatMigrateSkillContent();
       const skillLines = skillText.trim().split(/\r?\n/);
-      assert.ok(skillLines.length <= 45, `SKILL.md must stay <= 45 lines, got ${skillLines.length}`);
+      assert.ok(skillLines.length <= 25, `SKILL.md must stay <= 25 lines, got ${skillLines.length}`);
       assert.ok(
-        skillText.includes('v2.6.1') &&
+        skillText.includes('v2.9.0') &&
+        skillText.includes('!ASK_TO_PLAN') &&
+        skillText.includes('TURN0_WRONG_MODEL_HALT') &&
         skillText.includes('Gemini 4 Neon (High)') &&
         skillText.includes('resume: true') &&
         skillText.includes('[PG_GATE') &&
+        skillText.includes('[WAVE_QUEUE]') &&
+        skillText.includes('[UNCLOSED_STEP_WARNING]') &&
         !skillText.includes('Carbon'),
-        'install.js chat-migrate SKILL.md must reflect v2.6.1 Neon/Hydrogen ANIR template'
+        'install.js chat-migrate SKILL.md must reflect v2.9.0 Neon/Hydrogen ANIR template'
       );
       assert.strictEqual(
         skillText.includes(String.fromCharCode(0x2014)),
@@ -1720,7 +1724,7 @@ async function runGate(name, fn) {
 
       // 1. initialize capabilities + version parity
       const initRes = await rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'verify-g16', version: '1.0.0' } });
-      assert.strictEqual(initRes.result.serverInfo.version, '2.6.1', 'Expected serverInfo.version 2.6.1');
+      assert.strictEqual(initRes.result.serverInfo.version, '2.9.0', 'Expected serverInfo.version 2.9.0');
       assert.strictEqual(initRes.result.capabilities.tools.listChanged, true, 'Expected capabilities.tools.listChanged=true');
       assert.strictEqual(initRes.result.capabilities.resources.listChanged, true, 'Expected capabilities.resources.listChanged=true');
 
@@ -2196,6 +2200,630 @@ async function runGate(name, fn) {
       if (prevCfg === undefined) delete process.env.SESSION_GUARD_CONFIG_DIR;
       else process.env.SESSION_GUARD_CONFIG_DIR = prevCfg;
       try { fs.rmSync(tmpCfg19, { recursive: true, force: true }); } catch (rmErr) { void rmErr; }
+    }
+  });
+
+  // Gate 20: v2.7.0/v2.8.0 Wave Queue Handoff, Unclosed-Step Warning, AWAITING_XPLAN Neon Routing, Lean ANIR Cards & 6144B Ceiling
+  await runGate('1.20 Wave Queue Handoff, Unclosed-Step Warning, AWAITING_XPLAN Neon Routing & Lean ANIR', async () => {
+    const crypto = require('node:crypto');
+    const srv = require(SERVER_PATH);
+    const tmpCfg20 = fs.mkdtempSync(path.join(os.tmpdir(), 'sg_gate20_cfg_'));
+    const prevCfg20 = process.env.SESSION_GUARD_CONFIG_DIR;
+    process.env.SESSION_GUARD_CONFIG_DIR = tmpCfg20;
+    const userHome = process.env.USERPROFILE || process.env.HOME || '';
+    const pgWsDir = path.join(userHome, '.gemini', 'antigravity', 'planning-guard', 'workspaces');
+    const ws20 = path.join(tmpCfg20, 'ws_wave_test');
+    const ws20Norm = path.resolve(ws20).toLowerCase().replace(/\\/g, '/');
+    const ws20Hash = crypto.createHash('sha256').update(ws20Norm).digest('hex').slice(0, 16);
+    const pgFile20 = path.join(pgWsDir, `workspace-${ws20Hash}.json`);
+    const pgHadPreExisting = fs.existsSync(pgFile20);
+    const pgPreExistingBackup = pgHadPreExisting ? fs.readFileSync(pgFile20, 'utf8') : null;
+
+    try {
+      fs.mkdirSync(ws20, { recursive: true });
+      fs.mkdirSync(pgWsDir, { recursive: true });
+
+      const activePgState = {
+        stage: 'STAGE_2_EXECUTION',
+        workflow_phase: 'EXECUTING',
+        active_feature: 'Wave 2 Fleet Polish',
+        plan_nonce: 'nonce_g20_wave2',
+        approved_executor_model: 'HYDROGEN_XHIGH',
+        next_step: 2,
+        plan: {
+          plan_path: path.join(ws20, 'plan.md'),
+          plan_nonce: 'nonce_g20_wave2',
+          steps: ['Step 1', 'Step 2', 'Step 3']
+        },
+        completed_steps: [{ step_number: 1, status: 'DONE' }],
+        wave_program: {
+          active_wave: 2,
+          waves: [
+            { wave_num: 1, status: 'XPLAN_PASSED', label: 'Core Engine', remediation_pass_count: 1 },
+            { wave_num: 2, status: 'ACTIVE', label: 'Fleet Wave 2' }
+          ]
+        }
+      };
+      fs.writeFileSync(pgFile20, JSON.stringify(activePgState, null, 2), 'utf8');
+
+      // 1. Export with active wave_program + unclosed step + bloated payload -> <= 6144B & lean ANIR card
+      const hugeMilestones = Array.from({ length: 16 }, (_, i) => `Completed milestone ${i + 1}: ` + 'M'.repeat(180));
+      const hugePending = Array.from({ length: 16 }, (_, i) => `Pending task ${i + 1}: ` + 'P'.repeat(180));
+      const exportCard = await new Promise((resolve, reject) => {
+        srv.handleExportState({
+          conversation_id: 'parent-gate20-wave',
+          workspace_path: ws20,
+          module_name: 'WAVE2_HANDOFF',
+          completed_milestones: hugeMilestones,
+          pending_tasks: hugePending,
+          format: 'anir'
+        }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+
+      assert.ok(exportCard.includes('SESSION HAND-OFF PACKET EXPORTED (v2.9.0 ANIR)'), `Expected v2.9.0 ANIR export header, got:\n${exportCard}`);
+      assert.ok(!exportCard.includes('================================================================================'), 'Lean ANIR export card must omit 80-char divider bars');
+      assert.ok(exportCard.includes('[WAVE_QUEUE: active=W2'), `Export card must include [WAVE_QUEUE: active=W2], got:\n${exportCard}`);
+      assert.ok(exportCard.includes('[UNCLOSED_STEP_WARNING:'), `Export card must surface [UNCLOSED_STEP_WARNING], got:\n${exportCard}`);
+      assert.strictEqual((exportCard.match(/\[UNCLOSED_STEP_WARNING:/g) || []).length, 1, `Export card must emit [UNCLOSED_STEP_WARNING: exactly once, got:\n${exportCard}`);
+
+      const pktFile = path.join(tmpCfg20, 'latest.json');
+      const pktBytes = fs.statSync(pktFile).size;
+      assert.ok(pktBytes <= 6144, `Packet with wave_program + unclosed_step_warning must remain <= 6144 bytes, got ${pktBytes}`);
+      const pktData = JSON.parse(fs.readFileSync(pktFile, 'utf8'));
+      assert.ok(pktData.anir_state.includes('[WAVE_QUEUE:'), 'ANIR tuples must include [WAVE_QUEUE:]');
+      assert.ok(pktData.anir_state.includes('[UNCLOSED_STEP_WARNING:'), 'ANIR tuples must include [UNCLOSED_STEP_WARNING:]');
+
+      // 2. Resume must emit lean ANIR card + single live [WAVE_QUEUE] + single [UNCLOSED_STEP_WARNING]
+      const resumeCard = await new Promise((resolve, reject) => {
+        srv.handleResumeState({
+          workspace_path: ws20,
+          resuming_conversation_id: 'child-gate20-wave',
+          format: 'anir'
+        }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+      assert.ok(resumeCard.includes('TURN 1 CONTEXT REHYDRATION: ANIR HIGH-DENSITY (v2.9.0)'), `Expected v2.9.0 ANIR resume header, got:\n${resumeCard}`);
+      assert.ok(!resumeCard.includes('================================================================================'), 'Lean ANIR resume card must omit 80-char divider bars');
+      assert.ok(resumeCard.includes('[WAVE_QUEUE: active=W2') && resumeCard.includes('[UNCLOSED_STEP_WARNING:'), `Resume card must surface [WAVE_QUEUE] and [UNCLOSED_STEP_WARNING], got:\n${resumeCard}`);
+      assert.strictEqual((resumeCard.match(/\[WAVE_QUEUE:/g) || []).length, 1, `Resume card must emit [WAVE_QUEUE: exactly once with zero stale duplicates, got:\n${resumeCard}`);
+      assert.strictEqual((resumeCard.match(/\[UNCLOSED_STEP_WARNING:/g) || []).length, 1, `Resume card must emit [UNCLOSED_STEP_WARNING: exactly once, got:\n${resumeCard}`);
+      assert.strictEqual((resumeCard.match(/\[SPRINT_READY:/g) || []).length, 1, `Resume card must emit [SPRINT_READY: exactly once with zero stale duplicate from anirBlock, got:\n${resumeCard}`);
+
+      // 3. AWAITING_XPLAN & XPLAN_PASSED routing directly to Gemini 4 Neon (High) with zero unclosed-step warning when all steps done
+      for (const wfPhase of ['AWAITING_XPLAN', 'XPLAN_PASSED']) {
+        const xplanPg = {
+          ...activePgState,
+          workflow_phase: wfPhase,
+          completed_steps: [
+            { step_number: 1, status: 'DONE' },
+            { step_number: 2, status: 'DONE' },
+            { step_number: 3, status: 'DONE' }
+          ]
+        };
+        assert.strictEqual(srv.detectUnclosedStepWarning(xplanPg), '', `${wfPhase} with all steps complete must not emit unclosed-step warning`);
+        assert.strictEqual(srv.resolveNextDropdownGuidance(['Execute Step 1'], { pgState: xplanPg }), 'Gemini 4 Neon (High)', `${wfPhase} must route to Gemini 4 Neon (High)`);
+        assert.ok(srv.buildPgGateTag(xplanPg).includes('MODEL := Gemini 4 Neon (High)'), `${wfPhase} [PG_GATE] must route MODEL to Gemini 4 Neon (High)`);
+      }
+
+      // 4. After live pgState closes the previously unclosed step, handleResumeState must emit zero [UNCLOSED_STEP_WARNING:] lines despite stale packet.unclosed_step_warning
+      const closedPg = {
+        ...activePgState,
+        workflow_phase: 'AWAITING_XPLAN',
+        completed_steps: [
+          { step_number: 1, status: 'DONE' },
+          { step_number: 2, status: 'DONE' },
+          { step_number: 3, status: 'DONE' }
+        ]
+      };
+      fs.writeFileSync(pgFile20, JSON.stringify(closedPg, null, 2), 'utf8');
+      const closedResumeCard = await new Promise((resolve, reject) => {
+        srv.handleResumeState({
+          workspace_path: ws20,
+          resuming_conversation_id: 'child-gate20-closed',
+          format: 'anir'
+        }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+      assert.strictEqual((closedResumeCard.match(/\[UNCLOSED_STEP_WARNING:/g) || []).length, 0, `Resume card must emit zero [UNCLOSED_STEP_WARNING: lines once live pgState closes step, got:\n${closedResumeCard}`);
+      assert.strictEqual((closedResumeCard.match(/\[WAVE_QUEUE:/g) || []).length, 1, `Resume card must still emit [WAVE_QUEUE: once after step closes, got:\n${closedResumeCard}`);
+      assert.strictEqual((closedResumeCard.match(/\[SPRINT_READY:/g) || []).length, 0, `Resume card must emit zero [SPRINT_READY: lines on live AWAITING_XPLAN, got:\n${closedResumeCard}`);
+      assert.strictEqual((closedResumeCard.match(/\[BS07_DRIFT_WARNING:/g) || []).length, 0, `Resume card must emit zero [BS07_DRIFT_WARNING: lines on live AWAITING_XPLAN, got:\n${closedResumeCard}`);
+      assert.ok(closedResumeCard.includes('Model: Gemini 4 Neon (High)'), `Resume card must prioritise live AWAITING_XPLAN pgState dropdown (Model: Gemini 4 Neon (High)) over stale packet.sprint_ready, got:\n${closedResumeCard}`);
+
+      // 5. XPLAN_PASSED live pgState also suppresses stale [SPRINT_READY:] and [BS07_DRIFT_WARNING:] while keeping single [WAVE_QUEUE:] and Neon routing
+      const xplanPassedPg = { ...closedPg, workflow_phase: 'XPLAN_PASSED' };
+      fs.writeFileSync(pgFile20, JSON.stringify(xplanPassedPg, null, 2), 'utf8');
+      const xplanPassedResumeCard = await new Promise((resolve, reject) => {
+        srv.handleResumeState({
+          workspace_path: ws20,
+          resuming_conversation_id: 'child-gate20-xplan-passed',
+          format: 'anir'
+        }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+      assert.strictEqual((xplanPassedResumeCard.match(/\[SPRINT_READY:/g) || []).length, 0, `Resume card must emit zero [SPRINT_READY: lines on live XPLAN_PASSED, got:\n${xplanPassedResumeCard}`);
+      assert.strictEqual((xplanPassedResumeCard.match(/\[BS07_DRIFT_WARNING:/g) || []).length, 0, `Resume card must emit zero [BS07_DRIFT_WARNING: lines on live XPLAN_PASSED, got:\n${xplanPassedResumeCard}`);
+      assert.strictEqual((xplanPassedResumeCard.match(/\[WAVE_QUEUE:/g) || []).length, 1, `Resume card must emit [WAVE_QUEUE: once on live XPLAN_PASSED, got:\n${xplanPassedResumeCard}`);
+      assert.ok(xplanPassedResumeCard.includes('Model: Gemini 4 Neon (High)'), `Resume card must route XPLAN_PASSED to Model: Gemini 4 Neon (High), got:\n${xplanPassedResumeCard}`);
+    } finally {
+      if (prevCfg20 === undefined) delete process.env.SESSION_GUARD_CONFIG_DIR;
+      else process.env.SESSION_GUARD_CONFIG_DIR = prevCfg20;
+      try {
+        if (pgHadPreExisting && pgPreExistingBackup !== null) fs.writeFileSync(pgFile20, pgPreExistingBackup, 'utf8');
+        else if (fs.existsSync(pgFile20)) fs.unlinkSync(pgFile20);
+      } catch (pgErr) { void pgErr; }
+      try { fs.rmSync(tmpCfg20, { recursive: true, force: true }); } catch (rmErr) { void rmErr; }
+    }
+  });
+
+  // Gate 21: v2.8.0 Unified Single-Source NEXT_DROPDOWN & Turn-0 Wrong-Model Halt
+  await runGate('1.21 v2.8.0 Unified Single-Source NEXT_DROPDOWN & Turn-0 Wrong-Model Halt', async () => {
+    const crypto = require('node:crypto');
+    const srv = require(SERVER_PATH);
+    assert.strictEqual(typeof srv.resolveUnifiedNextDropdown, 'function', 'server.js must export resolveUnifiedNextDropdown');
+    assert.strictEqual(typeof srv.evaluateResumeModelCompatibility, 'function', 'server.js must export evaluateResumeModelCompatibility');
+
+    // 1. Direct evaluateResumeModelCompatibility matrix
+    assert.deepStrictEqual(srv.evaluateResumeModelCompatibility('UNK', 'Gemini 4 Neon (High)'), { compatible: true, code: 'OK', expected: 'Gemini 4 Neon (High)', actual: 'UNK' });
+    assert.deepStrictEqual(srv.evaluateResumeModelCompatibility('N4H', 'Gemini 4 Neon (High)'), { compatible: true, code: 'OK', expected: 'Gemini 4 Neon (High)', actual: 'N4H' });
+    assert.deepStrictEqual(srv.evaluateResumeModelCompatibility('H4X', 'Gemini 4 Hydrogen (XHigh / High)'), { compatible: true, code: 'OK', expected: 'Gemini 4 Hydrogen (XHigh / High)', actual: 'H4X' });
+    const neonMismatch = srv.evaluateResumeModelCompatibility('N4H', 'Gemini 4 Hydrogen (XHigh)');
+    assert.strictEqual(neonMismatch.compatible, false);
+    assert.strictEqual(neonMismatch.code, 'TURN0_WRONG_MODEL_HALT');
+    const hydroMismatch = srv.evaluateResumeModelCompatibility('H4X', 'Gemini 4 Neon (High)');
+    assert.strictEqual(hydroMismatch.compatible, false);
+    assert.strictEqual(hydroMismatch.code, 'TURN0_WRONG_MODEL_HALT');
+    const retMismatch = srv.evaluateResumeModelCompatibility('RET', 'Gemini 4 Hydrogen (High)');
+    assert.strictEqual(retMismatch.compatible, false);
+    assert.strictEqual(retMismatch.code, 'TURN0_WRONG_MODEL_HALT');
+    assert.strictEqual(
+      srv.resolveUnifiedNextDropdown([], {
+        pgState: {
+          stage: 'STAGE_2_EXECUTION',
+          workflow_phase: 'EXECUTING',
+          next_step_model: 'HYDROGEN_XHIGH',
+          approved_executor_model: 'Gemini 4 Hydrogen (XHigh)',
+          plan: { steps: ['S1'] },
+          completed_steps: [{ step: 1, status: 'PASSED' }]
+        }
+      }),
+      'Gemini 4 Neon (High)',
+      'All-steps-complete STAGE_2_EXECUTION must route to Gemini 4 Neon (High) even when next_step_model/approved_executor_model hold Hydrogen'
+    );
+
+    const tmpCfg21 = fs.mkdtempSync(path.join(os.tmpdir(), 'sg_gate21_cfg_'));
+    const prevCfg21 = process.env.SESSION_GUARD_CONFIG_DIR;
+    process.env.SESSION_GUARD_CONFIG_DIR = tmpCfg21;
+    const userHome = process.env.USERPROFILE || process.env.HOME || '';
+    const pgWsDir = path.join(userHome, '.gemini', 'antigravity', 'planning-guard', 'workspaces');
+    const ws21 = path.join(tmpCfg21, 'ws_unified_next');
+    const ws21Norm = path.resolve(ws21).toLowerCase().replace(/\\/g, '/');
+    const ws21Hash = crypto.createHash('sha256').update(ws21Norm).digest('hex').slice(0, 16);
+    const pgFile21 = path.join(pgWsDir, `workspace-${ws21Hash}.json`);
+    const pgHadPreExisting = fs.existsSync(pgFile21);
+    const pgPreExistingBackup = pgHadPreExisting ? fs.readFileSync(pgFile21, 'utf8') : null;
+    const healthFile = path.join(userHome, '.gemini', 'antigravity', 'session-guard', 'health_status.json');
+    const backupHealth = fs.existsSync(healthFile) ? fs.readFileSync(healthFile, 'utf8') : null;
+    const convIds21 = ['__gate21_neon_mismatch__', '__gate21_h4x_match__'];
+    const writeTranscript21 = (cid, modelLabel) => {
+      const tf = path.join(userHome, '.gemini', 'antigravity', 'brain', cid, '.system_generated', 'logs', 'transcript.jsonl');
+      fs.mkdirSync(path.dirname(tf), { recursive: true });
+      const line = JSON.stringify({
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: `<USER_SETTINGS_CHANGE> The user changed setting \`Model Selection\` from None to ${modelLabel}. </USER_SETTINGS_CHANGE>\n/resume`
+      }) + '\n';
+      fs.writeFileSync(tf, line, 'utf8');
+    };
+
+    try {
+      fs.mkdirSync(ws21, { recursive: true });
+      fs.mkdirSync(pgWsDir, { recursive: true });
+
+      // 2. Export under Hydrogen Stage 2, then advance live pgState to AWAITING_XPLAN (Neon)
+      const stage2Pg = {
+        stage: 'STAGE_2_EXECUTION',
+        workflow_phase: 'EXECUTING',
+        active_feature: 'Unified Routing Test',
+        plan_nonce: 'nonce_g21',
+        approved_executor_model: 'HYDROGEN_XHIGH',
+        next_step: 2,
+        next_step_model: 'HYDROGEN_XHIGH',
+        plan: { plan_path: path.join(ws21, 'plan.md'), plan_nonce: 'nonce_g21', steps: ['Step 1', 'Step 2'] },
+        completed_steps: [{ step_number: 1, status: 'DONE' }]
+      };
+      fs.writeFileSync(pgFile21, JSON.stringify(stage2Pg, null, 2), 'utf8');
+      await new Promise((resolve, reject) => {
+        srv.handleExportState({
+          conversation_id: 'parent-gate21',
+          workspace_path: ws21,
+          module_name: 'UNIFIED_NEXT_TEST',
+          completed_milestones: ['Step 1 done'],
+          pending_tasks: ['Execute Step 2'],
+          format: 'anir'
+        }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+
+      const advancedPg = {
+        ...stage2Pg,
+        workflow_phase: 'AWAITING_XPLAN',
+        next_step_model: '',
+        completed_steps: [{ step_number: 1, status: 'DONE' }, { step_number: 2, status: 'DONE' }]
+      };
+      fs.writeFileSync(pgFile21, JSON.stringify(advancedPg, null, 2), 'utf8');
+      assert.strictEqual(srv.resolveUnifiedNextDropdown(['Execute Step 2'], { pgState: advancedPg }), 'Gemini 4 Neon (High)');
+
+      // Stale snapshot had [MODEL_ROUTING: ... HYDROGEN] -> live resume must replace with single live Neon line
+      const unifiedResume = await new Promise((resolve, reject) => {
+        srv.handleResumeState({
+          workspace_path: ws21,
+          resuming_conversation_id: 'child-gate21-unified',
+          active_tier: 'N4H',
+          format: 'anir'
+        }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+      assert.ok(!unifiedResume.includes('TURN0_WRONG_MODEL_HALT'), `Matching N4H on AWAITING_XPLAN must not halt:\n${unifiedResume}`);
+      assert.ok(unifiedResume.includes('MODEL := Gemini 4 Neon (High)'), `[PG_GATE] must route to Neon:\n${unifiedResume}`);
+      assert.ok(unifiedResume.includes('NEXT_DROPDOWN := Gemini 4 Neon (High)'), `[MODEL_ROUTING] must route to Neon:\n${unifiedResume}`);
+      assert.ok(unifiedResume.includes('Model: Gemini 4 Neon (High)'), `Status line must route to Neon:\n${unifiedResume}`);
+      assert.strictEqual((unifiedResume.match(/\[MODEL_ROUTING:/g) || []).length, 1, `Must strip stale [MODEL_ROUTING:] lines and emit exactly once:\n${unifiedResume}`);
+
+      // 3. Re-export Stage 2 Hydrogen packet & verify handleGetHealth(resume:true) Turn-0 Halt on Neon mismatch vs pass on H4X
+      fs.writeFileSync(pgFile21, JSON.stringify(stage2Pg, null, 2), 'utf8');
+      await new Promise((resolve, reject) => {
+        srv.handleExportState({
+          conversation_id: 'parent-gate21-s2',
+          workspace_path: ws21,
+          module_name: 'TURN0_HALT_TEST',
+          completed_milestones: ['Step 1 done'],
+          pending_tasks: ['Execute Step 2'],
+          format: 'anir'
+        }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+
+      writeTranscript21(convIds21[0], 'Gemini 4 Neon (High)');
+      const haltOutput = await new Promise((resolve, reject) => {
+        srv.handleGetHealth({
+          conversation_id: convIds21[0],
+          workspace_path: ws21,
+          resume: true,
+          format: 'anir'
+        }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+      assert.ok(haltOutput.includes('[BLOCKED] **TURN0_WRONG_MODEL_HALT**'), `Mismatch N4H vs Stage 2 Hydrogen must emit TURN0_WRONG_MODEL_HALT:\n${haltOutput}`);
+      assert.ok(haltOutput.includes('Gemini 4 Hydrogen (XHigh)'), `Halt banner must specify expected Hydrogen dropdown:\n${haltOutput}`);
+
+      // Reset packet to PENDING by re-exporting, then resume on matching H4X cleanly
+      await new Promise((resolve, reject) => {
+        srv.handleExportState({
+          conversation_id: 'parent-gate21-s2-ok',
+          workspace_path: ws21,
+          module_name: 'TURN0_PASS_TEST',
+          completed_milestones: ['Step 1 done'],
+          pending_tasks: ['Execute Step 2'],
+          format: 'anir'
+        }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+
+      writeTranscript21(convIds21[1], 'Gemini 4 Hydrogen (XHigh)');
+      const passOutput = await new Promise((resolve, reject) => {
+        srv.handleGetHealth({
+          conversation_id: convIds21[1],
+          workspace_path: ws21,
+          resume: true,
+          format: 'anir'
+        }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+      assert.ok(!passOutput.includes('TURN0_WRONG_MODEL_HALT'), `Matching H4X on Stage 2 Hydrogen must not emit TURN0_WRONG_MODEL_HALT:\n${passOutput}`);
+      assert.ok(passOutput.includes('TURN 1 CONTEXT REHYDRATION: ANIR HIGH-DENSITY (v2.9.0)'), `Expected v2.9.0 resume card:\n${passOutput}`);
+    } finally {
+      if (prevCfg21 === undefined) delete process.env.SESSION_GUARD_CONFIG_DIR;
+      else process.env.SESSION_GUARD_CONFIG_DIR = prevCfg21;
+      for (const cid of convIds21) {
+        try {
+          fs.rmSync(path.join(userHome, '.gemini', 'antigravity', 'brain', cid), { recursive: true, force: true });
+        } catch (cleanupErr) {
+          console.warn(`[Gate 21 cleanup] failed to remove ${cid}: ${cleanupErr.message}`);
+        }
+      }
+      if (backupHealth !== null) {
+        try {
+          fs.writeFileSync(healthFile, backupHealth, 'utf8');
+        } catch (restoreErr) {
+          console.warn(`[Gate 21 cleanup] failed to restore health_status.json: ${restoreErr.message}`);
+        }
+      }
+      try {
+        if (pgHadPreExisting && pgPreExistingBackup !== null) fs.writeFileSync(pgFile21, pgPreExistingBackup, 'utf8');
+        else if (fs.existsSync(pgFile21)) fs.unlinkSync(pgFile21);
+      } catch (pgErr) {
+        console.warn(`[Gate 21 cleanup] failed to restore pg state: ${pgErr.message}`);
+      }
+      try {
+        fs.rmSync(tmpCfg21, { recursive: true, force: true });
+      } catch (rmErr) {
+        console.warn(`[Gate 21 cleanup] failed to remove temp dir: ${rmErr.message}`);
+      }
+    }
+  });
+
+  // Gate 22: v2.9.0 Read-Only SQLite plans.db WAL State and Defect Reader + JSONL Fallback
+  await runGate('1.22 v2.9.0 Read-Only SQLite plans.db WAL State and Defect Reader + JSONL Fallback', async () => {
+    const crypto = require('node:crypto');
+    const { DatabaseSync } = require('node:sqlite');
+    const srv = require(SERVER_PATH);
+    assert.strictEqual(typeof srv.readPlanningStateFromSqlite, 'function', 'server.js must export readPlanningStateFromSqlite');
+    assert.strictEqual(typeof srv.loadPlanningGuardWorkspaceState, 'function', 'server.js must export loadPlanningGuardWorkspaceState');
+    assert.strictEqual(typeof srv.readOpenPlanningDefects, 'function', 'server.js must export readOpenPlanningDefects');
+
+    const tmpCfg22 = fs.mkdtempSync(path.join(os.tmpdir(), 'sg_gate22_sqlite_'));
+    const prevCfg22 = process.env.SESSION_GUARD_CONFIG_DIR;
+    const prevPlansDb22 = process.env.PLANNING_GUARD_PLANS_DB;
+    const prevLedger22 = process.env.SESSION_GUARD_DEFECT_LEDGER;
+    process.env.SESSION_GUARD_CONFIG_DIR = tmpCfg22;
+
+    const userHome = process.env.USERPROFILE || process.env.HOME || '';
+    const pgWsDir = path.join(userHome, '.gemini', 'antigravity', 'planning-guard', 'workspaces');
+    const ws22 = path.join(tmpCfg22, 'ws_sqlite_wal');
+    const ws22NormLower = path.resolve(ws22).toLowerCase().replace(/\\/g, '/');
+    const ws22Hash = crypto.createHash('sha256').update(ws22NormLower).digest('hex').slice(0, 16);
+    const pgFile22 = path.join(pgWsDir, `workspace-${ws22Hash}.json`);
+    const pgHadPreExisting = fs.existsSync(pgFile22);
+    const pgPreExistingBackup = pgHadPreExisting ? fs.readFileSync(pgFile22, 'utf8') : null;
+    const dbPath22 = path.join(tmpCfg22, 'plans.db');
+    const missingDbPath22 = path.join(tmpCfg22, 'missing_plans.db');
+    const ledgerPath22 = path.join(tmpCfg22, 'defect_ledger.jsonl');
+    const healthFile22 = path.join(userHome, '.gemini', 'antigravity', 'session-guard', 'health_status.json');
+    const backupHealth22 = fs.existsSync(healthFile22) ? fs.readFileSync(healthFile22, 'utf8') : null;
+    const convId22 = '__gate22_wal_resume__';
+    const transcript22 = path.join(userHome, '.gemini', 'antigravity', 'brain', convId22, '.system_generated', 'logs', 'transcript.jsonl');
+    let writerDb = null;
+
+    try {
+      fs.mkdirSync(ws22, { recursive: true });
+      fs.mkdirSync(pgWsDir, { recursive: true });
+
+      assert.strictEqual(
+        srv.readPlanningStateFromSqlite(ws22, { plansDbPath: missingDbPath22 }),
+        null,
+        'Missing plans.db must safely return null'
+      );
+
+      writerDb = new DatabaseSync(dbPath22);
+      writerDb.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE programs (
+          program_id TEXT PRIMARY KEY,
+          workspace_hash TEXT NOT NULL UNIQUE,
+          workspace_root TEXT NOT NULL,
+          feature TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE workspace_state (
+          workspace_hash TEXT PRIMARY KEY,
+          workspace_root TEXT NOT NULL,
+          stage TEXT NOT NULL,
+          workflow_phase TEXT NOT NULL,
+          active_feature TEXT,
+          plan_nonce TEXT,
+          next_step INTEGER,
+          next_step_model TEXT,
+          execution_mode TEXT,
+          working_tree_hash TEXT,
+          state_json TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE defects (
+          defect_id TEXT PRIMARY KEY,
+          program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE,
+          workspace_hash TEXT NOT NULL,
+          severity TEXT NOT NULL,
+          status TEXT NOT NULL,
+          wave_num INTEGER,
+          step_num INTEGER,
+          target_file TEXT,
+          summary TEXT NOT NULL,
+          source TEXT,
+          created_at TEXT NOT NULL
+        ) STRICT;
+      `);
+
+      const progId22 = `PRG-${ws22Hash}`;
+      const sqlStateObj = {
+        stage: 'STAGE_2_EXECUTION',
+        workflow_phase: 'EXECUTING',
+        active_feature: 'SQLite WAL Parity',
+        plan_nonce: 'nonce_g22_wal',
+        execution_mode: 'BATCH_EXECUTION',
+        allowed_steps: null,
+        approved_executor_model: 'HYDROGEN_XHIGH',
+        next_step: 3,
+        next_step_model: 'HYDROGEN_XHIGH',
+        plan: {
+          plan_path: path.join(ws22, 'plan.md'),
+          plan_nonce: 'nonce_g22_wal',
+          steps: ['Step 1', 'Step 2', 'Step 3', 'Step 4']
+        },
+        completed_steps: [{ step_number: 1, status: 'DONE' }, { step_number: 2, status: 'DONE' }],
+        updated_at: '2026-12-06T20:00:00.000Z'
+      };
+
+      writerDb.prepare('INSERT INTO programs (program_id, workspace_hash, workspace_root, feature) VALUES (?, ?, ?, ?)').run(
+        progId22,
+        ws22Hash,
+        path.resolve(ws22).replace(/\\/g, '/'),
+        'SQLite WAL Parity'
+      );
+      writerDb.prepare(`
+        INSERT INTO workspace_state (
+          workspace_hash, workspace_root, stage, workflow_phase, active_feature,
+          plan_nonce, next_step, next_step_model, execution_mode, working_tree_hash, state_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        ws22Hash,
+        path.resolve(ws22).replace(/\\/g, '/'),
+        sqlStateObj.stage,
+        sqlStateObj.workflow_phase,
+        sqlStateObj.active_feature,
+        sqlStateObj.plan_nonce,
+        sqlStateObj.next_step,
+        sqlStateObj.next_step_model,
+        sqlStateObj.execution_mode,
+        'untracked',
+        JSON.stringify(sqlStateObj),
+        sqlStateObj.updated_at
+      );
+      writerDb.prepare(`
+        INSERT INTO defects (defect_id, program_id, workspace_hash, severity, status, wave_num, step_num, target_file, summary, source, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        'DEF-SQL-OPEN-1', progId22, ws22Hash, 'P0', 'OPEN', 3, 5, 'mcps/session-guard/server.js',
+        'WAL parity open P0 defect', 'xplan', '2026-12-06T19:50:00.000Z'
+      );
+      writerDb.prepare(`
+        INSERT INTO defects (defect_id, program_id, workspace_hash, severity, status, wave_num, step_num, target_file, summary, source, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        'DEF-SQL-RES-2', progId22, ws22Hash, 'P1', 'RESOLVED', 3, 4, 'mcps/planning-guard/verify.js',
+        'Already resolved defect', 'xplan', '2026-12-06T19:40:00.000Z'
+      );
+
+      // 1. Read-only WAL query while writerDb remains open (active WAL mode)
+      const walMode = writerDb.prepare('PRAGMA journal_mode').get();
+      assert.strictEqual(String(walMode && walMode.journal_mode || '').toLowerCase(), 'wal', 'Test plans.db must run in WAL mode');
+      const sqlStateRes = srv.readPlanningStateFromSqlite(ws22, { plansDbPath: dbPath22 });
+      assert.ok(sqlStateRes && sqlStateRes.state, 'readPlanningStateFromSqlite must read active WAL workspace_state');
+      assert.strictEqual(sqlStateRes.state.next_step, 3);
+      assert.strictEqual(sqlStateRes.state.allowed_steps, Infinity, 'BATCH_EXECUTION null allowed_steps must hydrate to Infinity');
+
+      // 2. SQLite freshness overrides older workspace JSON, and missing plans.db falls back to JSON
+      const olderJsonState = {
+        ...sqlStateObj,
+        next_step: 1,
+        completed_steps: [],
+        updated_at: '2026-12-06T18:00:00.000Z'
+      };
+      fs.writeFileSync(pgFile22, JSON.stringify(olderJsonState, null, 2), 'utf8');
+      const pastDate = new Date('2026-12-06T18:00:00.000Z');
+      fs.utimesSync(pgFile22, pastDate, pastDate);
+
+      const loadedFreshSql = srv.loadPlanningGuardWorkspaceState(ws22, { plansDbPath: dbPath22 });
+      assert.ok(loadedFreshSql, 'loadPlanningGuardWorkspaceState must resolve SQLite state');
+      assert.strictEqual(loadedFreshSql.next_step, 3, 'Fresher SQLite state must take precedence over stale workspace JSON');
+
+      const fallbackJson = srv.loadPlanningGuardWorkspaceState(ws22, { plansDbPath: missingDbPath22 });
+      assert.ok(fallbackJson, 'loadPlanningGuardWorkspaceState must fall back to workspace JSON when plans.db is missing');
+      assert.strictEqual(fallbackJson.next_step, 1, 'JSON fallback must preserve workspace JSON state');
+
+      // 3. Read-only SQLite defects query, ambient env override isolation & JSONL fallback
+      const poisonLedgerPath22 = path.join(tmpCfg22, 'ambient_poison_ledger.jsonl');
+      fs.writeFileSync(poisonLedgerPath22, [
+        JSON.stringify({ id: 'DEF-ENV-POISON-9', severity: 'P0', status: 'OPEN', summary: 'Ambient env ledger poison', workspace_hash: ws22Hash, workspace_root: ws22 }),
+        JSON.stringify({ id: 'DEF-ENV-UNTAGGED-9', severity: 'P1', status: 'OPEN', summary: 'Ambient untagged poison' })
+      ].join('\n') + '\n', 'utf8');
+      process.env.SESSION_GUARD_DEFECT_LEDGER = poisonLedgerPath22;
+
+      const sqlDefects = srv.readOpenPlanningDefects(ws22, { plansDbPath: dbPath22 });
+      assert.strictEqual(sqlDefects.length, 1, `Expected 1 OPEN SQLite defect even with ambient SESSION_GUARD_DEFECT_LEDGER, got ${sqlDefects.length}`);
+      assert.strictEqual(sqlDefects[0].id, 'DEF-SQL-OPEN-1');
+      assert.strictEqual(sqlDefects[0].severity, 'P0');
+
+      const sqlDefectsAlias = srv.readOpenPlanningDefects(ws22, { dbPath: dbPath22 });
+      assert.strictEqual(sqlDefectsAlias.length, 1, `Expected 1 OPEN SQLite defect via opts.dbPath with ambient SESSION_GUARD_DEFECT_LEDGER, got ${sqlDefectsAlias.length}`);
+      assert.strictEqual(sqlDefectsAlias[0].id, 'DEF-SQL-OPEN-1');
+
+      const isolatedMissingDefects = srv.readOpenPlanningDefects(ws22, { plansDbPath: missingDbPath22 });
+      assert.strictEqual(isolatedMissingDefects.length, 0, `Isolated plansDbPath without opts.ledgerPath must not read ambient or workstation defect ledger (got ${isolatedMissingDefects.length})`);
+
+      delete process.env.SESSION_GUARD_DEFECT_LEDGER;
+      process.env.PLANNING_GUARD_PLANS_DB = missingDbPath22;
+      const envMissingDefects = srv.readOpenPlanningDefects(ws22);
+      assert.strictEqual(envMissingDefects.length, 0, `Isolated PLANNING_GUARD_PLANS_DB without opts.ledgerPath must not fall back to workstation defect ledger (got ${envMissingDefects.length})`);
+      delete process.env.PLANNING_GUARD_PLANS_DB;
+
+      const jsonlLines = [
+        JSON.stringify({ id: 'DEF-JSONL-1', severity: 'P1', status: 'OPEN', summary: 'JSONL fallback defect', workspace_hash: ws22Hash, workspace_root: ws22 }),
+        JSON.stringify({ id: 'DEF-JSONL-2', severity: 'P2', status: 'OPEN', summary: 'Will resolve in JSONL', workspace_hash: ws22Hash }),
+        JSON.stringify({ id: 'DEF-JSONL-2', status: 'RESOLVED' })
+      ].join('\n') + '\n';
+      fs.writeFileSync(ledgerPath22, jsonlLines, 'utf8');
+      const jsonlDefects = srv.readOpenPlanningDefects(ws22, { plansDbPath: missingDbPath22, ledgerPath: ledgerPath22 });
+      assert.strictEqual(jsonlDefects.length, 1, `Expected 1 OPEN JSONL fallback defect, got ${jsonlDefects.length}`);
+      assert.strictEqual(jsonlDefects[0].id, 'DEF-JSONL-1');
+
+      process.env.PLANNING_GUARD_PLANS_DB = dbPath22;
+      process.env.SESSION_GUARD_DEFECT_LEDGER = ledgerPath22;
+      const dualEnvDefects = srv.readOpenPlanningDefects(ws22);
+      assert.strictEqual(dualEnvDefects.length, 1, `SESSION_GUARD_DEFECT_LEDGER without explicit opts must skip ambient PLANNING_GUARD_PLANS_DB (got ${dualEnvDefects.length})`);
+      assert.strictEqual(dualEnvDefects[0].id, 'DEF-JSONL-1');
+      delete process.env.SESSION_GUARD_DEFECT_LEDGER;
+      delete process.env.PLANNING_GUARD_PLANS_DB;
+
+      // 4. End-to-end export + resume using PLANNING_GUARD_PLANS_DB WAL SSOT
+      process.env.PLANNING_GUARD_PLANS_DB = dbPath22;
+      const exportWalCard = await new Promise((resolve, reject) => {
+        srv.handleExportState({
+          conversation_id: 'parent-gate22-wal',
+          workspace_path: ws22,
+          module_name: 'SQLITE_WAL_PARITY',
+          completed_milestones: ['Step 2 done'],
+          pending_tasks: ['Execute Step 3'],
+          format: 'anir'
+        }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+      assert.ok(exportWalCard.includes('SESSION HAND-OFF PACKET EXPORTED (v2.9.0 ANIR)'), `Expected v2.9.0 ANIR export header:\n${exportWalCard}`);
+      assert.ok(exportWalCard.includes('DEFECT_DEF_SQL_OPEN'), `Export must surface OPEN P0 defect token from WAL plans.db:\n${exportWalCard}`);
+      const pktWal = JSON.parse(fs.readFileSync(path.join(tmpCfg22, 'latest.json'), 'utf8'));
+      assert.ok(Array.isArray(pktWal.pending_tasks) && pktWal.pending_tasks[0].includes('DEFECT:DEF-SQL-OPEN-1|P0'), `Export packet must prepend full OPEN P0 defect from WAL plans.db:\n${JSON.stringify(pktWal.pending_tasks)}`);
+      assert.ok(exportWalCard.includes('STEP := 3/4'), `Export [SPRINT_READY] must reflect live WAL step 3/4:\n${exportWalCard}`);
+
+      fs.mkdirSync(path.dirname(transcript22), { recursive: true });
+      fs.writeFileSync(transcript22, JSON.stringify({
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh). </USER_SETTINGS_CHANGE>\n/resume'
+      }) + '\n', 'utf8');
+
+      const resumeWalCard = await new Promise((resolve, reject) => {
+        srv.handleGetHealth({
+          conversation_id: convId22,
+          workspace_path: ws22,
+          resume: true,
+          format: 'anir'
+        }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+      assert.ok(resumeWalCard.includes('TURN 1 CONTEXT REHYDRATION: ANIR HIGH-DENSITY (v2.9.0)'), `Expected v2.9.0 ANIR resume header:\n${resumeWalCard}`);
+      assert.ok(resumeWalCard.includes('STEP := 3/4'), `Resume [PG_GATE]/[SPRINT_READY] must reflect live WAL step 3/4:\n${resumeWalCard}`);
+    } finally {
+      if (writerDb) {
+        try { writerDb.close(); } catch (dbCloseErr) { console.warn(`[Gate 22 cleanup] db close: ${dbCloseErr.message}`); }
+      }
+      if (prevCfg22 === undefined) delete process.env.SESSION_GUARD_CONFIG_DIR;
+      else process.env.SESSION_GUARD_CONFIG_DIR = prevCfg22;
+      if (prevPlansDb22 === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+      else process.env.PLANNING_GUARD_PLANS_DB = prevPlansDb22;
+      if (prevLedger22 === undefined) delete process.env.SESSION_GUARD_DEFECT_LEDGER;
+      else process.env.SESSION_GUARD_DEFECT_LEDGER = prevLedger22;
+      try {
+        fs.rmSync(path.join(userHome, '.gemini', 'antigravity', 'brain', convId22), { recursive: true, force: true });
+      } catch (brainErr) {
+        console.warn(`[Gate 22 cleanup] failed to remove brain dir: ${brainErr.message}`);
+      }
+      if (backupHealth22 !== null) {
+        try { fs.writeFileSync(healthFile22, backupHealth22, 'utf8'); } catch (healthErr) { console.warn(`[Gate 22 cleanup] health restore: ${healthErr.message}`); }
+      } else {
+        try { if (fs.existsSync(healthFile22)) fs.unlinkSync(healthFile22); } catch (healthErr) { console.warn(`[Gate 22 cleanup] health unlink: ${healthErr.message}`); }
+      }
+      try {
+        if (pgHadPreExisting && pgPreExistingBackup !== null) fs.writeFileSync(pgFile22, pgPreExistingBackup, 'utf8');
+        else if (fs.existsSync(pgFile22)) fs.unlinkSync(pgFile22);
+      } catch (pgErr) {
+        console.warn(`[Gate 22 cleanup] failed to restore pg state: ${pgErr.message}`);
+      }
+      try {
+        fs.rmSync(tmpCfg22, { recursive: true, force: true });
+      } catch (rmErr) {
+        console.warn(`[Gate 22 cleanup] failed to remove temp dir: ${rmErr.message}`);
+      }
     }
   });
 

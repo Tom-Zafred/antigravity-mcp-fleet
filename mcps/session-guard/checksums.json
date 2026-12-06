@@ -3,17 +3,17 @@
   "algorithm": "sha256-lf",
   "gistId": "fd61ce85b081e43de5c3d36fb976e5c6",
   "files": {
-    "Antigravity_RFC_Session_Lifecycle_and_Context_Watchdog.md": "f75b56bd70c20876441f17696b24645f695dbab27d8d07d4e41b59157f2d8689",
+    "Antigravity_RFC_Session_Lifecycle_and_Context_Watchdog.md": "16ae188a916bf262f7898d3aca800950eaf2217e98f38ba5fc8c28c97d41e965",
     "LICENSE": "a86c56ae1cb16fed0db8fa14805154ceea4121f0289f8a316a5abc62fb47f51e",
     "NOTICE": "e4a443a997d410d32a9d7f326b85006832c6f2fd9e3ea7ae6cb073be1244767f",
-    "README.md": "381505eaa89670372377fb36dc2ca1adc2e59cb17e1e64e5f841a981781e6971",
-    "cockpit.html": "68bdcad2a99427c3dda47e605b84a813d558b358d42c5d02872e9db357c15fb8",
+    "README.md": "a3293ba80069dc278cc7168f69559f5334e5d3cbccfb5a483ee2b4e6b2f467a9",
+    "cockpit.html": "5878085c430c4af7343726e8742507b0a35b529efa1a7ee8c41709fd0ce3dee7",
     "context_telemetry.js": "c96763fdda4aa3259a6a5bc3937a3d5240db2fb5c337f1872507b7bd10310067",
-    "install.js": "5a2540f1658c91f1347f2715d4528b310a8f35cf1d149597a26ed9cbd6f39ac9",
-    "instructions.md": "e2f6b84dd1eda4afe6b37e1412911692df5a03155bbae2a74a6025a7bbcc5476",
-    "package.json": "626a8987235380ce9d112a20af03c42a6ffc88ea028b1605e30eb8a385023a78",
-    "server.js": "92d470a163a042bff11be93b03438a4d182755d713b711779ceed3673aab0ffc",
+    "install.js": "90ad2dfbb08d69653965a1c072cfbaa3bef9b9d92beeaf33fadcf742f10aac4f",
+    "instructions.md": "5ecaafbaab1553cd215ceb1b972e0ce1536f32b8a2f26f1dfb4e186d0cc86ee2",
+    "package.json": "8c23871f748711b49dc459274081e021d9e120f5cb33ffc564e0c6b2c9390ff2",
+    "server.js": "ef440ce7c3e8300973ab9e0bb7decb31c4099e5b40c844ff915fd5408732031c",
     "uninstall.js": "964382a01367116c27ee104ce0139eaae959034d84e7a25ad04e47b611711a78",
-    "verify.js": "a74f73ce53331ff802754f0a88e2b24c8e14cd493f13a6530737bad408344236"
+    "verify.js": "43aa3af91d87135a449667541f1b33e3a2b6e24f118c6508dae3e381add283b6"
   }
 }

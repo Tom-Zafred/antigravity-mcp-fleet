@@ -1,6 +1,6 @@
 /**
- * planning-guard v3.9.0 - L3 Tool Handlers & Dispatcher Layer (pg_handlers.js)
- * Architecture: Flat 5-File Acyclic DAG (L3: imports strictly from ./pg_state, ./pg_telemetry, ./pg_compiler)
+ * planning-guard v5.0.0 - L3 Tool Handlers & Dispatcher Layer (pg_handlers.js)
+ * Architecture: Flat 8-File Acyclic DAG (L3: imports strictly from ./pg_state, ./pg_telemetry, ./pg_defects, ./pg_verifier, ./pg_compiler, ./pg_db)
  * Author: Tom Zafred (Biomed Systems Limited)
  */
 
@@ -33,16 +33,19 @@ const {
   SINGLE_STEP_REGEX,
   SYNTHETIC_HOOK_REGEX,
   UNVERIFIED_PLACEBO_REGEX,
+  archiveWaveManifest,
   auditTestDiffIntegrity,
   backupStepTargetFiles,
   checkNewRootPollution,
   checkStepScopeBoundaryFence,
   clearWorkspaceBackups,
+  detectNewShellDebrisRootFiles,
   detectUnversionedRootFiles,
   evaluateXplanGate,
   extractModifiedTestFilesFromStatus,
   extractStepTargetRelPaths,
   findVcsRootUpwards,
+  formatWaveQueueAnir,
   getSanitisedTreeHash,
   getWorkspaceEntry,
   harvestBlastRadiusFiles,
@@ -50,25 +53,31 @@ const {
   initSprintManifest,
   invalidateTreeHashCache,
   isSyntheticTestWorkspace,
+  listWaveManifests,
+  listWorkspaceRunners,
   normaliseConfirmationCommand,
   normaliseStepNumber,
   normaliseStepsArray,
   readSprintManifest,
   readVcsStatusRaw,
   resolveActiveTranscriptPath,
+  resolveCompanionBundleSiblings,
+  resolvePackageCompanionFiles,
   resolvePlanDiskPath,
   restoreStepTargetFiles,
-  saveWorkspaceState,
+  saveWorkspaceState: rawSaveWorkspaceState,
   snapshotRootEntries,
   snapshotStepTargetFiles,
   snapshotWorkspaceCodeStatus,
   syncPlanMarkdownStep,
+  syncWaveProgramState,
   computeReceiptSignature,
   verifyReceiptSignature,
   verifyStepTargetDeltas,
   writeSprintManifest
 } = require('./pg_state');
 const {
+  CROSS_MODEL_HANDOFF_BYTES,
   auditDbHotfixDiffGuardrails,
   auditQuickFixDestructiveGuardrails,
   buildModelPhases,
@@ -97,6 +106,7 @@ const {
 const {
   applyCompiledPatches,
   auditBlueprintPreflight,
+  compileIrOpsToAnirPlan,
   deduplicateStepOpsWithAutoApplied,
   detectProfileFromPlanContent,
   evaluateStepHygieneChecks,
@@ -107,6 +117,7 @@ const {
   lintStepsAgainstDelegation,
   normalisePlanBritishEnglish,
   normalizeVerifyCmd,
+  normalizeVerifyCmdForShell,
   parseHygieneDirective,
   parseMachineAssertionsFromLine,
   parseSweepDirective,
@@ -116,6 +127,35 @@ const {
 } = require('./pg_compiler');
 const pgDefects = require('./pg_defects');
 const pgVerifier = require('./pg_verifier');
+const pgDb = require('./pg_db');
+
+function saveWorkspaceState(entry) {
+  rawSaveWorkspaceState(entry);
+  try {
+    if (entry && entry.workspaceRoot && entry.state) {
+      pgDb.saveWorkspaceStateToSqlite(entry.workspaceRoot, entry.state);
+    }
+  } catch (_) {}
+}
+
+function createSliceCacheAdapter(workspaceRoot, state) {
+  const convId = (state && typeof state === 'object')
+    ? String(state.owner_conversation_id || state.origin_conversation_id || '').trim()
+    : '';
+  const planNonce = (state && typeof state === 'object')
+    ? String(state.plan_nonce || (state.plan && state.plan.plan_nonce) || '').trim()
+    : '';
+  const sessionScope = (convId || planNonce) ? `${convId}:${planNonce}` : '';
+  const cacheOpts = sessionScope ? { sessionScope } : {};
+  return {
+    has: (key) => {
+      try { return pgDb.hasSliceInCache(workspaceRoot, key, cacheOpts); } catch (_) { return false; }
+    },
+    add: (meta) => {
+      try { pgDb.recordSliceInCache(workspaceRoot, meta, cacheOpts); } catch (_) {}
+    }
+  };
+}
 
 function handleGetStatus(args, entry, state) {
   const isVerbose = args.verbose === true;
@@ -126,11 +166,29 @@ function handleGetStatus(args, entry, state) {
     ? `\n[WARN: MCP_PROCESS_STALE | drifted=${staleCheck.driftedFiles.join(',')}]`
     : '';
 
+  if ((args.verify_blueprint === true || args.mark_xplan_verdict) && args.bypass_model_gate !== true) {
+    const turn0TPath = resolveLiveOrExplicitTranscript(args, entry.workspaceRoot, state && state.plan && state.plan.plan_path);
+    if (turn0TPath && (!isSyntheticTestWorkspace(entry.workspaceRoot) || args.transcript_path)) {
+      const turn0Tel = detectModelTelemetryFromTranscript(turn0TPath);
+      const turn0Check = evaluatePlannerModelCompatibility(turn0Tel);
+      if (!turn0Check.ok) {
+        return {
+          isError: true,
+          content: [{
+            type: 'text',
+            text: `[BLOCKED] **TURN0_WRONG_MODEL_HALT** (${turn0Check.code}): Active model "${turn0Tel.rawLabel}" is not authorised for Stage 1 verification or xplan.\n*Remediation*: Switch model selector to **${turn0Check.expectedPrimary}** (escalation: **${turn0Check.expectedSecondary}**) before proceeding.`
+          }]
+        };
+      }
+    }
+  }
+
   if (args.log_defect) {
     const recRes = pgDefects.recordDefects(args.log_defect, {
       workspaceRoot: entry.workspaceRoot,
       source: 'planning_get_status'
     });
+    try { pgDb.syncDefectsToSqlite(entry.workspaceRoot, recRes.entries); } catch (_) {}
     const openNow = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
     return {
       content: [{
@@ -144,6 +202,9 @@ function handleGetStatus(args, entry, state) {
       workspaceRoot: entry.workspaceRoot,
       resolution: 'STATUS_RESOLVE'
     });
+    if (resDef.resolved) {
+      try { pgDb.syncDefectsToSqlite(entry.workspaceRoot, [], { resolveId: resDef.id, resolution: 'STATUS_RESOLVE' }); } catch (_) {}
+    }
     const openNow = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
     return {
       content: [{
@@ -175,8 +236,10 @@ function handleGetStatus(args, entry, state) {
       };
     }
     const mdText = fs.readFileSync(diskPath, 'utf8');
+    const openDefectsForVerify = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
     const vRes = pgVerifier.verifyBlueprintDeterministic(mdText, entry.workspaceRoot, {
-      probeBaseline: args.probe_baseline === true
+      probeBaseline: args.probe_baseline === true,
+      openDefects: openDefectsForVerify
     });
     if (vRes.ok && state.stage === 'AWAITING_APPROVAL') {
       state.workflow_phase = 'CCPLAN_PASSED';
@@ -193,7 +256,10 @@ function handleGetStatus(args, entry, state) {
       : '';
     if (diskPath && fs.existsSync(diskPath)) {
       const mdText = fs.readFileSync(diskPath, 'utf8');
-      const vRes = pgVerifier.verifyBlueprintDeterministic(mdText, entry.workspaceRoot);
+      const openDefectsForMark = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
+      const vRes = pgVerifier.verifyBlueprintDeterministic(mdText, entry.workspaceRoot, {
+        openDefects: openDefectsForMark
+      });
       if (!vRes.ok) {
         return {
           isError: true,
@@ -209,22 +275,124 @@ function handleGetStatus(args, entry, state) {
     saveWorkspaceState(entry);
     phaseMarked = true;
   }
+  if (args.register_waves !== undefined && args.register_waves !== null) {
+    const rwSpec = (!Array.isArray(args.register_waves) && typeof args.register_waves === 'object' && Array.isArray(args.register_waves.waves))
+      ? args.register_waves.waves
+      : args.register_waves;
+    syncWaveProgramState(state, {
+      waveQueue: rwSpec,
+      waveNum: args.wave_num,
+      conversationId: resolveIncomingConversationId(args, state && state.plan && state.plan.plan_path, null) || undefined
+    });
+    saveWorkspaceState(entry);
+    phaseMarked = true;
+  }
+
+  let xplanWaveNextBanner = '';
+  let xplanRunnersLine = '';
   const xplanVerdictArg = args.mark_xplan_verdict ? String(args.mark_xplan_verdict).trim().toUpperCase() : '';
   if (xplanVerdictArg === 'PASS' || xplanVerdictArg === 'FAIL') {
     state.xplan_verdict = xplanVerdictArg;
     state.workflow_phase = xplanVerdictArg === 'PASS' ? 'XPLAN_PASSED' : 'XPLAN_REMEDIATE';
+    const activeWaveNum = (args.wave_num !== undefined && args.wave_num !== null)
+      ? Math.max(1, parseInt(args.wave_num, 10) || 1)
+      : ((state.wave_program && Number(state.wave_program.active_wave)) || (state.plan && Number(state.plan.wave_num)) || 1);
+    const passConvId = resolveIncomingConversationId(args, state && state.plan && state.plan.plan_path, null) || state.owner_conversation_id || null;
     if (xplanVerdictArg === 'PASS') {
       const autoRes = pgDefects.resolveDefectsByWorkspace(entry.workspaceRoot, 'XPLAN_PASS');
       if (autoRes.resolvedCount > 0) {
         statusExtras += `\n[DEFECT_LEDGER: AUTO_RESOLVED ${autoRes.resolvedCount} defect(s) on xplan PASS]`;
       }
-    } else if (xplanVerdictArg === 'FAIL' && args.defects_observed) {
-      const recRes = pgDefects.recordDefects(args.defects_observed, {
-        workspaceRoot: entry.workspaceRoot,
-        source: 'xplan_fail'
+      try {
+        pgDb.syncDefectsToSqlite(entry.workspaceRoot, [], { resolveAll: true, resolution: 'XPLAN_PASS' });
+        pgDb.markWaveStatusInSqlite(entry.workspaceRoot, activeWaveNum, 'XPLAN_PASSED');
+      } catch (_) {}
+      const sqliteOpenCount = (() => {
+        try { return pgDb.countOpenDefectsInSqlite(entry.workspaceRoot); } catch (_) { return 0; }
+      })();
+      const passManifest = readSprintManifest(entry.workspaceRoot) || {};
+      const archivedWavePath = archiveWaveManifest(entry.workspaceRoot, {
+        wave_num: activeWaveNum,
+        xplan_verdict: 'PASS',
+        conversation_id: passConvId,
+        plan_nonce: state.plan_nonce || passManifest.plan_nonce || null,
+        feature: state.active_feature || passManifest.feature || undefined,
+        plan_path: (state.plan && state.plan.plan_path) || passManifest.plan_path || null,
+        manifest: passManifest
       });
-      if (recRes.totalOpen > 0) {
-        statusExtras += `\n${pgDefects.formatDefectLedgerAnir(pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot }))}`;
+      const wpAfterPass = syncWaveProgramState(state, {
+        waveNum: activeWaveNum,
+        status: 'XPLAN_PASSED',
+        planPath: (state.plan && state.plan.plan_path) || undefined,
+        planNonce: state.plan_nonce || undefined,
+        conversationId: passConvId || undefined,
+        mutatedFiles: Array.isArray(passManifest.mutated_files) ? passManifest.mutated_files : undefined
+      });
+      if (archivedWavePath) {
+        statusExtras += `\n[WAVE_ARCHIVED: W${activeWaveNum} | ${archivedWavePath}]`;
+      }
+      const nextPendingWave = (wpAfterPass && Array.isArray(wpAfterPass.waves))
+        ? wpAfterPass.waves.find(w => Number(w.wave_num) > activeWaveNum && String(w.status || '').toUpperCase() === 'PENDING')
+        : null;
+      if (nextPendingWave) {
+        xplanWaveNextBanner = `[WAVE_NEXT: W${nextPendingWave.wave_num} | PENDING | ${nextPendingWave.label || `Wave ${nextPendingWave.wave_num}`}]`;
+        statusExtras += `\n${xplanWaveNextBanner}`;
+      }
+      const hasAnyPendingWave = Boolean(
+        wpAfterPass &&
+        Array.isArray(wpAfterPass.waves) &&
+        wpAfterPass.waves.some(w => Number(w.wave_num) !== activeWaveNum && String(w.status || '').toUpperCase() === 'PENDING')
+      );
+      if (!hasAnyPendingWave && sqliteOpenCount === 0) {
+        try {
+          const cleanupRes = pgDb.cleanupCompletedJob(entry.workspaceRoot);
+          if (cleanupRes && cleanupRes.ok && !cleanupRes.skipped) {
+            statusExtras += `\n[SQLITE_CLEANUP: PURGED_AND_VACUUMED | WAL_TRUNCATED=${Boolean(cleanupRes.walTruncated)} | ROWS=${cleanupRes.cleanedRows || 0}]`;
+          }
+        } catch (_) {}
+      }
+      const wsRunners = listWorkspaceRunners(entry.workspaceRoot);
+      xplanRunnersLine = wsRunners.length > 0
+        ? `[RUNNERS: ${wsRunners.map(r => r.name).join(', ')}]`
+        : '[RUNNERS: NONE]';
+      statusExtras += `\n${xplanRunnersLine}`;
+    } else if (xplanVerdictArg === 'FAIL') {
+      const wpAfterFail = syncWaveProgramState(state, {
+        waveNum: activeWaveNum,
+        status: 'REMEDIATING',
+        incrementRemediation: true,
+        feature: state.active_feature || undefined,
+        planPath: (state.plan && state.plan.plan_path) || undefined,
+        planNonce: state.plan_nonce || undefined,
+        conversationId: passConvId || undefined
+      });
+      try {
+        pgDb.markWaveStatusInSqlite(entry.workspaceRoot, activeWaveNum, 'REMEDIATING', { incrementRemediation: true });
+      } catch (_) {}
+      const failedWaveObj = (wpAfterFail && Array.isArray(wpAfterFail.waves))
+        ? wpAfterFail.waves.find(w => Number(w.wave_num) === activeWaveNum)
+        : null;
+      const remPassCount = failedWaveObj ? (Number(failedWaveObj.remediation_pass_count) || 1) : 1;
+      if (args.defects_observed) {
+        const recRes = pgDefects.recordDefects(args.defects_observed, {
+          workspaceRoot: entry.workspaceRoot,
+          source: 'xplan_fail',
+          wave_num: activeWaveNum,
+          remediation_pass: remPassCount
+        });
+        const openAfterFail = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
+        try { pgDb.syncDefectsToSqlite(entry.workspaceRoot, openAfterFail); } catch (_) {}
+        if (recRes.totalOpen > 0) {
+          statusExtras += `\n${pgDefects.formatDefectLedgerAnir(openAfterFail)}`;
+        }
+      } else {
+        const openExisting = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
+        if (openExisting.length > 0) {
+          statusExtras += `\n${pgDefects.formatDefectLedgerAnir(openExisting)}`;
+        }
+      }
+      if (remPassCount >= 3) {
+        statusExtras += `\n[REMEDIATION_LOOP_ESCALATION: WAVE=W${activeWaveNum} | PASS=${remPassCount} | ACTION=STOP_REMEDIATING_AND_ESCALATE_TO_OPERATOR]`;
       }
     }
     saveWorkspaceState(entry);
@@ -239,6 +407,7 @@ function handleGetStatus(args, entry, state) {
     args.log_defect ||
     args.list_defects ||
     args.resolve_defect ||
+    args.register_waves !== undefined ||
     xplanVerdictArg ||
     staleCheck.stale
   );
@@ -290,12 +459,35 @@ function handleGetStatus(args, entry, state) {
       historyBlock += `* ${statusIcon} **Step ${cs.step}**: ${cs.summary} *(${timeStr})*\n`;
     }
   }
-  if (plannedSteps.length > completedList.length) {
-    historyBlock += '\n#### Remaining Steps in Blueprint:\n';
-    for (let i = completedList.length; i < plannedSteps.length; i++) {
-      historyBlock += `* [PENDING] **Step ${i + 1}**: ${plannedSteps[i]}\n`;
+  const completedNonFailedSet = new Set(
+    completedList.filter(s => s && s.status !== 'FAILED').map(s => Number(s.step))
+  );
+  const unclosedStepNums = [];
+  for (let i = 0; i < plannedSteps.length; i++) {
+    const sNum = i + 1;
+    if (!completedNonFailedSet.has(sNum)) {
+      unclosedStepNums.push(sNum);
     }
   }
+  const isExecutingStage = state.stage === 'STAGE_2_EXECUTION' || effectivePhase === 'EXECUTING';
+  const activeUnclosedStep = (isExecutingStage && unclosedStepNums.length > 0)
+    ? (state.next_step && unclosedStepNums.includes(state.next_step) ? state.next_step : unclosedStepNums[0])
+    : null;
+  if (unclosedStepNums.length > 0) {
+    historyBlock += '\n#### Remaining Steps in Blueprint:\n';
+    for (const sNum of unclosedStepNums) {
+      const tag = (sNum === activeUnclosedStep && state.stage === 'STAGE_2_EXECUTION') ? '[EXECUTING - UNCLOSED]' : '[PENDING]';
+      historyBlock += `* ${tag} **Step ${sNum}**: ${plannedSteps[sNum - 1]}\n`;
+    }
+  }
+  const unclosedStepBanner = (state.stage === 'STAGE_2_EXECUTION' && unclosedStepNums.length > 0)
+    ? `- **Unclosed Executing Step(s)**: [UNCLOSED_EXECUTING_STEPS: ${unclosedStepNums.map(n => `S${n}`).join(',')} | ACTIVE: S${activeUnclosedStep} | ACTION=CALL_planning_step_complete_BEFORE_HANDOFF]`
+    : (effectivePhase === 'EXECUTING' && unclosedStepNums.length > 0
+      ? `- **Remaining Unclosed Steps**: [UNCLOSED_SPRINT_STEPS: ${unclosedStepNums.map(n => `S${n}`).join(',')} | NEXT: S${activeUnclosedStep}]`
+      : '');
+  const waveProgramLine = (state.wave_program && Array.isArray(state.wave_program.waves) && state.wave_program.waves.length > 0)
+    ? `- **Wave Program**: ${formatWaveQueueAnir(state.wave_program)}`
+    : '';
 
   let phaseGuideBlock = '';
   if (phaseMarked) {
@@ -312,7 +504,7 @@ function handleGetStatus(args, entry, state) {
       !String(stTargetDd).includes('Neon') &&
       (stTel ? Boolean(stTel.isNeon) : true)
     );
-    const stHandoffThreshold = stIsCrossModelSwitch ? (60 * 1024) : (150 * 1024);
+    const stHandoffThreshold = stIsCrossModelSwitch ? CROSS_MODEL_HANDOFF_BYTES : (150 * 1024);
     phaseGuideBlock = formatOperatorOptionsFooter({
       stage: state.stage,
       workflowPhase: effectivePhase,
@@ -321,7 +513,9 @@ function handleGetStatus(args, entry, state) {
       activeModel: stActiveLabel,
       targetModel: stTargetDd,
       handoffMigrate: Boolean(stBloat.effectiveBytes >= stHandoffThreshold),
-      effectiveBytes: stBloat.effectiveBytes
+      effectiveBytes: stBloat.effectiveBytes,
+      waveNextBanner: xplanWaveNextBanner || undefined,
+      runnersLine: xplanRunnersLine || undefined
     });
   }
 
@@ -335,6 +529,8 @@ function handleGetStatus(args, entry, state) {
     `- **Execution Mode**: ${state.execution_mode || 'None'}`,
     `- **Step Budget**: ${state.executed_steps || 0} executed (Allowed: ${state.allowed_steps === Infinity ? 'Unlimited (Batch)' : (state.allowed_steps || 0)})`,
     progressGauge,
+    unclosedStepBanner,
+    waveProgramLine,
     `- **Trade-Offs Logged**: ${state.tradeoffs ? 'Yes' : 'No'}`,
     `- **Workspace**: \`${entry.workspaceRoot}\``,
     `- **Last Updated**: ${state.updated_at}`,
@@ -481,6 +677,25 @@ function handleCplan(args, entry, state) {
   const featureTitle = normalisePlanBritishEnglish(args.feature || args.title || args.name || 'Untitled Blueprint');
   const planPath = args.plan_path || args.plan_file || args.artifact_path || args.path || 'docs/Plan.md';
   const cplanTPath = resolveLiveOrExplicitTranscript(args, entry.workspaceRoot, planPath);
+  const cplanTelemetry = detectModelTelemetryFromTranscript(cplanTPath);
+
+  // Turn-0 Planner Model Sentry: Stage 1 cplan authoring belongs to Neon (High) [opt-in: Neon (XHigh)]
+  if (args.bypass_model_gate !== true) {
+    const plannerCheck = evaluatePlannerModelCompatibility(cplanTelemetry);
+    if (!plannerCheck.ok) {
+      const retiredNote = cplanTelemetry.isRetiredModel
+        ? ` (retired model family "${cplanTelemetry.modelFamily}" is decommissioned; BLOCKED_BY_WEAK_PLANNER_MODEL)`
+        : '';
+      return {
+        isError: true,
+        content: [{
+          type: 'text',
+          text: `[BLOCKED] **TURN0_WRONG_MODEL_HALT** (${plannerCheck.code}): Active model ("${cplanTelemetry.rawLabel}") is not authorised for Stage 1 \`cplan\` blueprinting${retiredNote}.\n*Remediation*: Switch model selector to **${plannerCheck.expectedPrimary}** (escalation: **${plannerCheck.expectedSecondary}**) before calling \`planning_cplan\`.`
+        }]
+      };
+    }
+  }
+
   const incomingConvId = resolveIncomingConversationId(args, planPath, cplanTPath);
   const activeOwnerConvId = state.owner_conversation_id || extractConversationIdFromBrainPath(state.plan && state.plan.plan_path);
   const activeSprintUpdatedMs = state.updated_at ? Date.parse(state.updated_at) : 0;
@@ -544,31 +759,30 @@ function handleCplan(args, entry, state) {
       ? args.plan_content
       : `[GROUNDING: VERIFIED ${initialTreeHash}]\n` + args.plan_content;
     fs.writeFileSync(resolvedPlanDisk, stampedContent, 'utf-8');
+  } else if (Array.isArray(args.ir_ops) && args.ir_ops.length > 0) {
+    const cleanTarget = planPath.trim().replace(/^file:\/\/\//i, '');
+    const resolvedPlanDisk = path.isAbsolute(cleanTarget) ? path.resolve(cleanTarget) : path.resolve(entry.workspaceRoot, cleanTarget);
+    fs.mkdirSync(path.dirname(resolvedPlanDisk), { recursive: true });
+    const compiledIrMd = compileIrOpsToAnirPlan({
+      ir_ops: args.ir_ops,
+      step_deps: args.step_deps,
+      steps: normaliseStepsArray(args.steps || args.action_plan),
+      profile: args.executor_profile,
+      workspace: entry.workspaceRoot,
+      waveProgram: args.wave_queue
+    }, featureTitle, {
+      profile: args.executor_profile,
+      workspace: entry.workspaceRoot,
+      waveProgram: args.wave_queue
+    });
+    fs.writeFileSync(resolvedPlanDisk, normalisePlanBritishEnglish(compiledIrMd), 'utf-8');
   }
 
   const diskPlanFile = resolvePlanDiskPath(planPath, entry.workspaceRoot);
   const planDiskText = diskPlanFile ? (() => { try { return fs.readFileSync(diskPlanFile, 'utf-8'); } catch (_) { return ''; } })() : String(args.plan_content || '');
   const rawSteps = normaliseStepsArray(args.steps || args.action_plan).map(s => normalisePlanBritishEnglish(s));
   const steps = rawSteps.length > 0 ? rawSteps : extractStepsFromAnirContent(planDiskText).map(s => normalisePlanBritishEnglish(s));
-  const cplanTelemetry = detectModelTelemetryFromTranscript(cplanTPath);
   let profile = detectProfileFromPlanContent(planDiskText, args.executor_profile);
-
-  // v3.3.0 Planner Model Sentry: Stage 1 cplan authoring belongs to Neon (High) [opt-in: Neon (XHigh)]
-  if (args.bypass_model_gate !== true) {
-    const plannerCheck = evaluatePlannerModelCompatibility(cplanTelemetry);
-    if (!plannerCheck.ok) {
-      const retiredNote = cplanTelemetry.isRetiredModel
-        ? ` (retired model family "${cplanTelemetry.modelFamily}" is decommissioned; BLOCKED_BY_WEAK_PLANNER_MODEL)`
-        : '';
-      return {
-        isError: true,
-        content: [{
-          type: 'text',
-          text: `[BLOCKED] **${plannerCheck.code}**: Active model ("${cplanTelemetry.rawLabel}") is not authorised for Stage 1/2 \`cplan\` blueprinting${retiredNote}.\n\n*Remediation*: Switch model selector to **${plannerCheck.expectedPrimary}** (opt-in escalation: **${plannerCheck.expectedSecondary}**) before calling \`planning_cplan\`.`
-        }]
-      };
-    }
-  }
 
   if (!profile) {
     profile = 'hydrogen';
@@ -586,15 +800,46 @@ function handleCplan(args, entry, state) {
       incomingConvId !== activeOwnerConvId &&
       isConversationLineageHandoff(incomingConvId, activeOwnerConvId)
     );
+    const isSmallXplanRemediation = (() => {
+      const isRemMode = Boolean(args.xplan_remediation === true || state.workflow_phase === 'XPLAN_REMEDIATE');
+      if (!isRemMode || steps.length === 0 || steps.length > 3) return false;
+      const remSourceSet = new Set();
+      const remBaseNames = new Set();
+      const planDiskNorm = diskPlanFile ? path.resolve(diskPlanFile).replace(/\\/g, '/').toLowerCase() : '';
+      const addRemFile = (rawF, allowBasenameDedupe = false) => {
+        const clean = String(rawF || '').trim().replace(/^['"`]+|['"`]+$/g, '').replace(/\\/g, '/');
+        if (!clean || QUICK_FIX_MINIFIED_FILE_REGEX.test(clean)) return;
+        const absNorm = path.isAbsolute(clean)
+          ? path.resolve(clean).replace(/\\/g, '/').toLowerCase()
+          : path.resolve(entry.workspaceRoot, clean).replace(/\\/g, '/').toLowerCase();
+        if (planDiskNorm && absNorm === planDiskNorm) return;
+        const baseLower = path.basename(clean).toLowerCase();
+        if (allowBasenameDedupe && !clean.includes('/') && remBaseNames.has(baseLower)) {
+          return;
+        }
+        remSourceSet.add(absNorm);
+        remBaseNames.add(baseLower);
+      };
+      const opFileMatches = String(planDiskText || '').matchAll(/^\s*\[OP_[0-9]+(?:\.[0-9a-z_-]+)*\s*[:|]\s*(?:EDIT|WRITE|CREATE|DELETE)\s*[:|\s]\s*([^\s|\]:#]+)/gim);
+      for (const m of opFileMatches) addRemFile(m[1], false);
+      const explicitAffected = (args.blast_radius && args.blast_radius.affected_files) || args.affected_files;
+      if (Array.isArray(explicitAffected)) explicitAffected.forEach(f => addRemFile(f, false));
+      for (const sLine of steps) {
+        const stepFileMatches = String(sLine || '').match(/\b[A-Za-z0-9_.\-\/\\]+\.(?:js|mjs|cjs|ts|cs|sql|py|json)\b/gi) || [];
+        for (const sf of stepFileMatches) addRemFile(sf, true);
+      }
+      return remSourceSet.size <= 3;
+    })();
     const allowCarryOver = Boolean(
-      priorWasNeonHigh && (
+      isSmallXplanRemediation ||
+      (priorWasNeonHigh && (
         args.preserve_progress === true ||
         args.xplan_remediation === true ||
         state.stage === 'AWAITING_APPROVAL' ||
         state.workflow_phase === 'XPLAN_REMEDIATE' ||
         hasFailedStepHistory ||
         isResumedLineage
-      )
+      ))
     );
     const neonIntent = verifyExplicitNeonProfileIntent(cplanTPath, {
       allowStateCarryOver: allowCarryOver,
@@ -709,6 +954,8 @@ function handleCplan(args, entry, state) {
   const nextStepIdx = steps.length > 0 ? Math.min(steps.length, completedCountNow + 1) : null;
   const nextStepTier = nextStepIdx ? classifyStepModelTier(steps[nextStepIdx - 1], profile) : null;
 
+  entry.sentSliceHashes = new Set();
+  try { pgDb.clearSliceCacheInSqlite(entry.workspaceRoot); } catch (_) {}
   state.cplan_revision_count = (state.cplan_revision_count || 0) + 1;
   state.cplan_file_baselines = cplanBaselines;
   state.cplan_root_entries = snapshotRootEntries(entry.workspaceRoot);
@@ -716,17 +963,59 @@ function handleCplan(args, entry, state) {
   state.workflow_phase = 'PLAN_LOCKED';
   state.ccplan_passed_nonce = null;
   state.xplan_verdict = null;
+  const parsedMetaWave = (() => {
+    const m = String(planDiskText || '').match(/\[(?:META:[^\]]*\bWAVE(?:_NUM)?\s*:=\s*|WAVE\s*:\s*W?)(\d+)/i);
+    return m ? parseInt(m[1], 10) : null;
+  })();
+  const cplanWaveNum = (args.wave_num !== undefined && args.wave_num !== null)
+    ? Math.max(1, parseInt(args.wave_num, 10) || 1)
+    : (Number.isFinite(parsedMetaWave) && parsedMetaWave >= 1
+      ? parsedMetaWave
+      : ((state.wave_program && Number(state.wave_program.active_wave)) || null));
+  const hasWaveDirective = Boolean(
+    args.wave_queue !== undefined ||
+    args.wave_num !== undefined ||
+    parsedMetaWave !== null ||
+    /\[WAVE_PROGRAM\s*:/i.test(String(planDiskText || '')) ||
+    (state.wave_program && Array.isArray(state.wave_program.waves) && state.wave_program.waves.length > 0)
+  );
+  if (hasWaveDirective) {
+    syncWaveProgramState(state, {
+      planContent: planDiskText,
+      waveQueue: args.wave_queue,
+      waveNum: cplanWaveNum,
+      status: 'ACTIVE',
+      feature: featureTitle,
+      planPath,
+      planNonce,
+      conversationId: incomingConvId || undefined,
+      mutatedFiles: harvestedFiles
+    });
+  }
+  const activeWaveNumForPlan = (state.wave_program && Number(state.wave_program.active_wave)) || cplanWaveNum || 1;
   const effectivePlanVer = preflight.anir ? (preflight.anir.planVersion || '4.0') : '4.0';
   let autoCcplanBanner = '';
-  const shouldAutoCcplan = args.auto_ccplan !== false && /^4\.[12]$/.test(String(effectivePlanVer)) && Boolean(planDiskText);
+  const openDefectsForCplan = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
+  const shouldAutoCcplan = args.auto_ccplan !== false && /^(?:4\.[12]|5\.0)$/.test(String(effectivePlanVer)) && Boolean(planDiskText);
   if (shouldAutoCcplan) {
-    const autoVer = pgVerifier.verifyBlueprintDeterministic(planDiskText, entry.workspaceRoot);
+    const autoVer = pgVerifier.verifyBlueprintDeterministic(planDiskText, entry.workspaceRoot, {
+      openDefects: openDefectsForCplan,
+      stepDeps: args.step_deps
+    });
+    const autoWarnLines = (Array.isArray(autoVer.warnings) && autoVer.warnings.length > 0)
+      ? '\n' + autoVer.warnings.map(w => `[VERIFY_WARNING: ${w}]`).join('\n')
+      : '';
     if (autoVer.ok) {
       state.workflow_phase = 'CCPLAN_PASSED';
       state.ccplan_passed_nonce = planNonce;
-      autoCcplanBanner = `\n${autoVer.summaryAnir}\n[AUTO_CCPLAN: PROMOTED -> CCPLAN_PASSED | READY_CMD: sprint]`;
+      autoCcplanBanner = `\n${autoVer.summaryAnir}\n[AUTO_CCPLAN: PROMOTED -> CCPLAN_PASSED | READY_CMD: sprint]${autoWarnLines}`;
     } else {
-      autoCcplanBanner = `\n${autoVer.summaryAnir}`;
+      const inlineBlockers = (Array.isArray(autoVer.blockersAnir) && autoVer.blockersAnir.length > 0)
+        ? '\n' + autoVer.blockersAnir.join('\n')
+        : (Array.isArray(autoVer.blockers) && autoVer.blockers.length > 0
+          ? '\n' + autoVer.blockers.slice(0, 12).map((b, idx) => `[BLOCKER_${idx + 1}: ${String(b || '').replace(/\s+/g, ' ').trim().slice(0, 220)}]`).join('\n')
+          : '');
+      autoCcplanBanner = `\n${autoVer.summaryAnir}${inlineBlockers}${autoWarnLines}`;
     }
   }
   state.last_approval_byte_offset = 0;
@@ -745,6 +1034,7 @@ function handleCplan(args, entry, state) {
   state.plan = {
     plan_path: planPath,
     plan_version: preflight.anir ? (preflight.anir.planVersion || '4.0') : '4.0',
+    wave_num: activeWaveNumForPlan,
     steps: steps,
     model_phases: modelPhases,
     plan_nonce: planNonce,
@@ -763,12 +1053,105 @@ function handleCplan(args, entry, state) {
     step_complete_flags: preflight.anir ? (preflight.anir.stepCompleteFlags || {}) : {},
     compiled_patches: preflight.anir ? preflight.anir.patches : [],
     anir_ops_by_step: preflight.anir ? preflight.anir.stepOps : {},
+    step_deps: args.step_deps || (preflight.anir ? (preflight.anir.stepDeps || {}) : {}),
+    ir_ops: Array.isArray(args.ir_ops) ? args.ir_ops : undefined,
     created_at: new Date().toISOString()
   };
   if (!isSameFeatureRefinement) {
     initSprintManifest(entry.workspaceRoot, state);
+  } else {
+    const existingManifest = readSprintManifest(entry.workspaceRoot);
+    if (!existingManifest) {
+      initSprintManifest(entry.workspaceRoot, state);
+    } else {
+      const reanchored = {
+        ...existingManifest,
+        version: SERVER_VERSION,
+        workspace_root: path.resolve(entry.workspaceRoot || '.'),
+        feature: state.active_feature || existingManifest.feature || 'Untitled',
+        plan_path: (state.plan && state.plan.plan_path) || existingManifest.plan_path || null,
+        plan_nonce: state.plan_nonce || existingManifest.plan_nonce || null,
+        executor_profile: (state.plan && state.plan.executor_profile) || existingManifest.executor_profile || 'hydrogen',
+        total_steps: (state.plan && Array.isArray(state.plan.steps)) ? state.plan.steps.length : (existingManifest.total_steps || 0),
+        updated_at: new Date().toISOString(),
+        steps: Array.isArray(existingManifest.steps) ? existingManifest.steps : [],
+        mutated_files: Array.isArray(existingManifest.mutated_files) ? existingManifest.mutated_files : [],
+        receipts: Array.isArray(existingManifest.receipts) ? existingManifest.receipts : [],
+        rollbacks: Number(existingManifest.rollbacks || 0),
+        failures: Number(existingManifest.failures || 0),
+        assertions_passed: Number(existingManifest.assertions_passed || 0),
+        hygiene_checks_passed: Number(existingManifest.hygiene_checks_passed || 0),
+        sweep_checks_passed: Number(existingManifest.sweep_checks_passed || 0)
+      };
+      writeSprintManifest(entry.workspaceRoot, reanchored);
+    }
   }
   saveWorkspaceState(entry);
+  let sqlitePlanBanner = '';
+  try {
+    const sqlSync = pgDb.syncPlanToSqlite(entry.workspaceRoot, state, {
+      planText: planDiskText,
+      openDefects: openDefectsForCplan,
+      irOps: Array.isArray(args.ir_ops) ? args.ir_ops : undefined,
+      stepDeps: args.step_deps || (preflight.anir && preflight.anir.stepDeps)
+    });
+    if (sqlSync && sqlSync.ok) {
+      const viewRes = pgDb.renderPlanViewMarkdown(entry.workspaceRoot, {
+        viewPath: sqlSync.viewPath
+      });
+      const viewName = (viewRes && viewRes.viewPath) ? path.basename(viewRes.viewPath) : 'plan_view.md';
+      if (viewRes && viewRes.viewPath) {
+        state.plan.plan_view_path = viewRes.viewPath;
+        saveWorkspaceState(entry);
+      }
+      sqlitePlanBanner = `\n[SQLITE_PLAN: SYNCED | DB=${path.basename(sqlSync.dbPath || 'plans.db')} | VIEW=${viewName} | STEPS=${sqlSync.stepCount} | OPS=${sqlSync.opCount}${sqlSync.depCount ? ` | DEPS=${sqlSync.depCount}` : ''}]`;
+      try {
+        const auditRes = pgDb.auditPlanCollisionsInSqlite(entry.workspaceRoot);
+        if (auditRes && auditRes.available && !auditRes.ok) {
+          const ovCount = Array.isArray(auditRes.overlaps) ? auditRes.overlaps.length : 0;
+          const capCount = Array.isArray(auditRes.fileCapBreaches) ? auditRes.fileCapBreaches.length : 0;
+          sqlitePlanBanner += `\n[SQLITE_COLLISION_AUDIT: OVERLAPS=${ovCount} | FILE_CAP_BREACHES=${capCount}]`;
+        }
+      } catch (_) {}
+      try {
+        const cycleRes = pgDb.detectStepCyclesInSqlite(entry.workspaceRoot, { waveNum: sqlSync.waveNum });
+        if (cycleRes && cycleRes.hasCycle && Array.isArray(cycleRes.cycles) && cycleRes.cycles.length > 0) {
+          sqlitePlanBanner += `\n[STEP_DAG_CYCLE: ${cycleRes.cycles.map(c => c.chain).join(' ; ')}]`;
+        }
+      } catch (_) {}
+      const opTargetFiles = (preflight.anir && Array.isArray(preflight.anir.opMetaList) && preflight.anir.opMetaList.length > 0)
+        ? Array.from(new Set(preflight.anir.opMetaList.map(o => o && o.relFile).filter(Boolean)))
+        : harvestedFiles;
+      try {
+        const histRes = pgDb.queryHistoricalDefectMemory(entry.workspaceRoot, {
+          query: `${featureTitle} ${steps.join(' ')}`,
+          targetFiles: opTargetFiles,
+          limit: 3
+        });
+        if (histRes && histRes.anirBanner) {
+          sqlitePlanBanner += `\n${histRes.anirBanner}`;
+        }
+      } catch (_) {}
+      try {
+        const encAttachRes = pgDb.queryCrossMcpEncyclopediaAttach(entry.workspaceRoot, {
+          query: `${featureTitle} ${steps.join(' ')}`,
+          targetFiles: opTargetFiles,
+          limit: 2
+        });
+        if (encAttachRes && encAttachRes.anirBanner) {
+          sqlitePlanBanner += `\n${encAttachRes.anirBanner}`;
+        }
+      } catch (_) {}
+      try {
+        const readyRes = pgDb.getReadyStepsInSqlite(entry.workspaceRoot, { waveNum: sqlSync.waveNum });
+        if (readyRes && readyRes.ok && readyRes.anirBanner && (readyRes.hasDeps || effectivePlanVer === '5.0' || (Array.isArray(args.ir_ops) && args.ir_ops.length > 0))) {
+          sqlitePlanBanner += `\n${readyRes.anirBanner}`;
+        }
+      } catch (_) {}
+    }
+  } catch (sqlErr) {
+    void sqlErr;
+  }
   const phase1Range = modelPhases.length > 0
     ? `S${modelPhases[0].startStep}${modelPhases[0].endStep > modelPhases[0].startStep ? '-S' + modelPhases[0].endStep : ''}`
     : 'S1';
@@ -854,7 +1237,7 @@ function handleCplan(args, entry, state) {
     : (profile === 'neon_high' ? 'Gemini 4 Neon (High)' : 'Gemini 4 Hydrogen (High)');
   const cplanActiveIsNeon = cplanTelemetry ? Boolean(cplanTelemetry.isNeon) : true;
   const phase1IsHydrogen = !String(phase1TargetDd).includes('Neon');
-  const handoffThresholdBytes = (profile === 'hydrogen' && cplanActiveIsNeon && phase1IsHydrogen) ? (60 * 1024) : (150 * 1024);
+  const handoffThresholdBytes = (profile === 'hydrogen' && cplanActiveIsNeon && phase1IsHydrogen) ? CROSS_MODEL_HANDOFF_BYTES : (150 * 1024);
   const handoffThresholdKb = Math.round(handoffThresholdBytes / 1024);
   const handoffMigrateNeeded = Boolean(cplanBloat.effectiveBytes >= handoffThresholdBytes);
   const handoffDirectiveLine = handoffMigrateNeeded
@@ -878,6 +1261,9 @@ function handleCplan(args, entry, state) {
   const diskFirstHint = redundantPlanContentPassed
     ? `\n[DISK_FIRST_CPLAN_HINT: Plan already exists at "${planPath}"; omit redundant plan_content on future planning_cplan calls to save output tokens.]`
     : '';
+  const waveQueueLine = (state.wave_program && Array.isArray(state.wave_program.waves) && state.wave_program.waves.length > 0)
+    ? `\n${formatWaveQueueAnir(state.wave_program)}`
+    : '';
 
   const operatorFooter = formatOperatorOptionsFooter({
     stage: 'AWAITING_APPROVAL',
@@ -896,7 +1282,7 @@ function handleCplan(args, entry, state) {
       type: 'text',
       text: `### 📋 CPLAN BLUEPRINT RECORDED
 
-[ANIR_STATE: AWAITING_APPROVAL | v${SERVER_VERSION} | ANIR_PLAN: v${effectivePlanVer}${profile ? ` (${profile.toUpperCase()})` : ''} | FEATURE: ${featureTitle} | NONCE: ${planNonce} | TREE: ${initialTreeHash} | AUDIT: ${preflight.scorecard} | LOCKED: Wait for human "go", "go <N>", or "go all". Never execute on cplan.]${autoCcplanBanner}${switchBanner}${effortMapLine}${patchCoverageLine}${handoffDirectiveLine}${blueprintSizeWarn}${diskFirstHint}${v41AdvLines}${neonOrderingAdvisory}${neonRatioAdvisory}${neonAntiEofAdvisory}${hudBanner}${encBanner}${knownTrapsBanner}${cloneBanner}${rootHygieneBanner}${concurrentTakeoverBanner}${operatorFooter}`
+[ANIR_STATE: AWAITING_APPROVAL | v${SERVER_VERSION} | ANIR_PLAN: v${effectivePlanVer}${profile ? ` (${profile.toUpperCase()})` : ''} | FEATURE: ${featureTitle} | NONCE: ${planNonce} | TREE: ${initialTreeHash} | AUDIT: ${preflight.scorecard} | LOCKED: Wait for human "go", "go <N>", or "go all". Never execute on cplan.]${autoCcplanBanner}${sqlitePlanBanner}${waveQueueLine}${switchBanner}${effortMapLine}${patchCoverageLine}${handoffDirectiveLine}${blueprintSizeWarn}${diskFirstHint}${v41AdvLines}${neonOrderingAdvisory}${neonRatioAdvisory}${neonAntiEofAdvisory}${hudBanner}${encBanner}${knownTrapsBanner}${cloneBanner}${rootHygieneBanner}${concurrentTakeoverBanner}${operatorFooter}`
     }]
   };
 }
@@ -1157,7 +1543,7 @@ function handleApproveExecution(args, entry, state) {
         isError: true,
         content: [{
           type: 'text',
-          text: `[BLOCKED] **${compat.code}**: ${hint}\n\n*Remediation*: Switch model dropdown to **${compat.expectedPrimary}**, then re-issue "${confirmation}".`
+          text: `[BLOCKED] **TURN0_WRONG_MODEL_HALT** (${compat.code}): ${hint}\n*Remediation*: Switch model dropdown to **${compat.expectedPrimary}**, then re-issue "${confirmation}".`
         }]
       };
     }
@@ -1258,6 +1644,12 @@ function handleApproveExecution(args, entry, state) {
     stepOps,
     state.plan && state.plan.compiled_patches
   );
+
+  const approveWaveNum = (state.plan && Number(state.plan.wave_num)) || (state.wave_program && Number(state.wave_program.active_wave)) || 1;
+  try {
+    const snapTargets = extractStepTargetRelPaths(stepOps, state.plan && state.plan.compiled_patches, nextStepNum);
+    pgDb.captureStepSnapshotsToSqlite(entry.workspaceRoot, nextStepNum, snapTargets, { preserveExisting: true, waveNum: approveWaveNum });
+  } catch (_) {}
 
   let patchNotice = '';
   if (!state.auto_applied_patches || typeof state.auto_applied_patches !== 'object') state.auto_applied_patches = {};
@@ -1365,18 +1757,30 @@ function handleApproveExecution(args, entry, state) {
   const allOpsAutoApplied = Boolean(stepOps.length > 0 && remStepOps.length === 0 && (existingAutoMeta.appliedOpIds || []).length > 0);
   const allOpsLine = allOpsAutoApplied ? `\n[ALL_OPS_AUTO_APPLIED | CALL_STEP_COMPLETE_DIRECTLY]` : '';
   const opsBlock = remStepOps.length > 0 ? `\n[STEP_${nextStepNum}_OPS]:\n` + remStepOps.join('\n') : '';
-  const preCachedTargets = preLoadDiskTargets(remStepOps, entry.workspaceRoot, activeProfile || 'hydrogen', { includeNextContext: args.include_next_context !== false });
+  if (!(entry.sentSliceHashes instanceof Set)) entry.sentSliceHashes = new Set();
+  const preCachedTargets = preLoadDiskTargets(remStepOps, entry.workspaceRoot, activeProfile || 'hydrogen', {
+    includeNextContext: args.include_next_context !== false,
+    sentSliceHashes: entry.sentSliceHashes,
+    sliceCacheAdapter: createSliceCacheAdapter(entry.workspaceRoot, state)
+  });
   const stepDirectiveBlock = formatStepDirectiveBlock(state.plan, nextStepNum);
   const isNeonExecStep = (activeProfile === 'neon_high' || approveTargetTier === 'NEON_HIGH');
   const contractTag = isNeonExecStep
     ? `\n[NEON_ANTI_EOF_CONTRACT: MAX_2_EDITS_PER_TURN | MAX_3K_OUT_TOKENS_PER_TURN | PREFER_COMPILED_PATCHES | ZERO_INTERMEDIATE_PROSE | TELEMETRY_RECEIPT_MAX_8_LINES]${eofEscapeHatchAllowed ? '\n[EOF_ESCAPE_HATCH: Hydrogen fallback permitted due to >=2 recent API EOF errors]' : ''}`
     : '\n[HYDROGEN_EXECUTION_CONTRACT: !SUBAGENT_MODEL_PRO | ZERO_INTERMEDIATE_PROSE | TELEMETRY_RECEIPT_MAX_8_LINES]';
   const encContext = queryEncyclopediaPreFlight(state.active_feature, state.plan && state.plan.steps);
+  let step1MicroBanner = '';
+  try {
+    const micro1 = pgDb.getStepMicroPayload(entry.workspaceRoot, nextStepNum, { state });
+    if (micro1 && micro1.ok && micro1.source === 'sqlite' && micro1.anirText) {
+      step1MicroBanner = `\n${micro1.anirText}`;
+    }
+  } catch (_) {}
 
   return {
     content: [{
       type: 'text',
-      text: `[OK] **EXECUTION GATE UNLOCKED** | STAGE_2_EXECUTION | ${mode} (${allowedSteps === Infinity ? 'ALL' : allowedSteps}) | CMD="${confirmation}"${patchNotice}${dedupLine}${allOpsLine}${opsBlock}${preCachedTargets}${stepDirectiveBlock}${encContext}${contractTag}`
+      text: `[OK] **EXECUTION GATE UNLOCKED** | STAGE_2_EXECUTION | ${mode} (${allowedSteps === Infinity ? 'ALL' : allowedSteps}) | CMD="${confirmation}"${patchNotice}${dedupLine}${allOpsLine}${opsBlock}${preCachedTargets}${stepDirectiveBlock}${step1MicroBanner}${encContext}${contractTag}`
     }]
   };
 }
@@ -1584,15 +1988,26 @@ function handleStepComplete(args, entry, state) {
   }
 
   // Root Pollution Guard: reject undeclared new 0-byte or shell-redir root files
+  const allPlannedOpsForRoot = (state.plan && state.plan.anir_ops_by_step) || [];
   if (Array.isArray(state.cplan_root_entries)) {
-    const allPlannedOps = (state.plan && state.plan.anir_ops_by_step) || [];
-    const rootPollRes = checkNewRootPollution(entry.workspaceRoot, state.cplan_root_entries, allPlannedOps);
+    const rootPollRes = checkNewRootPollution(entry.workspaceRoot, state.cplan_root_entries, allPlannedOpsForRoot);
     if (!rootPollRes.ok) {
       return {
         isError: true,
         content: [{
           type: 'text',
-          text: `[BLOCKED] **BLOCKED_BY_NEW_ROOT_POLLUTION**: Step ${stepNum} left undeclared root debris (${rootPollRes.offenders.map(o => `${o.file}: ${o.reason}`).join(', ')}).\n\n*Remediation*: Remove stray 0-byte or shell-redirection files from workspace root before completing Step ${stepNum}.`
+          text: `[BLOCKED] **BLOCKED_BY_NEW_ROOT_POLLUTION** (BLOCKED_BY_ROOT_DEBRIS_GATE): Step ${stepNum} left undeclared root debris (${rootPollRes.offenders.map(o => `${o.file}: ${o.reason}`).join(', ')}).\n\n*Remediation*: Remove stray 0-byte or shell-redirection files from workspace root before completing Step ${stepNum}.`
+        }]
+      };
+    }
+  } else {
+    const rootDebrisRes = detectNewShellDebrisRootFiles(entry.workspaceRoot, null, allPlannedOpsForRoot);
+    if (!rootDebrisRes.ok) {
+      return {
+        isError: true,
+        content: [{
+          type: 'text',
+          text: `[BLOCKED] **BLOCKED_BY_ROOT_DEBRIS_GATE**: Step ${stepNum} left shell-redirection root debris (${rootDebrisRes.offenders.map(o => `${o.file}: ${o.reason}`).join(', ')}).\n\n*Remediation*: Remove stray shell-redirection files from workspace root before completing Step ${stepNum}.`
         }]
       };
     }
@@ -1600,6 +2015,7 @@ function handleStepComplete(args, entry, state) {
 
   // Step Scope Boundary Fence: reject tracked code mutations outside [OP_k.m]
   if (state.plan && state.execution_mode !== 'DB_HOTFIX_FAST_PATH' && state.step_scope_baselines && state.step_scope_baselines[stepNum]) {
+    const currentStepCmds = (state.plan.step_cmds && state.plan.step_cmds[stepNum]) || [];
     const scopeRes = checkStepScopeBoundaryFence(
       entry.workspaceRoot,
       stepNum,
@@ -1607,7 +2023,8 @@ function handleStepComplete(args, entry, state) {
       currentStepOps,
       state.plan.compiled_patches,
       state.step_file_baselines && state.step_file_baselines[stepNum],
-      sharedVcsStatus
+      sharedVcsStatus,
+      currentStepCmds
     );
     if (!scopeRes.ok) {
       const fenceCode = state.execution_mode === 'QUICK_FIX_FAST_PATH' ? 'BLOCKED_BY_QUICK_FIX_SCOPE' : 'BLOCKED_BY_UNDECLARED_FILE_MUTATION';
@@ -1670,6 +2087,92 @@ function handleStepComplete(args, entry, state) {
       };
     }
   }
+
+  // Shift-Left Quality Gate: jQuery ban, code em-dash check, and final/last-touch companion bundle freshness
+  const shiftLeftTargets = Array.from(new Set([
+    ...defaultRelFiles,
+    ...((Array.isArray(args.modified_files) ? args.modified_files : []).map(f => String(f || '').trim()).filter(Boolean))
+  ]));
+  const shiftLeftQualityViolations = [];
+  const isShiftLeftCodeFile = (rel) => /\.(?:js|mjs|cjs|ts|tsx|jsx|cs|sql|py|css|aspx|ascx|cshtml|html)$/i.test(String(rel || '')) && !QUICK_FIX_MINIFIED_FILE_REGEX.test(String(rel || ''));
+  const isUiJqueryCheckFile = (rel) => {
+    const n = String(rel || '').replace(/\\/g, '/');
+    if (!/\.(?:js|mjs|cjs|ts|tsx|jsx|aspx|ascx|cshtml|html)$/i.test(n) || QUICK_FIX_MINIFIED_FILE_REGEX.test(n)) return false;
+    if (/(?:^|\/)(?:tests?|__tests__|spec)\/|(?:^|\/)(?:verify|install|uninstall|test_[^/]*|[^/]*[._-](?:test|spec))\.(?:js|ts|py|cs)$/i.test(n)) return false;
+    if (/(?:^|\/)mcps\//i.test(n)) return false;
+    return true;
+  };
+  const jQueryBanRx = /(?:\bjQuery\s*(?:\(|\.)|\$\.\s*(?:ajax|get|post|getJSON|each|extend|fn)\b|\$\(\s*(?:['"`]|document\b|window\b|this\b|function\s*\())/;
+  for (const rel of shiftLeftTargets) {
+    if (!isShiftLeftCodeFile(rel)) continue;
+    const fullTarget = path.isAbsolute(rel) ? path.resolve(rel) : path.resolve(entry.workspaceRoot, rel);
+    if (!fs.existsSync(fullTarget) || !fs.statSync(fullTarget).isFile()) continue;
+    try {
+      const content = fs.readFileSync(fullTarget, 'utf8');
+      if (content.includes('\u2014')) {
+        shiftLeftQualityViolations.push(`${rel}: contains forbidden U+2014 em-dash character`);
+      }
+      if (isUiJqueryCheckFile(rel) && jQueryBanRx.test(content)) {
+        shiftLeftQualityViolations.push(`${rel}: contains banned jQuery / $(...) usage (Pure Vanilla JS required)`);
+      }
+    } catch (_) {}
+  }
+  if (shiftLeftQualityViolations.length > 0) {
+    return {
+      isError: true,
+      content: [{
+        type: 'text',
+        text: `[BLOCKED] **BLOCKED_BY_SHIFT_LEFT_QUALITY_GATE**: Step ${stepNum} failed shift-left quality check(s):\n- ${shiftLeftQualityViolations.join('\n- ')}\n\n*Remediation*: Replace U+2014 em-dashes with ASCII hyphens and remove jQuery / $(...) calls in favour of Pure Vanilla JS.`
+      }]
+    };
+  }
+
+  const plannedStepsForFreshness = (state.plan && Array.isArray(state.plan.steps)) ? state.plan.steps : [];
+  const executedOrCompletingSet = new Set(
+    completedList.filter(s => s && s.status !== 'FAILED').map(s => Number(s.step))
+  );
+  batchSteps.forEach(s => executedOrCompletingSet.add(Number(s)));
+  const remainingStepsForFreshness = [];
+  for (let i = 1; i <= plannedStepsForFreshness.length; i++) {
+    if (!executedOrCompletingSet.has(i)) remainingStepsForFreshness.push(i);
+  }
+  const staleBundleViolations = [];
+  for (const rel of shiftLeftTargets) {
+    if (QUICK_FIX_MINIFIED_FILE_REGEX.test(rel)) continue;
+    const normRel = String(rel || '').replace(/\\/g, '/').toLowerCase();
+    const sibRels = resolveCompanionBundleSiblings(rel).filter(s => QUICK_FIX_MINIFIED_FILE_REGEX.test(s));
+    if (sibRels.length === 0) continue;
+    const futureStepTouchesSourceOrSib = remainingStepsForFreshness.some(remN => {
+      const remOps = (state.plan && state.plan.anir_ops_by_step && state.plan.anir_ops_by_step[remN]) || [];
+      const remTargets = extractStepTargetRelPaths(remOps, state.plan && state.plan.compiled_patches, remN);
+      return remTargets.some(t => {
+        const tn = String(t || '').replace(/\\/g, '/').toLowerCase();
+        return tn === normRel || sibRels.some(sr => sr.toLowerCase() === tn);
+      });
+    });
+    if (remainingStepsForFreshness.length > 0 && futureStepTouchesSourceOrSib) continue;
+    const srcFull = path.isAbsolute(rel) ? path.resolve(rel) : path.resolve(entry.workspaceRoot, rel);
+    if (!fs.existsSync(srcFull) || !fs.statSync(srcFull).isFile()) continue;
+    const srcMtime = fs.statSync(srcFull).mtimeMs;
+    for (const sibRel of sibRels) {
+      const sibFull = path.isAbsolute(sibRel) ? path.resolve(sibRel) : path.resolve(entry.workspaceRoot, sibRel);
+      if (!fs.existsSync(sibFull) || !fs.statSync(sibFull).isFile()) continue;
+      const sibMtime = fs.statSync(sibFull).mtimeMs;
+      if (sibMtime + 5 < srcMtime) {
+        staleBundleViolations.push(`${sibRel} is older than modified source ${rel}`);
+      }
+    }
+  }
+  if (staleBundleViolations.length > 0) {
+    return {
+      isError: true,
+      content: [{
+        type: 'text',
+        text: `[BLOCKED] **BLOCKED_BY_STALE_MINIFIED_BUNDLE**: Step ${stepNum} left stale companion minified bundle(s):\n- ${staleBundleViolations.join('\n- ')}\n\n*Remediation*: Rebuild the companion .min.*/-mini.* bundle(s) before completing Step ${stepNum}.`
+      }]
+    };
+  }
+  const shiftLeftCleanPass = true;
 
   // In-Process Auto-Verify & HMAC v2 Receipt Signing (auto_verify: true)
   let autoVerifyExecuted = false, autoVerifiedReceipt = null, autoVerifiedKey = null, verifyReceiptLine = '';
@@ -1783,7 +2286,8 @@ function handleStepComplete(args, entry, state) {
       } else if (cmdToVerify) {
         const rawTimeoutMs = args.verify_timeout_ms !== undefined ? Number(args.verify_timeout_ms) : 60000;
         const effectiveTimeoutMs = Number.isFinite(rawTimeoutMs) ? Math.max(5000, Math.min(120000, Math.round(rawTimeoutMs))) : 60000;
-        const out = execSync(cmdToVerify, {
+        const shellVerifyCmd = normalizeVerifyCmdForShell(cmdToVerify) || cmdToVerify;
+        const out = execSync(shellVerifyCmd, {
           cwd: verifyCwd,
           stdio: ['ignore', 'pipe', 'pipe'],
           timeout: effectiveTimeoutMs
@@ -2120,6 +2624,7 @@ function handleStepComplete(args, entry, state) {
     assertions_passed: Array.isArray(stepMachineAsserts) ? stepMachineAsserts.length : 0,
     hygiene_checked: hygieneCheckedCount,
     sweep_checked: sweepCheckedCount,
+    shift_left_passed: shiftLeftCleanPass,
     completed_at: new Date().toISOString()
   };
   const existingMIdx = (activeManifest.steps || []).findIndex(s => s && s.step === stepNum);
@@ -2138,7 +2643,40 @@ function handleStepComplete(args, entry, state) {
   activeManifest.assertions_passed = (activeManifest.steps || []).reduce((acc, s) => acc + (s.assertions_passed || 0), 0);
   activeManifest.hygiene_checks_passed = (activeManifest.steps || []).reduce((acc, s) => acc + (s.hygiene_checked || 0), 0);
   activeManifest.sweep_checks_passed = (activeManifest.steps || []).reduce((acc, s) => acc + (s.sweep_checked || 0), 0);
+
+  let waveArchiveBanner = '';
+  const isFastPathMode = state.execution_mode === 'QUICK_FIX_FAST_PATH' || state.execution_mode === 'DB_HOTFIX_FAST_PATH';
+  const compConvId = (allPlannedStepsDone && !isFastPathMode)
+    ? (resolveIncomingConversationId(args, state && state.plan && state.plan.plan_path, stepTPath) || state.owner_conversation_id || null)
+    : null;
+  const activeWaveNum = (state.plan && Number(state.plan.wave_num)) || (state.wave_program && Number(state.wave_program.active_wave)) || 1;
+  if (allPlannedStepsDone && !isFastPathMode) {
+    if (compConvId) activeManifest.conversation_id = compConvId;
+    activeManifest.wave_num = activeWaveNum;
+  }
   const savedManifestPath = writeSprintManifest(entry.workspaceRoot, activeManifest);
+
+  if (allPlannedStepsDone && !isFastPathMode) {
+    syncWaveProgramState(state, {
+      waveNum: activeWaveNum,
+      status: 'EXECUTED_UNAUDITED',
+      planPath: (state.plan && state.plan.plan_path) || undefined,
+      planNonce: state.plan_nonce || undefined,
+      conversationId: compConvId || undefined,
+      mutatedFiles: Array.isArray(activeManifest.mutated_files) ? activeManifest.mutated_files : undefined
+    });
+    const archivedWavePath = archiveWaveManifest(entry.workspaceRoot, {
+      wave_num: activeWaveNum,
+      conversation_id: compConvId,
+      plan_nonce: state.plan_nonce || activeManifest.plan_nonce || null,
+      feature: state.active_feature || activeManifest.feature || undefined,
+      plan_path: (state.plan && state.plan.plan_path) || activeManifest.plan_path || null,
+      manifest: activeManifest
+    });
+    if (archivedWavePath) {
+      waveArchiveBanner = `\n[WAVE_ARCHIVED: W${activeWaveNum} | STATUS=EXECUTED_UNAUDITED | ${archivedWavePath}]`;
+    }
+  }
 
   if (args.defects_observed) {
     pgDefects.recordDefects(args.defects_observed, {
@@ -2147,12 +2685,43 @@ function handleStepComplete(args, entry, state) {
       source: 'planning_step_complete'
     });
   }
+  try {
+    if (activeReceipt) {
+      for (const sNum of batchSteps) {
+        pgDb.recordReceiptInSqlite(entry.workspaceRoot, { ...activeReceipt, step_num: sNum }, { waveNum: activeWaveNum });
+      }
+    }
+    for (const sNum of batchSteps) {
+      pgDb.markStepStatusInSqlite(entry.workspaceRoot, sNum, 'COMPLETED', {
+        summary,
+        tree_hash_after: currHash || state.working_tree_hash || null,
+        completed_at: new Date().toISOString()
+      }, { waveNum: activeWaveNum });
+    }
+    if (args.defects_observed) {
+      pgDb.syncDefectsToSqlite(entry.workspaceRoot, pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot }));
+    }
+  } catch (_) {}
   const openDefectsFinal = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
   const openDefectsCount = openDefectsFinal.length;
   const defectFinalLine = openDefectsCount > 0 ? `\n${pgDefects.formatDefectLedgerAnir(openDefectsFinal)}` : '';
   const xplanVerdict = (allPlannedStepsDone || state.execution_mode === 'QUICK_FIX_FAST_PATH')
     ? evaluateXplanGate(activeManifest, state, { openDefectsCount })
     : null;
+  const codeFilesWithoutShiftLeft = (activeManifest.steps || []).some(s =>
+    s && Array.isArray(s.mutated_files) &&
+    s.mutated_files.some(f => /\.(?:js|mjs|cjs|ts|cs|sql|py|json)$/i.test(f)) &&
+    s.shift_left_passed !== true
+  );
+  if (xplanVerdict && (openDefectsCount > 0 || codeFilesWithoutShiftLeft) && xplanVerdict.decision !== 'RUN_XPLAN') {
+    xplanVerdict.decision = 'RUN_XPLAN';
+    if (openDefectsCount > 0 && !xplanVerdict.reasons.some(r => r.startsWith('OPEN_DEFECTS='))) {
+      xplanVerdict.reasons.push(`OPEN_DEFECTS=${openDefectsCount}`);
+    }
+    if (codeFilesWithoutShiftLeft && !xplanVerdict.reasons.includes('SHIFT_LEFT_UNVERIFIED')) {
+      xplanVerdict.reasons.push('SHIFT_LEFT_UNVERIFIED');
+    }
+  }
   const xplanGateBanner = xplanVerdict
     ? `\n[XPLAN_GATE: ${xplanVerdict.decision} | REASONS: ${xplanVerdict.reasons.join(',')} | MANIFEST: ${savedManifestPath || 'none'}]`
     : '';
@@ -2178,7 +2747,7 @@ function handleStepComplete(args, entry, state) {
       outputText += `\n[LOCKED] **AUTOMATIC STEP RATCHET**: Execution gate has automatically re-locked to **STAGE_1_DISCUSSION**.\nTo execute the next step, developer must issue the command: **go** (or **proceed**).`;
       if (allPlannedStepsDone) {
         const xGateDec = xplanVerdict ? xplanVerdict.decision : 'SKIP_SAFE';
-        outputText += `\n[GOAL ACHIEVED] **100% BLUEPRINT EXECUTION COMPLETE** (${completedCount} / ${plannedSteps.length} steps).\n[ENCYCLOPEDIA_COMPOUND_CHECK: If this sprint forged a reusable cross-project pattern or root-cause vaccine, persist it via workbench_encyclopedia_learn.]${defectFinalLine}${postSprintResetBanner}${xplanGateBanner}${formatOperatorOptionsFooter({ stage: 'STAGE_1_DISCUSSION', workflowPhase: xGateDec === 'RUN_XPLAN' ? 'AWAITING_XPLAN' : 'XPLAN_PASSED', workspaceRoot: entry.workspaceRoot, activeModel: activeStepModelLabel, targetModel: 'Gemini 4 Neon (High)', isPostSprint: true, xplanGate: xGateDec, effectiveBytes: stepBloat.effectiveBytes })}`;
+        outputText += `\n[GOAL ACHIEVED] **100% BLUEPRINT EXECUTION COMPLETE** (${completedCount} / ${plannedSteps.length} steps).\n[ENCYCLOPEDIA_COMPOUND_CHECK: If this sprint forged a reusable cross-project pattern or root-cause vaccine, persist it via workbench_encyclopedia_learn.]${defectFinalLine}${postSprintResetBanner}${waveArchiveBanner}${xplanGateBanner}${formatOperatorOptionsFooter({ stage: 'STAGE_1_DISCUSSION', workflowPhase: xGateDec === 'RUN_XPLAN' ? 'AWAITING_XPLAN' : 'XPLAN_PASSED', workspaceRoot: entry.workspaceRoot, activeModel: activeStepModelLabel, targetModel: 'Gemini 4 Neon (High)', isPostSprint: true, xplanGate: xGateDec, effectiveBytes: stepBloat.effectiveBytes })}`;
       } else if (state.next_step && state.next_step_model) {
         const nextMeta = MODEL_TIER_DROPDOWN_MAP[state.next_step_model] || MODEL_TIER_DROPDOWN_MAP.HYDROGEN_HIGH;
         outputText += `\n[NEXT_STEP_MODEL: Step ${state.next_step} -> ${state.next_step_model} (${nextMeta.primaryDropdown})]${phaseSwitchDirective}${formatOperatorOptionsFooter({ stage: 'STAGE_1_DISCUSSION', workflowPhase: 'EXECUTING', workspaceRoot: entry.workspaceRoot, activeModel: activeStepModelLabel, targetModel: nextMeta.primaryDropdown, hasRemainingSteps: true, effectiveBytes: stepBloat.effectiveBytes })}`;
@@ -2192,7 +2761,7 @@ function handleStepComplete(args, entry, state) {
     state.allowed_steps = 0;
     state.execution_mode = null;
     saveWorkspaceState(entry);
-    outputText += `\n[LOOP] Continuing BATCH_EXECUTION mode.\n[GOAL ACHIEVED] **100% BLUEPRINT EXECUTION COMPLETE** (${completedCount} / ${plannedSteps.length} steps). Gate automatically re-locked to **STAGE_1_DISCUSSION**.\n[ENCYCLOPEDIA_COMPOUND_CHECK: If this sprint forged a reusable cross-project pattern or root-cause vaccine, persist it via workbench_encyclopedia_learn.]${defectFinalLine}${postSprintResetBanner}${xplanGateBanner}${formatOperatorOptionsFooter({ stage: 'STAGE_1_DISCUSSION', workflowPhase: state.workflow_phase, workspaceRoot: entry.workspaceRoot, activeModel: activeStepModelLabel, targetModel: 'Gemini 4 Neon (High)', isPostSprint: true, xplanGate: xGateDec, effectiveBytes: stepBloat.effectiveBytes })}`;
+    outputText += `\n[LOOP] Continuing BATCH_EXECUTION mode.\n[GOAL ACHIEVED] **100% BLUEPRINT EXECUTION COMPLETE** (${completedCount} / ${plannedSteps.length} steps). Gate automatically re-locked to **STAGE_1_DISCUSSION**.\n[ENCYCLOPEDIA_COMPOUND_CHECK: If this sprint forged a reusable cross-project pattern or root-cause vaccine, persist it via workbench_encyclopedia_learn.]${defectFinalLine}${postSprintResetBanner}${waveArchiveBanner}${xplanGateBanner}${formatOperatorOptionsFooter({ stage: 'STAGE_1_DISCUSSION', workflowPhase: state.workflow_phase, workspaceRoot: entry.workspaceRoot, activeModel: activeStepModelLabel, targetModel: 'Gemini 4 Neon (High)', isPostSprint: true, xplanGate: xGateDec, effectiveBytes: stepBloat.effectiveBytes })}`;
   } else {
     if (state.execution_mode === 'BOUNDED_SPRINT' && state.executed_steps >= state.allowed_steps) {
       state.stage = 'STAGE_1_DISCUSSION';
@@ -2219,6 +2788,10 @@ function handleStepComplete(args, entry, state) {
         nextOps,
         state.plan && state.plan.compiled_patches
       );
+      try {
+        const nextSnapTargets = extractStepTargetRelPaths(nextOps, state.plan && state.plan.compiled_patches, nextStepNum);
+        pgDb.captureStepSnapshotsToSqlite(entry.workspaceRoot, nextStepNum, nextSnapTargets, { preserveExisting: true, waveNum: activeWaveNum });
+      } catch (_) {}
       if (!state.auto_applied_patches || typeof state.auto_applied_patches !== 'object') state.auto_applied_patches = {};
       const nextAutoMeta = state.auto_applied_patches[nextStepNum] || { appliedKeys: [], appliedOpIds: [] };
       let nextPatchNotice = '';
@@ -2259,7 +2832,12 @@ function handleStepComplete(args, entry, state) {
       const allNextOpsAutoApplied = Boolean(nextOps.length > 0 && remNextOps.length === 0 && (nextAutoMeta.appliedOpIds || []).length > 0);
       const nextAllOpsLine = allNextOpsAutoApplied ? `\n[ALL_OPS_AUTO_APPLIED | CALL_STEP_COMPLETE_DIRECTLY]` : '';
       const nextOpsBlock = remNextOps.length > 0 ? `\n[NEXT_STEP_${nextStepNum}_OPS]:\n` + remNextOps.join('\n') : '';
-      const nextPreCached = preLoadDiskTargets(remNextOps, entry.workspaceRoot, activeProfile || 'hydrogen', { includeNextContext: args.include_next_context !== false });
+      if (!(entry.sentSliceHashes instanceof Set)) entry.sentSliceHashes = new Set();
+      const nextPreCached = preLoadDiskTargets(remNextOps, entry.workspaceRoot, activeProfile || 'hydrogen', {
+        includeNextContext: args.include_next_context !== false,
+        sentSliceHashes: entry.sentSliceHashes,
+        sliceCacheAdapter: createSliceCacheAdapter(entry.workspaceRoot, state)
+      });
       const nextDirectiveBlock = formatStepDirectiveBlock(state.plan, nextStepNum);
       outputText += `\n[LOOP] Continuing BATCH_EXECUTION mode.${advisoryPhaseNote}${nextPatchNotice}${nextDedupLine}${nextAllOpsLine}${nextOpsBlock}${nextPreCached}${nextDirectiveBlock}`;
     }
@@ -2378,6 +2956,35 @@ function handleStepFail(args, entry, state) {
   state.working_tree_hash = refreshedHash;
   if (state.plan) state.plan.working_tree_hash = refreshedHash;
 
+  const amendCount = (state.sprint_amendments && Number(state.sprint_amendments.count)) || 0;
+  const allowSelfHealRetry = Boolean(args.recoverable === true && strikeCount === 1 && amendCount < MAX_AMENDMENTS_PER_SPRINT);
+  if (allowSelfHealRetry) {
+    state.stage = 'STAGE_2_EXECUTION';
+    state.workflow_phase = 'SELF_HEAL_RETRY';
+    const failManifest = readSprintManifest(entry.workspaceRoot) || initSprintManifest(entry.workspaceRoot, state).manifest;
+    failManifest.failures = (failManifest.failures || 0) + 1;
+    writeSprintManifest(entry.workspaceRoot, failManifest);
+    saveWorkspaceState(entry);
+
+    let selfHealText = `[SELF_HEAL_RETRY] **RECOVERABLE STEP FAILURE (STRIKE #1) - STAGE_2_EXECUTION KEPT UNLOCKED**\n`;
+    selfHealText += `- **Step ${stepNum}**: [RETRY] FAILED (Strike #${strikeCount} on \`${failedModelTier}\` | amendments=${amendCount}/${MAX_AMENDMENTS_PER_SPRINT})\n`;
+    selfHealText += `- **Reason**: ${failureReason}\n`;
+    if (rollbackAction) {
+      selfHealText += `- **Rollback Taken**: \`${rollbackAction}\`\n`;
+    }
+    if (diagnosticLog) {
+      selfHealText += '\n```text\n' + diagnosticLog.slice(0, 1500) + '\n```\n';
+    }
+    selfHealText += `\n${escalationAdvice}`;
+    selfHealText += `\n[SELF_HEAL_RETRY | STEP=${stepNum} | STRIKE=1 | STAGE=STAGE_2_EXECUTION | ACTION=DIAGNOSE_AND_RETRY_OR_AMEND_ONCE]`;
+    return {
+      content: [{
+        type: 'text',
+        text: selfHealText
+      }]
+    };
+  }
+
   // Instantly demote gate to STAGE_1_DISCUSSION
   state.stage = 'STAGE_1_DISCUSSION';
   state.workflow_phase = 'STEP_FAILED';
@@ -2458,9 +3065,20 @@ function handleStepRollback(args, entry, state) {
 
   const restoredFiles = [];
   const removedFiles = [];
+  const rbWaveNum = (state.plan && Number(state.plan.wave_num)) || (state.wave_program && Number(state.wave_program.active_wave)) || 1;
   const orderedRollback = [...rolledBackSteps].sort((a, b) => b.step - a.step);
   for (const rb of orderedRollback) {
-    const rRes = restoreStepTargetFiles(entry.workspaceRoot, rb.step);
+    let rRes = null;
+    try {
+      const sqlRb = pgDb.restoreStepSnapshotsFromSqlite(entry.workspaceRoot, rb.step, { waveNum: rbWaveNum });
+      if (sqlRb && sqlRb.ok && sqlRb.hasSnapshots) {
+        rRes = sqlRb;
+      }
+    } catch (_) {}
+    if (!rRes) {
+      rRes = restoreStepTargetFiles(entry.workspaceRoot, rb.step);
+      try { pgDb.markStepStatusInSqlite(entry.workspaceRoot, rb.step, 'PENDING', { summary: null }, { waveNum: rbWaveNum }); } catch (_) {}
+    }
     if (rRes && Array.isArray(rRes.restored)) restoredFiles.push(...rRes.restored);
     if (rRes && Array.isArray(rRes.removed)) removedFiles.push(...rRes.removed);
     if (state.auto_applied_patches && state.auto_applied_patches[rb.step]) {
@@ -2468,6 +3086,29 @@ function handleStepRollback(args, entry, state) {
     }
     if (state.plan && state.plan.plan_path) {
       syncPlanMarkdownStep(state.plan.plan_path, rb.step, 'WAITING APPROVAL');
+    }
+  }
+
+  const dagInvalidatedSet = new Set();
+  for (const rb of orderedRollback) {
+    try {
+      const invRes = pgDb.invalidateDownstreamStepsInSqlite(entry.workspaceRoot, rb.step, {
+        waveNum: rbWaveNum,
+        reason: `Upstream S${rb.step} rolled back`
+      });
+      if (invRes && invRes.ok && Array.isArray(invRes.invalidatedSteps)) {
+        for (const ds of invRes.invalidatedSteps) {
+          dagInvalidatedSet.add(Number(ds));
+        }
+      }
+    } catch (_) {}
+  }
+  if (dagInvalidatedSet.size > 0) {
+    state.completed_steps = (state.completed_steps || []).filter(s => !dagInvalidatedSet.has(Number(s && s.step)));
+    if (state.plan && state.plan.plan_path) {
+      for (const invStep of dagInvalidatedSet) {
+        syncPlanMarkdownStep(state.plan.plan_path, invStep, 'WAITING APPROVAL');
+      }
     }
   }
 
@@ -2489,8 +3130,8 @@ function handleStepRollback(args, entry, state) {
   state.working_tree_hash = refreshedHash;
   if (state.plan) state.plan.working_tree_hash = refreshedHash;
 
-  if (!hasInProgressBackup) {
-    state.executed_steps = Math.max(0, (state.executed_steps || rolledBackSteps.length) - rolledBackSteps.length);
+  if (!hasInProgressBackup || dagInvalidatedSet.size > 0) {
+    state.executed_steps = Array.isArray(state.completed_steps) ? state.completed_steps.length : 0;
   }
   const rbManifest = readSprintManifest(entry.workspaceRoot);
   if (rbManifest) {
@@ -2499,15 +3140,23 @@ function handleStepRollback(args, entry, state) {
   }
   state.workflow_phase = 'ROLLED_BACK';
   saveWorkspaceState(entry);
+  try {
+    pgDb.renderPlanViewMarkdown(entry.workspaceRoot, {
+      viewPath: (state.plan && state.plan.plan_view_path) || undefined
+    });
+  } catch (_) {}
 
   const stepsList = rolledBackSteps.map(s => `Step ${s.step} ("${s.summary}")`).join(', ');
   const diskNote = (restoredFiles.length > 0 || removedFiles.length > 0)
     ? ` Disk backups restored: [${Array.from(new Set(restoredFiles)).join(', ') || 'none'}]${removedFiles.length > 0 ? `, removed created file(s): [${removedFiles.join(', ')}]` : ''}.`
     : '';
+  const dagBlastBanner = dagInvalidatedSet.size > 0
+    ? `\n[DAG_BLAST_RADIUS: Invalidated downstream step(s) ${Array.from(dagInvalidatedSet).sort((a, b) => a - b).map(n => `S${n}`).join(', ')} (is_stale=1, status=PENDING)]`
+    : '';
   return {
     content: [{
       type: 'text',
-      text: `[ROLLBACK] **Cascading Rollback Completed**: [${stepsList}] reverted in execution lineage.${diskNote} Step ${firstRbStep} and subsequent steps can now be cleanly re-executed.${formatOperatorOptionsFooter({ stage: 'STAGE_1_DISCUSSION', workflowPhase: 'ROLLED_BACK', workspaceRoot: entry.workspaceRoot, isRolledBack: true, stepNum: firstRbStep })}`
+      text: `[ROLLBACK] **Cascading Rollback Completed**: [${stepsList}] reverted in execution lineage.${diskNote} Step ${firstRbStep} and subsequent steps can now be cleanly re-executed.${dagBlastBanner}${formatOperatorOptionsFooter({ stage: 'STAGE_1_DISCUSSION', workflowPhase: 'ROLLED_BACK', workspaceRoot: entry.workspaceRoot, isRolledBack: true, stepNum: firstRbStep })}`
     }]
   };
 }
@@ -3001,6 +3650,50 @@ function handleSafeWriteFile(args, entry, state) {
   }
 }
 
+function handleGetStep(args, entry, state) {
+  const stepNum = normaliseStepNumber(args.step_number !== undefined ? args.step_number : args.step, state.next_step || 1);
+  const openDefects = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
+  const micro = pgDb.getStepMicroPayload(entry.workspaceRoot, stepNum, {
+    state,
+    dbPath: args.db_path,
+    openDefects
+  });
+  if (!micro || !micro.ok) {
+    return {
+      isError: true,
+      content: [{
+        type: 'text',
+        text: `[WARN] **STEP_NOT_FOUND**: Step ${stepNum} is not present in SQLite plans.db or active blueprint.`
+      }]
+    };
+  }
+  if (micro.source === 'state_fallback' && micro.companions.length === 0 && micro.ops.length > 0) {
+    const pkgComps = [];
+    for (const op of micro.ops) {
+      for (const pc of resolvePackageCompanionFiles(op.targetFile)) {
+        if (!pkgComps.includes(pc)) pkgComps.push(pc);
+      }
+    }
+    if (pkgComps.length > 0) {
+      micro.companions = pkgComps;
+      micro.anirText = micro.anirText.replace(/\[COMPANIONS: [^\]]*\]/, `[COMPANIONS: ${pkgComps.join('; ').slice(0, 100)}]`);
+    }
+  }
+  let readyDagLine = '';
+  try {
+    const readyDag = pgDb.getReadyStepsInSqlite(entry.workspaceRoot, { dbPath: args.db_path });
+    if (readyDag && readyDag.ok && readyDag.anirBanner && (readyDag.hasDeps || args.include_ready_dag === true)) {
+      readyDagLine = `\n${readyDag.anirBanner}`;
+    }
+  } catch (_) {}
+  return {
+    content: [{
+      type: 'text',
+      text: `${micro.anirText}${readyDagLine}`
+    }]
+  };
+}
+
 const TOOL_HANDLERS = {
   planning_get_status: handleGetStatus,
   planning_propose_tradeoffs: handleProposeTradeoffs,
@@ -3012,7 +3705,8 @@ const TOOL_HANDLERS = {
   planning_step_rollback: handleStepRollback,
   planning_reset_discussion: handleResetDiscussion,
   planning_amend_step: handleAmendStep,
-  planning_safe_write_file: handleSafeWriteFile
+  planning_safe_write_file: handleSafeWriteFile,
+  planning_get_step: handleGetStep
 };
 
 function handleToolCall(name, args = {}) {
@@ -3041,5 +3735,6 @@ module.exports = {
   handleStepRollback,
   handleResetDiscussion,
   handleAmendStep,
-  handleSafeWriteFile
+  handleSafeWriteFile,
+  handleGetStep
 };

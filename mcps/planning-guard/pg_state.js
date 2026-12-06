@@ -1,6 +1,6 @@
 /**
- * planning-guard v3.10.0 - L0 State, Persistence, VCS & Cache Layer (pg_state.js)
- * Architecture: Flat 7-File Acyclic DAG (L0: Node builtins only)
+ * planning-guard v5.0.0 - L0 State, Persistence, VCS & Cache Layer (pg_state.js)
+ * Architecture: Flat 8-File Acyclic DAG (L0: Node builtins only)
  * Author: Tom Zafred (Biomed Systems Limited)
  */
 
@@ -10,7 +10,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 
-const SERVER_VERSION = '3.10.0';
+const SERVER_VERSION = '5.0.0';
 
 const USER_HOME = process.env.USERPROFILE || process.env.HOME || '';
 
@@ -20,9 +20,15 @@ const WORKSPACE_STATES_DIR = PLANNING_GUARD_HOME_DIR ? path.join(PLANNING_GUARD_
 
 const MANIFESTS_DIR = PLANNING_GUARD_HOME_DIR ? path.join(PLANNING_GUARD_HOME_DIR, 'manifests') : '';
 
+const RUNNERS_DIR = PLANNING_GUARD_HOME_DIR ? path.join(PLANNING_GUARD_HOME_DIR, 'runners') : '';
+
+const WAVE_MANIFESTS_DIR = MANIFESTS_DIR ? path.join(MANIFESTS_DIR, 'waves') : '';
+
 const ACTIVE_STATUS_FILE = PLANNING_GUARD_HOME_DIR ? path.join(PLANNING_GUARD_HOME_DIR, 'active_status.json') : '';
 
 const DEFECT_LEDGER_FILE = PLANNING_GUARD_HOME_DIR ? path.join(PLANNING_GUARD_HOME_DIR, 'defect_ledger.jsonl') : '';
+
+const PLANS_DB_FILE = PLANNING_GUARD_HOME_DIR ? path.join(PLANNING_GUARD_HOME_DIR, 'plans.db') : '';
 
 const RECEIPTS_FILE = USER_HOME ? path.join(USER_HOME, '.gemini', 'antigravity', 'spine', 'execution_receipts.json') : '';
 
@@ -52,7 +58,7 @@ const SYNTHETIC_HOOK_REGEX = /\b(?:auto-approved|review\s+policy|stop\s+hook|sys
 
 const ANIR_PLAN_VERSION = '4.1';
 
-const ANIR_PLAN_HEADER_REGEX = /\[ANIR_PLAN(?:\s+v(?:2\.[012]|3\.0|4\.[012])|[^\]]*\bVER:\s*4\.[012])?\b[^\]]*\]/i;
+const ANIR_PLAN_HEADER_REGEX = /\[ANIR_PLAN(?:\s+v(?:2\.[012]|3\.0|4\.[012]|5\.0)|[^\]]*\bVER:\s*(?:4\.[012]|5\.0))?\b[^\]]*\]/i;
 
 const CPLAN_COMMAND_REGEX = /\b(?:cplan|nplan|fplan|aplan)\b/i;
 
@@ -61,6 +67,8 @@ const EXPLICIT_NEON_PROFILE_REGEX = /\b(?:nplan|cplan\s+(?:--)?neon(?:[_-]?high)
 const QUICK_FIX_LEADING_FLAG_REGEX = /(?:^|\r?\n)\s*(?:--fix|qfix|quick[-_ ]?fix)(?:\s|$|[:;\-,.])/i;
 
 const QUICK_FIX_EXPLICIT_FLAG_REGEX = /(?:^|\r?\n)\s*(?:--fix|qfix|quick[-_ ]?fix)(?:\s|$|[:;\-,.])|(?<!(?:--|\b(?:eslint|stylelint|prettier|ruff|biome|clippy|audit|lint|check)))\s--fix\s*$/i;
+
+const QUICK_FIX_NATURAL_FIX_REGEX = /^\s*(?:@\[Quote[^\]]*\]\s*)*fix(?:\s+(?:this|it|these|them|nits|above))?\s*[.!]?\s*$/i;
 
 const QUICK_FIX_TRAILING_CLI_LINE_REGEX = /(?:^|\r?\n)[^\r\n]*(?:\b(?:eslint|stylelint|prettier|ruff|biome|clippy|oxlint|markdownlint)\b(?!\.(?!exe\b|cmd\b|bat\b|ps1\b)[A-Za-z0-9_-])|\b(?:npm|pnpm|yarn|bun|npx|cargo)\s+(?:run\s+)?(?:audit|lint|check)\b)[^\r\n]*\s--fix\s*$/i;
 
@@ -80,7 +88,7 @@ const QUICK_FIX_USER_SYNC_INTENT_REGEX = /\b(?:sync|synchronise|synchronize|publ
 
 const QUICK_FIX_MAX_SOURCE_FILES = 5;
 
-const QUICK_FIX_MINIFIED_FILE_REGEX = /\.min\.(?:js|css)$/i;
+const QUICK_FIX_MINIFIED_FILE_REGEX = /(?:\.min|-mini)\.(?:js|css)$/i;
 
 const BLOAT_THRESHOLD_BYTES = 350 * 1024;
 
@@ -1030,16 +1038,17 @@ function snapshotRootEntries(workspaceRoot) {
   }
 }
 
-function checkNewRootPollution(workspaceRoot, baselineEntries, stepOps = []) {
-  if (!workspaceRoot || !fs.existsSync(workspaceRoot) || !Array.isArray(baselineEntries)) {
+function detectNewShellDebrisRootFiles(workspaceRoot, baselineRootEntries = null, stepOps = []) {
+  if (!workspaceRoot || !fs.existsSync(workspaceRoot)) {
     return { ok: true, offenders: [] };
   }
-  const baselineSet = new Set(baselineEntries);
+  const hasBaseline = Array.isArray(baselineRootEntries);
+  const baselineSet = new Set(hasBaseline ? baselineRootEntries : []);
   const declaredRootFiles = new Set();
   const opList = Array.isArray(stepOps)
     ? stepOps
     : (stepOps && typeof stepOps === 'object' ? Object.values(stepOps).flat() : []);
-  const opLineRx = /^\[OP_[0-9]+(?:\.[0-9a-z_-]+)*:(?:EDIT|WRITE):([^:\]]+)/i;
+  const opLineRx = /^\[OP_[0-9]+(?:\.[0-9a-z_-]+)*:(?:EDIT|WRITE|CREATE):([^:\]]+)/i;
   for (const item of opList) {
     const m = String(item || '').match(opLineRx);
     if (!m) continue;
@@ -1056,16 +1065,16 @@ function checkNewRootPollution(workspaceRoot, baselineEntries, stepOps = []) {
   } catch (_) {
     return { ok: true, offenders: [] };
   }
-  const shellRedirRx = /^(?:[0-9]+|nul|null|undefined|true|false|stdout|stderr|out|err|&\d*)$|['"`<>|;]/i;
+  const shellRedirRx = /^(?:[0-9]+|nul|null|undefined|true|false|stdout|stderr|out|err|con|prn|aux|&\d*)$|['"`<>|;]/i;
   for (const name of currentEntries) {
     if (baselineSet.has(name) || declaredRootFiles.has(name) || declaredRootFiles.has(name.toLowerCase())) continue;
     const full = path.join(workspaceRoot, name);
     try {
       const st = fs.statSync(full);
       if (!st.isFile()) continue;
-      if (st.size === 0) {
+      if (st.size === 0 && (hasBaseline || shellRedirRx.test(name))) {
         offenders.push({ file: name, reason: '0-byte undeclared root file' });
-            } else if (!/\.jsonl?$/i.test(name) && shellRedirRx.test(name)) {
+      } else if (!/\.jsonl?$/i.test(name) && shellRedirRx.test(name)) {
         offenders.push({ file: name, reason: 'shell-redir root debris' });
       }
     } catch (statErr) {
@@ -1073,6 +1082,13 @@ function checkNewRootPollution(workspaceRoot, baselineEntries, stepOps = []) {
     }
   }
   return { ok: offenders.length === 0, offenders };
+}
+
+function checkNewRootPollution(workspaceRoot, baselineEntries, stepOps = []) {
+  if (!workspaceRoot || !fs.existsSync(workspaceRoot) || !Array.isArray(baselineEntries)) {
+    return { ok: true, offenders: [] };
+  }
+  return detectNewShellDebrisRootFiles(workspaceRoot, baselineEntries, stepOps);
 }
 
 function auditTestDiffIntegrity(vcsRoot, modifiedTestFiles = null) {
@@ -1248,34 +1264,127 @@ function snapshotWorkspaceCodeStatus(workspaceRoot, precomputedVcsStatus = null)
   return { mode: 'fs', scanRoot: path.resolve(workspaceRoot).replace(/\\/g, '/').toLowerCase(), files };
 }
 
-function checkStepScopeBoundaryFence(workspaceRoot, stepNum, startSnap, stepOps = [], compiledPatches = [], stepBaseline = {}, precomputedVcsStatus = null) {
+function resolveCompanionBundleSiblings(relPath) {
+  const norm = String(relPath || '').trim().replace(/\\/g, '/');
+  if (!norm) return [];
+  const slashIdx = norm.lastIndexOf('/');
+  const dirPrefix = slashIdx >= 0 ? norm.slice(0, slashIdx + 1) : '';
+  const baseName = slashIdx >= 0 ? norm.slice(slashIdx + 1) : norm;
+  const extMatch = baseName.match(/\.(js|css)$/i);
+  if (!extMatch) return [];
+  const ext = extMatch[0];
+  const stem = baseName.slice(0, -ext.length);
+  if (!stem) return [];
+
+  const candidates = [];
+  if (/(?:\.min|-mini)$/i.test(stem)) {
+    const rawStem = stem.replace(/(?:\.min|-mini)$/i, '');
+    if (rawStem) {
+      candidates.push(`${rawStem}${ext}`, `${rawStem}Origin${ext}`, `${rawStem}.min${ext}`, `${rawStem}-mini${ext}`);
+    }
+  } else {
+    candidates.push(`${stem}.min${ext}`, `${stem}-mini${ext}`);
+    if (stem.length > 6 && /Origin$/i.test(stem)) {
+      const originBase = stem.slice(0, -6);
+      if (originBase) {
+        candidates.push(`${originBase}-mini${ext}`, `${originBase}.min${ext}`);
+      }
+    }
+  }
+
+  const selfLower = baseName.toLowerCase();
+  const seen = new Set([selfLower]);
+  const out = [];
+  for (const cand of candidates) {
+    const key = cand.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(`${dirPrefix}${cand}`);
+    }
+  }
+  return out;
+}
+
+function resolvePackageCompanionFiles(relPath) {
+  const norm = String(relPath || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!norm) return [];
+  const m = norm.match(/^mcps\/([^\/]+)\/(.+)$/i);
+  if (!m) return [];
+  const pkgName = m[1];
+  const innerPath = m[2];
+  if (!pkgName || !innerPath) return [];
+  if (innerPath.toLowerCase() === 'checksums.json') return [];
+  return [`mcps/${pkgName}/checksums.json`];
+}
+
+function checkStepScopeBoundaryFence(workspaceRoot, stepNum, startSnap, stepOps = [], compiledPatches = [], stepBaseline = {}, precomputedVcsStatus = null, stepCmds = []) {
   if (!startSnap || startSnap.mode === 'none' || !workspaceRoot) return { ok: true, offenders: [] };
   const currSnap = snapshotWorkspaceCodeStatus(workspaceRoot, precomputedVcsStatus);
   if (currSnap.mode === 'none') return { ok: true, offenders: [] };
 
   const declaredAbs = new Set();
-  for (const rel of extractStepTargetRelPaths(stepOps, compiledPatches, stepNum)) {
-    const full = path.isAbsolute(rel) ? path.resolve(rel) : path.resolve(workspaceRoot, rel);
+  const addDeclaredRelOrAbs = (relOrAbs) => {
+    const full = path.isAbsolute(relOrAbs) ? path.resolve(relOrAbs) : path.resolve(workspaceRoot, relOrAbs);
     declaredAbs.add(full.replace(/\\/g, '/').toLowerCase());
+  };
+  let allowAnyPackageChecksums = false;
+  for (const rel of extractStepTargetRelPaths(stepOps, compiledPatches, stepNum)) {
+    addDeclaredRelOrAbs(rel);
+    const relForPkg = path.isAbsolute(rel)
+      ? path.relative(workspaceRoot, rel).replace(/\\/g, '/')
+      : rel;
+    if (!QUICK_FIX_MINIFIED_FILE_REGEX.test(rel)) {
+      for (const sibRel of resolveCompanionBundleSiblings(rel)) {
+        if (!QUICK_FIX_MINIFIED_FILE_REGEX.test(sibRel)) continue;
+        addDeclaredRelOrAbs(sibRel);
+      }
+    }
+    for (const pkgComp of resolvePackageCompanionFiles(relForPkg)) {
+      addDeclaredRelOrAbs(pkgComp);
+    }
   }
   for (const rel of Object.keys(stepBaseline || {})) {
-    const full = path.isAbsolute(rel) ? path.resolve(rel) : path.resolve(workspaceRoot, rel);
-    declaredAbs.add(full.replace(/\\/g, '/').toLowerCase());
+    addDeclaredRelOrAbs(rel);
+    const relForPkg = path.isAbsolute(rel)
+      ? path.relative(workspaceRoot, rel).replace(/\\/g, '/')
+      : rel;
+    for (const pkgComp of resolvePackageCompanionFiles(relForPkg)) {
+      addDeclaredRelOrAbs(pkgComp);
+    }
+  }
+  for (const cmdItem of (Array.isArray(stepCmds) ? stepCmds : [])) {
+    const cmdStr = typeof cmdItem === 'string' ? cmdItem : String((cmdItem && cmdItem.cmd) || '');
+    if (!cmdStr) continue;
+    if (/refreshStandaloneChecksums|checksums\.json/i.test(cmdStr)) {
+      let matchedPkg = false;
+      for (const m of cmdStr.matchAll(/mcps[\\\/]+([^\\\/\s"'`]+)[\\\/]+/gi)) {
+        addDeclaredRelOrAbs(`mcps/${m[1]}/checksums.json`);
+        matchedPkg = true;
+      }
+      for (const m of cmdStr.matchAll(/([^\s"'`]*checksums\.json)/gi)) {
+        addDeclaredRelOrAbs(m[1].replace(/\\+/g, '/').replace(/^[(\[{,;]+/, ''));
+        matchedPkg = true;
+      }
+      if (!matchedPkg && /refreshStandaloneChecksums/i.test(cmdStr)) {
+        allowAnyPackageChecksums = true;
+      }
+    }
   }
 
   const offenders = [];
   if (startSnap.mode === 'fs') {
     for (const [absKey, oldHash] of Object.entries(startSnap.files || {})) {
       const currHash = Object.prototype.hasOwnProperty.call(currSnap.files, absKey) ? currSnap.files[absKey] : 'DELETED';
-      if (currHash !== oldHash && !declaredAbs.has(absKey)) {
-        offenders.push(path.relative(workspaceRoot, absKey).replace(/\\/g, '/') || absKey);
+      const relOut = path.relative(workspaceRoot, absKey).replace(/\\/g, '/') || absKey;
+      if (currHash !== oldHash && !declaredAbs.has(absKey) && !(allowAnyPackageChecksums && /^mcps\/[^\/]+\/checksums\.json$/i.test(relOut))) {
+        offenders.push(relOut);
       }
     }
   } else {
     for (const [absKey, currHash] of Object.entries(currSnap.files || {})) {
       const oldHash = Object.prototype.hasOwnProperty.call(startSnap.files || {}, absKey) ? startSnap.files[absKey] : undefined;
-      if (currHash !== oldHash && !declaredAbs.has(absKey)) {
-        const rel = path.relative(workspaceRoot, absKey).replace(/\\/g, '/');
+      const rel = path.relative(workspaceRoot, absKey).replace(/\\/g, '/');
+      if (currHash !== oldHash && !declaredAbs.has(absKey) && !(allowAnyPackageChecksums && /^mcps\/[^\/]+\/checksums\.json$/i.test(rel))) {
         offenders.push(rel && !rel.startsWith('..') ? rel : absKey);
       }
     }
@@ -1372,22 +1481,28 @@ function initSprintManifest(workspaceRoot, state) {
   return { manifest, path: writeSprintManifest(workspaceRoot, manifest) };
 }
 
+function normalizeMutatedFilesList(...lists) {
+  const mutSeen = new Set();
+  const mutated = [];
+  for (const rawList of lists) {
+    for (const entry of (Array.isArray(rawList) ? rawList : [])) {
+      for (const part of String(entry || '').split(',')) {
+        const cleaned = part.trim().replace(/^['"`]+|['"`]+$/g, '').trim().replace(/\\/g, '/');
+        if (!cleaned) continue;
+        const key = cleaned.toLowerCase();
+        if (!mutSeen.has(key)) { mutSeen.add(key); mutated.push(cleaned); }
+      }
+    }
+  }
+  return mutated;
+}
+
 function evaluateXplanGate(manifest, state, opts = {}) {
   const m = manifest || {};
   const reasons = [];
   const openDefectsCount = Math.max(0, Number((opts && opts.openDefectsCount) || 0) || 0);
   const totalSteps = (state && state.plan && Array.isArray(state.plan.steps)) ? state.plan.steps.length : (m.total_steps || 0);
-  const rawMutated = Array.isArray(m.mutated_files) ? m.mutated_files : [];
-  const mutSeen = new Set();
-  const mutated = [];
-  for (const entry of rawMutated) {
-    for (const part of String(entry || '').split(',')) {
-      const cleaned = part.trim().replace(/^['"`]+|['"`]+$/g, '').trim().replace(/\\/g, '/');
-      if (!cleaned) continue;
-      const key = cleaned.toLowerCase();
-      if (!mutSeen.has(key)) { mutSeen.add(key); mutated.push(cleaned); }
-    }
-  }
+  const mutated = normalizeMutatedFilesList(m.mutated_files);
   const stepsArr = Array.isArray(m.steps) ? m.steps : [];
   if (openDefectsCount > 0) reasons.push(`OPEN_DEFECTS=${openDefectsCount}`);
   if (state && state.execution_mode === 'QUICK_FIX_FAST_PATH') {
@@ -1409,14 +1524,295 @@ function evaluateXplanGate(manifest, state, opts = {}) {
   return { decision: 'RUN_XPLAN', reasons };
 }
 
+function computeWorkspaceHash(workspaceRoot) {
+  if (!workspaceRoot) return '';
+  const normalized = path.resolve(workspaceRoot).toLowerCase().replace(/\\/g, '/');
+  return crypto.createHash('sha256').update(normalized).digest('hex').substring(0, 16);
+}
+
+function getWorkspaceRunnerDir(workspaceRoot) {
+  if (!RUNNERS_DIR || !workspaceRoot) return '';
+  return path.join(RUNNERS_DIR, computeWorkspaceHash(workspaceRoot));
+}
+
+function listWorkspaceRunners(workspaceRoot) {
+  const dir = getWorkspaceRunnerDir(workspaceRoot);
+  if (!dir || !fs.existsSync(dir)) return [];
+  try {
+    const out = [];
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!ent.isFile()) continue;
+      if (ent.name.startsWith('.') || /\.(?:tmp|bak)$/i.test(ent.name)) continue;
+      const full = path.join(dir, ent.name);
+      try {
+        const st = fs.statSync(full);
+        out.push({ name: ent.name, path: full, size: st.size, mtimeMs: st.mtimeMs });
+      } catch (_) {}
+    }
+    return out.sort((a, b) => a.name.localeCompare(b.name));
+  } catch (_) {
+    return [];
+  }
+}
+
+function getWaveManifestDir(workspaceRoot) {
+  if (!WAVE_MANIFESTS_DIR || !workspaceRoot) return '';
+  return path.join(WAVE_MANIFESTS_DIR, computeWorkspaceHash(workspaceRoot));
+}
+
+function archiveWaveManifest(workspaceRoot, manifestOrMeta = {}) {
+  const dir = getWaveManifestDir(workspaceRoot);
+  if (!dir) return '';
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const srcManifest = (manifestOrMeta && manifestOrMeta.manifest && typeof manifestOrMeta.manifest === 'object')
+      ? manifestOrMeta.manifest
+      : (readSprintManifest(workspaceRoot) || {});
+    const rawWave = (manifestOrMeta && (manifestOrMeta.wave_num !== undefined ? manifestOrMeta.wave_num : manifestOrMeta.waveNum))
+      ?? srcManifest.wave_num
+      ?? 1;
+    const waveNum = Math.max(1, parseInt(rawWave, 10) || 1);
+    const filePath = path.join(dir, `wave-${waveNum}.json`);
+    let existing = null;
+    if (fs.existsSync(filePath)) {
+      try { existing = JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch (_) { existing = null; }
+    }
+    const reqNonce = (manifestOrMeta && manifestOrMeta.plan_nonce) || srcManifest.plan_nonce || null;
+    const sameArchivePlan = existing && (!reqNonce || !existing.plan_nonce || existing.plan_nonce === reqNonce);
+    const existingWsNorm = existing && existing.workspace_root
+      ? path.resolve(existing.workspace_root).toLowerCase().replace(/\\/g, '/')
+      : null;
+    const targetWsNorm = path.resolve(workspaceRoot || '.').toLowerCase().replace(/\\/g, '/');
+    const sameWaveArchive = Boolean(
+      existing &&
+      (!existing.wave_num || Number(existing.wave_num) === waveNum) &&
+      (!existingWsNorm || existingWsNorm === targetWsNorm)
+    );
+    const baseSrc = (srcManifest && (!srcManifest.wave_num || Number(srcManifest.wave_num) === waveNum))
+      ? srcManifest
+      : {};
+    const merged = {
+      ...(sameArchivePlan ? existing : {}),
+      ...baseSrc,
+      ...(manifestOrMeta && typeof manifestOrMeta === 'object' ? manifestOrMeta : {})
+    };
+    delete merged.manifest;
+    merged.mutated_files = normalizeMutatedFilesList(
+      sameWaveArchive ? existing.mutated_files : [],
+      baseSrc.mutated_files,
+      manifestOrMeta && manifestOrMeta.mutated_files
+    );
+    merged.version = SERVER_VERSION;
+    merged.workspace_root = path.resolve(workspaceRoot);
+    merged.wave_num = waveNum;
+    merged.conversation_id = (manifestOrMeta && manifestOrMeta.conversation_id) || baseSrc.conversation_id || (sameArchivePlan && existing && existing.conversation_id) || null;
+    merged.xplan_verdict = (manifestOrMeta && manifestOrMeta.xplan_verdict) || baseSrc.xplan_verdict || (sameArchivePlan && existing && existing.xplan_verdict) || null;
+    merged.archived_at = new Date().toISOString();
+
+    const tmp = `${filePath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(merged, null, 2), 'utf8');
+    fs.renameSync(tmp, filePath);
+    return filePath;
+  } catch (_) {
+    return '';
+  }
+}
+
+function listWaveManifests(workspaceRoot) {
+  const dir = getWaveManifestDir(workspaceRoot);
+  if (!dir || !fs.existsSync(dir)) return [];
+  const out = [];
+  try {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!ent.isFile() || !/^wave-\d+\.json$/i.test(ent.name)) continue;
+      const full = path.join(dir, ent.name);
+      try {
+        const parsed = JSON.parse(fs.readFileSync(full, 'utf8'));
+        if (parsed && typeof parsed === 'object') {
+          out.push({ ...parsed, path: full });
+        }
+      } catch (_) {}
+    }
+  } catch (_) {}
+  return out.sort((a, b) => (Number(a.wave_num) || 0) - (Number(b.wave_num) || 0));
+}
+
+function syncWaveProgramState(state, opts = {}) {
+  if (!state || typeof state !== 'object') return null;
+  if (!state.wave_program || typeof state.wave_program !== 'object') {
+    state.wave_program = { active_wave: 1, waves: [], updated_at: new Date().toISOString() };
+  }
+  const wp = state.wave_program;
+  if (!Array.isArray(wp.waves)) wp.waves = [];
+  const byWave = new Map();
+  for (const w of wp.waves) {
+    if (!w || !Number.isFinite(Number(w.wave_num))) continue;
+    const n = Math.max(1, parseInt(w.wave_num, 10));
+    byWave.set(n, { ...w, wave_num: n });
+  }
+
+  const upsertWave = (waveNum, patch = {}) => {
+    const n = Math.max(1, parseInt(waveNum, 10) || 1);
+    const prev = byWave.get(n) || {
+      wave_num: n,
+      label: `Wave ${n}`,
+      status: 'PENDING',
+      remediation_pass_count: 0,
+      plan_path: null,
+      plan_nonce: null,
+      conversation_id: null,
+      mutated_files: []
+    };
+    const next = { ...prev };
+    if (patch.label && String(patch.label).trim()) next.label = String(patch.label).trim();
+    if (patch.status && String(patch.status).trim()) next.status = String(patch.status).trim().toUpperCase();
+    if (patch.plan_path) next.plan_path = patch.plan_path;
+    if (patch.plan_nonce) next.plan_nonce = patch.plan_nonce;
+    if (patch.conversation_id) next.conversation_id = patch.conversation_id;
+    if (Array.isArray(patch.mutated_files)) {
+      const seenF = new Set((next.mutated_files || []).map(f => String(f).toLowerCase()));
+      const mergedF = [...(next.mutated_files || [])];
+      for (const f of patch.mutated_files) {
+        const s = String(f || '').trim().replace(/\\/g, '/');
+        if (s && !seenF.has(s.toLowerCase())) {
+          seenF.add(s.toLowerCase());
+          mergedF.push(s);
+        }
+      }
+      next.mutated_files = mergedF;
+    }
+    if (patch.incrementRemediation) {
+      next.remediation_pass_count = (Number(prev.remediation_pass_count) || 0) + 1;
+    } else if (Number.isFinite(Number(patch.remediation_pass_count))) {
+      next.remediation_pass_count = Number(patch.remediation_pass_count);
+    }
+    next.updated_at = new Date().toISOString();
+    byWave.set(n, next);
+    return next;
+  };
+
+  const parseWaveQueueSpec = (rawSpec) => {
+    if (!rawSpec) return;
+    if (!Array.isArray(rawSpec) && typeof rawSpec === 'object' && Array.isArray(rawSpec.waves)) {
+      rawSpec = rawSpec.waves;
+    }
+    if (typeof rawSpec === 'string') {
+      const headerMatch = rawSpec.match(/\[WAVE_PROGRAM\s*:\s*([^\]]+)\]/i);
+      const body = headerMatch ? headerMatch[1] : rawSpec;
+      const parts = body.split(/\s*\|\s*(?=W\d+\s*[=:])/i);
+      for (const part of parts) {
+        const trimmed = part.trim();
+        if (!trimmed) continue;
+        const eqMatch = trimmed.match(/^W(\d+)\s*=\s*([A-Z_]+)\s*(?:\((.*)\))?$/i);
+        if (eqMatch) {
+          upsertWave(eqMatch[1], {
+            status: eqMatch[2],
+            label: (eqMatch[3] || '').trim() || undefined
+          });
+          continue;
+        }
+        const colonMatch = trimmed.match(/^(?:W|Wave\s*)(\d+)\s*[:\-]\s*(.+)$/i);
+        if (colonMatch) {
+          upsertWave(colonMatch[1], { label: colonMatch[2].trim() });
+        }
+      }
+      return;
+    }
+    if (Array.isArray(rawSpec)) {
+      for (let i = 0; i < rawSpec.length; i++) {
+        const item = rawSpec[i];
+        if (typeof item === 'string') {
+          const mEq = item.trim().match(/^W(\d+)\s*=\s*([A-Z_]+)\s*(?:\((.*)\))?$/i);
+          if (mEq) {
+            upsertWave(mEq[1], { status: mEq[2], label: (mEq[3] || '').trim() || undefined });
+          } else {
+            const mCol = item.trim().match(/^(?:W|Wave\s*)(\d+)\s*[:\-]\s*(.+)$/i);
+            if (mCol) {
+              upsertWave(mCol[1], { label: mCol[2].trim() });
+            } else if (item.trim()) {
+              upsertWave(i + 1, { label: item.trim() });
+            }
+          }
+        } else if (item && typeof item === 'object') {
+          const wn = item.wave_num ?? item.waveNum ?? (i + 1);
+          upsertWave(wn, {
+            label: item.label || item.feature || item.title,
+            status: item.status,
+            remediation_pass_count: item.remediation_pass_count
+          });
+        }
+      }
+    }
+  };
+
+  if (opts.planContent) {
+    const wpMatch = String(opts.planContent).match(/\[WAVE_PROGRAM\s*:\s*([^\]]+)\]/i);
+    if (wpMatch) parseWaveQueueSpec(wpMatch[0]);
+  }
+  const qSpec = opts.waveQueue !== undefined ? opts.waveQueue : opts.wave_queue;
+  if (qSpec !== undefined && qSpec !== null) parseWaveQueueSpec(qSpec);
+
+  const explicitWaveNum = (opts.waveNum !== undefined && opts.waveNum !== null)
+    ? opts.waveNum
+    : (opts.wave_num !== undefined && opts.wave_num !== null ? opts.wave_num : null);
+  const targetWave = explicitWaveNum !== null
+    ? Math.max(1, parseInt(explicitWaveNum, 10) || 1)
+    : (wp.active_wave || 1);
+
+  if (explicitWaveNum !== null || opts.status || opts.incrementRemediation || opts.feature || opts.planPath || opts.planNonce || opts.conversationId || opts.mutatedFiles) {
+    upsertWave(targetWave, {
+      label: opts.feature,
+      status: opts.status,
+      plan_path: opts.planPath,
+      plan_nonce: opts.planNonce,
+      conversation_id: opts.conversationId,
+      mutated_files: opts.mutatedFiles,
+      incrementRemediation: Boolean(opts.incrementRemediation)
+    });
+  }
+
+  const waves = Array.from(byWave.values()).sort((a, b) => a.wave_num - b.wave_num);
+  let activeWave = explicitWaveNum !== null ? targetWave : (wp.active_wave || 1);
+  if (String(opts.status || '').toUpperCase() === 'XPLAN_PASSED') {
+    const nextPending = waves.find(w => w.wave_num > targetWave && w.status === 'PENDING');
+    if (nextPending) {
+      activeWave = nextPending.wave_num;
+    }
+  } else if (!explicitWaveNum && waves.length > 0) {
+    const inFlight = waves.find(w => w.status === 'ACTIVE' || w.status === 'REMEDIATING' || w.status === 'EXECUTED_UNAUDITED');
+    const firstPending = waves.find(w => w.status === 'PENDING');
+    if (inFlight) activeWave = inFlight.wave_num;
+    else if (firstPending) activeWave = firstPending.wave_num;
+  }
+
+  wp.active_wave = activeWave;
+  wp.waves = waves;
+  wp.updated_at = new Date().toISOString();
+  return wp;
+}
+
+function formatWaveQueueAnir(waveProgram) {
+  if (!waveProgram || !Array.isArray(waveProgram.waves) || waveProgram.waves.length === 0) return '';
+  const items = waveProgram.waves.map(w => {
+    const label = String(w.label || `Wave ${w.wave_num}`).replace(/[\[\]|]/g, ' ').trim();
+    const shortLabel = label.length > 48 ? `${label.slice(0, 45)}...` : label;
+    const passTag = (Number(w.remediation_pass_count) || 0) > 0 ? `,pass=${w.remediation_pass_count}` : '';
+    return `W${w.wave_num}=${w.status || 'PENDING'}(${shortLabel}${passTag})`;
+  });
+  return `[WAVE_QUEUE: active=W${waveProgram.active_wave || 1} | ${items.join(' | ')}]`;
+}
+
 module.exports = {
   SERVER_VERSION,
   USER_HOME,
   PLANNING_GUARD_HOME_DIR,
   WORKSPACE_STATES_DIR,
   MANIFESTS_DIR,
+  RUNNERS_DIR,
+  WAVE_MANIFESTS_DIR,
   ACTIVE_STATUS_FILE,
   DEFECT_LEDGER_FILE,
+  PLANS_DB_FILE,
   RECEIPTS_FILE,
   AWAITING_APPROVAL_GUARD_TTL_MS,
   PATCH_SLICE_MAX_LINES,
@@ -1435,6 +1831,7 @@ module.exports = {
   EXPLICIT_NEON_PROFILE_REGEX,
   QUICK_FIX_LEADING_FLAG_REGEX,
   QUICK_FIX_EXPLICIT_FLAG_REGEX,
+  QUICK_FIX_NATURAL_FIX_REGEX,
   QUICK_FIX_TRAILING_CLI_LINE_REGEX,
   QUICK_FIX_QUESTION_MARK_REGEX,
   QUICK_FIX_PLAN_CMD_REGEX,
@@ -1494,12 +1891,22 @@ module.exports = {
   checkNewRootPollution,
   auditTestDiffIntegrity,
   snapshotWorkspaceCodeStatus,
+  resolveCompanionBundleSiblings,
+  resolvePackageCompanionFiles,
   checkStepScopeBoundaryFence,
   detectUnversionedRootFiles,
+  detectNewShellDebrisRootFiles,
   getSprintManifestPath,
   readSprintManifest,
   writeSprintManifest,
   initSprintManifest,
   evaluateXplanGate,
+  getWorkspaceRunnerDir,
+  listWorkspaceRunners,
+  getWaveManifestDir,
+  archiveWaveManifest,
+  listWaveManifests,
+  syncWaveProgramState,
+  formatWaveQueueAnir,
   NEON_CONTEXT_RADAR_WARN_BYTES
 };

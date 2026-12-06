@@ -336,7 +336,7 @@ async function main() {
       `  1. Provision ${FRIENDLY_NAME} directory in ~/.gemini/mcp-servers/${SERVER_NAME}.\n` +
       `  2. Deploy two-stage discussion/execution state machine and uninstaller.\n` +
       `  3. Initialise state.json in STAGE_1_DISCUSSION mode.\n` +
-      `  4. Introspect 11 tool schemas in ~/.gemini/antigravity/mcp/${SERVER_NAME}.\n` +
+      `  4. Introspect 12 tool schemas in ~/.gemini/antigravity/mcp/${SERVER_NAME}.\n` +
       `  5. Register ${SERVER_NAME} in ~/.gemini/antigravity/mcp_config.json.\n\n` +
       `Do you accept the licence terms and wish to proceed with installation? [y/N]: `,
       false
@@ -365,16 +365,16 @@ async function main() {
   fs.mkdirSync(mcpServerDir, { recursive: true });
   fs.mkdirSync(toolSchemaDir, { recursive: true });
 
-  // 2. Deploy Full 15-File Package & Purge Orphans (LB-2, LB-3, BS-15, BS-19 Zero-Downtime 7-File Hot-Reload)
-  console.log('[2/5] Deploying full 15-file package (with 7-file in-process hot-reload)...');
+  // 2. Deploy Full 16-File Package & Purge Orphans (LB-2, LB-3, BS-15, BS-19 Zero-Downtime 8-File Hot-Reload)
+  console.log('[2/5] Deploying full 16-file package (with 8-file in-process hot-reload)...');
   if (args.includes('--recycle-daemon')) {
     const killedPre = terminateTargetProcesses();
     if (killedPre > 0) console.log(`  ✓ Terminated ${killedPre} stale in-memory ${SERVER_NAME} daemon(s)`);
   }
 
   const localCandidates = [__dirname, process.cwd()];
-  // Fail-fast required runtime modules written before server.js last for atomic 7-file hot-reload
-  const requiredRuntimeModules = ['pg_state.js', 'pg_telemetry.js', 'pg_defects.js', 'pg_verifier.js', 'pg_compiler.js', 'pg_handlers.js'];
+  // Fail-fast required runtime modules written before server.js last for atomic 8-file hot-reload
+  const requiredRuntimeModules = ['pg_state.js', 'pg_telemetry.js', 'pg_defects.js', 'pg_verifier.js', 'pg_db.js', 'pg_compiler.js', 'pg_handlers.js'];
   for (const modFile of requiredRuntimeModules) {
     const modContent = await getFileContent(modFile, localCandidates.map(d => path.join(d, modFile)));
     fs.writeFileSync(path.join(mcpServerDir, modFile), modContent, 'utf8');
@@ -392,11 +392,11 @@ async function main() {
     }
   }
 
-  // BS-15: Copy local package.json or synthesise v3.10.0 manifest (zero remote 404 risk)
+  // BS-15: Copy local package.json or synthesise v5.0.0 manifest (zero remote 404 risk)
   const localPkg = localCandidates.map(d => path.join(d, 'package.json')).find(p => fs.existsSync(p));
   const pkgContent = localPkg
     ? fs.readFileSync(localPkg, 'utf8')
-    : JSON.stringify({ name: SERVER_NAME, version: '3.10.0', description: 'Two-Stage Planning Gate, Deterministic Verifier, Zero-Roundtrip ccplan/xplan Auto-Promote, Persistent Defect Ledger & Token-Lean Sprint Engine MCP', main: 'server.js', license: 'MIT' }, null, 2) + '\n';
+    : JSON.stringify({ name: SERVER_NAME, version: '5.0.0', description: 'Two-Stage Planning Gate, SQLite Relational Plan Engine (plans.db v3), ANIR-ISA v5.0 Plan VM, Step DAG & FTS5 Defect Memory MCP', main: 'server.js', license: 'MIT' }, null, 2) + '\n';
   fs.writeFileSync(path.join(mcpServerDir, 'package.json'), pkgContent, 'utf8');
 
   // LB-3: Purge legacy .bak and .py orphans from workstation directory
@@ -508,12 +508,12 @@ async function main() {
   const invariantSection = [
     '',
     startTag,
-    '# PLANNING GUARD INVARIANTS (RFC-003 v3.10.0 | ANIR-Plan v4.1/v4.2)',
-    '- [PLAN: cplan=Neon(High/XHigh)->PROFILE:HYDROGEN(balanced<=50%NEON_HIGH) | nplan/cplan_neon=PROFILE:NEON_HIGH(auto-carry-over on replans/xplan) | zero-roundtrip auto_ccplan->CCPLAN_PASSED(locked AWAITING_APPROVAL) | disk-first plan_path(omit redundant plan_content) | <=8 steps / <=16KB waves | !EXECUTE_ON_CPLAN | STOP_AFTER_planning_cplan | RequestFeedback=false | Blind-Spot Countermeasures + <=3 code files/step]',
-    '- [ANIR_v4.1_v4.2: ([STEP_k],[OP_k.m<=200L+ANCHOR/@sym:name|pipe-v4.2],[NO_COLLISION_k],[CONTRACT_k],[PROBE_k],[HYGIENE_k(!EMDASH/!NONASCII)],[SWEEP_k],[ASSERT_k],[VERIFY_k(60s default)],[COMPLETE_k]) | auto-patch <<<REPLACE(col-0 snap+vm.Script syntax check)+backups | bounded planning_amend_step(<=3/sprint,<=+3 files,replace_hygiene,replace_asserts) | defect_ledger.jsonl auto-loop | [CONTEXT_RADAR](60KB cross-model / 150KB same-model / 210KB hard) | sprint_manifest+[XPLAN_GATE] | !PROSE !OVERSIZED_OP !UNGROUNDED_TEST]',
-    '- [MODELS: Stage1=Neon(High)+MCP_recon+<15_reads(!Hydrogen_Stage1 !research_clones) | Stage2=Neon(High) on NEON_HIGH, Hydrogen(High/XHigh) on HYDROGEN_* (!Neon_XHigh !retired !non-browser_subagents) | NEON_ANTI_EOF(<=2 edit_file/turn,<=3K out,120KB warn,H4 EOF escape) | SVN:!swarm_add/!worktree | /migrate>=160KB]',
-    '- [UNLOCK: human "go", "go <N>", "go all", "sprint", "proceed", "execute" | fast_path:"db_error_log"(<=3 files) | fast_path:"quick_fix"(explicit --fix/qfix,no ?,0-file ops or 1..5 source files,!DROP/TRUNCATE/rm-rf,1-step auto-lock) | SYNTHETIC APPROVAL IS VOID]',
-    '- [DEPLOY: final step deploys+verifies live parity(AGY_SKIP_MCP_REFRESH=1); honour [META: DEFER_GIST_SYNC]; zero-roundtrip xplan auto-promote to CCPLAN_PASSED on P0/P1 remediation; render structured NEXT_STEP_GUIDE ([OPERATOR_OPTIONS] internal) matching discussion>cplan/nplan(auto-ccplan)>sprint>xplan; !unsolicited_svn_commit !unsolicited_gist_sync]',
+    '# PLANNING GUARD INVARIANTS (RFC-003 v5.0.0 | ANIR-Plan v4.2/v5.0 | SQLite plans.db v3)',
+    '- [PLAN: cplan=Neon(High/XHigh)->PROFILE:HYDROGEN(<=50%NEON_HIGH) | nplan=NEON_HIGH(auto on replan/xplan<=3S/3F) | auto_ccplan->CCPLAN_PASSED(locked,inline blockers,!BOM/!EMDASH+CMD_FIREWALL+OPEN_DEFECTS,!AUTO_STAMP_GROUNDING) | disk-first plan_path+plan_view.md | !ASK_TO_PLAN !WAVE_BACKLOG_PUNTING(ALL_FOUND_DEFECTS_IN_PLAN) | <=8S/<=16KB+[WAVE_PROGRAM] | !EXECUTE_ON_CPLAN | RequestFeedback=false | Blind-Spot Countermeasures + <=3 code files/step]',
+    '- [ANIR_v4.2: ([STEP_k],[OP_k.m<=200L+ANCHOR/@sym|pipe-v4.2],[NO_COLLISION_k],[CONTRACT_k],[PROBE_k],[HYGIENE_k(!EMDASH/!NONASCII)],[SWEEP_k],[ASSERT_k],[VERIFY_k(60s,pwsh-safe)],[COMPLETE_k]) | <<<REPLACE+sentSliceHashes | planning_get_step(k) | shift-left(!jQuery,!EMDASH,debris,final .min.*/-mini.*,checksums.json auto-companion) | amend<=3/+3+Strike#1 SELF_HEAL_RETRY | defect_ledger(P0/P1/P2)+SQLite FK | [CONTEXT_RADAR](96KB cross/150KB/210KB) | !PROSE !OVERSIZED_OP]',
+    '- [MODELS: TURN0_WRONG_MODEL_HALT | Stage1=Neon(High)+MCP+<15_reads(!Hydrogen_Stage1 !research_clones) | Stage2=Neon(High) on NEON_HIGH, Hydrogen(High/XHigh) on HYDROGEN_* (!Neon_XHigh !retired !non-browser_subagents) | NEON_ANTI_EOF(<=2 edits/turn,<=3K out,120KB warn,H4 EOF escape) | SVN:!swarm_add/!worktree | /migrate>=160KB]',
+    '- [UNLOCK: "go", "go <N>", "go all", "sprint", "proceed" | fast_path:"db_error_log"(<=3F) | fast_path:"quick_fix"(--fix/qfix or anchored fix,no ?,0F or 1..5F,!DROP/TRUNCATE/rm-rf,1S lock) | !SYNTHETIC_HOOK]',
+    '- [DEPLOY: final step deploys(AGY_SKIP_MCP_REFRESH=1); [META: DEFER_GIST_SYNC]; Zero-Nit xplan(P0=P1=P2=0; ALL_FOUND_DEFECTS_IN_PLAN; pass>=3 escalate; archive+WAVE_NEXT+RUNNERS+post-job SQLite VACUUM); render NEXT_STEP_GUIDE([OPERATOR_OPTIONS]); !unsolicited_svn_commit !unsolicited_gist_sync]',
     endTag,
     ''
   ].join('\n');
@@ -543,7 +543,7 @@ async function main() {
     if (wasReadOnly) try { fs.chmodSync(geminiMdPath, 0o444); } catch (_) {}
   }
 
-  // 5a. Idempotently upgrade BOTH ~/.gemini/config/skills/ccplan/SKILL.md and xplan/SKILL.md (v3.10.0 zero-roundtrip auto-promote)
+  // 5a. Idempotently upgrade BOTH ~/.gemini/config/skills/ccplan/SKILL.md and xplan/SKILL.md (v5.0.0 Zero-Nit, !WAVE_BACKLOG_PUNTING, !ASK_TO_PLAN & Turn-0 Halt)
   const ccplanSkillPath = path.join(home, '.gemini', 'config', 'skills', 'ccplan', 'SKILL.md');
   const ccplanSkillContent = [
     '---',
@@ -551,29 +551,29 @@ async function main() {
     'description: "[SKILL:CCPLAN|TRIG:ccplan,/ccplan|MODE:ZERO_ROUNDTRIP_MACHINE_AUDIT_AND_AUTO_PROMOTE|LOCK:PRESERVE]"',
     '---',
     '',
-    '# Blueprint Deterministic Audit & Zero-Roundtrip Auto-Promote (`ccplan` v3.10.0)',
-    '[CONTRACT:STRICT_EN_GB|!EM_DASH|!EDIT_REPO_CODE|!CALL_APPROVE_EXECUTION|!UNSOLICITED_SVN_COMMIT|!UNSOLICITED_GIST_SYNC|!SCAN_FULL_REPO|MAX_READS:8|MAX_REPAIR_RETRIES:1|PRESERVE_GATE:AWAITING_APPROVAL]',
+    '# Blueprint Deterministic Audit & Zero-Roundtrip Auto-Promote (`ccplan` v5.0.0)',
+    '[CONTRACT:STRICT_EN_GB|!EM_DASH|!EDIT_REPO_CODE|!CALL_APPROVE_EXECUTION|!UNSOLICITED_SVN_COMMIT|!UNSOLICITED_GIST_SYNC|!SCAN_FULL_REPO|ALL_FOUND_DEFECTS_IN_PLAN|!WAVE_BACKLOG_PUNTING|!ASK_TO_PLAN|TURN0_WRONG_MODEL_HALT|MAX_READS:8|MAX_REPAIR_RETRIES:1|PRESERVE_GATE:AWAITING_APPROVAL]',
     '',
-    '1. `[VERIFY:1_CALL]` Call `mcp_planning-guard_planning_get_status(workspace_path, verify_blueprint: true)` (add `probe_baseline: true` when test baselines are unverified). If `Workflow Phase` is `AWAITING_XPLAN` (sprint finished with no active `AWAITING_APPROVAL` blueprint), **HALT** immediately and render the **Next Step Guide** directing the operator to run `/xplan` instead of `/ccplan`.',
-    '2. `[SEMANTIC_SANITY_CHECK]` Even when deterministic `verify_blueprint` reports `0` blockers, perform a concise semantic sanity review of the locked blueprint: verify `OPS > 0` (or valid `[CMD_k]` steps), check planned logic, regexes, edge cases, failure modes, and blast radius against the target slices. If a semantic defect is found, treat it as a blocker and repair via Step 4.',
-    '3. `[PASS:0_BLOCKERS]` If both deterministic and semantic checks report `0` blockers, the server has already promoted the blueprint to `CCPLAN_PASSED` (still locked in `AWAITING_APPROVAL`). Emit `[CCPLAN:PASS]`, summarise readiness in concise British English (`!CALL:planning_cplan`), and render the structured **Next Step Guide** (Project, `CCPLAN_PASSED`, target model + `sprint`/`go 1`, warning against premature `/xplan`).',
-    '4. `[AUTO_REPAIR_AND_PROMOTE]` If `>=1` deterministic or semantic blocker: inspect only the cited file slices via bounded `read_file`, rebuild the complete fixed ANIR-Plan v4.1/v4.2 blueprint to `plan_path` on disk first (preserving `PROFILE: NEON_HIGH` if active), and re-lock ONCE via `mcp_planning-guard_planning_cplan(feature, plan_path, steps, preserve_progress: true)` (omitting redundant `plan_content`; `auto_ccplan` defaults `true` and promotes straight to `CCPLAN_PASSED` in the same turn when `0` blockers remain). Cap in-turn self-repair at `1` retry; never unlock execution. Cite every fix with `file://` anchors, render the structured **Next Step Guide** (`CCPLAN_PASSED`, `READY_CMD: sprint`), and **HALT** immediately (`AWAITING_APPROVAL`).'
+    '1. `[TURN0_MODEL_GUARD+VERIFY:1_CALL]` Enforce Turn-0 wrong-model halt: verify active selector is `Gemini 4 Neon (High/XHigh)` before auditing (on wrong model, emit `[BLOCKED] **TURN0_WRONG_MODEL_HALT**` and stop). Call `mcp_planning-guard_planning_get_status(workspace_path, verify_blueprint: true)` (add `probe_baseline: true` when test baselines are unverified). Deterministic preflight checks full-file `!BOM` and `!EMDASH` across all non-deleted `[OP]` targets even when `[HYGIENE_k]` is omitted, `[CMD_k]` private-asset/root-write firewall (`private/`, `.env`, `secrets/`, `credentials`, unguarded root writes), manifest parity for new `pg_*.js` modules, and closure of all open defects (`BLOCKED_BY_UNADDRESSED_OPEN_DEFECTS`). If `Workflow Phase` is `AWAITING_XPLAN`, **HALT** immediately and render the **Next Step Guide** directing the operator to `/xplan`.',
+    '2. `[SEMANTIC_SANITY_CHECK]` Even when deterministic `verify_blueprint` reports `0` blockers, review the locked blueprint: verify `OPS > 0` (or valid `[CMD_k]` steps), check planned logic, edge cases, smoke-probe advisories, and companion `.min.*`/`-mini.*` / `checksums.json` coverage. `!WAVE_BACKLOG_PUNTING`: never punt discovered active defects or required fixes to `WAVE_BACKLOG` (`ALL_FOUND_DEFECTS_IN_PLAN`); only sequence distinct multi-wave roadmaps in `[WAVE_PROGRAM]` (`<= 8` steps / `<= 16 KB` per active wave). Treat any active-wave semantic defect or unaddressed open defect as a blocker and repair via Step 4.',
+    '3. `[PASS:0_BLOCKERS]` If both deterministic and semantic checks report `0` blockers, the server has already promoted the blueprint to `CCPLAN_PASSED`, synced SQLite `plans.db`, and rendered `plan_view.md` (still locked in `AWAITING_APPROVAL`). Emit `[CCPLAN:PASS]`, surface any `[WAVE_QUEUE]` / smoke-probe advisories, summarise readiness in concise British English (`!CALL:planning_cplan`, `!ASK_TO_PLAN`), and render the structured **Next Step Guide** (Project, `CCPLAN_PASSED`, target model + `sprint`/`go 1`, warning against premature `/xplan`).',
+    '4. `[AUTO_REPAIR_AND_PROMOTE]` If `>=1` deterministic or semantic blocker (inspect inline `blockersAnir` first): read only cited file slices via bounded `read_file`, rebuild the complete fixed ANIR-Plan v4.2 blueprint to `plan_path` on disk first without asking Stage-1 permission (`!ASK_TO_PLAN`; including explicit `[GROUNDING: VERIFIED <hash>]`, never relying on auto-stamping, and preserving `PROFILE: NEON_HIGH` if active or `<=3`-step/`<=3`-file `xplan_remediation`), and re-lock ONCE via `mcp_planning-guard_planning_cplan(feature, plan_path, steps, preserve_progress: true)` (omitting redundant `plan_content`; `auto_ccplan` defaults `true` and promotes straight to `CCPLAN_PASSED` when `0` blockers remain). Cap in-turn self-repair at `1` retry; never unlock execution. Cite every fix with `file://` anchors, render the structured **Next Step Guide** (`CCPLAN_PASSED`, `READY_CMD: sprint`), and **HALT** immediately (`AWAITING_APPROVAL`).'
   ].join('\n') + '\n';
 
   const xplanSkillPath = path.join(home, '.gemini', 'config', 'skills', 'xplan', 'SKILL.md');
   const xplanSkillContent = [
     '---',
     'name: xplan',
-    'description: "[SKILL:XPLAN|TRIG:xplan,/xplan|MODE:DIFF_SCOPED_POST_SPRINT_AUDIT_AND_ZERO_ROUNDTRIP_REMEDIATION|LOCK:PRESERVE]"',
+    'description: "[SKILL:XPLAN|TRIG:xplan,/xplan|MODE:ZERO_NIT_DIFF_AUDIT_AND_WAVE_REMEDIATION|LOCK:PRESERVE]"',
     '---',
     '',
-    '# Post-Sprint Diff Audit & Zero-Roundtrip Remediation (`xplan` v3.10.0)',
-    '[CONTRACT:STRICT_EN_GB|!EM_DASH|!EDIT_REPO_CODE|!CALL_APPROVE_EXECUTION|!UNSOLICITED_SVN_COMMIT|!UNSOLICITED_GIST_SYNC|DIFF_SCOPED_ONLY|MAX_READS:8|PRESERVE_GATE:LOCKED]',
+    '# Post-Sprint Zero-Nit Diff Audit & Wave Remediation (`xplan` v5.0.0)',
+    '[CONTRACT:STRICT_EN_GB|!EM_DASH|!EDIT_REPO_CODE|!CALL_APPROVE_EXECUTION|!UNSOLICITED_SVN_COMMIT|!UNSOLICITED_GIST_SYNC|DIFF_SCOPED_ONLY|ZERO_NIT_P0_P1_P2|ALL_FOUND_DEFECTS_IN_PLAN|!WAVE_BACKLOG_PUNTING|!ASK_TO_PLAN|TURN0_WRONG_MODEL_HALT|MAX_READS:8|PRESERVE_GATE:LOCKED]',
     '',
-    '1. `[GATE+PHASE_GUARD]` Call `mcp_planning-guard_planning_get_status(workspace_path)` + `mcp_session-guard_session_get_health`. If `Workflow Phase` is `PLAN_LOCKED` or `CCPLAN_PASSED` (or `AWAITING_APPROVAL` with `0` steps executed) and the operator did NOT pass `--force`, **HALT** immediately without auditing: explain that nothing has been executed yet and render the **Next Step Guide** directing the operator to switch model (if needed) and type `sprint` or `go 1`.',
-    '2. `[AUDIT:MACHINE+SEMANTIC_DIFF]` Invoke `workbench_xplan_audit(workspace_path, sprint_manifest_path, plan_path, format: "anir")` to audit `PLAN_PARITY`, diff-scoped `DIFF_LINT`, `HYGIENE`, `.min.*` `FRESHNESS`, `TEST_DIFF`, and `UNVERSIONED` debris across sprint-mutated files. In parallel or immediately after, perform a mandatory semantic `svn diff` review across the sprint-mutated files to catch logic defects, regex/edge-case flaws, silent regressions, and contract drift that static checks cannot prove.',
-    '3. `[VERDICT:PASS]` If both `workbench_xplan_audit` and semantic `svn diff` review report `P0 == 0` and `P1 == 0`: call `mcp_planning-guard_planning_get_status(workspace_path, mark_xplan_verdict: "PASS")` (which auto-resolves open workspace entries in `defect_ledger.jsonl`), emit `[XPLAN:PASS]`, list up to 3 `P2` nits (if any), omit unsolicited `svn commit` / `sync_all_gists.js` suggestions, and present the structured **Next Step Guide** (Project, Phase, Model Reset to Neon (High) if on Hydrogen, Recommended Next Action, Alternatives, Do-Not-Run/Hold line).',
-    '4. `[VERDICT:AUTO_REMEDIATE]` If `P0 > 0` or `P1 > 0` (from either `workbench_xplan_audit` or semantic `svn diff` review): record the findings via `mcp_planning-guard_planning_get_status(workspace_path, mark_xplan_verdict: "FAIL", defects_observed: [...])`, emit `[XPLAN:FAIL|P0:<n>|P1:<m>]` with `file://` anchors, write a rebuilt ANIR-Plan v4.1/v4.2 remediation blueprint to disk (preserving `PROFILE: NEON_HIGH` if the completed sprint used `nplan`/`neon_high`), and lock it via `mcp_planning-guard_planning_cplan(feature, plan_path, steps, preserve_progress: false, xplan_remediation: true)` (`auto_ccplan` promotes straight to `CCPLAN_PASSED` with zero extra `/ccplan` roundtrip while keeping `AWAITING_APPROVAL` locked). Present the structured **Next Step Guide** (`READY_CMD: sprint`) and **HALT** immediately.'
+    '1. `[TURN0_MODEL_GUARD+UNCLOSED_GUARD]` Enforce Turn-0 wrong-model halt: verify active selector is `Gemini 4 Neon (High/XHigh)` before auditing (if Hydrogen or retired/weak model, emit `[BLOCKED] **TURN0_WRONG_MODEL_HALT**` and stop). Call `mcp_planning-guard_planning_get_status(workspace_path)` + `mcp_session-guard_session_get_health`. If `[UNCLOSED_EXECUTING_STEPS]` is flagged (active `STAGE_2_EXECUTION` step still unclosed) and the operator did NOT pass `--force`, **HALT** immediately and instruct the operator to close the in-flight step via `planning_step_complete` first. If `Workflow Phase` is `PLAN_LOCKED` or `CCPLAN_PASSED` (`0` steps executed) without `--force`, **HALT** and direct the operator to type `sprint` or `go 1`.',
+    '2. `[AUDIT:MACHINE+SEMANTIC_DIFF+ALL_WAVES]` Invoke `workbench_xplan_audit(workspace_path, sprint_manifest_path, plan_path, format: "anir")` (include cumulative `all_waves` scope when prior archived wave manifests exist in `manifests/waves/` so cross-wave regressions are audited on the final wave) to verify `PLAN_PARITY`, `DIFF_LINT`, `HYGIENE`, `.min.*`/`-mini.*` `FRESHNESS`, `TEST_DIFF`, and `UNVERSIONED` debris. Perform a mandatory semantic `svn diff` review across mutated files for logic defects, regex flaws, edge cases, and contract drift. `!WAVE_BACKLOG_PUNTING`: never punt any discovered defect, failing check, or missing requirement to `WAVE_BACKLOG` (`ALL_FOUND_DEFECTS_IN_PLAN`).',
+    '3. `[VERDICT:ZERO_NIT_PASS]` Only when `P0 == 0 && P1 == 0 && P2 == 0` across both machine audit and semantic `svn diff` review (every discovered defect or `P2` nit is blocking, never waived or punted): call `mcp_planning-guard_planning_get_status(workspace_path, mark_xplan_verdict: "PASS")` (auto-resolving JSONL + SQLite defects, archiving the wave manifest as `XPLAN_PASSED`, surfacing `[WAVE_NEXT: W<k+1> | PENDING]` + `[RUNNERS: ...]`, and on the final wave emitting `[SQLITE_CLEANUP: PURGED_AND_VACUUMED | WAL_TRUNCATED=true]`). Confirm `[SQLITE_CLEANUP: PURGED_AND_VACUUMED]` on the final wave pass, emit `[XPLAN:PASS|P0:0|P1:0|P2:0]`, omit unsolicited `svn commit` / `sync_all_gists.js` suggestions, and present the structured **Next Step Guide**.',
+    '4. `[VERDICT:AUTO_REMEDIATE_OR_ESCALATE]` If `P0 > 0 || P1 > 0 || P2 > 0`: call `mcp_planning-guard_planning_get_status(workspace_path, mark_xplan_verdict: "FAIL", defects_observed: [...])` capturing ALL `P0`, `P1`, and `P2` items (`ALL_FOUND_DEFECTS_IN_PLAN`). If `[REMEDIATION_LOOP_ESCALATION]` fires (`pass >= 3`), **HALT** and escalate the loop to the human operator rather than auto-replanning again. Otherwise emit `[XPLAN:FAIL|P0:<n>|P1:<m>|P2:<p>]` with `file://` anchors, directly write and lock a rebuilt ANIR-Plan v4.2 remediation blueprint covering ALL found defects without asking Stage-1 permission (`!ASK_TO_PLAN`; using `PROFILE: NEON_HIGH` automatically when `<= 3` steps and `<= 3` unique non-minified source files, or preserving `NEON_HIGH` if active), and lock via `mcp_planning-guard_planning_cplan(feature, plan_path, steps, preserve_progress: false, xplan_remediation: true)`. Present the structured **Next Step Guide** (`READY_CMD: sprint`) and **HALT** immediately.'
   ].join('\n') + '\n';
 
   for (const [skillLabel, targetSkillPath, desiredSkillContent] of [
@@ -585,7 +585,7 @@ async function main() {
       const existing = fs.existsSync(targetSkillPath) ? fs.readFileSync(targetSkillPath, 'utf8') : null;
       if (existing !== desiredSkillContent) {
         fs.writeFileSync(targetSkillPath, desiredSkillContent, 'utf8');
-        console.log(`  ✓ Upgraded ${skillLabel} skill (${targetSkillPath}) to v3.10.0 zero-roundtrip auto-promote`);
+        console.log(`  ✓ Upgraded ${skillLabel} skill (${targetSkillPath}) to v5.0.0 Zero-Nit invariants`);
       }
     } catch (skillErr) {
       console.warn(`  ⚠️ Could not upgrade ${skillLabel} skill (${targetSkillPath}): ${skillErr.message}`);
