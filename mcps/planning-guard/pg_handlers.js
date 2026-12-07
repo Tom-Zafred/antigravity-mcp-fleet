@@ -1,5 +1,5 @@
 /**
- * planning-guard v5.0.0 - L3 Tool Handlers & Dispatcher Layer (pg_handlers.js)
+ * planning-guard v5.1.0 - L3 Tool Handlers & Dispatcher Layer (pg_handlers.js)
  * Architecture: Flat 8-File Acyclic DAG (L3: imports strictly from ./pg_state, ./pg_telemetry, ./pg_defects, ./pg_verifier, ./pg_compiler, ./pg_db)
  * Author: Tom Zafred (Biomed Systems Limited)
  */
@@ -28,6 +28,7 @@ const {
   QUICK_FIX_DESTRUCTIVE_REGEX,
   QUICK_FIX_MAX_SOURCE_FILES,
   QUICK_FIX_MINIFIED_FILE_REGEX,
+  PLANNING_GUARD_HOME_DIR,
   RECEIPTS_FILE,
   SERVER_VERSION,
   SINGLE_STEP_REGEX,
@@ -129,13 +130,68 @@ const pgDefects = require('./pg_defects');
 const pgVerifier = require('./pg_verifier');
 const pgDb = require('./pg_db');
 
+function extractTargetFilesForStep(state, stepNum) {
+  const stepOps = (state && state.plan && state.plan.anir_ops_by_step && state.plan.anir_ops_by_step[stepNum]) || [];
+  const compiled = (state && state.plan && state.plan.compiled_patches) || [];
+  const out = [...extractStepTargetRelPaths(stepOps, compiled, stepNum)];
+  const seen = new Set(out.map(f => String(f).toLowerCase()));
+  const addPath = (raw) => {
+    const clean = String(raw || '').trim().replace(/^['"`]+|['"`]+$/g, '').replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!clean) return;
+    const k = clean.toLowerCase();
+    if (!seen.has(k)) {
+      seen.add(k);
+      out.push(clean);
+    }
+  };
+  for (const item of (Array.isArray(stepOps) ? stepOps : [])) {
+    const m = String(item || '').trim().match(/^\[ISA_OP\|[^|]+\|S?\d+\|[^|]+\|([^|\]]+)/i);
+    if (m && m[1]) addPath(m[1]);
+  }
+  const irOps = (state && state.plan && Array.isArray(state.plan.ir_ops)) ? state.plan.ir_ops : [];
+  for (const op of irOps) {
+    if (!op || typeof op !== 'object') continue;
+    if (op.step != null && Number(op.step) !== Number(stepNum)) continue;
+    addPath(op.file || op.target_file || op.targetFile);
+  }
+  const baselines = (state && state.step_file_baselines && state.step_file_baselines[stepNum]) || null;
+  if (baselines && typeof baselines === 'object') {
+    for (const k of Object.keys(baselines)) addPath(k);
+  }
+  return out;
+}
+
 function saveWorkspaceState(entry) {
-  rawSaveWorkspaceState(entry);
+  if (!entry || !entry.state) return;
+  entry.state.updated_at = new Date().toISOString();
+  entry.memoizedStatusCompact = null;
+  entry.memoizedStatusVerbose = null;
+
+  let sqliteOk = false;
   try {
-    if (entry && entry.workspaceRoot && entry.state) {
-      pgDb.saveWorkspaceStateToSqlite(entry.workspaceRoot, entry.state);
+    if (entry.workspaceRoot && entry.state) {
+      const sqlRes = pgDb.saveWorkspaceStateToSqlite(entry.workspaceRoot, entry.state);
+      sqliteOk = Boolean(sqlRes && sqlRes.ok);
     }
   } catch (_) {}
+
+  const isSqlitePrimaryOnly = Boolean(
+    sqliteOk && (
+      process.env.PLANNING_GUARD_SQLITE_ONLY === '1' ||
+      (
+        global.__PLANNING_GUARD_STDIO_ACTIVE__ === true &&
+        !global.__PLANNING_GUARD_TEST_CLIENT__ &&
+        process.env.PLANNING_GUARD_LEGACY_JSON_MIRROR !== '1'
+      )
+    )
+  );
+
+  if (isSqlitePrimaryOnly) {
+    entry.version = (Number(entry.version) || 0) + 1;
+    return;
+  }
+
+  rawSaveWorkspaceState(entry);
 }
 
 function createSliceCacheAdapter(workspaceRoot, state) {
@@ -158,6 +214,14 @@ function createSliceCacheAdapter(workspaceRoot, state) {
 }
 
 function handleGetStatus(args, entry, state) {
+  try {
+    if (pgDb && typeof pgDb.ensurePlansDbMigrated === 'function') {
+      const dbPath = pgDb.getPlansDbPath();
+      if (dbPath && fs.existsSync(dbPath)) {
+        pgDb.ensurePlansDbMigrated(dbPath);
+      }
+    }
+  } catch (_) {}
   const isVerbose = args.verbose === true;
   let phaseMarked = false;
   let statusExtras = '';
@@ -290,6 +354,8 @@ function handleGetStatus(args, entry, state) {
 
   let xplanWaveNextBanner = '';
   let xplanRunnersLine = '';
+  let xplanArchiveNotice = '';
+  let xplanConsequenceHint = '';
   const xplanVerdictArg = args.mark_xplan_verdict ? String(args.mark_xplan_verdict).trim().toUpperCase() : '';
   if (xplanVerdictArg === 'PASS' || xplanVerdictArg === 'FAIL') {
     state.xplan_verdict = xplanVerdictArg;
@@ -345,9 +411,96 @@ function handleGetStatus(args, entry, state) {
       );
       if (!hasAnyPendingWave && sqliteOpenCount === 0) {
         try {
-          const cleanupRes = pgDb.cleanupCompletedJob(entry.workspaceRoot);
+          const completedArr = Array.isArray(state.completed_steps) ? state.completed_steps : [];
+          const failedStepNums = new Set();
+          let retryCountMetric = 0;
+          for (const cs of completedArr) {
+            if (cs && (cs.status === 'FAILED' || Number(cs.previous_failures || 0) > 0) && cs.step != null) {
+              failedStepNums.add(Number(cs.step));
+            }
+          }
+          if (state.step_fail_counts && typeof state.step_fail_counts === 'object') {
+            for (const [sKey, sMeta] of Object.entries(state.step_fail_counts)) {
+              const cnt = sMeta ? Number(sMeta.count || 0) : 0;
+              if (cnt > 0) {
+                failedStepNums.add(Number(sKey));
+                retryCountMetric += cnt;
+              }
+            }
+          }
+          retryCountMetric = Math.max(retryCountMetric, Number(passManifest.failures || 0));
+          const passedStepNums = new Set();
+          for (const cs of completedArr) {
+            if (cs && cs.status !== 'FAILED' && cs.step != null) {
+              passedStepNums.add(Number(cs.step));
+            }
+          }
+          if (Array.isArray(passManifest.steps)) {
+            for (const ms of passManifest.steps) {
+              if (ms && ms.step != null) passedStepNums.add(Number(ms.step));
+            }
+          }
+          const firstPassStepsMetric = Array.from(passedStepNums).filter(n => !failedStepNums.has(n)).length;
+          const stepsTotalMetric = Math.max(
+            (state.plan && Array.isArray(state.plan.steps)) ? state.plan.steps.length : 0,
+            Number(passManifest.total_steps || 0),
+            passedStepNums.size
+          );
+          const activeWaveObj = (wpAfterPass && Array.isArray(wpAfterPass.waves))
+            ? wpAfterPass.waves.find(w => Number(w.wave_num) === activeWaveNum)
+            : null;
+          const remPassesMetric = activeWaveObj ? (Number(activeWaveObj.remediation_pass_count) || 0) : 0;
+          const planStartIso = (state.plan && state.plan.created_at) || passManifest.started_at || passManifest.created_at || null;
+          const planStartMs = planStartIso ? Date.parse(planStartIso) : NaN;
+          const durationMsMetric = Number.isFinite(planStartMs) ? Math.max(0, Date.now() - planStartMs) : 0;
+          const metricsPayload = {
+            feature: state.active_feature || passManifest.feature || 'Completed Job',
+            wave_num: activeWaveNum,
+            executor_profile: (state.plan && state.plan.executor_profile) || passManifest.executor_profile || 'hydrogen',
+            steps_total: stepsTotalMetric,
+            first_pass_steps: firstPassStepsMetric,
+            retry_count: retryCountMetric,
+            amendments_count: (state.sprint_amendments && Number(state.sprint_amendments.count)) || 0,
+            remediation_passes: remPassesMetric,
+            defects_caught: null,
+            defects_resolved: null,
+            slice_cache_hits: null,
+            duration_ms: durationMsMetric
+          };
+          const activeCollectionForArchive = (state.plan && state.plan.collection) || state.active_collection || null;
+          const stateSnapshotForArchive = {
+            feature: state.active_feature || passManifest.feature || 'Completed Job',
+            plan_path: (state.plan && state.plan.plan_path) || passManifest.plan_path || null,
+            collection: activeCollectionForArchive,
+            wave_num: activeWaveNum,
+            executor_profile: (state.plan && state.plan.executor_profile) || passManifest.executor_profile || 'hydrogen',
+            steps: (state.plan && Array.isArray(state.plan.steps)) ? state.plan.steps : [],
+            completed_steps: Array.from(passedStepNums),
+            target_files: Array.isArray(passManifest.mutated_files)
+              ? passManifest.mutated_files
+              : ((state.blast_radius && Array.isArray(state.blast_radius.affected_files)) ? state.blast_radius.affected_files : []),
+            wave_queue: (wpAfterPass && Array.isArray(wpAfterPass.waves)) ? wpAfterPass.waves : []
+          };
+          const cleanupRes = pgDb.cleanupCompletedJob(entry.workspaceRoot, {
+            metricsPayload,
+            collectionName: activeCollectionForArchive,
+            stateSnapshot: stateSnapshotForArchive
+          });
           if (cleanupRes && cleanupRes.ok && !cleanupRes.skipped) {
-            statusExtras += `\n[SQLITE_CLEANUP: PURGED_AND_VACUUMED | WAL_TRUNCATED=${Boolean(cleanupRes.walTruncated)} | ROWS=${cleanupRes.cleanedRows || 0}]`;
+            const cleanupTag = cleanupRes.vacuumed ? 'PURGED_AND_VACUUMED' : 'PURGED';
+            statusExtras += `\n[SQLITE_CLEANUP: ${cleanupTag} | WAL_TRUNCATED=${Boolean(cleanupRes.walTruncated)} | VACUUM=${Boolean(cleanupRes.vacuumed)} | METRICS_SAVED=${Boolean(cleanupRes.metricsSaved)} | ROWS=${cleanupRes.cleanedRows || 0}]`;
+            if (cleanupRes.archivedPlan && cleanupRes.archivedPlan.archived) {
+              const ap = cleanupRes.archivedPlan;
+              const retDetail = ap.collectionName ? `COLLECTION=${ap.collectionName}` : `TTL=${ap.ttlDays || 30}d`;
+              statusExtras += `\n[PLAN_ARCHIVED: ${ap.archiveId} | RETENTION=${ap.retentionMode} | ${retDetail} | CODEC=${ap.codec} | BYTES=${ap.storedBytes}/${ap.rawBytes}]`;
+              if (ap.collectionName) {
+                xplanArchiveNotice = `[ARCHIVE_RETENTION: Permanently archived ${ap.archiveId} in collection "${ap.collectionName}" (${ap.codec}, ${ap.storedBytes}B stored; never expires).]`;
+                xplanConsequenceHint = `[NEXT_CONSEQUENCE: Run planning_archive(action:"browser_plan", collection:"${ap.collectionName}") for collection browser QA or planning_archive(action:"export", collection:"${ap.collectionName}", out_path:"...") to export Markdown.]`;
+              } else {
+                xplanArchiveNotice = `[ARCHIVE_RETENTION: Rolling ${ap.ttlDays || 30}-day archive ${ap.archiveId} saved (${ap.codec}, ${ap.storedBytes}B stored; expires ${ap.expiresAt || 'in 30d'} unless pinned).]`;
+                xplanConsequenceHint = `[NEXT_CONSEQUENCE: Run planning_archive(action:"pin", archive_id:"${ap.archiveId}", collection:"<Name>") to keep permanently, or planning_archive(action:"browser_plan", archive_id:"${ap.archiveId}") for browser QA.]`;
+              }
+            }
           }
         } catch (_) {}
       }
@@ -515,7 +668,9 @@ function handleGetStatus(args, entry, state) {
       handoffMigrate: Boolean(stBloat.effectiveBytes >= stHandoffThreshold),
       effectiveBytes: stBloat.effectiveBytes,
       waveNextBanner: xplanWaveNextBanner || undefined,
-      runnersLine: xplanRunnersLine || undefined
+      runnersLine: xplanRunnersLine || undefined,
+      archiveNotice: xplanArchiveNotice || undefined,
+      consequenceHint: xplanConsequenceHint || undefined
     });
   }
 
@@ -675,7 +830,18 @@ function handleRequestApproval(args, entry, state) {
 
 function handleCplan(args, entry, state) {
   const featureTitle = normalisePlanBritishEnglish(args.feature || args.title || args.name || 'Untitled Blueprint');
-  const planPath = args.plan_path || args.plan_file || args.artifact_path || args.path || 'docs/Plan.md';
+  const explicitPlanPath = args.plan_path || args.plan_file || args.artifact_path || args.path;
+  const hasDirectIrOps = Array.isArray(args.ir_ops) && args.ir_ops.length > 0;
+  const derivedIrPlanPath = (() => {
+    const wsNorm = path.resolve(entry.workspaceRoot || '.').replace(/\\/g, '/').toLowerCase();
+    const wsDigest = crypto.createHash('sha256').update(wsNorm).digest('hex').slice(0, 12);
+    const activeDbPath = pgDb && typeof pgDb.getPlansDbPath === 'function' ? pgDb.getPlansDbPath() : '';
+    const baseDir = activeDbPath ? path.dirname(activeDbPath) : (PLANNING_GUARD_HOME_DIR || (RECEIPTS_FILE ? path.dirname(RECEIPTS_FILE) : ''));
+    return baseDir
+      ? path.join(baseDir, 'ir_plans', `ir_plan_${wsDigest}.md`)
+      : `docs/ir_plan_${wsDigest}.md`;
+  })();
+  const planPath = explicitPlanPath || (hasDirectIrOps ? derivedIrPlanPath : 'docs/Plan.md');
   const cplanTPath = resolveLiveOrExplicitTranscript(args, entry.workspaceRoot, planPath);
   const cplanTelemetry = detectModelTelemetryFromTranscript(cplanTPath);
 
@@ -759,14 +925,21 @@ function handleCplan(args, entry, state) {
       ? args.plan_content
       : `[GROUNDING: VERIFIED ${initialTreeHash}]\n` + args.plan_content;
     fs.writeFileSync(resolvedPlanDisk, stampedContent, 'utf-8');
-  } else if (Array.isArray(args.ir_ops) && args.ir_ops.length > 0) {
+  } else if (hasDirectIrOps) {
     const cleanTarget = planPath.trim().replace(/^file:\/\/\//i, '');
     const resolvedPlanDisk = path.isAbsolute(cleanTarget) ? path.resolve(cleanTarget) : path.resolve(entry.workspaceRoot, cleanTarget);
     fs.mkdirSync(path.dirname(resolvedPlanDisk), { recursive: true });
+    const normalisedIrOps = args.ir_ops.map(op => {
+      if (!op || typeof op !== 'object') return op;
+      const copy = { ...op };
+      if (typeof copy.spec === 'string') copy.spec = normalisePlanBritishEnglish(copy.spec);
+      if (typeof copy.title === 'string') copy.title = normalisePlanBritishEnglish(copy.title);
+      return copy;
+    });
     const compiledIrMd = compileIrOpsToAnirPlan({
-      ir_ops: args.ir_ops,
+      ir_ops: normalisedIrOps,
       step_deps: args.step_deps,
-      steps: normaliseStepsArray(args.steps || args.action_plan),
+      steps: normaliseStepsArray(args.steps || args.action_plan).map(s => normalisePlanBritishEnglish(s)),
       profile: args.executor_profile,
       workspace: entry.workspaceRoot,
       waveProgram: args.wave_queue
@@ -897,6 +1070,43 @@ function handleCplan(args, entry, state) {
 
   // IP-2 & NEW-4: Reset stale progress from previous features unless preserve_progress is true
   const isSameFeatureRefinement = args.preserve_progress === true;
+  let supersededArchiveBanner = '';
+  if (
+    !isSameFeatureRefinement &&
+    state.plan &&
+    state.active_feature &&
+    (state.stage === 'AWAITING_APPROVAL' || state.stage === 'STAGE_2_EXECUTION') &&
+    state.workflow_phase !== 'XPLAN_PASSED' &&
+    state.workflow_phase !== 'DISCUSSION'
+  ) {
+    try {
+      const priorColl = (state.plan && state.plan.collection) || state.active_collection || null;
+      const priorCompleted = (state.completed_steps || [])
+        .filter(s => s && s.status !== 'FAILED')
+        .map(s => Number(s.step));
+      const supRes = pgDb.archiveActivePlanInSqlite(entry.workspaceRoot, {
+        status: 'SUPERSEDED',
+        retentionMode: 'rolling',
+        ttlDays: 30,
+        collectionName: priorColl,
+        feature: state.active_feature,
+        planPath: state.plan.plan_path || null,
+        waveNum: state.plan.wave_num || 1,
+        executorProfile: state.plan.executor_profile || 'hydrogen',
+        stateSnapshot: {
+          feature: state.active_feature,
+          plan_path: state.plan.plan_path || null,
+          collection: priorColl,
+          steps: Array.isArray(state.plan.steps) ? state.plan.steps : [],
+          completed_steps: priorCompleted,
+          target_files: (state.blast_radius && Array.isArray(state.blast_radius.affected_files)) ? state.blast_radius.affected_files : []
+        }
+      });
+      if (supRes && supRes.ok && supRes.archived) {
+        supersededArchiveBanner = `\n[ARCHIVE_SUPERSEDED: ${supRes.archiveId} | FEATURE=${supRes.feature} | RETENTION=rolling(30d) | CODEC=${supRes.codec}]`;
+      }
+    } catch (_) {}
+  }
   if (!isSameFeatureRefinement) {
     state.completed_steps = [];
     state.executed_steps = 0;
@@ -1018,10 +1228,19 @@ function handleCplan(args, entry, state) {
       autoCcplanBanner = `\n${autoVer.summaryAnir}${inlineBlockers}${autoWarnLines}`;
     }
   }
+  const parsedMetaCollection = (() => {
+    const m = String(planDiskText || '').match(/\[META:[^\]]*\bCOLLECTION\s*:=\s*([^|\]]+)/i);
+    return m ? String(m[1]).trim() : '';
+  })();
+  const resolvedCollection = (args.collection && String(args.collection).trim())
+    ? String(args.collection).trim()
+    : (parsedMetaCollection || (isSameFeatureRefinement && state.plan && state.plan.collection ? String(state.plan.collection).trim() : null));
+
   state.last_approval_byte_offset = 0;
   state.last_approval_transcript_path = null;
   state.last_approval_tail_fingerprint = null;
   state.active_feature = featureTitle;
+  state.active_collection = resolvedCollection || null;
   state.owner_conversation_id = incomingConvId || null;
   state.origin_conversation_id = (isSameFeatureRefinement && state.origin_conversation_id)
     ? state.origin_conversation_id
@@ -1035,6 +1254,7 @@ function handleCplan(args, entry, state) {
     plan_path: planPath,
     plan_version: preflight.anir ? (preflight.anir.planVersion || '4.0') : '4.0',
     wave_num: activeWaveNumForPlan,
+    collection: resolvedCollection || null,
     steps: steps,
     model_phases: modelPhases,
     plan_nonce: planNonce,
@@ -1089,12 +1309,48 @@ function handleCplan(args, entry, state) {
   saveWorkspaceState(entry);
   let sqlitePlanBanner = '';
   try {
-    const sqlSync = pgDb.syncPlanToSqlite(entry.workspaceRoot, state, {
-      planText: planDiskText,
-      openDefects: openDefectsForCplan,
-      irOps: Array.isArray(args.ir_ops) ? args.ir_ops : undefined,
-      stepDeps: args.step_deps || (preflight.anir && preflight.anir.stepDeps)
-    });
+    const useDirectIrIngest = Boolean(
+      hasDirectIrOps &&
+      !(typeof args.plan_content === 'string' && args.plan_content.trim()) &&
+      typeof pgDb.ingestIrOpsToSqlite === 'function'
+    );
+    const normalisedIrOpsForDb = useDirectIrIngest
+      ? args.ir_ops.map(op => {
+          if (!op || typeof op !== 'object') return op;
+          const copy = { ...op };
+          if (typeof copy.spec === 'string') copy.spec = normalisePlanBritishEnglish(copy.spec);
+          if (typeof copy.title === 'string') copy.title = normalisePlanBritishEnglish(copy.title);
+          return copy;
+        })
+      : undefined;
+    const sqlSync = useDirectIrIngest
+      ? pgDb.ingestIrOpsToSqlite(entry.workspaceRoot, {
+          feature: featureTitle,
+          planNonce,
+          workflowPhase: state.workflow_phase,
+          planPath,
+          waveNum: activeWaveNumForPlan,
+          waveProgram: state.wave_program,
+          workingTreeHash: state.working_tree_hash,
+          compiledPatches: state.plan.compiled_patches,
+          createdAt: state.plan.created_at,
+          executorProfile: profile,
+          steps,
+          irOps: normalisedIrOpsForDb,
+          stepDeps: args.step_deps || (preflight.anir && preflight.anir.stepDeps),
+          verifyByStep: state.plan.verify_cmd_by_step,
+          contractByStep: state.plan.step_contracts,
+          assertByStep: state.plan.step_asserts
+        }, {
+          planText: planDiskText,
+          openDefects: openDefectsForCplan
+        })
+      : pgDb.syncPlanToSqlite(entry.workspaceRoot, state, {
+          planText: planDiskText,
+          openDefects: openDefectsForCplan,
+          irOps: Array.isArray(args.ir_ops) ? args.ir_ops : undefined,
+          stepDeps: args.step_deps || (preflight.anir && preflight.anir.stepDeps)
+        });
     if (sqlSync && sqlSync.ok) {
       const viewRes = pgDb.renderPlanViewMarkdown(entry.workspaceRoot, {
         viewPath: sqlSync.viewPath
@@ -1114,7 +1370,9 @@ function handleCplan(args, entry, state) {
         }
       } catch (_) {}
       try {
-        const cycleRes = pgDb.detectStepCyclesInSqlite(entry.workspaceRoot, { waveNum: sqlSync.waveNum });
+        const cycleRes = (sqlSync && sqlSync.cycleCheck && typeof sqlSync.cycleCheck === 'object')
+          ? sqlSync.cycleCheck
+          : pgDb.detectStepCyclesInSqlite(entry.workspaceRoot, { waveNum: sqlSync.waveNum });
         if (cycleRes && cycleRes.hasCycle && Array.isArray(cycleRes.cycles) && cycleRes.cycles.length > 0) {
           sqlitePlanBanner += `\n[STEP_DAG_CYCLE: ${cycleRes.cycles.map(c => c.chain).join(' ; ')}]`;
         }
@@ -1133,6 +1391,12 @@ function handleCplan(args, entry, state) {
         }
       } catch (_) {}
       try {
+        const hotspotRes = pgDb.queryFileHotspotsInSqlite(entry.workspaceRoot, opTargetFiles, { limit: 4 });
+        if (hotspotRes && hotspotRes.anirBanner) {
+          sqlitePlanBanner += `\n${hotspotRes.anirBanner}`;
+        }
+      } catch (_) {}
+      try {
         const encAttachRes = pgDb.queryCrossMcpEncyclopediaAttach(entry.workspaceRoot, {
           query: `${featureTitle} ${steps.join(' ')}`,
           targetFiles: opTargetFiles,
@@ -1148,6 +1412,31 @@ function handleCplan(args, entry, state) {
           sqlitePlanBanner += `\n${readyRes.anirBanner}`;
         }
       } catch (_) {}
+      try {
+        const invRes = pgDb.queryMatchingInvariantsInSqlite(entry.workspaceRoot, {
+          collection: resolvedCollection,
+          targetFiles: opTargetFiles,
+          feature: featureTitle
+        });
+        if (invRes && invRes.ok && invRes.anirBanner) {
+          sqlitePlanBanner += `\n${invRes.anirBanner}`;
+        }
+      } catch (_) {}
+      if (resolvedCollection) {
+        try {
+          const collArc = pgDb.listPlanArchivesInSqlite(entry.workspaceRoot, {
+            collection: resolvedCollection,
+            readonly: true,
+            limit: 50
+          });
+          const collBase = pgDb.listUiBaselinesInSqlite(entry.workspaceRoot, {
+            collection: resolvedCollection
+          });
+          const priorCount = (collArc && collArc.totals) ? collArc.totals.count : 0;
+          const baseCount = (collBase && Array.isArray(collBase.baselines)) ? collBase.baselines.length : 0;
+          sqlitePlanBanner += `\n[COLLECTION_CONTEXT: ${resolvedCollection} | PRIOR_ARCHIVES=${priorCount} | UI_BASELINES=${baseCount} | RETENTION=permanent]`;
+        } catch (_) {}
+      }
     }
   } catch (sqlErr) {
     void sqlErr;
@@ -1282,7 +1571,7 @@ function handleCplan(args, entry, state) {
       type: 'text',
       text: `### 📋 CPLAN BLUEPRINT RECORDED
 
-[ANIR_STATE: AWAITING_APPROVAL | v${SERVER_VERSION} | ANIR_PLAN: v${effectivePlanVer}${profile ? ` (${profile.toUpperCase()})` : ''} | FEATURE: ${featureTitle} | NONCE: ${planNonce} | TREE: ${initialTreeHash} | AUDIT: ${preflight.scorecard} | LOCKED: Wait for human "go", "go <N>", or "go all". Never execute on cplan.]${autoCcplanBanner}${sqlitePlanBanner}${waveQueueLine}${switchBanner}${effortMapLine}${patchCoverageLine}${handoffDirectiveLine}${blueprintSizeWarn}${diskFirstHint}${v41AdvLines}${neonOrderingAdvisory}${neonRatioAdvisory}${neonAntiEofAdvisory}${hudBanner}${encBanner}${knownTrapsBanner}${cloneBanner}${rootHygieneBanner}${concurrentTakeoverBanner}${operatorFooter}`
+[ANIR_STATE: AWAITING_APPROVAL | v${SERVER_VERSION} | ANIR_PLAN: v${effectivePlanVer}${profile ? ` (${profile.toUpperCase()})` : ''} | FEATURE: ${featureTitle} | NONCE: ${planNonce} | TREE: ${initialTreeHash} | AUDIT: ${preflight.scorecard} | LOCKED: Wait for human "go", "go <N>", or "go all". Never execute on cplan.]${supersededArchiveBanner}${autoCcplanBanner}${sqlitePlanBanner}${waveQueueLine}${switchBanner}${effortMapLine}${patchCoverageLine}${handoffDirectiveLine}${blueprintSizeWarn}${diskFirstHint}${v41AdvLines}${neonOrderingAdvisory}${neonRatioAdvisory}${neonAntiEofAdvisory}${hudBanner}${encBanner}${knownTrapsBanner}${cloneBanner}${rootHygieneBanner}${concurrentTakeoverBanner}${operatorFooter}`
     }]
   };
 }
@@ -2678,13 +2967,57 @@ function handleStepComplete(args, entry, state) {
     }
   }
 
+  let stepRecordedDefects = [];
   if (args.defects_observed) {
-    pgDefects.recordDefects(args.defects_observed, {
+    const stepDefRes = pgDefects.recordDefects(args.defects_observed, {
       workspaceRoot: entry.workspaceRoot,
       step: stepNum,
       source: 'planning_step_complete'
     });
+    if (stepDefRes && Array.isArray(stepDefRes.entries)) {
+      stepRecordedDefects = stepDefRes.entries;
+    }
   }
+  try {
+    const batchTouchTargets = [];
+    const seenTouch = new Set();
+    const addTouch = (tf) => {
+      const clean = String(tf || '').trim();
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      if (!seenTouch.has(key)) {
+        seenTouch.add(key);
+        batchTouchTargets.push(clean);
+      }
+    };
+    for (const mf of normStepMutated) addTouch(mf);
+    if (normStepMutated.length === 0 || (Array.isArray(batchSteps) && batchSteps.length > 1)) {
+      const targetSteps = (Array.isArray(batchSteps) && batchSteps.length > 0) ? batchSteps : [stepNum];
+      for (const sNum of targetSteps) {
+        for (const tf of extractTargetFilesForStep(state, sNum)) addTouch(tf);
+      }
+    }
+    if (batchTouchTargets.length > 0 && typeof pgDb.recordFileRiskEventInSqlite === 'function') {
+      pgDb.recordFileRiskEventInSqlite(entry.workspaceRoot, {
+        eventType: 'touch',
+        targetFiles: batchTouchTargets
+      });
+    }
+    if (stepRecordedDefects.length > 0 && typeof pgDb.recordFileRiskEventInSqlite === 'function') {
+      for (const defEnt of stepRecordedDefects) {
+        const defTargets = (defEnt && (defEnt.target_file || defEnt.file))
+          ? [defEnt.target_file || defEnt.file]
+          : batchTouchTargets;
+        if (defTargets.length > 0) {
+          pgDb.recordFileRiskEventInSqlite(entry.workspaceRoot, {
+            eventType: 'defect',
+            severity: defEnt && defEnt.severity,
+            targetFiles: defTargets
+          });
+        }
+      }
+    }
+  } catch (_) {}
   try {
     if (activeReceipt) {
       for (const sNum of batchSteps) {
@@ -2956,6 +3289,16 @@ function handleStepFail(args, entry, state) {
   state.working_tree_hash = refreshedHash;
   if (state.plan) state.plan.working_tree_hash = refreshedHash;
 
+  try {
+    const failTargets = extractTargetFilesForStep(state, stepNum);
+    if (failTargets.length > 0 && typeof pgDb.recordFileRiskEventInSqlite === 'function') {
+      pgDb.recordFileRiskEventInSqlite(entry.workspaceRoot, {
+        eventType: 'retry',
+        targetFiles: failTargets
+      });
+    }
+  } catch (_) {}
+
   const amendCount = (state.sprint_amendments && Number(state.sprint_amendments.count)) || 0;
   const allowSelfHealRetry = Boolean(args.recoverable === true && strikeCount === 1 && amendCount < MAX_AMENDMENTS_PER_SPRINT);
   if (allowSelfHealRetry) {
@@ -3138,6 +3481,22 @@ function handleStepRollback(args, entry, state) {
     rbManifest.rollbacks = (rbManifest.rollbacks || 0) + rolledBackSteps.length;
     writeSprintManifest(entry.workspaceRoot, rbManifest);
   }
+  try {
+    const rbRiskTargets = new Set([...restoredFiles, ...removedFiles]);
+    if (rbRiskTargets.size === 0) {
+      for (const rb of orderedRollback) {
+        for (const tf of extractTargetFilesForStep(state, rb.step)) {
+          rbRiskTargets.add(tf);
+        }
+      }
+    }
+    if (rbRiskTargets.size > 0 && typeof pgDb.recordFileRiskEventInSqlite === 'function') {
+      pgDb.recordFileRiskEventInSqlite(entry.workspaceRoot, {
+        eventType: 'rollback',
+        targetFiles: Array.from(rbRiskTargets)
+      });
+    }
+  } catch (_) {}
   state.workflow_phase = 'ROLLED_BACK';
   saveWorkspaceState(entry);
   try {
@@ -3694,6 +4053,294 @@ function handleGetStep(args, entry, state) {
   };
 }
 
+function handleArchive(args, entry) {
+  try {
+    if (pgDb && typeof pgDb.ensurePlansDbMigrated === 'function') {
+      const dbPath = pgDb.getPlansDbPath();
+      if (dbPath && fs.existsSync(dbPath)) {
+        pgDb.ensurePlansDbMigrated(dbPath);
+      }
+    }
+  } catch (_) {}
+  const action = String(args.action || 'help').trim().toLowerCase();
+  const wsRoot = entry.workspaceRoot;
+
+  if (action === 'help') {
+    const helpLines = [
+      '### planning_archive - Archive, Invariant, Baseline & Browser QA Reference',
+      '- `list`: List archived plans with codec and byte savings (`collection`, `limit`).',
+      '- `get`: Decompress and SHA-256 verify an archive (`archive_id`). Fails closed on `CHECKSUM_MISMATCH`.',
+      '- `pin`: Permanently assign an archive to a named collection (`archive_id`, `collection`). Removes rolling 30d TTL and auto-upgrades collection to Brotli at >=5 jobs or >=256KB raw.',
+      '- `delete`: Two-step fail-closed delete (`archive_id` or `collection`). Omitting `confirm: true` returns a non-destructive dry-run preview; pass `confirm: true` to permanently delete.',
+      '- `browser_plan`: Generate a two-part Precision Browser Verification Plan (`archive_id` or `collection`) with `LATEST_WAVE`/`PRIOR_WAVE` coverage matrix and shared Adversarial DOM Audit Rubric & JS probe (`1920x1080` and `1366x768`).',
+      '- `baseline`: Manage `ui_baselines` (`sub_action`: `save`, `list`, `diff`; fields: `collection`, `route_or_modal`, `viewport`, `geometry`). Flags >10% whitespace jumps, clipping, overflow, and Tabulator regressions.',
+      '- `invariant`: Manage `module_invariants` (`sub_action`: `save`, `list`, `delete`; fields: `collection`, `target_pattern`, `rule_text`, `severity`, `invariant_id`). Matching rules auto-attach to future `planning_cplan` calls.',
+      '- `export`: Export verified Markdown for an `archive_id` or `collection` to `out_path` (strictly confined to active workspace or Antigravity brain directory).',
+      '- `metrics`: Show archive compression savings, pinned vs rolling totals, invariants/baselines counts, and completed job velocity metrics.',
+      '- **Retention Consequence**: Unassigned archives use a 30-day rolling TTL and auto-purge after expiry; pinned collection archives (`retention_mode: "permanent"`) never expire unless explicitly deleted with `confirm: true`.'
+    ];
+    return { content: [{ type: 'text', text: helpLines.join('\n') }] };
+  }
+
+  if (action === 'list') {
+    const res = pgDb.listPlanArchivesInSqlite(wsRoot, {
+      collection: args.collection,
+      limit: args.limit
+    });
+    if (!res.ok) {
+      return { isError: true, content: [{ type: 'text', text: `[BLOCKED] Unable to list archives: ${res.error || 'UNKNOWN'}` }] };
+    }
+    const lines = [
+      `### Plan Archives (${res.totals.count})`,
+      `[ARCHIVE_STORAGE: ${res.savingsSummary}]`
+    ];
+    if (res.totals.collections.length > 0) {
+      lines.push(`- **Pinned Collections**: ${res.totals.collections.join(', ')}`);
+    }
+    if (res.totals.expiringSoonCount > 0) {
+      lines.push(`- **Expiring Within 7 Days**: ${res.totals.expiringSoonCount} rolling archive(s) (pin with \`action: "pin"\` to retain permanently)`);
+    }
+    for (const a of res.archives) {
+      const scopeTag = a.retention_mode === 'permanent'
+        ? `collection=${a.collection_name || 'unassigned'} (permanent)`
+        : `${a.collection_name ? `collection=${a.collection_name} ` : ''}rolling (expires ${a.expires_at || '30d'})`;
+      lines.push(`- \`${a.archive_id}\` | W${a.wave_num}/${a.total_waves} | ${a.status} | ${scopeTag} | ${a.savings_line} | ${a.feature}`);
+    }
+    return { content: [{ type: 'text', text: lines.join('\n') }] };
+  }
+
+  if (action === 'get') {
+    const res = pgDb.getPlanArchiveInSqlite(wsRoot, args.archive_id);
+    if (!res.ok) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `[BLOCKED] **${res.error || 'ARCHIVE_READ_FAILED'}**: ${res.detail || `Archive '${args.archive_id || ''}' could not be retrieved.`}` }]
+      };
+    }
+    const a = res.archive;
+    const files = (a.coverage && Array.isArray(a.coverage.files_touched)) ? a.coverage.files_touched : [];
+    const lines = [
+      `### Plan Archive: ${a.feature} (\`${a.archive_id}\`)`,
+      `[ARCHIVE_VERIFIED: SHA256=${a.verified_sha256} | CODEC=${a.compression_codec} | BYTES=${a.stored_bytes}/${a.raw_bytes} (${a.savings_pct}% saved) | RETENTION=${a.retention_mode}]`,
+      `- **Collection**: ${a.collection_name || 'rolling (unassigned)'}${a.expires_at ? ` | **Expires**: ${a.expires_at}` : ''}`,
+      `- **Wave**: W${a.wave_num}/${a.total_waves} | **Status**: ${a.status} | **Steps**: ${a.steps_completed}/${a.steps_total} | **Defects**: ${a.defects_resolved}/${a.defects_caught}`,
+      `- **Archived At**: ${a.archived_at}`
+    ];
+    if (files.length > 0) {
+      lines.push(`- **Files Touched (${files.length})**: ${files.slice(0, 12).join(', ')}${files.length > 12 ? ` (+${files.length - 12} more)` : ''}`);
+    }
+    const mdBody = a.payload && typeof a.payload.plan_markdown === 'string' ? a.payload.plan_markdown.trim() : '';
+    if (mdBody) {
+      lines.push('', '#### Blueprint Preview', '```markdown', mdBody.slice(0, 2400), '```');
+    }
+    return { content: [{ type: 'text', text: lines.join('\n') }] };
+  }
+
+  if (action === 'pin') {
+    const res = pgDb.pinPlanArchiveInSqlite(wsRoot, args.archive_id, args.collection);
+    if (!res.ok) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `[BLOCKED] **${res.error || 'PIN_FAILED'}**: ${res.detail || 'Could not pin archive.'}` }]
+      };
+    }
+    const br = res.brotliUpgrade || {};
+    const brotliLine = br.thresholdMet
+      ? ` | BROTLI_UPGRADE=ACTIVE (upgraded=${br.upgraded}, jobs=${br.totalJobs}, saved=${br.bytesSaved}B)`
+      : ` | BROTLI_UPGRADE=STANDBY (jobs=${br.totalJobs || 1}/5)`;
+    return {
+      content: [{
+        type: 'text',
+        text: `[OK] **ARCHIVE PINNED**: \`${res.archiveId}\` -> collection \`${res.collectionName}\` (retention=permanent, expires_at=null, codec=${res.codec}${brotliLine}).`
+      }]
+    };
+  }
+
+  if (action === 'delete') {
+    const res = pgDb.deletePlanArchiveInSqlite(wsRoot, {
+      archiveId: args.archive_id,
+      collection: args.collection,
+      confirm: args.confirm === true
+    });
+    if (!res.ok) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `[BLOCKED] **${res.error || 'DELETE_FAILED'}**: ${res.detail || 'No matching archive found.'}` }]
+      };
+    }
+    if (res.dryRun) {
+      const lines = [
+        `[DRY_RUN_PREVIEW: DELETE_BLOCKED_UNTIL_CONFIRMED | MATCHED=${res.matchedCount}]`,
+        res.warning,
+        ...res.targets.map(t => `- \`${t.archive_id}\` | ${t.collection_name || 'rolling'} | W${t.wave_num} | ${t.feature}`)
+      ];
+      return { content: [{ type: 'text', text: lines.join('\n') }] };
+    }
+    return {
+      content: [{
+        type: 'text',
+        text: `[OK] **ARCHIVE DELETED**: Permanently removed ${res.deletedCount} archive row(s).`
+      }]
+    };
+  }
+
+  if (action === 'browser_plan') {
+    const res = pgDb.buildPrecisionBrowserPlanInSqlite(wsRoot, {
+      archiveId: args.archive_id,
+      collection: args.collection
+    });
+    if (!res.ok) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `[BLOCKED] **${res.error || 'BROWSER_PLAN_FAILED'}**: ${res.detail || 'No archives available for browser plan generation.'}` }]
+      };
+    }
+    return { content: [{ type: 'text', text: res.markdown }] };
+  }
+
+  if (action === 'baseline') {
+    const sub = String(args.sub_action || (args.geometry ? 'save' : 'list')).trim().toLowerCase();
+    if (sub === 'save') {
+      const res = pgDb.recordUiBaselineInSqlite(wsRoot, {
+        collection: args.collection,
+        route_or_modal: args.route_or_modal,
+        viewport: args.viewport,
+        geometry: args.geometry
+      });
+      if (!res.ok) {
+        return { isError: true, content: [{ type: 'text', text: `[BLOCKED] **${res.error}**: ${res.detail}` }] };
+      }
+      return {
+        content: [{
+          type: 'text',
+          text: `[OK] **UI_BASELINE_SAVED**: \`${res.baselineId}\` | ${res.collectionName} | ${res.routeOrModal} @ ${res.viewport}`
+        }]
+      };
+    }
+    if (sub === 'diff') {
+      const res = pgDb.diffUiBaselineInSqlite(wsRoot, {
+        collection: args.collection,
+        route_or_modal: args.route_or_modal,
+        viewport: args.viewport,
+        geometry: args.geometry
+      });
+      if (!res.ok) {
+        return { isError: true, content: [{ type: 'text', text: `[BLOCKED] **${res.error}**: ${res.detail}` }] };
+      }
+      const tag = res.passed ? 'UI_BASELINE_PASS' : 'UI_BASELINE_REGRESSION';
+      const lines = [`[${tag}: ${res.summary}]`];
+      for (const r of (res.regressions || [])) {
+        lines.push(`- **[${r.severity}] ${r.code}**: ${r.detail}`);
+      }
+      return { content: [{ type: 'text', text: lines.join('\n') }] };
+    }
+    const listRes = pgDb.listUiBaselinesInSqlite(wsRoot, {
+      collection: args.collection,
+      routeOrModal: args.route_or_modal,
+      viewport: args.viewport
+    });
+    const lines = [`### UI Baselines (${listRes.baselines.length})`];
+    for (const b of listRes.baselines) {
+      lines.push(`- \`${b.baseline_id}\` | ${b.collection_name} | ${b.route_or_modal} @ ${b.viewport} | ${JSON.stringify(b.geometry)}`);
+    }
+    return { content: [{ type: 'text', text: lines.join('\n') }] };
+  }
+
+  if (action === 'invariant') {
+    const sub = String(args.sub_action || (args.rule_text ? 'save' : (args.invariant_id && !args.target_pattern ? 'delete' : 'list'))).trim().toLowerCase();
+    if (sub === 'save') {
+      const res = pgDb.saveModuleInvariantInSqlite(wsRoot, {
+        invariant_id: args.invariant_id,
+        collection: args.collection,
+        target_pattern: args.target_pattern,
+        rule_text: args.rule_text,
+        severity: args.severity
+      });
+      if (!res.ok) {
+        return { isError: true, content: [{ type: 'text', text: `[BLOCKED] **${res.error}**: ${res.detail}` }] };
+      }
+      return {
+        content: [{
+          type: 'text',
+          text: `[OK] **MODULE_INVARIANT_SAVED**: \`${res.invariantId}\` [${res.severity}] pattern=\`${res.targetPattern}\`${res.collectionName ? ` collection=\`${res.collectionName}\`` : ''} -> ${res.ruleText}`
+        }]
+      };
+    }
+    if (sub === 'delete') {
+      const res = pgDb.deleteModuleInvariantInSqlite(wsRoot, args.invariant_id);
+      if (!res.ok) {
+        return { isError: true, content: [{ type: 'text', text: `[BLOCKED] **${res.error || 'DELETE_FAILED'}**: ${res.detail || `Invariant '${args.invariant_id || ''}' not found.`}` }] };
+      }
+      return {
+        content: [{
+          type: 'text',
+          text: `[OK] **MODULE_INVARIANT_DELETED**: Removed \`${res.invariantId}\`.`
+        }]
+      };
+    }
+    const listRes = pgDb.listModuleInvariantsInSqlite(wsRoot, { collection: args.collection });
+    const lines = [`### Module Invariants (${listRes.invariants.length})`];
+    for (const inv of listRes.invariants) {
+      lines.push(`- \`${inv.invariant_id}\` [${inv.severity}] pattern=\`${inv.target_pattern}\`${inv.collection_name ? ` collection=\`${inv.collection_name}\`` : ''}: ${inv.rule_text}`);
+    }
+    return { content: [{ type: 'text', text: lines.join('\n') }] };
+  }
+
+  if (action === 'export') {
+    const res = pgDb.exportPlanArchiveMarkdown(wsRoot, {
+      archiveId: args.archive_id,
+      collection: args.collection,
+      outPath: args.out_path
+    });
+    if (!res.ok) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `[BLOCKED] **${res.error || 'EXPORT_FAILED'}**: ${res.detail || 'Could not export archive Markdown.'}` }]
+      };
+    }
+    return {
+      content: [{
+        type: 'text',
+        text: `[OK] **ARCHIVE_EXPORTED**: Wrote ${res.archiveCount} verified archive(s) (${res.bytesWritten} B, SHA-256=${res.fileSha256}) to \`${res.outPath}\`.`
+      }]
+    };
+  }
+
+  if (action === 'metrics') {
+    const arcRes = pgDb.listPlanArchivesInSqlite(wsRoot, { readonly: true, limit: 200 });
+    const jobRes = pgDb.queryJobMetricsInSqlite(wsRoot, { limit: args.limit || 20 });
+    const invRes = pgDb.listModuleInvariantsInSqlite(wsRoot);
+    const baseRes = pgDb.listUiBaselinesInSqlite(wsRoot);
+    const codecCounts = { raw: 0, zlib: 0, brotli: 0 };
+    for (const a of (arcRes.archives || [])) {
+      const c = String(a.compression_codec || 'raw').toLowerCase();
+      if (Object.prototype.hasOwnProperty.call(codecCounts, c)) codecCounts[c]++;
+    }
+    const lines = [
+      '### Planning Guard Archive & Velocity Metrics',
+      `[ARCHIVE_METRICS: ${arcRes.savingsSummary} | CODECS: raw=${codecCounts.raw},zlib=${codecCounts.zlib},brotli=${codecCounts.brotli} | INVARIANTS=${invRes.invariants.length} | UI_BASELINES=${baseRes.baselines.length}]`
+    ];
+    if (jobRes && jobRes.ok && jobRes.summary) {
+      const s = jobRes.summary;
+      const jobsCnt = s.totalJobs != null ? s.totalJobs : 0;
+      const fpRate = s.firstPassRate != null ? s.firstPassRate : 0;
+      const retriesCnt = s.totalRetries != null ? s.totalRetries : 0;
+      const defResolved = s.totalDefectsResolved != null ? s.totalDefectsResolved : 0;
+      const defCaught = s.totalDefectsCaught != null ? s.totalDefectsCaught : 0;
+      lines.push(`[JOB_METRICS: JOBS=${jobsCnt} | FIRST_PASS=${fpRate}% | RETRIES=${retriesCnt} | DEFECTS_RESOLVED=${defResolved}/${defCaught}]`);
+    }
+    return { content: [{ type: 'text', text: lines.join('\n') }] };
+  }
+
+  return {
+    isError: true,
+    content: [{
+      type: 'text',
+      text: `[BLOCKED] Unsupported planning_archive action "${action}". Valid actions: list, get, pin, delete, browser_plan, baseline, invariant, export, metrics, help.`
+    }]
+  };
+}
+
 const TOOL_HANDLERS = {
   planning_get_status: handleGetStatus,
   planning_propose_tradeoffs: handleProposeTradeoffs,
@@ -3706,7 +4353,8 @@ const TOOL_HANDLERS = {
   planning_reset_discussion: handleResetDiscussion,
   planning_amend_step: handleAmendStep,
   planning_safe_write_file: handleSafeWriteFile,
-  planning_get_step: handleGetStep
+  planning_get_step: handleGetStep,
+  planning_archive: handleArchive
 };
 
 function handleToolCall(name, args = {}) {
@@ -3736,5 +4384,6 @@ module.exports = {
   handleResetDiscussion,
   handleAmendStep,
   handleSafeWriteFile,
-  handleGetStep
+  handleGetStep,
+  handleArchive
 };

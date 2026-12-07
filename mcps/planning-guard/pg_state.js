@@ -1,5 +1,5 @@
 /**
- * planning-guard v5.0.0 - L0 State, Persistence, VCS & Cache Layer (pg_state.js)
+ * planning-guard v5.1.0 - L0 State, Persistence, VCS & Cache Layer (pg_state.js)
  * Architecture: Flat 8-File Acyclic DAG (L0: Node builtins only)
  * Author: Tom Zafred (Biomed Systems Limited)
  */
@@ -10,7 +10,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 
-const SERVER_VERSION = '5.0.0';
+const SERVER_VERSION = '5.1.0';
 
 const USER_HOME = process.env.USERPROFILE || process.env.HOME || '';
 
@@ -340,11 +340,123 @@ function sleepMsNonSpinning(ms) {
 const treeHashCache = new Map();
 
 const fileSha256Cache = new Map();
+let _fileHashCacheBackend = null;
+const _hydratedFileHashWorkspaces = new Map();
+
+function registerFileHashCacheBackend(backend) {
+  if (
+    backend &&
+    typeof backend.loadForWorkspace === 'function' &&
+    typeof backend.upsertBatch === 'function' &&
+    typeof backend.invalidateWorkspace === 'function'
+  ) {
+    _fileHashCacheBackend = backend;
+  } else {
+    _fileHashCacheBackend = null;
+  }
+}
+
+function hydrateFileHashCacheForWorkspace(root) {
+  if (!root || !_fileHashCacheBackend || typeof _fileHashCacheBackend.loadForWorkspace !== 'function') {
+    return 0;
+  }
+  const resolvedRoot = path.resolve(root);
+  const wsKey = resolvedRoot.toLowerCase().replace(/\\/g, '/');
+  if (fileSha256Cache.size === 0) {
+    _hydratedFileHashWorkspaces.clear();
+  }
+  if (_hydratedFileHashWorkspaces.has(wsKey)) {
+    const expectedCount = _hydratedFileHashWorkspaces.get(wsKey);
+    if (expectedCount === 0) return 0;
+    let hasMemEntry = false;
+    for (const cachedFile of fileSha256Cache.keys()) {
+      const normCached = cachedFile.toLowerCase().replace(/\\/g, '/');
+      if (normCached === wsKey || normCached.startsWith(wsKey + '/')) {
+        hasMemEntry = true;
+        break;
+      }
+    }
+    if (hasMemEntry) return 0;
+  }
+
+  let loaded = 0;
+  try {
+    const res = _fileHashCacheBackend.loadForWorkspace(resolvedRoot, { limit: 512 });
+    if (res && res.ok && res.available && Array.isArray(res.entries)) {
+      const ordered = res.entries.slice().reverse();
+      for (const item of ordered) {
+        if (!item || !item.filePath || !item.digest) continue;
+        const size = Number(item.size);
+        const mtimeMs = Number(item.mtimeMs);
+        if (!Number.isFinite(size) || !Number.isFinite(mtimeMs)) continue;
+        let memPath = path.resolve(String(item.filePath));
+        const rel = path.relative(resolvedRoot, memPath);
+        if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+          memPath = path.resolve(resolvedRoot, rel);
+        }
+        if (!fileSha256Cache.has(memPath)) {
+          if (fileSha256Cache.size >= 512) {
+            const oldestKey = fileSha256Cache.keys().next().value;
+            if (oldestKey !== undefined) fileSha256Cache.delete(oldestKey);
+          }
+          fileSha256Cache.set(memPath, { size, mtimeMs, digest: String(item.digest) });
+          loaded++;
+        }
+      }
+      _hydratedFileHashWorkspaces.set(wsKey, res.entries.length);
+    } else if (res && res.ok && !res.available) {
+      _hydratedFileHashWorkspaces.delete(wsKey);
+    }
+  } catch (_) {}
+  return loaded;
+}
+
+function persistFileHashCacheEntries(root, dirtyEntries) {
+  if (!root || !Array.isArray(dirtyEntries) || dirtyEntries.length === 0) return 0;
+  if (!_fileHashCacheBackend || typeof _fileHashCacheBackend.upsertBatch !== 'function') return 0;
+  try {
+    const resolvedRoot = path.resolve(root);
+    const res = _fileHashCacheBackend.upsertBatch(resolvedRoot, dirtyEntries);
+    if (res && res.ok && res.available && Number(res.upserted) > 0) {
+      const wsKey = resolvedRoot.toLowerCase().replace(/\\/g, '/');
+      const prev = Number(_hydratedFileHashWorkspaces.get(wsKey)) || 0;
+      _hydratedFileHashWorkspaces.set(wsKey, prev + Number(res.upserted));
+      return Number(res.upserted);
+    }
+  } catch (_) {}
+  return 0;
+}
+
+function computeCachedFileSha256(fullPath, statObj, dirtyEntries) {
+  const memo = fileSha256Cache.get(fullPath);
+  if (memo && memo.size === statObj.size && memo.mtimeMs === statObj.mtimeMs) {
+    return memo.digest;
+  }
+  const digest = crypto.createHash('sha256').update(fs.readFileSync(fullPath)).digest('hex').substring(0, 16);
+  if (fileSha256Cache.size >= 512) {
+    const oldestKey = fileSha256Cache.keys().next().value;
+    if (oldestKey !== undefined) fileSha256Cache.delete(oldestKey);
+  }
+  fileSha256Cache.set(fullPath, { size: statObj.size, mtimeMs: statObj.mtimeMs, digest });
+  if (Array.isArray(dirtyEntries)) {
+    dirtyEntries.push({
+      filePath: fullPath,
+      size: statObj.size,
+      mtimeMs: statObj.mtimeMs,
+      digest
+    });
+  }
+  return digest;
+}
 
 function invalidateTreeHashCache(workspaceRoot) {
   if (!workspaceRoot) {
     treeHashCache.clear();
     fileSha256Cache.clear();
+    _hydratedFileHashWorkspaces.clear();
+    if (_fileHashCacheBackend && typeof _fileHashCacheBackend.invalidateWorkspace === 'function') {
+      try { _fileHashCacheBackend.invalidateWorkspace(null); } catch (_) {}
+    }
     return;
   }
   const resolved = path.resolve(workspaceRoot);
@@ -353,10 +465,21 @@ function invalidateTreeHashCache(workspaceRoot) {
   const rootKey = root.toLowerCase().replace(/\\/g, '/');
   treeHashCache.delete(key);
   treeHashCache.delete(rootKey);
+  for (const hydKey of Array.from(_hydratedFileHashWorkspaces.keys())) {
+    if (hydKey === key || hydKey.startsWith(key + '/') || hydKey === rootKey || hydKey.startsWith(rootKey + '/')) {
+      _hydratedFileHashWorkspaces.delete(hydKey);
+    }
+  }
   for (const cachedFile of Array.from(fileSha256Cache.keys())) {
     const normCached = cachedFile.toLowerCase().replace(/\\/g, '/');
     if (normCached === key || normCached.startsWith(key + '/') || normCached === rootKey || normCached.startsWith(rootKey + '/')) {
       fileSha256Cache.delete(cachedFile);
+    }
+  }
+  if (_fileHashCacheBackend && typeof _fileHashCacheBackend.invalidateWorkspace === 'function') {
+    try { _fileHashCacheBackend.invalidateWorkspace(root); } catch (_) {}
+    if (key !== rootKey) {
+      try { _fileHashCacheBackend.invalidateWorkspace(resolved); } catch (_) {}
     }
   }
 }
@@ -473,6 +596,8 @@ function getSanitisedTreeHash(workspaceRoot, extraTargetPaths = [], precomputedV
     }
     entries.sort();
 
+    hydrateFileHashCacheForWorkspace(root);
+    const dirtyEntries = [];
     const enriched = entries.map(e => {
       const rel = e.replace(/^(?:[A-Z?!~+]{1,2}\s+(?:\+\s+)?)/, '').trim();
       const full = path.resolve(root, rel);
@@ -480,18 +605,7 @@ function getSanitisedTreeHash(workspaceRoot, extraTargetPaths = [], precomputedV
         if (fs.existsSync(full)) {
           const st = fs.statSync(full);
           if (st.isFile() && st.size <= 10 * 1024 * 1024) {
-            const memo = fileSha256Cache.get(full);
-            let contentDigest;
-            if (memo && memo.size === st.size && memo.mtimeMs === st.mtimeMs) {
-              contentDigest = memo.digest;
-            } else {
-              contentDigest = crypto.createHash('sha256').update(fs.readFileSync(full)).digest('hex').substring(0, 16);
-              if (fileSha256Cache.size >= 512) {
-                const oldestKey = fileSha256Cache.keys().next().value;
-                if (oldestKey !== undefined) fileSha256Cache.delete(oldestKey);
-              }
-              fileSha256Cache.set(full, { size: st.size, mtimeMs: st.mtimeMs, digest: contentDigest });
-            }
+            const contentDigest = computeCachedFileSha256(full, st, dirtyEntries);
             return `${e}:${st.size}:${contentDigest}`;
           }
           return `${e}:${st.size}:${Math.floor(st.mtimeMs)}`;
@@ -499,6 +613,9 @@ function getSanitisedTreeHash(workspaceRoot, extraTargetPaths = [], precomputedV
       } catch (_) {}
       return e;
     }).join('\n');
+    if (dirtyEntries.length > 0) {
+      persistFileHashCacheEntries(root, dirtyEntries);
+    }
 
     const hash = crypto.createHash('sha256').update(enriched).digest('hex').substring(0, 16);
     treeHashCache.set(key, { hash, computedAt: now });
@@ -812,25 +929,59 @@ function resolveWorkspaceStateFile(argsOrPath) {
   };
 }
 
+let sqliteStateHydrator = null;
+
+function registerSqliteStateLoader(fn) {
+  sqliteStateHydrator = (typeof fn === 'function') ? fn : null;
+}
+
 function getWorkspaceEntry(argsOrPath) {
   const { filePath, workspaceRoot, hash } = resolveWorkspaceStateFile(argsOrPath);
 
   let entry = workspaceCache.get(filePath);
   if (!entry) {
     let loaded = null;
-    try {
-      if (fs.existsSync(filePath)) {
+    const jsonExists = fs.existsSync(filePath);
+    const preferSqliteAuthoritative = Boolean(
+      !jsonExists ||
+      process.env.PLANNING_GUARD_SQLITE_ONLY === '1' ||
+      (
+        global.__PLANNING_GUARD_STDIO_ACTIVE__ === true &&
+        !global.__PLANNING_GUARD_TEST_CLIENT__ &&
+        process.env.PLANNING_GUARD_LEGACY_JSON_MIRROR !== '1'
+      )
+    );
+    let jsonReadFailed = false;
+    if (jsonExists) {
+      try {
         const rawText = fs.readFileSync(filePath, 'utf-8');
         if (rawText.trim()) {
           loaded = JSON.parse(rawText);
         }
+      } catch (err) {
+        jsonReadFailed = true;
+        console.error('[PlanningGuard] Corrupted state file detected; archiving and self-healing:', err.message);
+        try {
+          fs.copyFileSync(filePath, `${filePath}.corrupt.bak`);
+        } catch (_) {}
+        loaded = null;
       }
-    } catch (err) {
-      console.error('[PlanningGuard] Corrupted state file detected; archiving and self-healing:', err.message);
+    }
+    if ((preferSqliteAuthoritative || jsonReadFailed) && typeof sqliteStateHydrator === 'function') {
       try {
-        fs.copyFileSync(filePath, `${filePath}.corrupt.bak`);
+        const sqlRes = sqliteStateHydrator(workspaceRoot);
+        if (sqlRes && sqlRes.ok && sqlRes.found && sqlRes.state && typeof sqlRes.state === 'object') {
+          if (!loaded) {
+            loaded = sqlRes.state;
+          } else {
+            const sqlTs = Date.parse(sqlRes.state.updated_at || '');
+            const jsonTs = Date.parse(loaded.updated_at || '');
+            if (Number.isFinite(sqlTs) && (!Number.isFinite(jsonTs) || sqlTs >= jsonTs)) {
+              loaded = sqlRes.state;
+            }
+          }
+        }
       } catch (_) {}
-      loaded = null;
     }
 
     if (!loaded || typeof loaded !== 'object') {
@@ -1206,6 +1357,8 @@ function snapshotWorkspaceCodeStatus(workspaceRoot, precomputedVcsStatus = null)
         : (isSvn
           ? execFileSync('svn', ['status'], execOpts).toString()
           : execFileSync('git', ['status', '--porcelain'], execOpts).toString());
+      hydrateFileHashCacheForWorkspace(scanRoot);
+      const dirtyEntries = [];
       for (const rawLine of rawStatus.split(/\r?\n/)) {
         if (!rawLine || !rawLine.trim()) continue;
         if (isSvn ? /^\?\s+/.test(rawLine) : /^\?\?\s+/.test(rawLine)) continue;
@@ -1218,22 +1371,14 @@ function snapshotWorkspaceCodeStatus(workspaceRoot, precomputedVcsStatus = null)
         if (fs.existsSync(full)) {
           const st = fs.statSync(full);
           if (st.isFile()) {
-            const memo = fileSha256Cache.get(full);
-            if (memo && memo.size === st.size && memo.mtimeMs === st.mtimeMs) {
-              files[key] = memo.digest;
-            } else {
-              const digest = crypto.createHash('sha256').update(fs.readFileSync(full)).digest('hex').substring(0, 16);
-              if (fileSha256Cache.size >= 512) {
-                const oldestKey = fileSha256Cache.keys().next().value;
-                if (oldestKey !== undefined) fileSha256Cache.delete(oldestKey);
-              }
-              fileSha256Cache.set(full, { size: st.size, mtimeMs: st.mtimeMs, digest });
-              files[key] = digest;
-            }
+            files[key] = computeCachedFileSha256(full, st, dirtyEntries);
           }
         } else {
           files[key] = 'DELETED';
         }
+      }
+      if (dirtyEntries.length > 0) {
+        persistFileHashCacheEntries(scanRoot, dirtyEntries);
       }
       return { mode: 'vcs', scanRoot: scanRoot.replace(/\\/g, '/').toLowerCase(), files };
     } catch (vcsErr) {
@@ -1866,6 +2011,7 @@ module.exports = {
   sleepMsNonSpinning,
   treeHashCache,
   fileSha256Cache,
+  registerFileHashCacheBackend,
   invalidateTreeHashCache,
   readVcsStatusRaw,
   extractModifiedTestFilesFromStatus,
@@ -1883,6 +2029,7 @@ module.exports = {
   resolveDefaultWorkspaceRoot,
   resolveWorkspaceStateFile,
   getWorkspaceEntry,
+  registerSqliteStateLoader,
   saveWorkspaceState,
   harvestBlastRadiusFiles,
   syncPlanMarkdownStep,

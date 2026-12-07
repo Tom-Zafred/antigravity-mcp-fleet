@@ -3,22 +3,22 @@
   "algorithm": "sha256-lf",
   "gistId": "8b9baeb32cb2451c2c4d115a4e49ae8e",
   "files": {
-    "Antigravity_RFC_Two_Stage_Planning_and_Alignment.md": "3874e62f497f52e167dd75d7bf74338bbd4834f9518699a0fce80a4db70dd7f9",
+    "Antigravity_RFC_Two_Stage_Planning_and_Alignment.md": "5b1aec27aada23837520fea84a960f6e666ada901c71315fea51a8533e29d1b1",
     "LICENSE": "a86c56ae1cb16fed0db8fa14805154ceea4121f0289f8a316a5abc62fb47f51e",
     "NOTICE": "e4a443a997d410d32a9d7f326b85006832c6f2fd9e3ea7ae6cb073be1244767f",
-    "README.md": "5c8e8369a9c76af69a6d7b8a37f1917e5786f2d10b08112f2f5530ec2ac8e955",
-    "install.js": "9093e8682a8d86b48f410daf5c6848973086dfb39b275e15d343e1b49daf6b19",
-    "instructions.md": "afd8ba9d6b6b9fc38905f9c3f8af3c7fc7afdca8a46256d3928edfde4530129c",
-    "package.json": "161386756d9f4b465e6bf6faf6a6daf4667ad8c5d5b691c78ed2d438c6f74096",
+    "README.md": "aa8d46286546f570c94ef2bf20161a4326edf8bae404c00e8d77c828fdcca439",
+    "install.js": "b987251c1c3f76a9b24b5be83e0a2b058a16a652bf5c67965d3e8cb9fa6f2d51",
+    "instructions.md": "aac88183ab274e33548084b8074dcfbb97bee571cdd47b45d6b7bcc743817b43",
+    "package.json": "f7a314afc077ac0cd2ad28721d40d25ab9853f658e30f557221cc302ce7e3ad8",
     "pg_compiler.js": "7659a2cc3130451d416b854071ff5487f2fe4e5d753e2948f74f937eff12a4cc",
-    "pg_db.js": "6d3a05db2e5a4845336ed5998b5e816dd7b729e3680b16946a15c98efea7ab6a",
+    "pg_db.js": "58db404e27b4d547e3e7e1e985a3fca8444a661d8a393ec7da645b6589cabd1f",
     "pg_defects.js": "cc8272b056a30854d807d0920bc3a9f56e62997b22e01e027f52e389a41db005",
-    "pg_handlers.js": "23e042a137178c5a6ed9819e0f847b94b38d8d3080ddb59a84726024c0df7be7",
-    "pg_state.js": "e9eb47881b58e2d2839b6546f2f55f2a85a4c45feb5bb57644886275966f9165",
-    "pg_telemetry.js": "218b1a6ea7941d17de0d3d776886c23b3c8d2c57e6edab024b14c02ad6d700eb",
+    "pg_handlers.js": "c4f7402946498ff7b240d16c2f98af42539f4f0e25f0619b86f3cae6bff293bb",
+    "pg_state.js": "bf4e4f9e4ac1b71d91438113b08e0938044c3100e780d5f14a909f9ffab62ea0",
+    "pg_telemetry.js": "5746803669ac4bcd79e46d1d0884cae95edf6c3a48fe2d9ce8b25e604be4ad0e",
     "pg_verifier.js": "5753f78b6513b9aa3507356cd2c91c1405f149482d55086e4dd6475eed985bdf",
-    "server.js": "98470193f5b87d06a03172190529dddba0120ba8d1d046c917f5a7ac0eba9563",
+    "server.js": "21d93f03f3cd6d6905800fb7550a8cdb938e55d3dd365a2bbc849c4c08e47531",
     "uninstall.js": "2d4b78b4618fa53910d2ee6373a3163f49ba92d915beb447b75c9645afcb53a1",
-    "verify.js": "3007309c75077ce8019357b93d387aa5c394161e0bc97ce90bebaf9d2916cd96"
+    "verify.js": "065e8b52241897092028fac01d5a4aa1e951e9ed2cf85d9c01978105041bb45d"
   }
 }

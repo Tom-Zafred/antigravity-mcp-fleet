@@ -1,7 +1,7 @@
 # Antigravity Universal Fleet Suite (/agyfleet)
 
 **Document Identifier**: `RFC-AGY-2026-UNIVERSAL-FLEET-SUITE`  
-**Version**: `2.4.0`  
+**Version**: `2.5.0`  
 **Author**: Tom Zafred  
 **Originating Research Sponsor**: Biomed Systems Limited (UK)  
 **Status**: Implemented & Operational  
@@ -18,10 +18,10 @@ This component is part of the **Google Antigravity Enterprise Architecture Fleet
 
 | Component | Focus / Architecture | Version | Standalone Gist | Turnkey 1-Line Remote Bootstrap |
 | :--- | :--- | :---: | :---: | :--- |
-| **Universal Fleet Suite** | Full Fleet Orchestrator (`/agyfleet`) | `v2.4.0` | [`e8529ed3`](https://gist.github.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d/raw/install.js \| node` |
+| **Universal Fleet Suite** | Full Fleet Orchestrator (`/agyfleet`) | `v2.5.0` | [`e8529ed3`](https://gist.github.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d/raw/install.js \| node` |
 | **RFC-001: workbench-guard** | Fast Toolchain, Diff-Scoped Gate & Multi-Wave XPLAN Audit | `v1.11.0` | [`770b1de8`](https://gist.github.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7/raw/install.js \| node` |
-| **RFC-002: session-guard** | Live Token Context Watchdog, SEP-1865 Cockpit, Wave Handoff & SQLite WAL Reader | `v2.9.0` | [`fd61ce85`](https://gist.github.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6/raw/install.js \| node` |
-| **RFC-003: planning-guard** | Flat 8-File SQLite `plans.db` v3 & ANIR-ISA v5.0 Plan VM, Step DAG, FTS5 Defect Memory & 12 Tools | `v5.0.0` | [`8b9baeb3`](https://gist.github.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e/raw/install.js \| node` |
+| **RFC-002: session-guard** | Live Token Context Watchdog, SEP-1865 Cockpit Plans & Archives, Wave Handoff & SQLite WAL Bridge | `v2.10.0` | [`fd61ce85`](https://gist.github.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6/raw/install.js \| node` |
+| **RFC-003: planning-guard** | Flat 8-File SQLite `plans.db` v4 (`file_hash_cache`), ANIR-ISA v5.0 Plan VM, Named Archives, Invariants, UI Baselines & 13 Tools | `v5.1.0` | [`8b9baeb3`](https://gist.github.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e/raw/install.js \| node` |
 | **RFC-004: governance-guard** | 3-Tier Enterprise ANIR Rule Engine | `v1.8.0` | [`7be8e3ef`](https://gist.github.com/Tom-Zafred/7be8e3efcf9b76d27945eaa3dc44ae49) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/7be8e3efcf9b76d27945eaa3dc44ae49/raw/install.js \| node` |
 
 ---
@@ -30,15 +30,15 @@ This component is part of the **Google Antigravity Enterprise Architecture Fleet
 
 ## 1. Overview & Architecture
 
-The **Antigravity Universal Fleet Suite (`/agyfleet`)** is an enterprise-grade meta-installer, lifecycle manager, and defensive shield bundling all four standalone Model Context Protocol (MCP) servers (`68` registered tools in total):
+The **Antigravity Universal Fleet Suite (`/agyfleet`)** is an enterprise-grade meta-installer, lifecycle manager, and defensive shield bundling all four standalone Model Context Protocol (MCP) servers (`69` registered tools in total):
 
 ```text
 ================================================================================
                     THE 4-GUARD ANTIGRAVITY DEFENSIVE FLEET                     
 ================================================================================
   1. workbench-guard   (v1.11.0) [RFC-001] -> 27 Tools | Codebase Studio, Diff-Scoped Gate, BOM/CRLF Minimiser, 256-bit HMAC Receipts & Multi-Wave XPLAN Audit
-  2. session-guard     (v2.9.0)  [RFC-002] ->  7 Tools | Live Token & EST:$ Watchdog, SEP-1865 Cockpit, SQLite WAL Reader & Lean ANIR Cards
-  3. planning-guard    (v5.0.0)  [RFC-003] -> 12 Tools | Flat 8-File SQLite v3 & ANIR-ISA v5.0 Plan VM (Step DAG, FTS5, 112 Exports) & Auto-VACUUM
+  2. session-guard     (v2.10.0) [RFC-002] ->  7 Tools | Live Token & EST:$ Watchdog, SEP-1865 Cockpit Plans & Archives, SQLite WAL Bridge & Lean ANIR Cards
+  3. planning-guard    (v5.1.0)  [RFC-003] -> 13 Tools | Flat 8-File SQLite v4 (file_hash_cache, Archives, Invariants, Baselines, 112 Exports) & Auto-VACUUM
   4. governance-guard  (v1.8.0)  [RFC-004] -> 22 Tools | Pure-Google Neon/Hydrogen ANIR Rule Engine & Clean Stdio-EOF IPC Shutdown
 ```
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Standalone Zero-Dependency Verification Harness for RFC-002 (session-guard v2.9.0)
+ * Standalone Zero-Dependency Verification Harness for RFC-002 (session-guard v2.10.0)
  * Author: Tom Zafred (Biomed Systems Limited)
  * Standard: British English (en-GB) | Pure 7-Bit ASCII Output
  */
@@ -17,7 +17,7 @@ const SANDBOX_CONFIG_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'sg_verify_cfg_
 process.env.SESSION_GUARD_CONFIG_DIR = SANDBOX_CONFIG_DIR;
 
 console.log('================================================================================');
-console.log('       STANDALONE VERIFICATION HARNESS: RFC-002 session-guard v2.9.0           ');
+console.log('       STANDALONE VERIFICATION HARNESS: RFC-002 session-guard v2.10.0          ');
 console.log('================================================================================\n');
 
 const SERVER_PATH = path.join(__dirname, 'server.js');
@@ -50,7 +50,7 @@ async function runGate(name, fn) {
   // Gate 2: Server Version, 7-Tool Manifest Parity (5 Model + 2 App-Only) & Stdio JSON-RPC Introspection
   await runGate('1.2 Server Metadata, 7-Tool Manifest Parity (5 Model + 2 App-Only) & Stdio tools/list Parity', () => {
     const content = fs.readFileSync(SERVER_PATH, 'utf8');
-    assert.ok(content.includes('SERVER_VERSION = "2.9.0"'), 'Expected SERVER_VERSION "2.9.0" in server.js');
+    assert.ok(content.includes('SERVER_VERSION = "2.10.0"'), 'Expected SERVER_VERSION "2.10.0" in server.js');
     assert.ok(content.includes('version: SERVER_VERSION'), 'Expected initialize serverInfo.version bound to SERVER_VERSION');
     assert.ok(!content.includes('HEAVY_FLASH_PREFIX_BYTES'), 'Expected legacy HEAVY_FLASH_PREFIX_BYTES removed from server.js');
     assert.ok(!content.includes('PROMO_CUTOFF_MS'), 'Expected obsolete PROMO_CUTOFF_MS removed from server.js');
@@ -298,7 +298,7 @@ async function runGate(name, fn) {
   // Gate 8: ANIR-SG2 Pure Neon/Hydrogen Tiers, Carbon RET Tripwire, 160 KB UP:MIGRATE & Delta Cache Parity (v2.5.0)
   await runGate('1.8 Pure Neon/Hydrogen Tiers, Carbon RET Tripwire, Live Token Tiers & Delta Cache Parity', async () => {
     const srv = require(SERVER_PATH);
-    assert.strictEqual(srv.SERVER_VERSION, '2.9.0');
+    assert.strictEqual(srv.SERVER_VERSION, '2.10.0');
     assert.strictEqual(srv.PROMO_CUTOFF_MS, undefined, 'Obsolete PROMO_CUTOFF_MS must be removed from exports');
     assert.strictEqual(srv.HEAVY_CONTEXT_MIGRATE_BYTES, 160 * 1024, 'Must export HEAVY_CONTEXT_MIGRATE_BYTES = 160 KB');
     assert.strictEqual(srv.HEAVY_HYDROGEN_UPSHIFT_BYTES, 160 * 1024, 'Must export HEAVY_HYDROGEN_UPSHIFT_BYTES alias = 160 KB');
@@ -515,7 +515,7 @@ async function runGate(name, fn) {
       const initReq = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n';
       const initOut = cp.execFileSync(process.execPath, [SERVER_PATH], { input: initReq, encoding: 'utf8', timeout: 15000 });
       const initResp = JSON.parse(initOut.trim().split(/\r?\n/)[0]);
-      assert.strictEqual(initResp.result.serverInfo.version, '2.9.0', 'MCP initialize must report serverInfo.version === 2.9.0');
+      assert.strictEqual(initResp.result.serverInfo.version, '2.10.0', 'MCP initialize must report serverInfo.version === 2.10.0');
     } finally {
       for (const cid of convIds) {
         try { fs.rmSync(path.join(userHome, '.gemini', 'antigravity', 'brain', cid), { recursive: true, force: true }); } catch (_e) { /* ignore mock brain cleanup error */ }
@@ -1304,12 +1304,12 @@ async function runGate(name, fn) {
       });
       assert.strictEqual(closeRes.status, 0, 'require.main rl.on("close") must exit cleanly with status 0');
 
-      // 13g. install.js <=25-line ANIR v2.9.0 SKILL.md + workstation .tmp & mock lineage_ledger self-heal
+      // 13g. install.js <=25-line ANIR v2.10.0 SKILL.md + workstation .tmp & mock lineage_ledger self-heal
       const skillText = installer.buildChatMigrateSkillContent();
       const skillLines = skillText.trim().split(/\r?\n/);
       assert.ok(skillLines.length <= 25, `SKILL.md must stay <= 25 lines, got ${skillLines.length}`);
       assert.ok(
-        skillText.includes('v2.9.0') &&
+        skillText.includes('v2.10.0') &&
         skillText.includes('!ASK_TO_PLAN') &&
         skillText.includes('TURN0_WRONG_MODEL_HALT') &&
         skillText.includes('Gemini 4 Neon (High)') &&
@@ -1318,7 +1318,7 @@ async function runGate(name, fn) {
         skillText.includes('[WAVE_QUEUE]') &&
         skillText.includes('[UNCLOSED_STEP_WARNING]') &&
         !skillText.includes('Carbon'),
-        'install.js chat-migrate SKILL.md must reflect v2.9.0 Neon/Hydrogen ANIR template'
+        'install.js chat-migrate SKILL.md must reflect v2.10.0 Neon/Hydrogen ANIR template'
       );
       assert.strictEqual(
         skillText.includes(String.fromCharCode(0x2014)),
@@ -1724,7 +1724,7 @@ async function runGate(name, fn) {
 
       // 1. initialize capabilities + version parity
       const initRes = await rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'verify-g16', version: '1.0.0' } });
-      assert.strictEqual(initRes.result.serverInfo.version, '2.9.0', 'Expected serverInfo.version 2.9.0');
+      assert.strictEqual(initRes.result.serverInfo.version, '2.10.0', 'Expected serverInfo.version 2.10.0');
       assert.strictEqual(initRes.result.capabilities.tools.listChanged, true, 'Expected capabilities.tools.listChanged=true');
       assert.strictEqual(initRes.result.capabilities.resources.listChanged, true, 'Expected capabilities.resources.listChanged=true');
 
@@ -1755,7 +1755,7 @@ async function runGate(name, fn) {
       assert.ok(scOpen && scOpen.unchanged === false && typeof scOpen.revision === 'string' && scOpen.revision.length === 16, 'Expected structuredContent with 16-char revision');
       assert.strictEqual(scOpen.conversation.id, cid2, `Expected auto-resolved latest conversation ${cid2}, got ${scOpen.conversation.id}`);
       assert.ok(Array.isArray(scOpen.recentConversations) && scOpen.recentConversations.length >= 2, 'Expected recentConversations switcher list');
-      assert.ok(scOpen.dualCap && scOpen.cache && scOpen.host && scOpen.anonymisedDiagnostic, 'Expected full Cockpit sections');
+      assert.ok(scOpen.dualCap && scOpen.cache && scOpen.host && scOpen.plansAndArchives && scOpen.anonymisedDiagnostic, 'Expected full Cockpit sections including plansAndArchives');
 
       // 5. Anonymised diagnostic zero-path / zero-UUID / zero-PII audit
       const diagStr = JSON.stringify(scOpen.anonymisedDiagnostic);
@@ -2260,7 +2260,7 @@ async function runGate(name, fn) {
         }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
       });
 
-      assert.ok(exportCard.includes('SESSION HAND-OFF PACKET EXPORTED (v2.9.0 ANIR)'), `Expected v2.9.0 ANIR export header, got:\n${exportCard}`);
+      assert.ok(exportCard.includes('SESSION HAND-OFF PACKET EXPORTED (v2.10.0 ANIR)'), `Expected v2.10.0 ANIR export header, got:\n${exportCard}`);
       assert.ok(!exportCard.includes('================================================================================'), 'Lean ANIR export card must omit 80-char divider bars');
       assert.ok(exportCard.includes('[WAVE_QUEUE: active=W2'), `Export card must include [WAVE_QUEUE: active=W2], got:\n${exportCard}`);
       assert.ok(exportCard.includes('[UNCLOSED_STEP_WARNING:'), `Export card must surface [UNCLOSED_STEP_WARNING], got:\n${exportCard}`);
@@ -2281,7 +2281,7 @@ async function runGate(name, fn) {
           format: 'anir'
         }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
       });
-      assert.ok(resumeCard.includes('TURN 1 CONTEXT REHYDRATION: ANIR HIGH-DENSITY (v2.9.0)'), `Expected v2.9.0 ANIR resume header, got:\n${resumeCard}`);
+      assert.ok(resumeCard.includes('TURN 1 CONTEXT REHYDRATION: ANIR HIGH-DENSITY (v2.10.0)'), `Expected v2.10.0 ANIR resume header, got:\n${resumeCard}`);
       assert.ok(!resumeCard.includes('================================================================================'), 'Lean ANIR resume card must omit 80-char divider bars');
       assert.ok(resumeCard.includes('[WAVE_QUEUE: active=W2') && resumeCard.includes('[UNCLOSED_STEP_WARNING:'), `Resume card must surface [WAVE_QUEUE] and [UNCLOSED_STEP_WARNING], got:\n${resumeCard}`);
       assert.strictEqual((resumeCard.match(/\[WAVE_QUEUE:/g) || []).length, 1, `Resume card must emit [WAVE_QUEUE: exactly once with zero stale duplicates, got:\n${resumeCard}`);
@@ -2513,7 +2513,7 @@ async function runGate(name, fn) {
         }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
       });
       assert.ok(!passOutput.includes('TURN0_WRONG_MODEL_HALT'), `Matching H4X on Stage 2 Hydrogen must not emit TURN0_WRONG_MODEL_HALT:\n${passOutput}`);
-      assert.ok(passOutput.includes('TURN 1 CONTEXT REHYDRATION: ANIR HIGH-DENSITY (v2.9.0)'), `Expected v2.9.0 resume card:\n${passOutput}`);
+      assert.ok(passOutput.includes('TURN 1 CONTEXT REHYDRATION: ANIR HIGH-DENSITY (v2.10.0)'), `Expected v2.10.0 resume card:\n${passOutput}`);
     } finally {
       if (prevCfg21 === undefined) delete process.env.SESSION_GUARD_CONFIG_DIR;
       else process.env.SESSION_GUARD_CONFIG_DIR = prevCfg21;
@@ -2769,7 +2769,7 @@ async function runGate(name, fn) {
           format: 'anir'
         }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
       });
-      assert.ok(exportWalCard.includes('SESSION HAND-OFF PACKET EXPORTED (v2.9.0 ANIR)'), `Expected v2.9.0 ANIR export header:\n${exportWalCard}`);
+      assert.ok(exportWalCard.includes('SESSION HAND-OFF PACKET EXPORTED (v2.10.0 ANIR)'), `Expected v2.10.0 ANIR export header:\n${exportWalCard}`);
       assert.ok(exportWalCard.includes('DEFECT_DEF_SQL_OPEN'), `Export must surface OPEN P0 defect token from WAL plans.db:\n${exportWalCard}`);
       const pktWal = JSON.parse(fs.readFileSync(path.join(tmpCfg22, 'latest.json'), 'utf8'));
       assert.ok(Array.isArray(pktWal.pending_tasks) && pktWal.pending_tasks[0].includes('DEFECT:DEF-SQL-OPEN-1|P0'), `Export packet must prepend full OPEN P0 defect from WAL plans.db:\n${JSON.stringify(pktWal.pending_tasks)}`);
@@ -2791,8 +2791,66 @@ async function runGate(name, fn) {
           format: 'anir'
         }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
       });
-      assert.ok(resumeWalCard.includes('TURN 1 CONTEXT REHYDRATION: ANIR HIGH-DENSITY (v2.9.0)'), `Expected v2.9.0 ANIR resume header:\n${resumeWalCard}`);
+      assert.ok(resumeWalCard.includes('TURN 1 CONTEXT REHYDRATION: ANIR HIGH-DENSITY (v2.10.0)'), `Expected v2.10.0 ANIR resume header:\n${resumeWalCard}`);
       assert.ok(resumeWalCard.includes('STEP := 3/4'), `Resume [PG_GATE]/[SPRINT_READY] must reflect live WAL step 3/4:\n${resumeWalCard}`);
+      assert.ok(!resumeWalCard.includes('[ARCHIVE_HINT:'), `Resume must omit [ARCHIVE_HINT] when plan_archives is absent:\n${resumeWalCard}`);
+      assert.strictEqual(srv.readArchiveSummaryFromSqlite(ws22, { plansDbPath: dbPath22 }), null, 'readArchiveSummaryFromSqlite must return null when plan_archives table is absent');
+
+      // 5. Wave 2 read-only [ARCHIVE_HINT] parity on fused /resume
+      writerDb.exec(`
+        CREATE TABLE IF NOT EXISTS plan_archives (
+          archive_id TEXT PRIMARY KEY,
+          workspace_hash TEXT NOT NULL,
+          workspace_root TEXT NOT NULL,
+          collection_name TEXT,
+          feature TEXT NOT NULL,
+          retention_mode TEXT NOT NULL,
+          expires_at TEXT,
+          archived_at TEXT NOT NULL
+        ) STRICT;
+      `);
+      assert.strictEqual(srv.readArchiveSummaryFromSqlite(ws22, { plansDbPath: dbPath22 }), null, 'readArchiveSummaryFromSqlite must return null when plan_archives is empty');
+      const soonExp = new Date(Date.now() + 2 * 86400000).toISOString();
+      const nowIso22 = new Date().toISOString();
+      const ws22NormArc = path.resolve(ws22).replace(/\\/g, '/');
+      writerDb.prepare(`
+        INSERT INTO plan_archives (archive_id, workspace_hash, workspace_root, collection_name, feature, retention_mode, expires_at, archived_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run('ARC-GATE22-PIN1', ws22Hash, ws22NormArc, 'LibDiary', 'LibDiary Grid Upgrade', 'permanent', null, nowIso22);
+      writerDb.prepare(`
+        INSERT INTO plan_archives (archive_id, workspace_hash, workspace_root, collection_name, feature, retention_mode, expires_at, archived_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run('ARC-GATE22-ROLL1', ws22Hash, ws22NormArc, null, 'Temp Hotfix', 'rolling', soonExp, nowIso22);
+      const laterExp = new Date(Date.now() + 20 * 86400000).toISOString();
+      writerDb.prepare(`
+        INSERT INTO plan_archives (archive_id, workspace_hash, workspace_root, collection_name, feature, retention_mode, expires_at, archived_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run('ARC-GATE22-ROLL-COLL', ws22Hash, ws22NormArc, 'SupersededOnly', 'Superseded Draft', 'rolling', laterExp, nowIso22);
+
+      const arcSum22 = srv.readArchiveSummaryFromSqlite(ws22, { plansDbPath: dbPath22 });
+      assert.ok(arcSum22 && arcSum22.pinnedCount === 1 && arcSum22.rollingCount === 2 && arcSum22.expiringSoonCount === 1, `Unexpected archive summary: ${JSON.stringify(arcSum22)}`);
+      assert.deepStrictEqual(arcSum22.collections, ['LibDiary']);
+
+      await new Promise((resolve, reject) => {
+        srv.handleExportState({
+          conversation_id: 'parent-gate22-wal-arc',
+          workspace_path: ws22,
+          module_name: 'SQLITE_WAL_ARCHIVE_HINT',
+          completed_milestones: ['Step 2 done'],
+          pending_tasks: ['Execute Step 3'],
+          format: 'anir'
+        }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+      const resumeArcCard = await new Promise((resolve, reject) => {
+        srv.handleGetHealth({
+          conversation_id: convId22,
+          workspace_path: ws22,
+          resume: true,
+          format: 'anir'
+        }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+      assert.ok(resumeArcCard.includes('[ARCHIVE_HINT: TOTAL=3 | PINNED=1 (LibDiary) | ROLLING=2 | EXPIRING_SOON=1]'), `Fused /resume must surface compact [ARCHIVE_HINT] for LibDiary only:\n${resumeArcCard}`);
+      assert.ok(!resumeArcCard.includes('SupersededOnly'), `Rolling collection archive must not appear in [ARCHIVE_HINT] pinned collections:\n${resumeArcCard}`);
     } finally {
       if (writerDb) {
         try { writerDb.close(); } catch (dbCloseErr) { console.warn(`[Gate 22 cleanup] db close: ${dbCloseErr.message}`); }
@@ -2827,11 +2885,360 @@ async function runGate(name, fn) {
     }
   });
 
+  // Gate 23: v2.10.0 Read-Only Plans & Archives WAL Bridge, Revision Cache Invalidation & Cockpit Tab Parity
+  await runGate('1.23 v2.10.0 Read-Only Plans & Archives WAL Bridge, Revision Cache Invalidation & Cockpit Tab Parity', async () => {
+    const crypto = require('node:crypto');
+    const { DatabaseSync } = require('node:sqlite');
+    const srv = require(SERVER_PATH);
+    assert.strictEqual(typeof srv.getPlansDbStatSignature, 'function', 'server.js must export getPlansDbStatSignature');
+    assert.strictEqual(typeof srv.readCockpitPlansAndArchivesFromSqlite, 'function', 'server.js must export readCockpitPlansAndArchivesFromSqlite');
+
+    const tmpCfg23 = fs.mkdtempSync(path.join(os.tmpdir(), 'sg_gate23_cockpit_wal_'));
+    const prevCfg23 = process.env.SESSION_GUARD_CONFIG_DIR;
+    const prevPlansDb23 = process.env.PLANNING_GUARD_PLANS_DB;
+    process.env.SESSION_GUARD_CONFIG_DIR = tmpCfg23;
+
+    const userHome = process.env.USERPROFILE || process.env.HOME || '';
+    const ws23 = path.join(tmpCfg23, 'ws_cockpit_wal');
+    const ws23Norm = path.resolve(ws23).replace(/\\/g, '/');
+    const ws23Hash = crypto.createHash('sha256').update(ws23Norm.toLowerCase()).digest('hex').slice(0, 16);
+    const dbPath23 = path.join(tmpCfg23, 'plans.db');
+    const v1DbPath23 = path.join(tmpCfg23, 'v1_plans.db');
+    const missingDbPath23 = path.join(tmpCfg23, 'missing_plans.db');
+    const healthFile23 = path.join(userHome, '.gemini', 'antigravity', 'session-guard', 'health_status.json');
+    const partHealthFile23 = path.join(userHome, '.gemini', 'antigravity', 'session-guard', `health_status_${ws23Hash}.json`);
+    const backupHealth23 = fs.existsSync(healthFile23) ? fs.readFileSync(healthFile23, 'utf8') : null;
+    const backupPartHealth23 = fs.existsSync(partHealthFile23) ? fs.readFileSync(partHealthFile23, 'utf8') : null;
+    const convId23 = '__gate23_cockpit_wal__';
+    const transcript23 = path.join(userHome, '.gemini', 'antigravity', 'brain', convId23, '.system_generated', 'logs', 'transcript.jsonl');
+    let v1Db = null;
+    let writerDb = null;
+
+    try {
+      fs.mkdirSync(ws23, { recursive: true });
+
+      // 1. Missing plans.db and minimal v1 plans.db fallback safety
+      const missingRes = srv.readCockpitPlansAndArchivesFromSqlite(ws23, { plansDbPath: missingDbPath23 });
+      assert.strictEqual(missingRes.available, false, 'Missing plans.db must return available:false');
+      assert.strictEqual(missingRes.activePlan, null);
+      assert.deepStrictEqual(missingRes.waves, []);
+      assert.deepStrictEqual(missingRes.openDefects, []);
+      assert.strictEqual(missingRes.archives.totalCount, 0);
+      assert.strictEqual(missingRes.jobMetrics.totalJobs, 0);
+
+      v1Db = new DatabaseSync(v1DbPath23);
+      v1Db.exec('CREATE TABLE workspace_state (workspace_hash TEXT PRIMARY KEY, state_json TEXT NOT NULL) STRICT;');
+      v1Db.close();
+      v1Db = null;
+      const v1Res = srv.readCockpitPlansAndArchivesFromSqlite(ws23, { plansDbPath: v1DbPath23 });
+      assert.strictEqual(v1Res.available, true, 'Minimal v1 plans.db with tables must return available:true');
+      assert.strictEqual(v1Res.activePlan, null);
+      assert.strictEqual(v1Res.archives.totalCount, 0);
+      assert.strictEqual(v1Res.invariantsCount, 0);
+      assert.strictEqual(v1Res.baselinesCount, 0);
+
+      // 2. Full Wave 3 plans.db in active WAL mode (writer connection held open)
+      writerDb = new DatabaseSync(dbPath23);
+      writerDb.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE programs (
+          program_id TEXT PRIMARY KEY,
+          workspace_hash TEXT NOT NULL UNIQUE,
+          workspace_root TEXT NOT NULL,
+          feature TEXT NOT NULL,
+          plan_path TEXT,
+          plan_nonce TEXT,
+          plan_version TEXT DEFAULT '4.2',
+          executor_profile TEXT DEFAULT 'hydrogen',
+          working_tree_hash TEXT,
+          workflow_phase TEXT DEFAULT 'EXECUTING',
+          active_wave INTEGER DEFAULT 1,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE waves (
+          wave_id TEXT PRIMARY KEY,
+          program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE,
+          wave_num INTEGER NOT NULL,
+          label TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'PENDING',
+          remediation_pass_count INTEGER NOT NULL DEFAULT 0,
+          plan_nonce TEXT,
+          updated_at TEXT NOT NULL,
+          UNIQUE(program_id, wave_num)
+        ) STRICT;
+        CREATE TABLE steps (
+          step_id TEXT PRIMARY KEY,
+          wave_id TEXT NOT NULL REFERENCES waves(wave_id) ON DELETE CASCADE,
+          program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE,
+          step_num INTEGER NOT NULL,
+          title TEXT NOT NULL,
+          model_tier TEXT NOT NULL DEFAULT 'HYDROGEN_HIGH',
+          status TEXT NOT NULL DEFAULT 'PENDING',
+          completed_at TEXT,
+          UNIQUE(wave_id, step_num)
+        ) STRICT;
+        CREATE TABLE defects (
+          defect_id TEXT PRIMARY KEY,
+          program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE,
+          workspace_hash TEXT NOT NULL,
+          severity TEXT NOT NULL,
+          status TEXT NOT NULL,
+          wave_num INTEGER,
+          step_num INTEGER,
+          target_file TEXT,
+          summary TEXT NOT NULL,
+          source TEXT,
+          created_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE plan_archives (
+          archive_id TEXT PRIMARY KEY,
+          workspace_hash TEXT NOT NULL,
+          workspace_root TEXT NOT NULL,
+          collection_name TEXT,
+          feature TEXT NOT NULL,
+          wave_num INTEGER NOT NULL DEFAULT 1,
+          total_waves INTEGER NOT NULL DEFAULT 1,
+          status TEXT NOT NULL,
+          retention_mode TEXT NOT NULL,
+          ttl_days INTEGER,
+          expires_at TEXT,
+          executor_profile TEXT DEFAULT 'hydrogen',
+          steps_total INTEGER NOT NULL DEFAULT 0,
+          steps_completed INTEGER NOT NULL DEFAULT 0,
+          defects_caught INTEGER NOT NULL DEFAULT 0,
+          defects_resolved INTEGER NOT NULL DEFAULT 0,
+          compression_codec TEXT NOT NULL DEFAULT 'raw',
+          raw_bytes INTEGER NOT NULL DEFAULT 0,
+          stored_bytes INTEGER NOT NULL DEFAULT 0,
+          archived_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE job_metrics (
+          metric_id TEXT PRIMARY KEY,
+          workspace_hash TEXT NOT NULL,
+          workspace_root TEXT,
+          feature TEXT,
+          wave_num INTEGER NOT NULL DEFAULT 1,
+          executor_profile TEXT,
+          steps_total INTEGER NOT NULL DEFAULT 0,
+          first_pass_steps INTEGER NOT NULL DEFAULT 0,
+          retry_count INTEGER NOT NULL DEFAULT 0,
+          amendments_count INTEGER NOT NULL DEFAULT 0,
+          remediation_passes INTEGER NOT NULL DEFAULT 0,
+          defects_caught INTEGER NOT NULL DEFAULT 0,
+          defects_resolved INTEGER NOT NULL DEFAULT 0,
+          slice_cache_hits INTEGER NOT NULL DEFAULT 0,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          completed_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE file_risk_stats (
+          workspace_hash TEXT NOT NULL,
+          target_file TEXT NOT NULL,
+          touch_count INTEGER NOT NULL DEFAULT 0,
+          retry_count INTEGER NOT NULL DEFAULT 0,
+          rollback_count INTEGER NOT NULL DEFAULT 0,
+          defect_count INTEGER NOT NULL DEFAULT 0,
+          last_defect_severity TEXT,
+          last_event_at TEXT NOT NULL,
+          PRIMARY KEY (workspace_hash, target_file)
+        ) STRICT;
+        CREATE TABLE module_invariants (
+          invariant_id TEXT PRIMARY KEY,
+          workspace_hash TEXT NOT NULL,
+          workspace_root TEXT NOT NULL,
+          active INTEGER NOT NULL DEFAULT 1
+        ) STRICT;
+        CREATE TABLE ui_baselines (
+          baseline_id TEXT PRIMARY KEY,
+          workspace_hash TEXT NOT NULL,
+          workspace_root TEXT NOT NULL
+        ) STRICT;
+      `);
+
+      const progId23 = `PRG-${ws23Hash}`;
+      const nowIso23 = new Date().toISOString();
+      const soonExp23 = new Date(Date.now() + 2 * 86400000).toISOString();
+      writerDb.prepare(`
+        INSERT INTO programs (program_id, workspace_hash, workspace_root, feature, plan_path, plan_nonce, plan_version, executor_profile, working_tree_hash, workflow_phase, active_wave, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(progId23, ws23Hash, ws23Norm, 'Cockpit WAL Parity Feature', path.join(ws23, 'plan.md'), 'nonce_g23', '4.2', 'hydrogen', 'treehash23', 'EXECUTING', 2, nowIso23, nowIso23);
+
+      writerDb.prepare('INSERT INTO waves (wave_id, program_id, wave_num, label, status, remediation_pass_count, plan_nonce, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+        `${progId23}:W1`, progId23, 1, 'Wave 1 Core', 'XPLAN_PASSED', 1, 'nonce_w1', nowIso23
+      );
+      writerDb.prepare('INSERT INTO waves (wave_id, program_id, wave_num, label, status, remediation_pass_count, plan_nonce, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+        `${progId23}:W2`, progId23, 2, 'Wave 2 Cockpit Parity', 'ACTIVE', 0, 'nonce_g23', nowIso23
+      );
+
+      writerDb.prepare('INSERT INTO steps (step_id, wave_id, program_id, step_num, title, model_tier, status, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+        `${progId23}:W2:S1`, `${progId23}:W2`, progId23, 1, 'Extend WAL Reader', 'HYDROGEN_HIGH', 'COMPLETED', nowIso23
+      );
+      writerDb.prepare('INSERT INTO steps (step_id, wave_id, program_id, step_num, title, model_tier, status, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+        `${progId23}:W2:S2`, `${progId23}:W2`, progId23, 2, 'Build Cockpit UI', 'HYDROGEN_HIGH', 'IN_PROGRESS', null
+      );
+
+      writerDb.prepare('INSERT INTO defects (defect_id, program_id, workspace_hash, severity, status, wave_num, step_num, target_file, summary, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        'DEF-G23-OPEN', progId23, ws23Hash, 'P1', 'OPEN', 2, 2, 'mcps/session-guard/server.js', 'Verify WAL stat invalidation', 'xplan', nowIso23
+      );
+      writerDb.prepare('INSERT INTO defects (defect_id, program_id, workspace_hash, severity, status, wave_num, step_num, target_file, summary, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        'DEF-G23-DONE', progId23, ws23Hash, 'P2', 'RESOLVED', 1, 1, 'mcps/session-guard/verify.js', 'Closed defect', 'xplan', nowIso23
+      );
+
+      writerDb.prepare(`
+        INSERT INTO plan_archives (archive_id, workspace_hash, workspace_root, collection_name, feature, wave_num, total_waves, status, retention_mode, ttl_days, expires_at, executor_profile, steps_total, steps_completed, defects_caught, defects_resolved, compression_codec, raw_bytes, stored_bytes, archived_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run('ARC-G23-PIN', ws23Hash, ws23Norm, 'CockpitSuite', 'Pinned Wave 1', 1, 2, 'XPLAN_PASSED', 'permanent', null, null, 'hydrogen', 4, 4, 1, 1, 'zlib', 4000, 1000, nowIso23);
+      writerDb.prepare(`
+        INSERT INTO plan_archives (archive_id, workspace_hash, workspace_root, collection_name, feature, wave_num, total_waves, status, retention_mode, ttl_days, expires_at, executor_profile, steps_total, steps_completed, defects_caught, defects_resolved, compression_codec, raw_bytes, stored_bytes, archived_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run('ARC-G23-ROLL', ws23Hash, ws23Norm, null, 'Rolling Draft', 2, 2, 'SUPERSEDED', 'rolling', 30, soonExp23, 'hydrogen', 2, 1, 0, 0, 'raw', 1000, 1000, nowIso23);
+
+      writerDb.prepare(`
+        INSERT INTO job_metrics (metric_id, workspace_hash, workspace_root, feature, wave_num, executor_profile, steps_total, first_pass_steps, retry_count, amendments_count, remediation_passes, defects_caught, defects_resolved, slice_cache_hits, duration_ms, completed_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run('MET-G23-1', ws23Hash, ws23Norm, 'Wave 1 Core', 1, 'hydrogen', 4, 3, 1, 0, 1, 1, 1, 2, 12000, nowIso23);
+
+      writerDb.prepare(`
+        INSERT INTO file_risk_stats (workspace_hash, target_file, touch_count, retry_count, rollback_count, defect_count, last_defect_severity, last_event_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(ws23Hash, 'mcps/session-guard/server.js', 5, 1, 0, 1, 'P1', nowIso23);
+
+      writerDb.prepare('INSERT INTO module_invariants (invariant_id, workspace_hash, workspace_root, active) VALUES (?, ?, ?, ?)').run(
+        'INV-G23-ACT', ws23Hash, ws23Norm, 1
+      );
+      writerDb.prepare('INSERT INTO module_invariants (invariant_id, workspace_hash, workspace_root, active) VALUES (?, ?, ?, ?)').run(
+        'INV-G23-OFF', ws23Hash, ws23Norm, 0
+      );
+      writerDb.prepare('INSERT INTO ui_baselines (baseline_id, workspace_hash, workspace_root) VALUES (?, ?, ?)').run(
+        'BASE-G23-1', ws23Hash, ws23Norm
+      );
+
+      const bridgeData = srv.readCockpitPlansAndArchivesFromSqlite(ws23, { plansDbPath: dbPath23 });
+      assert.strictEqual(bridgeData.available, true);
+      assert.ok(bridgeData.activePlan && bridgeData.activePlan.feature === 'Cockpit WAL Parity Feature');
+      assert.strictEqual(bridgeData.activePlan.activeWave, 2);
+      assert.strictEqual(bridgeData.activePlan.stepsTotal, 2);
+      assert.strictEqual(bridgeData.activePlan.stepsCompleted, 1);
+      assert.strictEqual(bridgeData.waves.length, 2);
+      assert.strictEqual(bridgeData.openDefects.length, 1);
+      assert.strictEqual(bridgeData.openDefects[0].id, 'DEF-G23-OPEN');
+      assert.strictEqual(bridgeData.archives.totalCount, 2);
+      assert.strictEqual(bridgeData.archives.pinnedCount, 1);
+      assert.strictEqual(bridgeData.archives.rollingCount, 1);
+      assert.strictEqual(bridgeData.archives.expiringSoonCount, 1);
+      assert.deepStrictEqual(bridgeData.archives.collections, ['CockpitSuite']);
+      assert.strictEqual(bridgeData.archives.savingsPct, 60);
+      assert.strictEqual(bridgeData.jobMetrics.totalJobs, 1);
+      assert.strictEqual(bridgeData.jobMetrics.avgFirstPassRatePct, 75);
+      assert.strictEqual(bridgeData.hotspots.length, 1);
+      assert.strictEqual(bridgeData.hotspots[0].targetFile, 'mcps/session-guard/server.js');
+      assert.strictEqual(bridgeData.invariantsCount, 1);
+      assert.strictEqual(bridgeData.baselinesCount, 1);
+
+      // 3. buildCockpitSnapshot WAL invalidation vs unchanged:true + zero-PII anonymisedDiagnostic
+      fs.mkdirSync(path.dirname(transcript23), { recursive: true });
+      fs.writeFileSync(transcript23, JSON.stringify({
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (High). </USER_SETTINGS_CHANGE>\nresume'
+      }) + '\n', 'utf8');
+
+      process.env.PLANNING_GUARD_PLANS_DB = dbPath23;
+      const sigBefore = srv.getPlansDbStatSignature({ plansDbPath: dbPath23 });
+      assert.ok(!sigBefore.startsWith('missing|'), `Expected live plans.db stat signature, got ${sigBefore}`);
+
+      const snap1 = srv.buildCockpitSnapshot({ conversation_id: convId23, workspace_path: ws23, plansDbPath: dbPath23 });
+      assert.strictEqual(snap1.unchanged, false);
+      assert.strictEqual(snap1.serverVersion, '2.10.0');
+      assert.ok(snap1.plansAndArchives && snap1.plansAndArchives.available === true);
+      assert.strictEqual(snap1.plansAndArchives.openDefects.length, 1);
+      assert.strictEqual(snap1.anonymisedDiagnostic.plansDbAvailable, true);
+      assert.strictEqual(snap1.anonymisedDiagnostic.openDefectsCount, 1);
+      assert.strictEqual(snap1.anonymisedDiagnostic.pinnedArchivesCount, 1);
+      assert.strictEqual(snap1.anonymisedDiagnostic.rollingArchivesCount, 1);
+      assert.strictEqual(snap1.anonymisedDiagnostic.totalJobsMetrics, 1);
+
+      const diagJson23 = JSON.stringify(snap1.anonymisedDiagnostic);
+      assert.ok(!/[A-Za-z]:[\\/]/.test(diagJson23) && !diagJson23.includes('/Users/') && !diagJson23.includes('/home/'), `anonymisedDiagnostic leaked path: ${diagJson23}`);
+      assert.ok(!diagJson23.includes(ws23Hash) && !diagJson23.includes(convId23) && !diagJson23.includes('Cockpit WAL Parity Feature'), `anonymisedDiagnostic leaked workspace/feature PII: ${diagJson23}`);
+
+      const snapIdle = srv.buildCockpitSnapshot({
+        conversation_id: convId23,
+        workspace_path: ws23,
+        plansDbPath: dbPath23,
+        last_revision: snap1.revision
+      });
+      assert.strictEqual(snapIdle.unchanged, true, 'Idle Cockpit refresh must return unchanged:true');
+      assert.strictEqual(snapIdle.revision, snap1.revision);
+
+      // Write a new defect via WAL without checkpointing so plans.db-wal stat signature changes
+      writerDb.prepare('INSERT INTO defects (defect_id, program_id, workspace_hash, severity, status, wave_num, step_num, target_file, summary, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        'DEF-G23-WAL2', progId23, ws23Hash, 'P0', 'OPEN', 2, 2, 'scripts/build_session_cockpit.js', 'Second WAL defect triggers invalidation', 'xplan', new Date().toISOString()
+      );
+      const sigAfter = srv.getPlansDbStatSignature({ plansDbPath: dbPath23 });
+      assert.notStrictEqual(sigAfter, sigBefore, 'WAL write must alter getPlansDbStatSignature');
+
+      const snapAfterWal = srv.buildCockpitSnapshot({
+        conversation_id: convId23,
+        workspace_path: ws23,
+        plansDbPath: dbPath23,
+        last_revision: snap1.revision
+      });
+      assert.strictEqual(snapAfterWal.unchanged, false, 'WAL write must invalidate Cockpit revision cache');
+      assert.notStrictEqual(snapAfterWal.revision, snap1.revision);
+      assert.strictEqual(snapAfterWal.plansAndArchives.openDefects.length, 2);
+      assert.strictEqual(snapAfterWal.anonymisedDiagnostic.openDefectsCount, 2);
+
+      // 4. cockpit.html Plans & Archives tab + v2.10.0 parity
+      const cockpitHtml = srv.readCockpitHtml();
+      assert.ok(cockpitHtml.includes('Plans & Archives'), 'cockpit.html must include Plans & Archives tab label');
+      assert.ok(cockpitHtml.includes('panelPlansArchives'), 'cockpit.html must include #panelPlansArchives');
+      assert.ok(cockpitHtml.includes('plansAndArchives'), 'cockpit.html must bind plansAndArchives');
+      assert.ok(cockpitHtml.includes('v2.10.0'), 'cockpit.html must display v2.10.0');
+      assert.ok(cockpitHtml.includes('role="tablist"'), 'cockpit.html must expose accessible role="tablist"');
+      assert.strictEqual(cockpitHtml.includes('innerHTML'), false, 'cockpit.html must avoid innerHTML');
+      assert.strictEqual(cockpitHtml.includes(String.fromCharCode(0x2014)), false, 'cockpit.html must not contain em-dash characters');
+    } finally {
+      if (v1Db) {
+        try { v1Db.close(); } catch (v1CloseErr) { console.warn(`[Gate 23 cleanup] v1Db close: ${v1CloseErr.message}`); }
+      }
+      if (writerDb) {
+        try { writerDb.close(); } catch (dbCloseErr) { console.warn(`[Gate 23 cleanup] db close: ${dbCloseErr.message}`); }
+      }
+      if (prevCfg23 === undefined) delete process.env.SESSION_GUARD_CONFIG_DIR;
+      else process.env.SESSION_GUARD_CONFIG_DIR = prevCfg23;
+      if (prevPlansDb23 === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+      else process.env.PLANNING_GUARD_PLANS_DB = prevPlansDb23;
+      try {
+        fs.rmSync(path.join(userHome, '.gemini', 'antigravity', 'brain', convId23), { recursive: true, force: true });
+      } catch (brainErr) {
+        console.warn(`[Gate 23 cleanup] failed to remove brain dir: ${brainErr.message}`);
+      }
+      if (backupHealth23 !== null) {
+        try { fs.writeFileSync(healthFile23, backupHealth23, 'utf8'); } catch (healthErr) { console.warn(`[Gate 23 cleanup] health restore: ${healthErr.message}`); }
+      } else {
+        try { if (fs.existsSync(healthFile23)) fs.unlinkSync(healthFile23); } catch (healthErr) { console.warn(`[Gate 23 cleanup] health unlink: ${healthErr.message}`); }
+      }
+      if (backupPartHealth23 !== null) {
+        try { fs.writeFileSync(partHealthFile23, backupPartHealth23, 'utf8'); } catch (partErr) { console.warn(`[Gate 23 cleanup] part health restore: ${partErr.message}`); }
+      } else {
+        try { if (fs.existsSync(partHealthFile23)) fs.unlinkSync(partHealthFile23); } catch (partErr) { console.warn(`[Gate 23 cleanup] part health unlink: ${partErr.message}`); }
+      }
+      try {
+        fs.rmSync(tmpCfg23, { recursive: true, force: true });
+      } catch (rmErr) {
+        console.warn(`[Gate 23 cleanup] failed to remove temp dir: ${rmErr.message}`);
+      }
+    }
+  });
+
   try { fs.rmSync(SANDBOX_CONFIG_DIR, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
 
   console.log('\n================================================================================');
   console.log(`TOTAL GATES: ${total} | PASSED: ${passed} | FAILED: ${total - passed} | SUCCESS RATE: ${((passed / total) * 100).toFixed(1)}%`);
-  console.log('Sponsored by Biomed Systems Limited (UK) · Enterprise MCP Advisory (ENQ-AUDIT | ENQ-MCP | ENQ-FLEET)');
+  console.log('Sponsored by Biomed Systems Limited (UK) - Enterprise MCP Advisory (ENQ-AUDIT | ENQ-MCP | ENQ-FLEET)');
   console.log('Direct 1-Click Commercial Dispatch via https://biobanking.co.uk/contact | https://gist.github.com/Tom-Zafred');
   console.log('================================================================================\n');
 

@@ -27,7 +27,7 @@ const readline = require("readline");
 const crypto = require("crypto");
 const { pathToFileURL } = require("url");
 
-const SERVER_VERSION = "2.9.0";
+const SERVER_VERSION = "2.10.0";
 const PARENT_PID_AT_BOOT = process.ppid;
 const HOST_MEMORY_TTL_MS = 60000;
 const HEAVY_CONTEXT_MIGRATE_BYTES = 160 * 1024;
@@ -2959,6 +2959,398 @@ function readPlanningStateFromSqlite(wsPath, opts = {}) {
   }
 }
 
+function getPlansDbStatSignature(opts = {}) {
+  try {
+    const plansDbPath = resolvePlansDbPath(opts);
+    if (!plansDbPath) return "no_db_path";
+    let dbPart = "missing";
+    if (fs.existsSync(plansDbPath)) {
+      const st = fs.statSync(plansDbPath);
+      dbPart = `${st.mtimeMs}:${st.size}`;
+    }
+    const walPath = `${plansDbPath}-wal`;
+    let walPart = "no_wal";
+    if (fs.existsSync(walPath)) {
+      const wst = fs.statSync(walPath);
+      walPart = `${wst.mtimeMs}:${wst.size}`;
+    }
+    return `${dbPart}|${walPart}`;
+  } catch (_) {
+    return "stat_error";
+  }
+}
+
+function buildEmptyPlansAndArchives() {
+  return {
+    available: false,
+    activePlan: null,
+    waves: [],
+    openDefects: [],
+    archives: {
+      totalCount: 0,
+      pinnedCount: 0,
+      rollingCount: 0,
+      expiringSoonCount: 0,
+      collections: [],
+      rawBytesTotal: 0,
+      storedBytesTotal: 0,
+      savingsPct: 0,
+      rows: []
+    },
+    jobMetrics: {
+      totalJobs: 0,
+      avgFirstPassRatePct: 0,
+      totalRetries: 0,
+      totalDefectsCaught: 0,
+      totalDefectsResolved: 0,
+      recent: []
+    },
+    hotspots: [],
+    invariantsCount: 0,
+    baselinesCount: 0
+  };
+}
+
+function readCockpitPlansAndArchivesFromSqlite(wsPath, opts = {}) {
+  const out = buildEmptyPlansAndArchives();
+  try {
+    if (!wsPath || typeof wsPath !== "string") return out;
+    const plansDbPath = resolvePlansDbPath(opts);
+    if (!plansDbPath || !fs.existsSync(plansDbPath)) return out;
+    const DatabaseSync = getSessionSqliteDatabaseSync();
+    if (!DatabaseSync) return out;
+
+    const normLower = path.resolve(wsPath).toLowerCase().replace(/\\/g, "/");
+    const wsHash = hashWorkspacePath(wsPath);
+    if (!wsHash) return out;
+
+    let db = null;
+    try {
+      db = new DatabaseSync(plansDbPath, { readOnly: true });
+      const tblRows = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all();
+      const tables = new Set(tblRows.map(r => r && r.name).filter(Boolean));
+      if (tables.size === 0) return out;
+      out.available = true;
+
+      let prog = null;
+      if (tables.has("programs")) {
+        prog = db.prepare(`
+          SELECT program_id, workspace_hash, workspace_root, feature, plan_path, plan_nonce,
+                 plan_version, executor_profile, working_tree_hash, workflow_phase, active_wave, updated_at
+          FROM programs
+          WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
+          ORDER BY updated_at DESC
+          LIMIT 1
+        `).get(wsHash, normLower);
+      }
+
+      if (prog) {
+        const activeWave = Number(prog.active_wave || 1);
+        let stepRows = [];
+        if (tables.has("steps") && tables.has("waves")) {
+          stepRows = db.prepare(`
+            SELECT s.step_num, s.title, s.model_tier, s.status, s.completed_at
+            FROM steps s
+            JOIN waves w ON w.wave_id = s.wave_id
+            WHERE s.program_id = ? AND w.wave_num = ?
+            ORDER BY s.step_num ASC
+          `).all(prog.program_id, activeWave);
+        }
+        out.activePlan = {
+          programId: prog.program_id,
+          feature: prog.feature || "",
+          workflowPhase: prog.workflow_phase || "DISCUSSION",
+          executorProfile: prog.executor_profile || "hydrogen",
+          activeWave,
+          planVersion: prog.plan_version || "4.2",
+          planNonce: prog.plan_nonce || "",
+          workingTreeHash: prog.working_tree_hash || "",
+          planPath: prog.plan_path || "",
+          updatedAt: prog.updated_at || "",
+          stepsTotal: stepRows.length,
+          stepsCompleted: stepRows.filter(s => s && s.status === "COMPLETED").length,
+          steps: stepRows.map(s => ({
+            stepNum: Number(s.step_num || 0),
+            title: String(s.title || ""),
+            modelTier: String(s.model_tier || ""),
+            status: String(s.status || "PENDING")
+          }))
+        };
+
+        if (tables.has("waves")) {
+          const waveRows = db.prepare(`
+            SELECT wave_num, label, status, remediation_pass_count, plan_nonce, updated_at
+            FROM waves
+            WHERE program_id = ?
+            ORDER BY wave_num ASC
+          `).all(prog.program_id);
+          out.waves = waveRows.map(w => ({
+            waveNum: Number(w.wave_num || 1),
+            label: String(w.label || ""),
+            status: String(w.status || "PENDING"),
+            passCount: Number(w.remediation_pass_count || 0),
+            updatedAt: w.updated_at || ""
+          }));
+        }
+      }
+
+      if (tables.has("defects")) {
+        const defectRows = tables.has("programs")
+          ? db.prepare(`
+              SELECT d.defect_id, d.severity, d.status, d.wave_num, d.step_num, d.target_file, d.summary, d.source, d.created_at
+              FROM defects d
+              LEFT JOIN programs p ON p.program_id = d.program_id
+              WHERE d.status = 'OPEN'
+                AND (d.workspace_hash = ? OR LOWER(REPLACE(p.workspace_root, '\\', '/')) = ?)
+              ORDER BY d.severity ASC, d.created_at DESC
+              LIMIT 25
+            `).all(wsHash, normLower)
+          : db.prepare(`
+              SELECT defect_id, severity, status, wave_num, step_num, target_file, summary, source, created_at
+              FROM defects
+              WHERE status = 'OPEN' AND workspace_hash = ?
+              ORDER BY severity ASC, created_at DESC
+              LIMIT 25
+            `).all(wsHash);
+        out.openDefects = defectRows.map(d => ({
+          id: d.defect_id,
+          severity: d.severity || "P1",
+          status: d.status || "OPEN",
+          waveNum: d.wave_num != null ? Number(d.wave_num) : null,
+          stepNum: d.step_num != null ? Number(d.step_num) : null,
+          targetFile: d.target_file || "",
+          summary: d.summary || "",
+          source: d.source || "",
+          createdAt: d.created_at || ""
+        }));
+      }
+
+      if (tables.has("plan_archives")) {
+        const archRows = db.prepare(`
+          SELECT archive_id, collection_name, feature, wave_num, total_waves, status,
+                 retention_mode, ttl_days, expires_at, executor_profile,
+                 steps_total, steps_completed, defects_caught, defects_resolved,
+                 compression_codec, raw_bytes, stored_bytes, archived_at
+          FROM plan_archives
+          WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
+          ORDER BY archived_at DESC
+        `).all(wsHash, normLower);
+
+        let pinnedCount = 0;
+        let rollingCount = 0;
+        let expiringSoonCount = 0;
+        let rawBytesTotal = 0;
+        let storedBytesTotal = 0;
+        const collSet = new Set();
+        const soonCutoffMs = Date.now() + (7 * 86400000);
+        for (const r of archRows) {
+          if (!r) continue;
+          rawBytesTotal += Number(r.raw_bytes || 0);
+          storedBytesTotal += Number(r.stored_bytes || 0);
+          if (r.collection_name && String(r.collection_name).trim()) {
+            collSet.add(String(r.collection_name).trim());
+          }
+          if (r.retention_mode === "permanent") {
+            pinnedCount++;
+          } else {
+            rollingCount++;
+            if (r.expires_at) {
+              const expMs = Date.parse(r.expires_at);
+              if (Number.isFinite(expMs) && expMs <= soonCutoffMs) {
+                expiringSoonCount++;
+              }
+            }
+          }
+        }
+        const savingsPct = rawBytesTotal > 0
+          ? Math.max(0, Math.round(((rawBytesTotal - storedBytesTotal) / rawBytesTotal) * 100))
+          : 0;
+        out.archives = {
+          totalCount: archRows.length,
+          pinnedCount,
+          rollingCount,
+          expiringSoonCount,
+          collections: Array.from(collSet).sort(),
+          rawBytesTotal,
+          storedBytesTotal,
+          savingsPct,
+          rows: archRows.slice(0, 15).map(r => ({
+            archiveId: r.archive_id,
+            collectionName: r.collection_name || "",
+            feature: r.feature || "",
+            waveNum: Number(r.wave_num || 1),
+            totalWaves: Number(r.total_waves || 1),
+            status: r.status || "",
+            retentionMode: r.retention_mode || "rolling",
+            ttlDays: r.ttl_days != null ? Number(r.ttl_days) : null,
+            expiresAt: r.expires_at || null,
+            stepsTotal: Number(r.steps_total || 0),
+            stepsCompleted: Number(r.steps_completed || 0),
+            defectsCaught: Number(r.defects_caught || 0),
+            defectsResolved: Number(r.defects_resolved || 0),
+            codec: r.compression_codec || "raw",
+            rawBytes: Number(r.raw_bytes || 0),
+            storedBytes: Number(r.stored_bytes || 0),
+            archivedAt: r.archived_at || ""
+          }))
+        };
+      }
+
+      if (tables.has("job_metrics")) {
+        const agg = db.prepare(`
+          SELECT COUNT(*) AS total_jobs,
+                 COALESCE(SUM(steps_total), 0) AS steps_sum,
+                 COALESCE(SUM(first_pass_steps), 0) AS fp_sum,
+                 COALESCE(SUM(retry_count), 0) AS retries_sum,
+                 COALESCE(SUM(defects_caught), 0) AS caught_sum,
+                 COALESCE(SUM(defects_resolved), 0) AS resolved_sum
+          FROM job_metrics
+          WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
+        `).get(wsHash, normLower);
+        const recentRows = db.prepare(`
+          SELECT metric_id, feature, wave_num, executor_profile, steps_total, first_pass_steps,
+                 retry_count, amendments_count, remediation_passes, defects_caught, defects_resolved,
+                 slice_cache_hits, duration_ms, completed_at
+          FROM job_metrics
+          WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
+          ORDER BY completed_at DESC
+          LIMIT 10
+        `).all(wsHash, normLower);
+        const stepsSum = Number((agg && agg.steps_sum) || 0);
+        const fpSum = Number((agg && agg.fp_sum) || 0);
+        out.jobMetrics = {
+          totalJobs: Number((agg && agg.total_jobs) || 0),
+          avgFirstPassRatePct: stepsSum > 0 ? Math.round((fpSum / stepsSum) * 100) : 0,
+          totalRetries: Number((agg && agg.retries_sum) || 0),
+          totalDefectsCaught: Number((agg && agg.caught_sum) || 0),
+          totalDefectsResolved: Number((agg && agg.resolved_sum) || 0),
+          recent: recentRows.map(m => ({
+            metricId: m.metric_id,
+            feature: m.feature || "",
+            waveNum: Number(m.wave_num || 1),
+            executorProfile: m.executor_profile || "hydrogen",
+            stepsTotal: Number(m.steps_total || 0),
+            firstPassSteps: Number(m.first_pass_steps || 0),
+            retryCount: Number(m.retry_count || 0),
+            amendmentsCount: Number(m.amendments_count || 0),
+            remediationPasses: Number(m.remediation_passes || 0),
+            defectsCaught: Number(m.defects_caught || 0),
+            defectsResolved: Number(m.defects_resolved || 0),
+            sliceCacheHits: Number(m.slice_cache_hits || 0),
+            durationMs: Number(m.duration_ms || 0),
+            completedAt: m.completed_at || ""
+          }))
+        };
+      }
+
+      if (tables.has("file_risk_stats")) {
+        const hsRows = db.prepare(`
+          SELECT target_file, touch_count, retry_count, rollback_count, defect_count, last_defect_severity, last_event_at
+          FROM file_risk_stats
+          WHERE workspace_hash = ?
+          ORDER BY defect_count DESC, rollback_count DESC, retry_count DESC, touch_count DESC
+          LIMIT 5
+        `).all(wsHash);
+        out.hotspots = hsRows.map(h => ({
+          targetFile: h.target_file || "",
+          touchCount: Number(h.touch_count || 0),
+          retryCount: Number(h.retry_count || 0),
+          rollbackCount: Number(h.rollback_count || 0),
+          defectCount: Number(h.defect_count || 0),
+          lastDefectSeverity: h.last_defect_severity || null,
+          lastEventAt: h.last_event_at || ""
+        }));
+      }
+
+      if (tables.has("module_invariants")) {
+        const invRow = db.prepare(`
+          SELECT COUNT(*) AS cnt
+          FROM module_invariants
+          WHERE (workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?) AND active = 1
+        `).get(wsHash, normLower);
+        out.invariantsCount = Number((invRow && invRow.cnt) || 0);
+      }
+
+      if (tables.has("ui_baselines")) {
+        const baseRow = db.prepare(`
+          SELECT COUNT(*) AS cnt
+          FROM ui_baselines
+          WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
+        `).get(wsHash, normLower);
+        out.baselinesCount = Number((baseRow && baseRow.cnt) || 0);
+      }
+
+      return out;
+    } finally {
+      if (db) {
+        try { db.close(); } catch (_) {}
+      }
+    }
+  } catch (_) {
+    return out;
+  }
+}
+
+function readArchiveSummaryFromSqlite(wsPath, opts = {}) {
+  try {
+    if (!wsPath || typeof wsPath !== "string") return null;
+    const plansDbPath = resolvePlansDbPath(opts);
+    if (!plansDbPath || !fs.existsSync(plansDbPath)) return null;
+    const DatabaseSync = getSessionSqliteDatabaseSync();
+    if (!DatabaseSync) return null;
+
+    const normLower = path.resolve(wsPath).toLowerCase().replace(/\\/g, "/");
+    const wsHash = hashWorkspacePath(wsPath);
+    let db = null;
+    try {
+      db = new DatabaseSync(plansDbPath, { readOnly: true });
+      const tbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'plan_archives'").get();
+      if (!tbl) return null;
+      const rows = db.prepare(`
+        SELECT collection_name, retention_mode, expires_at
+        FROM plan_archives
+        WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
+      `).all(wsHash, normLower);
+      if (!Array.isArray(rows) || rows.length === 0) return null;
+
+      let pinnedCount = 0;
+      let rollingCount = 0;
+      let expiringSoonCount = 0;
+      const collSet = new Set();
+      const soonCutoffMs = Date.now() + (7 * 86400000);
+      for (const r of rows) {
+        if (r && r.retention_mode === "permanent") {
+          pinnedCount++;
+          if (r.collection_name && String(r.collection_name).trim()) {
+            collSet.add(String(r.collection_name).trim());
+          }
+        } else {
+          rollingCount++;
+          if (r && r.expires_at) {
+            const expMs = Date.parse(r.expires_at);
+            if (Number.isFinite(expMs) && expMs <= soonCutoffMs) {
+              expiringSoonCount++;
+            }
+          }
+        }
+      }
+      return {
+        totalCount: rows.length,
+        pinnedCount,
+        rollingCount,
+        collections: Array.from(collSet).sort(),
+        expiringSoonCount
+      };
+    } finally {
+      if (db) {
+        try { db.close(); } catch (_) {}
+      }
+    }
+  } catch (_) {
+    return null;
+  }
+}
+
 function loadPlanningGuardWorkspaceState(wsPath, opts = {}) {
   let jsonState = null;
   let jsonUpdatedMs = 0;
@@ -3806,6 +4198,16 @@ function handleResumeState(args, callback) {
     if (liveUnclosed) {
       sprintNotice += `\n[UNCLOSED_STEP_WARNING: ${liveUnclosed}]`;
     }
+    const archiveSummary = evalWsPath ? readArchiveSummaryFromSqlite(evalWsPath) : null;
+    if (archiveSummary && archiveSummary.totalCount > 0) {
+      const collPart = archiveSummary.collections.length > 0
+        ? ` (${archiveSummary.collections.slice(0, 4).join(",")})`
+        : "";
+      const expPart = archiveSummary.expiringSoonCount > 0
+        ? ` | EXPIRING_SOON=${archiveSummary.expiringSoonCount}`
+        : "";
+      sprintNotice += `\n[ARCHIVE_HINT: TOTAL=${archiveSummary.totalCount} | PINNED=${archiveSummary.pinnedCount}${collPart} | ROLLING=${archiveSummary.rollingCount}${expPart}]`;
+    }
 
     let resumeCard;
     if (format === "json") {
@@ -4188,11 +4590,13 @@ function buildCockpitSnapshot(args = {}) {
       statSig = `${st.mtimeMs}:${st.size}`;
     } catch (_) {}
   }
+  const plansDbStatSig = getPlansDbStatSignature(reqArgs);
+  const combinedStatSig = `${statSig}|${plansDbStatSig}`;
 
   const revCacheKey = `${targetConvId || "auto"}|${wsPath}`;
   if (lastRevision) {
     const fastHit = cockpitRevisionCache.get(revCacheKey);
-    if (fastHit && fastHit.revision === lastRevision && fastHit.statSig === statSig && (Date.now() - fastHit.cachedAtMs) < COCKPIT_TELEMETRY_TTL_MS) {
+    if (fastHit && fastHit.revision === lastRevision && fastHit.statSig === combinedStatSig && (Date.now() - fastHit.cachedAtMs) < COCKPIT_TELEMETRY_TTL_MS) {
       return {
         revision: fastHit.revision,
         unchanged: true,
@@ -4224,6 +4628,7 @@ function buildCockpitSnapshot(args = {}) {
   const { baseline, diet, fetchedAtMs } = getCachedContextTelemetry(modelTierCode, wsPath);
   const recentConversations = listRecentConversations(8);
   const quickFiles = resolveCockpitQuickFiles(wsPath);
+  const plansAndArchives = readCockpitPlansAndArchivesFromSqlite(wsPath, reqArgs);
 
   const livePromptTokens = Number(hSnap.livePromptTokens || econ.livePromptTokens || 0);
   const econCeil = Number((hSnap.dualCap && hSnap.dualCap.economicCeilingTokens) || econ.ceilTokens || 180000);
@@ -4253,7 +4658,8 @@ function buildCockpitSnapshot(args = {}) {
 
   const revSeed = [
     activeConvId,
-    statSig,
+    combinedStatSig,
+    plansDbStatSig,
     (memEntry && memEntry.functionalDigest) || sg2Line,
     fixedOverheadTokens,
     hostCompLimit,
@@ -4265,7 +4671,7 @@ function buildCockpitSnapshot(args = {}) {
 
   cockpitRevisionCache.set(revCacheKey, {
     revision,
-    statSig,
+    statSig: combinedStatSig,
     conversationId: activeConvId,
     cachedAtMs: Date.now()
   });
@@ -4317,7 +4723,12 @@ function buildCockpitSnapshot(args = {}) {
     walStatus,
     tokenDietSkillsCount: Number((diet && diet.skillsCount) || 0),
     tokenDietMcpCount: Number((diet && diet.mcpServersCount) || 0),
-    tokenDietLazySavingsTokens: Number((diet && diet.lazyVsEagerSavedTokens) || 0)
+    tokenDietLazySavingsTokens: Number((diet && diet.lazyVsEagerSavedTokens) || 0),
+    plansDbAvailable: Boolean(plansAndArchives && plansAndArchives.available),
+    openDefectsCount: Array.isArray(plansAndArchives && plansAndArchives.openDefects) ? plansAndArchives.openDefects.length : 0,
+    pinnedArchivesCount: Number((plansAndArchives && plansAndArchives.archives && plansAndArchives.archives.pinnedCount) || 0),
+    rollingArchivesCount: Number((plansAndArchives && plansAndArchives.archives && plansAndArchives.archives.rollingCount) || 0),
+    totalJobsMetrics: Number((plansAndArchives && plansAndArchives.jobMetrics && plansAndArchives.jobMetrics.totalJobs) || 0)
   };
 
   return {
@@ -4386,6 +4797,7 @@ function buildCockpitSnapshot(args = {}) {
     },
     quickFiles,
     recentConversations,
+    plansAndArchives,
     anonymisedDiagnostic
   };
 }
@@ -4693,6 +5105,9 @@ module.exports = {
   detectUnclosedStepWarning,
   resolveResumeCandidateFile,
   readPlanningStateFromSqlite,
+  getPlansDbStatSignature,
+  readCockpitPlansAndArchivesFromSqlite,
+  readArchiveSummaryFromSqlite,
   loadPlanningGuardWorkspaceState,
   readOpenPlanningDefects,
   checkMcpProcessStaleness,

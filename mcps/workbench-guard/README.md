@@ -17,10 +17,10 @@ This component is part of the **Google Antigravity Enterprise Architecture Fleet
 
 | Component | Focus / Architecture | Version | Standalone Gist | Turnkey 1-Line Remote Bootstrap |
 | :--- | :--- | :---: | :---: | :--- |
-| **Universal Fleet Suite** | Full Fleet Orchestrator (`/agyfleet`) | `v2.4.0` | [`e8529ed3`](https://gist.github.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d/raw/install.js \| node` |
+| **Universal Fleet Suite** | Full Fleet Orchestrator (`/agyfleet`) | `v2.5.0` | [`e8529ed3`](https://gist.github.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d/raw/install.js \| node` |
 | **RFC-001: workbench-guard** | Fast Toolchain, Diff-Scoped Gate & Multi-Wave XPLAN Audit | `v1.11.0` | [`770b1de8`](https://gist.github.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7/raw/install.js \| node` |
-| **RFC-002: session-guard** | Live Token Context Watchdog, SEP-1865 Cockpit, Wave Handoff & SQLite WAL Reader | `v2.9.0` | [`fd61ce85`](https://gist.github.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6/raw/install.js \| node` |
-| **RFC-003: planning-guard** | Flat 8-File SQLite `plans.db` v3 & ANIR-ISA v5.0 Plan VM, Step DAG, FTS5 Defect Memory & 12 Tools | `v5.0.0` | [`8b9baeb3`](https://gist.github.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e/raw/install.js \| node` |
+| **RFC-002: session-guard** | Live Token Context Watchdog, SEP-1865 Cockpit, Wave Handoff & SQLite WAL Reader | `v2.10.0` | [`fd61ce85`](https://gist.github.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6/raw/install.js \| node` |
+| **RFC-003: planning-guard** | Flat 8-File SQLite `plans.db` v4 (`file_hash_cache`), ANIR-ISA v5.0 Plan VM, Named Archives, Invariants, UI Baselines & 13 Tools | `v5.1.0` | [`8b9baeb3`](https://gist.github.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e/raw/install.js \| node` |
 | **RFC-004: governance-guard** | 3-Tier Enterprise ANIR Rule Engine | `v1.8.0` | [`7be8e3ef`](https://gist.github.com/Tom-Zafred/7be8e3efcf9b76d27945eaa3dc44ae49) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/7be8e3efcf9b76d27945eaa3dc44ae49/raw/install.js \| node` |
 
 ---

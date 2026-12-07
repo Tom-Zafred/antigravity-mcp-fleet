@@ -1,7 +1,7 @@
 # Antigravity Universal Fleet Suite (/agyfleet)
 
 **Document Identifier**: `RFC-AGY-2026-UNIVERSAL-FLEET-SUITE`  
-**Version**: `2.4.0`  
+**Version**: `2.5.0`  
 **Author**: Tom Zafred  
 **Originating Research Sponsor**: Biomed Systems Limited (UK)  
 **Status**: Implemented & Operational  
@@ -18,10 +18,10 @@ This component is part of the **Google Antigravity Enterprise Architecture Fleet
 
 | Component | Focus / Architecture | Version | Standalone Gist | Turnkey 1-Line Remote Bootstrap |
 | :--- | :--- | :---: | :---: | :--- |
-| **Universal Fleet Suite** | Full Fleet Orchestrator (`/agyfleet`) | `v2.4.0` | [`e8529ed3`](https://gist.github.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d/raw/install.js \| node` |
+| **Universal Fleet Suite** | Full Fleet Orchestrator (`/agyfleet`) | `v2.5.0` | [`e8529ed3`](https://gist.github.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d/raw/install.js \| node` |
 | **RFC-001: workbench-guard** | Fast Toolchain, Diff-Scoped Gate & Multi-Wave XPLAN Audit | `v1.11.0` | [`770b1de8`](https://gist.github.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7/raw/install.js \| node` |
-| **RFC-002: session-guard** | Live Token Context Watchdog, SEP-1865 Cockpit, Wave Handoff & SQLite WAL Reader | `v2.9.0` | [`fd61ce85`](https://gist.github.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6/raw/install.js \| node` |
-| **RFC-003: planning-guard** | Flat 8-File SQLite `plans.db` v3 & ANIR-ISA v5.0 Plan VM, Step DAG, FTS5 Defect Memory & 12 Tools | `v5.0.0` | [`8b9baeb3`](https://gist.github.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e/raw/install.js \| node` |
+| **RFC-002: session-guard** | Live Token Context Watchdog, SEP-1865 Cockpit Plans & Archives, Wave Handoff & SQLite WAL Bridge | `v2.10.0` | [`fd61ce85`](https://gist.github.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6/raw/install.js \| node` |
+| **RFC-003: planning-guard** | Flat 8-File SQLite `plans.db` v4 (`file_hash_cache`), ANIR-ISA v5.0 Plan VM, Named Archives, Invariants, UI Baselines & 13 Tools | `v5.1.0` | [`8b9baeb3`](https://gist.github.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e/raw/install.js \| node` |
 | **RFC-004: governance-guard** | 3-Tier Enterprise ANIR Rule Engine | `v1.8.0` | [`7be8e3ef`](https://gist.github.com/Tom-Zafred/7be8e3efcf9b76d27945eaa3dc44ae49) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/7be8e3efcf9b76d27945eaa3dc44ae49/raw/install.js \| node` |
 
 ---
@@ -36,10 +36,10 @@ As autonomous AI coding agents operating within Google Antigravity and the broad
 3. **Aimless Execution Drift**: Agents executing unaligned, non-deterministic tasks without human-in-the-loop review, or falsifying synthetic test approval.
 4. **Governance & Multi-Repository Drift**: In multi-repository enterprise environments, prompt rules drift, hardlinks sever upon Git branch checkout, and deterministic, attributable audit trails across distributed engineering teams are lost.
 
-To solve this four-part crisis, the **Antigravity Defensive Fleet** was engineered as four specialised, standalone Model Context Protocol servers operating as a **deterministic control plane wrapping a probabilistic LLM** (`68` registered tools total):
+To solve this four-part crisis, the **Antigravity Defensive Fleet** was engineered as four specialised, standalone Model Context Protocol servers operating as a **deterministic control plane wrapping a probabilistic LLM** (`69` registered tools total):
 - **`workbench-guard` (RFC-001, `27` tools)**: Sub-millisecond LRU search caching, compiler gating, heuristic/structural symbol scanning, asset minification, and 256-bit HMAC execution receipts.
-- **`session-guard` (RFC-002, `7` tools)**: Real-time context watchdog, incremental delta byte scanning, SEP-1865 cockpit, and turnkey session continuity (`/migrate`).
-- **`planning-guard` (RFC-003, `12` tools)**: Deterministic two-stage planning gate with flat 8-file SQLite `plans.db` (`pg_db.js`), `112` exports, cascading DAG rollbacks, defect ledger, 256-bit HMAC receipt enforcement, and automatic post-job `VACUUM`.
+- **`session-guard` (RFC-002, `7` tools)**: Real-time context watchdog, incremental delta byte scanning, SEP-1865 cockpit with Plans & Archives WAL bridge, and turnkey session continuity (`/migrate`).
+- **`planning-guard` (RFC-003, `13` tools)**: Deterministic two-stage planning gate with flat 8-file SQLite `plans.db` v4 (`pg_db.js`, `file_hash_cache`), `112` exports, cascading DAG rollbacks, defect ledger, named plan archives (`planning_archive`), module invariants, UI baselines, 256-bit HMAC receipt enforcement, and automatic post-job archival + `VACUUM`.
 - **`governance-guard` (RFC-004, `22` tools)**: Multi-repository ANIR rule compilation, hardlink synchronisation, and zero-touch pre-commit sentinels.
 
 The **Universal `/agyfleet` Suite Engine** provides the unified, friction-free delivery pipeline, autonomous lifecycle management, and legal protection framework for the entire fleet in a single 1-line turnkey command.
@@ -157,7 +157,7 @@ Unlike naive scripts that overwrite files indiscriminately, `/agyfleet update` i
 
 The `/agyfleet doctor` diagnostic pipeline executes five deterministic checks (failing truthfully with non-zero exit code when any check fails):
 1. **Daemon Connectivity**: Spawns each registered MCP via standard input/output (`stdio`) and requires a real JSON-RPC 2.0 `initialize` response (`responded === true`) within the handshake timeout.
-2. **Tool Schema Validation**: Validates deployed `.json` tool schemas (`name` + `parameters`) on disk against all registered tools declared in `FLEET_MANIFEST` (`68` tools across the four servers: `27` + `7` + `12` + `22`).
+2. **Tool Schema Validation**: Validates deployed `.json` tool schemas (`name` + `parameters`) on disk against all registered tools declared in `FLEET_MANIFEST` (`69` tools across the four servers: `27` + `7` + `13` + `22`).
 3. **Hardlink Integrity**: Inspects local `AGENTS.md` in the active working directory and fails if `nlink === 1` (standalone copy rather than hardlink); passes when hardlinked (`nlink > 1`) or unmanaged.
 4. **Developer Toolchain Path Audit**: Verifies Node.js runtime `>= v18` (required) and checks system `PATH` for optional `rg` (Ripgrep, with native Node fallback if absent).
 5. **Config JSON Sanitisation**: Verifies that `mcp_config.json` exists, parses as valid JSON without corruption, and has at least one registered Fleet Guard (`registered.length > 0`).

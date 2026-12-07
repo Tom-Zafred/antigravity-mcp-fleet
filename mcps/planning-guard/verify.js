@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Standalone Zero-Dependency Verification Harness for RFC-003 (planning-guard v5.0.0)
+ * Standalone Zero-Dependency Verification Harness for RFC-003 (planning-guard v5.1.0)
  * Author: Tom Zafred (Biomed Systems Limited)
  * Standard: British English (en-GB) | Pure 7-Bit ASCII Output
  */
@@ -27,7 +27,7 @@ if (ISOLATED_PLANS_DB) {
 }
 
 console.log('================================================================================');
-console.log('        STANDALONE VERIFICATION HARNESS: RFC-003 planning-guard v5.0.0          ');
+console.log('        STANDALONE VERIFICATION HARNESS: RFC-003 planning-guard v5.1.0          ');
 console.log('================================================================================\n');
 
 const SERVER_PATH = path.join(__dirname, 'server.js');
@@ -63,15 +63,15 @@ runGate('1.1 Zero-Syntax-Error Node.js Compilation', () => {
 });
 
 // Gate 2: Server Version & Tool Manifest Count
-runGate('1.2 Server Metadata (v5.0.0) & 12-Tool Manifest Parity', () => {
+runGate('1.2 Server Metadata (v5.1.0) & 13-Tool Manifest Parity', () => {
   const serverContent = fs.readFileSync(SERVER_PATH, 'utf8');
   const allContent = readAllRuntimeSources();
-  assert.ok(serverContent.includes("SERVER_VERSION = '5.0.0'"), 'Expected SERVER_VERSION = 5.0.0 in server.js');
+  assert.ok(serverContent.includes("SERVER_VERSION = '5.1.0'"), 'Expected SERVER_VERSION = 5.1.0 in server.js');
   assert.ok(!allContent.includes('PROMO_CUTOFF_MS'), 'Obsolete PROMO_CUTOFF_MS must be removed from runtime modules');
   assert.ok(allContent.includes('BLOAT_THRESHOLD_BYTES = 350 * 1024'), 'Flat BLOAT_THRESHOLD_BYTES = 350 KB must exist in runtime modules');
   assert.ok(allContent.includes('STAGE_1_DISCUSSION'), 'Expected STAGE_1_DISCUSSION state logic in runtime modules');
   const toolMatches = serverContent.match(/name:\s*['"]planning_[a-z_]+['"]/g) || [];
-  assert.strictEqual(toolMatches.length, 12, `Expected 12 tools in TOOLS manifest, found ${toolMatches.length}`);
+  assert.strictEqual(toolMatches.length, 13, `Expected 13 tools in TOOLS manifest, found ${toolMatches.length}`);
   const toolsMatch = serverContent.match(/const TOOLS = (\[[\s\S]*?\n\]);/);
   assert.ok(toolsMatch, 'Expected self-contained const TOOLS = [...] literal in server.js');
   const initReq = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {} } });
@@ -97,7 +97,7 @@ runGate('1.2 Server Metadata (v5.0.0) & 12-Tool Manifest Parity', () => {
     }
   }
   assert.ok(Array.isArray(parsedTools), 'Expected JSON-RPC tools/list array from planning-guard server.js');
-  assert.strictEqual(parsedTools.length, 12, 'stdio tools/list must yield all 12 tools');
+  assert.strictEqual(parsedTools.length, 13, 'stdio tools/list must yield all 13 tools');
   const cplanTool = parsedTools.find(t => t.name === 'planning_cplan');
   assert.ok(cplanTool && cplanTool.inputSchema && cplanTool.inputSchema.properties && cplanTool.inputSchema.properties.executor_profile && Array.isArray(cplanTool.inputSchema.properties.executor_profile.enum) && cplanTool.inputSchema.properties.executor_profile.enum.includes('neon_high'), 'planning_cplan executor_profile enum must include neon_high');
   const stepFailTool = parsedTools.find(t => t.name === 'planning_step_fail');
@@ -207,7 +207,7 @@ runGate('1.7 CLI Flag Engine (--version Exit 0)', () => {
   assert.strictEqual(verRes.status, 0, `Expected --version exit 0, got ${verRes.status}`);
   assert.ok(!String(verRes.stderr || '').includes('ExperimentalWarning'), `--version must emit zero ExperimentalWarning on stderr (got: ${verRes.stderr})`);
   const out = String(verRes.stdout || '').trim();
-  assert.strictEqual(out, 'planning-guard v5.0.0', `Expected 'planning-guard v5.0.0', got '${out}'`);
+  assert.strictEqual(out, 'planning-guard v5.1.0', `Expected 'planning-guard v5.1.0', got '${out}'`);
 });
 
 // Gate 8: Bounded Sprint Engine & Idiot-Proof Command Coercion
@@ -389,7 +389,7 @@ runGate('1.11 Live Workstation 15-File Parity, GEMINI.md Invariants & Zero Orpha
     const gContent = fs.readFileSync(geminiMdPath, 'utf8');
     assert.ok((gContent.includes('Blind-Spot / Edge-Case Countermeasures') || gContent.includes('Blind-Spot Countermeasures')) && gContent.includes('"go <N>"'), 'GEMINI.md must contain PF-1 & Bounded Sprint invariants');
     if (shouldVerifyLiveHost) {
-      assert.ok(gContent.includes('RFC-003 v5.0.0') && gContent.includes('Neon') && (gContent.includes('HYDROGEN_XHIGH') || gContent.includes('Hydrogen')), 'GEMINI.md must reflect RFC-003 v5.0.0 Neon/Hydrogen invariants');
+      assert.ok(gContent.includes('RFC-003 v5.1.0') && gContent.includes('Neon') && (gContent.includes('HYDROGEN_XHIGH') || gContent.includes('Hydrogen')), 'GEMINI.md must reflect RFC-003 v5.1.0 Neon/Hydrogen invariants');
     }
   }
 });
@@ -405,7 +405,7 @@ runGate('1.12 Live Workstation Daemon Freshness Audit', () => {
   const wsServer = path.join(wsDir, 'server.js');
   if (fs.existsSync(wsServer)) {
     const wsContent = fs.readFileSync(wsServer, 'utf8');
-    assert.ok(wsContent.includes("SERVER_VERSION = '5.0.0'"), 'Installed workstation server.js must be v5.0.0');
+    assert.ok(wsContent.includes("SERVER_VERSION = '5.1.0'"), 'Installed workstation server.js must be v5.1.0');
   }
 });
 
@@ -1041,7 +1041,7 @@ runGate('1.17 RFC-003 v3.3.0 3-Tier Step-Model Governor, ANIR Bytecode Linker & 
       transcript_path: mockTranscript,
       workspace_path: mockWs
     });
-    assert.ok(!cplanOk.isError && cplanOk.content[0].text.includes('[HUD | FLIGHT_DECK v5.0.0'), 'planning_cplan must emit Flight-Deck v5.0.0 HUD');
+    assert.ok(!cplanOk.isError && cplanOk.content[0].text.includes('[HUD | FLIGHT_DECK v5.1.0'), 'planning_cplan must emit Flight-Deck v5.1.0 HUD');
 
     // BS-14 + Neutral Enterprise Heavy Classifier
     assert.strictEqual(
@@ -3856,9 +3856,9 @@ runGate('1.28 RFC-003 v3.7.0 ANIR-Plan v4.1, Quick-Fix Fast-Path, Hygiene/Sweep 
 
     // (10) Compressed GEMINI.md invariant template budget in install.js
     const instSrc = fs.readFileSync(path.join(__dirname, 'install.js'), 'utf8');
-    const invM = instSrc.match(/# PLANNING GUARD INVARIANTS \(RFC-003 v5\.0\.0[\s\S]*?endTag/);
+    const invM = instSrc.match(/# PLANNING GUARD INVARIANTS \(RFC-003 v5\.1\.0[\s\S]*?endTag/);
     assert.ok(invM && invM[0].length < 2100, `Compressed GEMINI.md invariants template must stay compact (<2100 chars, got ${invM ? invM[0].length : 0})`);
-    assert.ok(instSrc.includes('RFC-003 v5.0.0') && instSrc.includes('quick_fix') && instSrc.includes('OPERATOR_OPTIONS'), 'install.js must include v5.0.0, quick_fix, and OPERATOR_OPTIONS invariants');
+    assert.ok(instSrc.includes('RFC-003 v5.1.0') && instSrc.includes('quick_fix') && instSrc.includes('OPERATOR_OPTIONS'), 'install.js must include v5.1.0, quick_fix, and OPERATOR_OPTIONS invariants');
   } finally {
     try { if (fs.existsSync(mockWs)) fs.rmSync(mockWs, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
     try { if (fs.existsSync(mockStateFile)) fs.unlinkSync(mockStateFile); } catch (cleanupErr) { void cleanupErr; }
@@ -4373,10 +4373,10 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     console.error(`  [Gate ${total}] 1.21 Loopback-Guarded RefreshMcpServers & Timeout Fallback... FAILED [ERR] (${elapsed}ms): ${err.message}`);
   }
 
-  // Gate 30 (Async): RFC-003 v5.0.0 Flat 8-File Modularisation, Acyclic DAG, 112-Export Parity & 8-File Hot-Reload Eviction
+  // Gate 30 (Async): RFC-003 v5.1.0 Flat 8-File Modularisation, Acyclic DAG, 112-Export Parity & 8-File Hot-Reload Eviction
   total++;
   const g30Start = Date.now();
-  const g30Name = '1.30 RFC-003 v5.0.0 Flat 8-File Modularisation, Acyclic DAG, 112-Export Parity and 8-File Hot-Reload Eviction';
+  const g30Name = '1.30 RFC-003 v5.1.0 Flat 8-File Modularisation, Acyclic DAG, 112-Export Parity and 8-File Hot-Reload Eviction';
   try {
     const osMod = require('node:os');
     const srv = require(SERVER_PATH);
@@ -4411,7 +4411,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
         }
       }
     }
-    assert.strictEqual(Object.keys(pgHandlers.TOOL_HANDLERS).length, 12, 'pg_handlers.TOOL_HANDLERS must register all 12 tools');
+    assert.strictEqual(Object.keys(pgHandlers.TOOL_HANDLERS).length, 13, 'pg_handlers.TOOL_HANDLERS must register all 13 tools');
     for (const t of srv.TOOLS) {
       assert.strictEqual(typeof pgHandlers.TOOL_HANDLERS[t.name], 'function', `pg_handlers.TOOL_HANDLERS missing handler for ${t.name}`);
     }
@@ -4464,8 +4464,8 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
       assert.ok(Object.prototype.hasOwnProperty.call(srv, key) && srv[key] !== undefined, `Missing or undefined server.js export: ${key}`);
     }
     assert.strictEqual(srv.fileSha256Cache, pgState.fileSha256Cache, 'server.js fileSha256Cache must be identical Map reference to pg_state.js');
-    assert.strictEqual(srv.SERVER_VERSION, '5.0.0', 'server.js SERVER_VERSION must be 5.0.0');
-    assert.strictEqual(pgState.SERVER_VERSION, '5.0.0', 'pg_state.js SERVER_VERSION must be 5.0.0');
+    assert.strictEqual(srv.SERVER_VERSION, '5.1.0', 'server.js SERVER_VERSION must be 5.1.0');
+    assert.strictEqual(pgState.SERVER_VERSION, '5.1.0', 'pg_state.js SERVER_VERSION must be 5.1.0');
     assert.deepStrictEqual([...srv.RUNTIME_MODULE_FILES], RUNTIME_FILES, 'RUNTIME_MODULE_FILES must match 8-file runtime topology');
 
     // 3. install.js Fail-Fast 7-Module-Before-server.js Atomic Deployment Audit
@@ -4516,7 +4516,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
       });
 
       const initRes = await sendRpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientInfo: { name: 'verify-hotreload-test' } } });
-      assert.strictEqual(initRes.result.serverInfo.version, '5.0.0', 'Live stdio initialize must report v5.0.0');
+      assert.strictEqual(initRes.result.serverInfo.version, '5.1.0', 'Live stdio initialize must report v5.1.0');
 
       const probeBefore = await sendRpc({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: '__hot_reload_probe__', arguments: {} } });
       assert.strictEqual(probeBefore.result.content[0].text, 'Unknown tool: __hot_reload_probe__', 'Pre-reload probe must match baseline handler');
@@ -6395,7 +6395,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
       transcript_path: txNeon37,
       workspace_path: tmpWs37
     });
-    assert.ok(!pass37.isError && pass37.content[0].text.includes('[SQLITE_CLEANUP: PURGED_AND_VACUUMED | WAL_TRUNCATED=true'), `Final-wave xplan PASS must purge & VACUUM SQLite (got: ${pass37.content[0].text})`);
+    assert.ok(!pass37.isError && /\[SQLITE_CLEANUP: PURGED(?:_AND_VACUUMED)? \| WAL_TRUNCATED=true/.test(pass37.content[0].text), `Final-wave xplan PASS must purge SQLite cleanly (got: ${pass37.content[0].text})`);
     assert.strictEqual(srv37.countOpenDefectsInSqlite(tmpWs37), 0, 'SQLite must have 0 open defects after xplan PASS');
     const verifyCleanDb = srv37.openPlansDb(tmpPlansDb37);
     const remainingProgs = verifyCleanDb.prepare('SELECT COUNT(*) AS cnt FROM programs').get();
@@ -6956,7 +6956,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     rawV2.close();
 
     const migratedDb39 = pgDb39.openPlansDb(v2DbPath39);
-    assert.strictEqual(Number(migratedDb39.prepare('PRAGMA user_version').get().user_version), 3, 'v2 DB must migrate to user_version=3');
+    assert.strictEqual(Number(migratedDb39.prepare('PRAGMA user_version').get().user_version), pgDb39.PLANS_DB_SCHEMA_VERSION, `v2 DB must migrate to user_version=${pgDb39.PLANS_DB_SCHEMA_VERSION}`);
     const stepCols39 = migratedDb39.prepare('PRAGMA table_info(steps)').all().map(c => c.name);
     assert.ok(stepCols39.includes('is_stale') && stepCols39.includes('stale_reason'), 'v2->v3 migration must add steps.is_stale and steps.stale_reason');
     const v3Tables39 = migratedDb39.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(t => t.name);
@@ -7120,7 +7120,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
       status: 'RESOLVED',
       resolution: 'FIXED'
     }], { dbPath: tmpPlansDb39 });
-    const cleanRes39 = pgDb39.cleanupCompletedJob(tmpWs39, { dbPath: tmpPlansDb39 });
+    const cleanRes39 = pgDb39.cleanupCompletedJob(tmpWs39, { dbPath: tmpPlansDb39, forceVacuum: true });
     assert.strictEqual(cleanRes39.ok && cleanRes39.vacuumed, true, 'cleanupCompletedJob must vacuum DB cleanly');
     const postVacDb39 = pgDb39.openPlansDb(tmpPlansDb39);
     const progCnt39 = postVacDb39.prepare('SELECT COUNT(*) AS cnt FROM programs').get();
@@ -7181,8 +7181,8 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     const sgDefects39 = sgSrv39.readOpenPlanningDefects(tmpWs39);
     assert.ok(Array.isArray(sgDefects39) && sgDefects39.some(d => d.id === 'DEF-39sgopen'), `session-guard readOpenPlanningDefects must read OPEN defects from plans.db in readOnly WAL mode (got: ${JSON.stringify(sgDefects39)})`);
 
-    // (g) 112 server.js exports, 12 tools, zero ExperimentalWarning
-    assert.strictEqual(srv39.TOOLS.length, 12, `Expected 12 MCP tools, got ${srv39.TOOLS.length}`);
+    // (g) 112 server.js exports, 13 tools, zero ExperimentalWarning
+    assert.strictEqual(srv39.TOOLS.length, 13, `Expected 13 MCP tools, got ${srv39.TOOLS.length}`);
     assert.strictEqual(Object.keys(srv39).length, 112, `Expected 112 server.js exports, got ${Object.keys(srv39).length}`);
     const sgVerProc = cp39.spawnSync(process.execPath, [sgServerPath39, '--version'], { encoding: 'utf8', windowsHide: true });
     assert.strictEqual(sgVerProc.status, 0, 'session-guard --version must exit 0');
@@ -7321,6 +7321,939 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     try { if (manifestFile39 && fs.existsSync(manifestFile39)) fs.unlinkSync(manifestFile39); } catch (cleanupErr) { void cleanupErr; }
     try { if (waveDir39 && fs.existsSync(waveDir39)) fs.rmSync(waveDir39, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
     try { srv39.clearWorkspaceBackups(tmpWs39); } catch (cleanupErr) { void cleanupErr; }
+  }
+
+  // Gate 40 (Async): RFC-003 v5.1.0 Schema v4 Engine, External-Content FTS5, Statement Cache, SQLite-Primary Fast-Path, Hotspots & Job Metrics
+  total++;
+  const g40Start = Date.now();
+  const g40Name = '1.40 RFC-003 v5.1.0 Schema v4 Engine, External-Content FTS5, Statement Cache, SQLite-Primary Fast-Path, Hotspots & Job Metrics';
+  const os40 = require('node:os');
+  const crypto40 = require('node:crypto');
+  const { DatabaseSync: SqliteSync40 } = require('node:sqlite');
+  const tmpWs40 = fs.mkdtempSync(path.join(os40.tmpdir(), 'pg_v510_g40_'));
+  const tmpWs40Sql = path.join(tmpWs40, 'sqlite_only_ws');
+  fs.mkdirSync(tmpWs40Sql, { recursive: true });
+  const tmpStateDir40 = fs.mkdtempSync(path.join(os40.tmpdir(), 'pg_v510_state40_'));
+  const tmpPlansDb40 = path.join(tmpStateDir40, 'plans_g40.db');
+  const srv40 = require(SERVER_PATH);
+  const pgDb40 = require(path.join(__dirname, 'pg_db.js'));
+  const pgState40 = require(path.join(__dirname, 'pg_state.js'));
+  const prevPlansDbEnv40 = process.env.PLANNING_GUARD_PLANS_DB;
+  const prevDefectsEnv40 = process.env.PLANNING_GUARD_DEFECT_LEDGER;
+  const prevSgDefEnv40 = process.env.SESSION_GUARD_DEFECT_LEDGER;
+  const prevSqliteOnlyEnv40 = process.env.PLANNING_GUARD_SQLITE_ONLY;
+  const wsHash40 = crypto40.createHash('sha256').update(tmpWs40.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
+  const wsHash40Sql = crypto40.createHash('sha256').update(tmpWs40Sql.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
+  const home40 = os40.homedir();
+  const stateFile40 = path.join(home40, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash40}.json`);
+  const stateFile40Sql = path.join(home40, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash40Sql}.json`);
+  const manifestFile40 = srv40.getSprintManifestPath(tmpWs40);
+  const manifestFile40Sql = srv40.getSprintManifestPath(tmpWs40Sql);
+  const waveDir40 = srv40.getWaveManifestDir(tmpWs40);
+  const waveDir40Sql = srv40.getWaveManifestDir(tmpWs40Sql);
+  try {
+    process.env.PLANNING_GUARD_PLANS_DB = tmpPlansDb40;
+    process.env.PLANNING_GUARD_DEFECT_LEDGER = path.join(tmpStateDir40, 'defect_ledger_40.jsonl');
+    process.env.SESSION_GUARD_DEFECT_LEDGER = path.join(tmpStateDir40, 'sg_defects_40.jsonl');
+    delete process.env.PLANNING_GUARD_SQLITE_ONLY;
+
+    // (a) v1 (user_version=0) 7-table DB auto-migration via ensurePlansDbMigrated() + v3 defect_history row preservation
+    const v1DbPath40 = path.join(tmpStateDir40, 'legacy_v1_g40.db');
+    const rawV1 = new SqliteSync40(v1DbPath40);
+    rawV1.exec(`
+      CREATE TABLE programs (program_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL UNIQUE, workspace_root TEXT NOT NULL, feature TEXT NOT NULL, plan_path TEXT, plan_view_path TEXT, plan_nonce TEXT, plan_version TEXT DEFAULT '4.2', executor_profile TEXT DEFAULT 'hydrogen', working_tree_hash TEXT, workflow_phase TEXT DEFAULT 'PLAN_LOCKED', active_wave INTEGER DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE waves (wave_id TEXT PRIMARY KEY, program_id TEXT NOT NULL, wave_num INTEGER NOT NULL, label TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'PENDING', remediation_pass_count INTEGER NOT NULL DEFAULT 0, plan_path TEXT, plan_nonce TEXT, conversation_id TEXT, updated_at TEXT NOT NULL);
+      CREATE TABLE steps (step_id TEXT PRIMARY KEY, wave_id TEXT NOT NULL, program_id TEXT NOT NULL, step_num INTEGER NOT NULL, title TEXT NOT NULL, model_tier TEXT NOT NULL DEFAULT 'HYDROGEN_HIGH', status TEXT NOT NULL DEFAULT 'PENDING', verify_cmd TEXT, fast_verify_cmd TEXT, contract_text TEXT, assert_text TEXT, probe_text TEXT, hygiene_text TEXT, sweep_text TEXT, complete_flags_json TEXT, summary TEXT, completed_at TEXT);
+      CREATE TABLE ops (op_id TEXT PRIMARY KEY, step_id TEXT NOT NULL, program_id TEXT NOT NULL, op_code TEXT NOT NULL, verb TEXT NOT NULL, target_file TEXT NOT NULL, start_line INTEGER, end_line INTEGER, anchor_text TEXT, spec_text TEXT, status TEXT NOT NULL DEFAULT 'PENDING');
+      CREATE TABLE step_companions (companion_id TEXT PRIMARY KEY, step_id TEXT NOT NULL, program_id TEXT NOT NULL, companion_file TEXT NOT NULL, companion_kind TEXT NOT NULL DEFAULT 'AUTO', source_file TEXT);
+      CREATE TABLE defects (defect_id TEXT PRIMARY KEY, program_id TEXT NOT NULL, workspace_hash TEXT NOT NULL, severity TEXT NOT NULL DEFAULT 'P1', status TEXT NOT NULL DEFAULT 'OPEN', wave_num INTEGER, step_num INTEGER, target_file TEXT, summary TEXT NOT NULL, source TEXT DEFAULT 'planning-guard', remediation_op_id TEXT, resolution TEXT, created_at TEXT NOT NULL, resolved_at TEXT);
+      CREATE TABLE receipts (receipt_id TEXT PRIMARY KEY, program_id TEXT NOT NULL, step_id TEXT, step_num INTEGER NOT NULL, status TEXT NOT NULL, command TEXT, passed_count INTEGER DEFAULT 0, failed_count INTEGER DEFAULT 0, working_tree_hash TEXT, receipt_sig TEXT, created_at TEXT NOT NULL);
+      INSERT INTO programs (program_id, workspace_hash, workspace_root, feature, created_at, updated_at) VALUES ('PRG-v1g40', 'v1g40hash', '/tmp/v1g40', 'Legacy V1 Preserved', '2026-01-01', '2026-01-01');
+      PRAGMA user_version = 0;
+    `);
+    rawV1.close();
+
+    const migV1Res = pgDb40.ensurePlansDbMigrated(v1DbPath40);
+    assert.ok(migV1Res && migV1Res.ok && migV1Res.migrated && migV1Res.userVersion === 4, `v1 DB must migrate to user_version=4 (got: ${JSON.stringify(migV1Res)})`);
+    const migV1Idem = pgDb40.ensurePlansDbMigrated(v1DbPath40);
+    assert.ok(migV1Idem && migV1Idem.ok && migV1Idem.migrated === false && migV1Idem.alreadyCurrent === true, 'Second ensurePlansDbMigrated call must be an idempotent no-op');
+    const v1VerifyDb = pgDb40.openPlansDb({ dbPath: v1DbPath40, readonly: true });
+    assert.strictEqual(Number(v1VerifyDb.prepare('PRAGMA user_version').get().user_version), 4, 'Migrated v1 DB must report user_version=4');
+    const v1Prog = v1VerifyDb.prepare("SELECT feature FROM programs WHERE program_id = 'PRG-v1g40'").get();
+    assert.strictEqual(v1Prog && v1Prog.feature, 'Legacy V1 Preserved', 'v1->v4 migration must preserve existing rows');
+    const v4Tables = v1VerifyDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(t => t.name);
+    for (const reqTbl of ['job_metrics', 'file_risk_stats', 'defect_history', 'defect_history_fts']) {
+      assert.ok(v4Tables.includes(reqTbl), `v4 migration must create ${reqTbl}`);
+    }
+    pgDb40.closePlansDb(v1VerifyDb);
+
+    // (b) External-content defect_history_fts migration + atomic INSERT/UPDATE/DELETE trigger sync + recall
+    const v3MigPath40 = path.join(tmpStateDir40, 'legacy_v3_g40.db');
+    const v3Db = pgDb40.openPlansDb(v3MigPath40);
+    pgDb40.closePlansDb(v3Db);
+    const rawV3Alter = new SqliteSync40(v3MigPath40);
+    rawV3Alter.exec(`
+      DROP TRIGGER IF EXISTS trg_defect_history_ai;
+      DROP TRIGGER IF EXISTS trg_defect_history_ad;
+      DROP TRIGGER IF EXISTS trg_defect_history_au;
+      DROP TABLE IF EXISTS defect_history_fts;
+      DROP TABLE IF EXISTS defect_history;
+      CREATE TABLE defect_history (defect_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT, severity TEXT NOT NULL DEFAULT 'P1', status TEXT NOT NULL DEFAULT 'OPEN', wave_num INTEGER, step_num INTEGER, target_file TEXT, summary TEXT NOT NULL, source TEXT DEFAULT 'planning-guard', resolution TEXT, created_at TEXT NOT NULL, resolved_at TEXT, archived_at TEXT NOT NULL) STRICT;
+      INSERT INTO defect_history VALUES ('DEF-V3-MIG1', 'h3mig', '/tmp/v3mig', 'P0', 'RESOLVED', 1, 1, 'src/cache.js', 'Legacy v3 FTS5 deadlock token', 'test', 'Fixed lock', '2026-01-01', '2026-01-02', '2026-01-02');
+      PRAGMA user_version = 3;
+    `);
+    rawV3Alter.close();
+
+    const migV3Res = pgDb40.ensurePlansDbMigrated(v3MigPath40);
+    assert.ok(migV3Res && migV3Res.ok && migV3Res.migrated && migV3Res.userVersion === 4, 'v3 DB must auto-migrate to v4');
+    const v3CheckDb = pgDb40.openPlansDb({ dbPath: v3MigPath40, readonly: true });
+    const v3PreservedRow = v3CheckDb.prepare("SELECT id, defect_id FROM defect_history WHERE defect_id = 'DEF-V3-MIG1'").get();
+    assert.ok(v3PreservedRow && Number(v3PreservedRow.id) >= 1 && v3PreservedRow.defect_id === 'DEF-V3-MIG1', 'v3->v4 migration must preserve DEF-V3-MIG1 with integer id PK');
+    const v3FtsRecall = pgDb40.queryHistoricalDefectMemory('/tmp/v3mig', { query: 'deadlock', db: v3CheckDb, includeAllWorkspaces: true });
+    assert.ok(v3FtsRecall && v3FtsRecall.hits.some(h => h.defect_id === 'DEF-V3-MIG1'), 'v3->v4 external-content FTS5 rebuild must recall migrated DEF-V3-MIG1');
+    pgDb40.closePlansDb(v3CheckDb);
+    const ftsDb40 = pgDb40.openPlansDb(tmpPlansDb40);
+    const ftsSchemaRow = ftsDb40.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'defect_history_fts'").get();
+    assert.ok(ftsSchemaRow && /content\s*=\s*['"]?defect_history['"]?/i.test(ftsSchemaRow.sql) && /content_rowid\s*=\s*['"]?id['"]?/i.test(ftsSchemaRow.sql), `defect_history_fts must be external-content rowid backed (got: ${ftsSchemaRow && ftsSchemaRow.sql})`);
+    const ftsTrgs = ftsDb40.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'trg_defect_history_%'").all().map(r => r.name);
+    assert.ok(ftsTrgs.includes('trg_defect_history_ai') && ftsTrgs.includes('trg_defect_history_au') && ftsTrgs.includes('trg_defect_history_ad'), 'v4 must install ai/au/ad triggers on defect_history');
+
+    const ftsWsHash = crypto40.createHash('sha256').update(tmpWs40.replace(/\\/g, '/').toLowerCase()).digest('hex').slice(0, 16);
+    pgDb40.upsertDefectHistoryEntry(ftsDb40, ftsWsHash, {
+      defect_id: 'DEF-G40-FTS1',
+      workspace_root: tmpWs40,
+      severity: 'P0',
+      status: 'OPEN',
+      target_file: 'src/hot.js',
+      summary: 'XenonOverflow glitch in parser',
+      resolution: 'Pending'
+    }, '2026-12-06T00:00:00Z');
+    const hitIns = pgDb40.queryHistoricalDefectMemory(tmpWs40, { query: 'XenonOverflow', db: ftsDb40 });
+    assert.strictEqual(hitIns.hits.length, 1, 'External-content AFTER INSERT trigger must index defect_history_fts');
+
+    pgDb40.upsertDefectHistoryEntry(ftsDb40, ftsWsHash, {
+      defect_id: 'DEF-G40-FTS1',
+      workspace_root: tmpWs40,
+      severity: 'P0',
+      status: 'RESOLVED',
+      target_file: 'src/hot.js',
+      summary: 'ZirconTimeout resolved in parser',
+      resolution: 'Patched pool'
+    }, '2026-12-06T00:01:00Z');
+    const hitOldTerm = pgDb40.queryHistoricalDefectMemory(tmpWs40, { query: 'XenonOverflow', db: ftsDb40 });
+    const hitNewTerm = pgDb40.queryHistoricalDefectMemory(tmpWs40, { query: 'ZirconTimeout', db: ftsDb40 });
+    assert.strictEqual(hitOldTerm.hits.length, 0, 'AFTER UPDATE trigger must remove stale FTS5 tokens');
+    assert.strictEqual(hitNewTerm.hits.length, 1, 'AFTER UPDATE trigger must index updated FTS5 tokens');
+
+    ftsDb40.prepare("DELETE FROM defect_history WHERE defect_id = 'DEF-G40-FTS1'").run();
+    const hitAfterDel = pgDb40.queryHistoricalDefectMemory(tmpWs40, { query: 'ZirconTimeout', db: ftsDb40 });
+    assert.strictEqual(hitAfterDel.hits.length, 0, 'AFTER DELETE trigger must remove deleted row from defect_history_fts');
+
+    // (c) Prepared-statement cache reuse & close cleanup
+    const cacheStateTest = { stage: 'STAGE_1_DISCUSSION', workflow_phase: 'DISCUSSION', active_feature: 'StmtCacheTest', updated_at: new Date().toISOString() };
+    pgDb40.saveWorkspaceStateToSqlite(tmpWs40, cacheStateTest, { db: ftsDb40 });
+    cacheStateTest.active_feature = 'StmtCacheTest2';
+    pgDb40.saveWorkspaceStateToSqlite(tmpWs40, cacheStateTest, { db: ftsDb40 });
+    const loadedCacheState = pgDb40.loadWorkspaceStateFromSqlite(tmpWs40, { db: ftsDb40 });
+    assert.strictEqual(loadedCacheState.found && loadedCacheState.state.active_feature, 'StmtCacheTest2', 'Repeated cached prepared statements must update and read cleanly');
+    assert.strictEqual(pgDb40.closePlansDb(ftsDb40), true, 'closePlansDb must cleanly release non-pooled DB handle and cached statements');
+
+    // (d) SQLite-primary fast-path (PLANNING_GUARD_SQLITE_ONLY=1) skips workspace JSON write & hydrates from SQLite
+    const hotDir40 = path.join(tmpWs40Sql, 'src');
+    fs.mkdirSync(hotDir40, { recursive: true });
+    const sqlOnlyFile40 = path.join(hotDir40, 'only.js');
+    fs.writeFileSync(sqlOnlyFile40, 'function onlyFn() {\n  return 1;\n}\nmodule.exports = { onlyFn };\n', 'utf8');
+    const txNeon40 = path.join(tmpWs40, 'tx_neon40.jsonl');
+    fs.writeFileSync(txNeon40, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).\ncplan' }) + '\n', 'utf8');
+    const txHydro40 = path.join(tmpWs40, 'tx_hydro40.jsonl');
+    fs.writeFileSync(txHydro40, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh).' }) + '\n', 'utf8');
+
+    process.env.PLANNING_GUARD_SQLITE_ONLY = '1';
+    if (fs.existsSync(stateFile40Sql)) fs.unlinkSync(stateFile40Sql);
+    pgState40.workspaceCache.clear();
+    const sqlOnlyPlan40 = path.join(tmpWs40Sql, 'plan_sql_only.md');
+    const cplanSqlOnly = srv40.handleToolCall('planning_cplan', {
+      feature: 'SQLite Primary Hydration Test',
+      plan_path: sqlOnlyPlan40,
+      wave_queue: '[WAVE_PROGRAM: W1=ACTIVE(SqlOnly Wave 1) | W2=PENDING(SqlOnly Wave 2)]',
+      ir_ops: [{ seq: '1.1', step: 1, verb: 'EDIT', file: 'src/only.js', locator: '@sym:onlyFn', lines: 'L1-L3', spec: 'Update onlyFn' }],
+      transcript_path: txNeon40,
+      workspace_path: tmpWs40Sql
+    });
+    assert.ok(cplanSqlOnly && !cplanSqlOnly.isError, `SQLite-only cplan must succeed (got: ${cplanSqlOnly && cplanSqlOnly.content[0].text})`);
+    assert.strictEqual(fs.existsSync(stateFile40Sql), false, 'PLANNING_GUARD_SQLITE_ONLY=1 must skip workspace-<hash>.json write');
+    const irMetaCheckDb = pgDb40.openPlansDb({ dbPath: tmpPlansDb40, readonly: true });
+    const irProgRow = irMetaCheckDb.prepare('SELECT working_tree_hash FROM programs WHERE workspace_hash = ?').get(wsHash40Sql);
+    const irWavesRows = irMetaCheckDb.prepare('SELECT wave_num FROM waves WHERE program_id = ? ORDER BY wave_num').all(`PRG-${wsHash40Sql}`);
+    pgDb40.closePlansDb(irMetaCheckDb);
+    assert.ok(irProgRow && irProgRow.working_tree_hash, 'Direct ir_ops ingest must persist programs.working_tree_hash');
+    assert.strictEqual(irWavesRows.length, 2, 'Direct ir_ops ingest must persist all wave_program waves into SQLite');
+    pgState40.workspaceCache.clear();
+    const statusHydrated = srv40.handleToolCall('planning_get_status', { workspace_path: tmpWs40Sql });
+    assert.ok(statusHydrated && !statusHydrated.isError && statusHydrated.content[0].text.includes('SQLite Primary Hydration Test'), `Cold cache get_status must hydrate from SQLite when workspace JSON is absent (got: ${statusHydrated && statusHydrated.content[0].text})`);
+    assert.strictEqual(fs.existsSync(stateFile40Sql), false, 'SQLite hydration read must not create workspace JSON file');
+
+    // Corrupted JSON self-heals from SQLite; throwing SQLite hydrator preserves valid JSON without .corrupt.bak
+    fs.mkdirSync(path.dirname(stateFile40Sql), { recursive: true });
+    fs.writeFileSync(stateFile40Sql, '{corrupt json', 'utf8');
+    pgState40.workspaceCache.clear();
+    const healedEntry = pgState40.getWorkspaceEntry(tmpWs40Sql);
+    assert.strictEqual(healedEntry && healedEntry.state && healedEntry.state.active_feature, 'SQLite Primary Hydration Test', 'Corrupted workspace JSON must still self-heal from SQLite');
+    assert.strictEqual(fs.existsSync(`${stateFile40Sql}.corrupt.bak`), true, 'Corrupted JSON must be archived to .corrupt.bak');
+    try { fs.unlinkSync(`${stateFile40Sql}.corrupt.bak`); } catch (_) {}
+
+    fs.writeFileSync(stateFile40Sql, JSON.stringify({ stage: 'STAGE_1_DISCUSSION', workflow_phase: 'DISCUSSION', active_feature: 'ValidJsonPreserved', updated_at: new Date().toISOString() }), 'utf8');
+    pgState40.workspaceCache.clear();
+    pgState40.registerSqliteStateLoader(() => { throw new Error('Simulated SQLite hydrator failure'); });
+    try {
+      const preservedEntry = pgState40.getWorkspaceEntry(tmpWs40Sql);
+      assert.strictEqual(preservedEntry && preservedEntry.state && preservedEntry.state.active_feature, 'ValidJsonPreserved', 'SQLite hydrator error must not wipe valid workspace JSON');
+      assert.strictEqual(fs.existsSync(`${stateFile40Sql}.corrupt.bak`), false, 'SQLite hydrator error must not falsely create .corrupt.bak');
+    } finally {
+      pgState40.registerSqliteStateLoader(pgDb40.loadWorkspaceStateFromSqlite);
+    }
+    try { fs.unlinkSync(stateFile40Sql); } catch (_) {}
+    pgState40.workspaceCache.clear();
+    delete process.env.PLANNING_GUARD_SQLITE_ONLY;
+
+    // Batched steps_completed file_risk_stats aggregation across multiple steps
+    fs.writeFileSync(path.join(hotDir40, 'batch_a.js'), 'function batchA() {\n  return 1;\n}\nmodule.exports = { batchA };\n', 'utf8');
+    fs.writeFileSync(path.join(hotDir40, 'batch_b.js'), 'function batchB() {\n  return 2;\n}\nmodule.exports = { batchB };\n', 'utf8');
+    const batchCplan = srv40.handleToolCall('planning_cplan', {
+      feature: 'Batched Risk Aggregation Check',
+      ir_ops: [
+        { seq: '1.1', step: 1, verb: 'EDIT', file: 'src/batch_a.js', locator: '@sym:batchA', lines: 'L1-L3', spec: 'Update batchA' },
+        { seq: '2.1', step: 2, verb: 'EDIT', file: 'src/batch_b.js', locator: '@sym:batchB', lines: 'L1-L3', spec: 'Update batchB' }
+      ],
+      transcript_path: txNeon40,
+      workspace_path: tmpWs40Sql
+    });
+    assert.ok(batchCplan && !batchCplan.isError, 'Batched risk cplan must succeed');
+    const batchUnlock = srv40.handleToolCall('planning_approve_execution', { developer_confirmation: 'sprint', transcript_path: txHydro40, workspace_path: tmpWs40Sql });
+    assert.ok(batchUnlock && !batchUnlock.isError, 'Batched risk unlock must succeed');
+    fs.writeFileSync(path.join(hotDir40, 'batch_a.js'), 'function batchA() {\n  return 11;\n}\nmodule.exports = { batchA };\n', 'utf8');
+    fs.writeFileSync(path.join(hotDir40, 'batch_b.js'), 'function batchB() {\n  return 22;\n}\nmodule.exports = { batchB };\n', 'utf8');
+    const batchDone = srv40.handleToolCall('planning_step_complete', { steps_completed: [1, 2], step_summary: 'Completed batched steps 1 and 2', auto_verify: true, skip_delta_check: true, verify_tree_change: false, transcript_path: txHydro40, workspace_path: tmpWs40Sql });
+    assert.ok(batchDone && !batchDone.isError, `Batched step_complete must succeed (got: ${batchDone && batchDone.content[0].text})`);
+    const batchRiskDb = pgDb40.openPlansDb({ dbPath: tmpPlansDb40, readonly: true });
+    const batchRiskRows = batchRiskDb.prepare("SELECT target_file, touch_count FROM file_risk_stats WHERE workspace_hash = ? AND target_file IN ('src/batch_a.js', 'src/batch_b.js')").all(wsHash40Sql);
+    pgDb40.closePlansDb(batchRiskDb);
+    assert.strictEqual(batchRiskRows.length, 2, `Batched steps_completed must record file_risk_stats for both steps (got: ${JSON.stringify(batchRiskRows)})`);
+
+    const cplanSchemaTool40 = (srv40.TOOLS || []).find(t => t.name === 'planning_cplan');
+    assert.ok(cplanSchemaTool40 && cplanSchemaTool40.inputSchema && Array.isArray(cplanSchemaTool40.inputSchema.required) && cplanSchemaTool40.inputSchema.required.includes('feature') && !cplanSchemaTool40.inputSchema.required.includes('plan_path'), 'planning_cplan inputSchema.required must require feature and allow omitting plan_path for ir_ops');
+
+    // (e) file_risk_stats touch/retry/rollback/defect tracking + [HOTSPOT: ...] banner in handleCplan
+    const srcDir40 = path.join(tmpWs40, 'src');
+    fs.mkdirSync(srcDir40, { recursive: true });
+    const hotFile40 = path.join(srcDir40, 'hot.js');
+    fs.writeFileSync(hotFile40, 'function hotFn() {\n  return 1;\n}\nmodule.exports = { hotFn };\n', 'utf8');
+    const planHot40 = path.join(tmpWs40, 'plan_hot40.md');
+    const cplanHot1 = srv40.handleToolCall('planning_cplan', {
+      feature: 'Hotspot Risk Tracking Run 1',
+      plan_path: planHot40,
+      ir_ops: [{ seq: '1.1', step: 1, verb: 'EDIT', file: 'src/hot.js', locator: '@sym:hotFn', lines: 'L1-L3', spec: 'Refactor hotFn' }],
+      transcript_path: txNeon40,
+      workspace_path: tmpWs40
+    });
+    assert.ok(cplanHot1 && !cplanHot1.isError, 'First hotspot cplan must succeed');
+    const unlHot1 = srv40.handleToolCall('planning_approve_execution', { developer_confirmation: 'sprint', transcript_path: txHydro40, workspace_path: tmpWs40 });
+    assert.ok(unlHot1 && !unlHot1.isError, 'Hotspot unlock 1 must succeed');
+    const failHot1 = srv40.handleToolCall('planning_step_fail', { step_number: 1, failure_reason: 'Syntax regression', recoverable: true, transcript_path: txHydro40, workspace_path: tmpWs40 });
+    assert.ok(failHot1 && !failHot1.isError, 'Recoverable step fail must record retry');
+    fs.writeFileSync(hotFile40, 'function hotFn() {\n  return 2;\n}\nmodule.exports = { hotFn };\n', 'utf8');
+    const doneHot1 = srv40.handleToolCall('planning_step_complete', { step_number: 1, step_summary: 'Updated hotFn with observed defect', auto_verify: true, defects_observed: ['P0: Memory leak in hotFn'], transcript_path: txHydro40, workspace_path: tmpWs40 });
+    assert.ok(doneHot1 && !doneHot1.isError, `Hotspot step complete must succeed (got: ${doneHot1 && doneHot1.content[0].text})`);
+    const rbHot1 = srv40.handleToolCall('planning_step_rollback', { step_number: 1, workspace_path: tmpWs40 });
+    assert.ok(rbHot1 && !rbHot1.isError, 'Hotspot rollback must succeed');
+
+    const riskCheckDb = pgDb40.openPlansDb({ dbPath: tmpPlansDb40, readonly: true });
+    const riskRow = riskCheckDb.prepare("SELECT * FROM file_risk_stats WHERE target_file = 'src/hot.js'").get();
+    pgDb40.closePlansDb(riskCheckDb);
+    assert.ok(riskRow && riskRow.touch_count >= 1 && riskRow.retry_count >= 1 && riskRow.rollback_count >= 1 && riskRow.defect_count >= 1, `file_risk_stats must record touch/retry/rollback/defect counts (got: ${JSON.stringify(riskRow)})`);
+
+    // (f) & (g) Direct ir_ops ingest with omitted plan_path + British English normalisation + [HOTSPOT: ...] + xplan PASS job_metrics + threshold VACUUM
+    const cplanHot2 = srv40.handleToolCall('planning_cplan', {
+      feature: 'Direct IR Ops Color Optimization',
+      ir_ops: [{ seq: '1.1', step: 1, verb: 'EDIT', file: 'src/hot.js', locator: '@sym:hotFn', lines: 'L1-L3', spec: 'Normalize color behavior in hotFn' }],
+      transcript_path: txNeon40,
+      workspace_path: tmpWs40
+    });
+    assert.ok(cplanHot2 && !cplanHot2.isError, `Direct ir_ops cplan without plan_path must succeed (got: ${cplanHot2 && cplanHot2.content[0].text})`);
+    const hotBannerText = cplanHot2.content[0].text;
+    assert.ok(hotBannerText.includes('[HOTSPOT:') && hotBannerText.includes('src/hot.js'), `handleCplan must surface [HOTSPOT: ...] for src/hot.js (got: ${hotBannerText})`);
+    const wsStateAfterIr = pgState40.getWorkspaceEntry(tmpWs40).state;
+    const derivedPlanFile = wsStateAfterIr && wsStateAfterIr.plan && wsStateAfterIr.plan.plan_path;
+    assert.ok(derivedPlanFile && fs.existsSync(derivedPlanFile), `Omitted plan_path with ir_ops must derive deterministic file on disk (got: ${derivedPlanFile})`);
+    const derivedPlanMd = fs.readFileSync(derivedPlanFile, 'utf8');
+    assert.ok(derivedPlanMd.includes('colour') && derivedPlanMd.includes('behaviour'), 'Direct ir_ops compilation must normalise British English');
+
+    const unlHot2 = srv40.handleToolCall('planning_approve_execution', { developer_confirmation: 'sprint', transcript_path: txHydro40, workspace_path: tmpWs40 });
+    assert.ok(unlHot2 && !unlHot2.isError, 'Second unlock must succeed');
+    const failHot2 = srv40.handleToolCall('planning_step_fail', { step_number: 1, failure_reason: 'Initial attempt retry check', recoverable: true, transcript_path: txHydro40, workspace_path: tmpWs40 });
+    assert.ok(failHot2 && !failHot2.isError, 'Recoverable step fail in cplanHot2 must succeed');
+    fs.writeFileSync(hotFile40, 'function hotFn() {\n  return 3;\n}\nmodule.exports = { hotFn };\n', 'utf8');
+    const doneHot2 = srv40.handleToolCall('planning_step_complete', { step_number: 1, step_summary: 'Completed optimised hotFn', auto_verify: true, transcript_path: txHydro40, workspace_path: tmpWs40 });
+    assert.ok(doneHot2 && !doneHot2.isError, `Second step complete must succeed (got: ${doneHot2 && doneHot2.content[0].text})`);
+
+    const xplanPass40 = srv40.handleToolCall('planning_get_status', { mark_xplan_verdict: 'PASS', transcript_path: txNeon40, workspace_path: tmpWs40 });
+    assert.ok(xplanPass40 && !xplanPass40.isError, `xplan PASS must succeed (got: ${xplanPass40 && xplanPass40.content[0].text})`);
+    const passText40 = xplanPass40.content[0].text;
+    assert.ok(passText40.includes('METRICS_SAVED=true') && passText40.includes('VACUUM=false'), `[SQLITE_CLEANUP] must report METRICS_SAVED=true and gated VACUUM=false below 16 freelist pages (got: ${passText40})`);
+    const jmRes40 = pgDb40.queryJobMetricsInSqlite(tmpWs40, { dbPath: tmpPlansDb40 });
+    assert.ok(jmRes40 && jmRes40.ok && jmRes40.metrics.length >= 1, 'job_metrics must persist permanent telemetry after cleanupCompletedJob');
+    assert.strictEqual(jmRes40.metrics[0].steps_total, 1, 'job_metrics steps_total must match');
+    assert.strictEqual(jmRes40.metrics[0].first_pass_steps, 0, 'Prior failure (previous_failures) must exclude step 1 from first_pass_steps');
+    assert.strictEqual(jmRes40.metrics[0].retry_count, 1, 'job_metrics retry_count must record 1 retry');
+
+    const forceVacRes40 = pgDb40.cleanupCompletedJob(tmpWs40Sql, {
+      dbPath: tmpPlansDb40,
+      forceVacuum: true,
+      metricsPayload: { feature: 'Forced Vacuum Check', steps_total: 3, first_pass_steps: 2, retry_count: 1 }
+    });
+    assert.strictEqual(forceVacRes40.ok && forceVacRes40.vacuumed && forceVacRes40.metricsSaved, true, 'cleanupCompletedJob with forceVacuum=true must run VACUUM and save metrics');
+    assert.strictEqual(Object.keys(srv40).length, 112, 'server.js must preserve exact 112 exports');
+
+    try { if (derivedPlanFile && fs.existsSync(derivedPlanFile)) fs.unlinkSync(derivedPlanFile); } catch (_) {}
+    const g40Elapsed = Date.now() - g40Start;
+    results.push({ name: g40Name, status: 'PASSED', elapsed: g40Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${g40Name}... PASSED [OK] (${g40Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const g40Elapsed = Date.now() - g40Start;
+    results.push({ name: g40Name, status: 'FAILED', elapsed: g40Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${g40Name}... FAILED [ERR] (${g40Elapsed}ms): ${err.message}`);
+  } finally {
+    try { pgDb40.closeAllPlansDbs(); } catch (closeErr) { void closeErr; }
+    if (prevPlansDbEnv40 === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+    else process.env.PLANNING_GUARD_PLANS_DB = prevPlansDbEnv40;
+    if (prevDefectsEnv40 === undefined) delete process.env.PLANNING_GUARD_DEFECT_LEDGER;
+    else process.env.PLANNING_GUARD_DEFECT_LEDGER = prevDefectsEnv40;
+    if (prevSgDefEnv40 === undefined) delete process.env.SESSION_GUARD_DEFECT_LEDGER;
+    else process.env.SESSION_GUARD_DEFECT_LEDGER = prevSgDefEnv40;
+    if (prevSqliteOnlyEnv40 === undefined) delete process.env.PLANNING_GUARD_SQLITE_ONLY;
+    else process.env.PLANNING_GUARD_SQLITE_ONLY = prevSqliteOnlyEnv40;
+    try { if (fs.existsSync(tmpWs40)) fs.rmSync(tmpWs40, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+    try { if (fs.existsSync(tmpStateDir40)) fs.rmSync(tmpStateDir40, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+    try { if (fs.existsSync(stateFile40)) fs.unlinkSync(stateFile40); } catch (cleanupErr) { void cleanupErr; }
+    try { if (fs.existsSync(stateFile40Sql)) fs.unlinkSync(stateFile40Sql); } catch (cleanupErr) { void cleanupErr; }
+    try { if (manifestFile40 && fs.existsSync(manifestFile40)) fs.unlinkSync(manifestFile40); } catch (cleanupErr) { void cleanupErr; }
+    try { if (manifestFile40Sql && fs.existsSync(manifestFile40Sql)) fs.unlinkSync(manifestFile40Sql); } catch (cleanupErr) { void cleanupErr; }
+    try { if (waveDir40 && fs.existsSync(waveDir40)) fs.rmSync(waveDir40, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+    try { if (waveDir40Sql && fs.existsSync(waveDir40Sql)) fs.rmSync(waveDir40Sql, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+    try { srv40.clearWorkspaceBackups(tmpWs40); } catch (cleanupErr) { void cleanupErr; }
+    try { srv40.clearWorkspaceBackups(tmpWs40Sql); } catch (cleanupErr) { void cleanupErr; }
+  }
+
+  // Gate 41: RFC-003 v5.1.0 Wave 2 Named Plan Archives, Auto-Compression, Module Invariants, UI Baselines, Precision Browser Plans & Lazy planning_archive Tool
+  const g41Name = '1.41 RFC-003 v5.1.0 Wave 2: Named Plan Archives, Auto-Compression, Module Invariants, UI Baselines, Precision Browser Plans & Lazy planning_archive Tool';
+  total++;
+  const g41Start = Date.now();
+  const os41 = require('node:os');
+  const crypto41 = require('node:crypto');
+  const prevPlansDbEnv41 = process.env.PLANNING_GUARD_PLANS_DB;
+  const prevDefectsEnv41 = process.env.PLANNING_GUARD_DEFECT_LEDGER;
+  const tmpWs41 = fs.mkdtempSync(path.join(os41.tmpdir(), 'pg_gate41_ws_'));
+  const tmpStateDir41 = fs.mkdtempSync(path.join(os41.tmpdir(), 'pg_gate41_state_'));
+  const tmpPlansDb41 = path.join(tmpStateDir41, 'plans_gate41.db');
+  const tmpWave1Db41 = path.join(tmpStateDir41, 'plans_wave1_legacy.db');
+  const tmpDefects41 = path.join(tmpStateDir41, 'defects_gate41.jsonl');
+  const srv41 = require(SERVER_PATH);
+  const pgDb41 = require(path.join(__dirname, 'pg_db.js'));
+  const wsHash41 = crypto41.createHash('sha256').update(tmpWs41.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
+  const stateFile41 = path.join(os41.homedir(), '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash41}.json`);
+  const manifestFile41 = srv41.getSprintManifestPath(tmpWs41);
+  const waveDir41 = srv41.getWaveManifestDir(tmpWs41);
+  try {
+    pgDb41.closeAllPlansDbs();
+
+    // 1. Wave-1 v4 DB auto-upgrade via ensurePlansDbMigrated()
+    const DatabaseSync41 = pgDb41.getDatabaseSync();
+    assert.ok(DatabaseSync41, 'node:sqlite DatabaseSync must be available for Gate 41');
+    const seedDb41 = pgDb41.openPlansDb(tmpWave1Db41);
+    seedDb41.exec('DROP TABLE IF EXISTS plan_archives; DROP TABLE IF EXISTS module_invariants; DROP TABLE IF EXISTS ui_baselines; PRAGMA user_version = 4;');
+    pgDb41.closePlansDb(seedDb41);
+    const migRes41 = pgDb41.ensurePlansDbMigrated(tmpWave1Db41);
+    assert.strictEqual(migRes41.ok && migRes41.migrated, true, `Wave-1 v4 DB missing Wave 2 tables must trigger migration: ${JSON.stringify(migRes41)}`);
+    assert.notStrictEqual(migRes41.alreadyCurrent, true, 'Wave-1 v4 DB must not return alreadyCurrent=true before Wave 2 tables exist');
+    const verifyMigDb = new DatabaseSync41(tmpWave1Db41, { readOnly: true });
+    const w2TblCnt = verifyMigDb.prepare("SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'table' AND name IN ('plan_archives', 'module_invariants', 'ui_baselines')").get();
+    verifyMigDb.close();
+    assert.strictEqual(Number(w2TblCnt && w2TblCnt.cnt), 3, 'All 3 Wave 2 tables must exist after ensurePlansDbMigrated()');
+    const migRes41Second = pgDb41.ensurePlansDbMigrated(tmpWave1Db41);
+    assert.strictEqual(migRes41Second.ok && migRes41Second.alreadyCurrent && !migRes41Second.migrated, true, 'Second ensurePlansDbMigrated() call must return alreadyCurrent=true');
+
+    // 2. Setup isolated Gate 41 workspace + plans.db
+    process.env.PLANNING_GUARD_PLANS_DB = tmpPlansDb41;
+    process.env.PLANNING_GUARD_DEFECT_LEDGER = tmpDefects41;
+    fs.mkdirSync(path.join(tmpWs41, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(tmpWs41, 'src', 'diary_grid.js'), 'function renderDiary() {\n  return "v1";\n}\nmodule.exports = { renderDiary };\n', 'utf8');
+
+    const paddingBlock = Array.from({ length: 45 }, (_, i) => `PadSpec_${i + 1}:zlib_payload_threshold_check`).join(' | ');
+    const planPath41A = path.join(tmpWs41, 'plan_a.md');
+    const planContent41A = [
+      '[ANIR_PLAN | VER: 4.2 | PROFILE: HYDROGEN]',
+      `[META: FEATURE := Initial Superseded Blueprint | WORKSPACE := ${tmpWs41.replace(/\\/g, '/')} | VCS := NONE]`,
+      `[BLIND_SPOTS: BS_01: Ensure superseded plan is archived safely | ${paddingBlock}]`,
+      '[STEP_1 | MODEL: HYDROGEN_HIGH | DEPS: NONE | TITLE: Update diary grid initial draft]',
+      '[OP_1.1: EDIT src/diary_grid.js #L1-L4 | ANCHOR: "function renderDiary() {" | SPEC: Draft update]',
+      '[NO_COLLISION_1: file="src/diary_grid.js" | token="renderDiaryDraft"]',
+      '[CONTRACT_1: Pure ASCII]',
+      '[PROBE_1: node --check src/diary_grid.js]',
+      '[HYGIENE_1: file="src/diary_grid.js" BOM=0 !EMDASH !NONASCII]',
+      '[SWEEP_1: path="src/diary_grid.js" | pattern="jQuery" | expect=0]',
+      '[ASSERT_1: file="src/diary_grid.js" | contains="renderDiary"]',
+      '[VERIFY_1: node --check src/diary_grid.js]',
+      '[COMPLETE_1: auto_verify: true | verify_tree_change: true]'
+    ].join('\n');
+    fs.writeFileSync(planPath41A, planContent41A, 'utf8');
+
+    const cplan41A = srv41.handleToolCall('planning_cplan', {
+      feature: 'Initial Superseded Blueprint',
+      plan_path: planPath41A,
+      bypass_model_gate: true,
+      workspace_path: tmpWs41
+    });
+    assert.ok(!cplan41A.isError, `Initial cplan failed: ${cplan41A.content[0].text}`);
+
+    // 3. Second cplan supersedes unfinished plan A -> auto-archives SUPERSEDED (30d rolling)
+    const planPath41B = path.join(tmpWs41, 'plan_b.md');
+    const planContent41B = [
+      '[ANIR_PLAN | VER: 4.2 | PROFILE: HYDROGEN]',
+      `[META: FEATURE := LibDiary Grid Wave 1 | WORKSPACE := ${tmpWs41.replace(/\\/g, '/')} | VCS := NONE]`,
+      `[BLIND_SPOTS: BS_01: Verify auto-archive on final-wave XPLAN_PASSED with zlib compression | ${paddingBlock}]`,
+      '[STEP_1 | MODEL: HYDROGEN_HIGH | DEPS: NONE | TITLE: Upgrade renderDiary to v2]',
+      '[OP_1.1: EDIT src/diary_grid.js #L1-L4 | ANCHOR: "function renderDiary() {" | SPEC: Return v2]',
+      '[NO_COLLISION_1: file="src/diary_grid.js" | token="renderDiaryV2"]',
+      '[CONTRACT_1: Pure ASCII]',
+      '[PROBE_1: node --check src/diary_grid.js]',
+      '[HYGIENE_1: file="src/diary_grid.js" BOM=0 !EMDASH !NONASCII]',
+      '[SWEEP_1: path="src/diary_grid.js" | pattern="jQuery" | expect=0]',
+      '[ASSERT_1: file="src/diary_grid.js" | contains="v2"]',
+      '[VERIFY_1: node --check src/diary_grid.js]',
+      '[COMPLETE_1: auto_verify: true | verify_tree_change: true]'
+    ].join('\n');
+    fs.writeFileSync(planPath41B, planContent41B, 'utf8');
+
+    const cplan41B = srv41.handleToolCall('planning_cplan', {
+      feature: 'LibDiary Grid Wave 1',
+      plan_path: planPath41B,
+      bypass_model_gate: true,
+      workspace_path: tmpWs41
+    });
+    assert.ok(!cplan41B.isError, `Second cplan failed: ${cplan41B.content[0].text}`);
+    assert.ok(cplan41B.content[0].text.includes('[ARCHIVE_SUPERSEDED:'), `Second cplan must emit [ARCHIVE_SUPERSEDED]: ${cplan41B.content[0].text}`);
+    assert.ok(cplan41B.content[0].text.includes('RETENTION=rolling(30d)'), `Superseded archive must default to 30d rolling retention: ${cplan41B.content[0].text}`);
+
+    // 4. Execute step 1 and mark XPLAN_PASSED -> auto-archive with zlib + consequence-aware NEXT_STEP_GUIDE
+    const unlock41 = srv41.handleToolCall('planning_approve_execution', {
+      developer_confirmation: 'sprint',
+      bypass_model_gate: true,
+      workspace_path: tmpWs41
+    });
+    assert.ok(!unlock41.isError, `Unlock failed: ${unlock41.content[0].text}`);
+    fs.writeFileSync(path.join(tmpWs41, 'src', 'diary_grid.js'), 'function renderDiary() {\n  return "v2";\n}\nmodule.exports = { renderDiary };\n', 'utf8');
+    const done41 = srv41.handleToolCall('planning_step_complete', {
+      step_number: 1,
+      step_summary: 'Upgraded renderDiary to v2',
+      auto_verify: true,
+      verify_cmd: 'node --check src/diary_grid.js',
+      verify_tree_change: true,
+      workspace_path: tmpWs41
+    });
+    assert.ok(!done41.isError, `Step 1 complete failed: ${done41.content[0].text}`);
+
+    const xplan41 = srv41.handleToolCall('planning_get_status', {
+      mark_xplan_verdict: 'PASS',
+      workspace_path: tmpWs41
+    });
+    assert.ok(!xplan41.isError, `XPLAN_PASSED failed: ${xplan41.content[0].text}`);
+    const xplanTxt41 = xplan41.content[0].text;
+    assert.ok(xplanTxt41.includes('[PLAN_ARCHIVED:'), `XPLAN_PASSED must emit [PLAN_ARCHIVED]: ${xplanTxt41}`);
+    assert.ok(xplanTxt41.includes('CODEC=zlib'), `Archive >2048B must compress with zlib: ${xplanTxt41}`);
+    assert.ok(xplanTxt41.includes('[ARCHIVE_RETENTION:') && xplanTxt41.includes('[NEXT_CONSEQUENCE:'), `NEXT_STEP_GUIDE must include consequence-aware archive lines: ${xplanTxt41}`);
+
+    const arcIdMatch41 = xplanTxt41.match(/\[PLAN_ARCHIVED:\s*(ARC-[A-Za-z0-9_-]+)/);
+    assert.ok(arcIdMatch41, `Could not parse archive_id from: ${xplanTxt41}`);
+    const xplanArcId = arcIdMatch41[1];
+
+    const getRes41 = srv41.handleToolCall('planning_archive', {
+      action: 'get',
+      archive_id: xplanArcId,
+      workspace_path: tmpWs41
+    });
+    assert.ok(!getRes41.isError && getRes41.content[0].text.includes('[ARCHIVE_VERIFIED: SHA256=') && getRes41.content[0].text.includes('CODEC=zlib'), `planning_archive(get) failed: ${getRes41.content[0].text}`);
+
+    // 5. Retroactive pin to LibDiary + automatic Brotli upgrade at >=5 jobs
+    const pinRes41 = srv41.handleToolCall('planning_archive', {
+      action: 'pin',
+      archive_id: xplanArcId,
+      collection: 'LibDiary',
+      workspace_path: tmpWs41
+    });
+    assert.ok(!pinRes41.isError && pinRes41.content[0].text.includes('collection `LibDiary`') && pinRes41.content[0].text.includes('retention=permanent'), `pin failed: ${pinRes41.content[0].text}`);
+
+    let fifthArcId = '';
+    for (let j = 2; j <= 5; j++) {
+      const addRes = pgDb41.archiveActivePlanInSqlite(tmpWs41, {
+        dbPath: tmpPlansDb41,
+        status: 'XPLAN_PASSED',
+        collectionName: 'LibDiary',
+        feature: `LibDiary Wave ${j} Feature`,
+        waveNum: j,
+        planContent: `# Wave ${j}\n${paddingBlock}`,
+        stateSnapshot: {
+          feature: `LibDiary Wave ${j} Feature`,
+          collection: 'LibDiary',
+          steps: [`Step 1 for Wave ${j}`],
+          completed_steps: [1],
+          target_files: [`src/diary_wave_${j}.js`]
+        }
+      });
+      assert.strictEqual(addRes.ok && addRes.archived, true, `Wave ${j} archive failed`);
+      if (j === 5) fifthArcId = addRes.archiveId;
+    }
+
+    const listLib41 = pgDb41.listPlanArchivesInSqlite(tmpWs41, { dbPath: tmpPlansDb41, collection: 'LibDiary', readonly: true });
+    assert.strictEqual(listLib41.archives.length, 5, `Expected 5 LibDiary archives, got ${listLib41.archives.length}`);
+    assert.ok(listLib41.archives.every(a => a.compression_codec === 'brotli' && a.retention_mode === 'permanent' && a.expires_at === null), `All 5 LibDiary archives must auto-upgrade to brotli with permanent retention: ${JSON.stringify(listLib41.archives.map(a => ({ id: a.archive_id, codec: a.compression_codec, ret: a.retention_mode })))}`);
+
+    // 6. Verified Markdown export + path traversal rejection
+    const exportPath41 = path.join(tmpWs41, 'exports', 'libdiary_export.md');
+    const expRes41 = srv41.handleToolCall('planning_archive', {
+      action: 'export',
+      collection: 'LibDiary',
+      out_path: exportPath41,
+      workspace_path: tmpWs41
+    });
+    assert.ok(!expRes41.isError && expRes41.content[0].text.includes('ARCHIVE_EXPORTED'), `Export failed: ${expRes41.content[0].text}`);
+    assert.ok(fs.existsSync(exportPath41), 'Exported Markdown file must exist');
+    const exportedMd41 = fs.readFileSync(exportPath41, 'utf8');
+    assert.ok(exportedMd41.includes('LibDiary Wave 5 Feature') && exportedMd41.includes('Verified SHA-256'), 'Exported Markdown must include verified archive content');
+
+    const badExpRes41 = srv41.handleToolCall('planning_archive', {
+      action: 'export',
+      collection: 'LibDiary',
+      out_path: path.resolve(tmpWs41, '..', 'outside_traversal_blocked.md'),
+      workspace_path: tmpWs41
+    });
+    assert.ok(badExpRes41.isError && badExpRes41.content[0].text.includes('PATH_TRAVERSAL_BLOCKED'), `Out-of-bounds export must fail closed: ${badExpRes41.content[0].text}`);
+
+    // 7. 1-byte tamper -> CHECKSUM_MISMATCH
+    const tamperDb41 = new DatabaseSync41(tmpPlansDb41);
+    const origBlobRow = tamperDb41.prepare('SELECT payload_blob FROM plan_archives WHERE archive_id = ?').get(fifthArcId);
+    const tamperedBuf = Buffer.from(origBlobRow.payload_blob);
+    tamperedBuf[Math.floor(tamperedBuf.length / 2)] ^= 0xFF;
+    tamperDb41.prepare('UPDATE plan_archives SET payload_blob = ? WHERE archive_id = ?').run(tamperedBuf, fifthArcId);
+    tamperDb41.close();
+
+    const tamperGet41 = srv41.handleToolCall('planning_archive', {
+      action: 'get',
+      archive_id: fifthArcId,
+      workspace_path: tmpWs41
+    });
+    assert.ok(tamperGet41.isError && tamperGet41.content[0].text.includes('CHECKSUM_MISMATCH'), `1-byte tamper must trigger CHECKSUM_MISMATCH: ${tamperGet41.content[0].text}`);
+
+    // 8. Two-step delete (dry-run vs confirm: true) + rolling TTL preserving permanent pinned rows
+    const delDry41 = srv41.handleToolCall('planning_archive', {
+      action: 'delete',
+      archive_id: fifthArcId,
+      workspace_path: tmpWs41
+    });
+    assert.ok(!delDry41.isError && delDry41.content[0].text.includes('DRY_RUN_PREVIEW'), `Delete without confirm must return dry-run preview: ${delDry41.content[0].text}`);
+    assert.strictEqual(pgDb41.listPlanArchivesInSqlite(tmpWs41, { dbPath: tmpPlansDb41, collection: 'LibDiary', readonly: true }).archives.length, 5, 'Dry-run delete must remove 0 rows');
+
+    const delConfirm41 = srv41.handleToolCall('planning_archive', {
+      action: 'delete',
+      archive_id: fifthArcId,
+      confirm: true,
+      workspace_path: tmpWs41
+    });
+    assert.ok(!delConfirm41.isError && delConfirm41.content[0].text.includes('ARCHIVE DELETED'), `Confirmed delete failed: ${delConfirm41.content[0].text}`);
+    assert.strictEqual(pgDb41.listPlanArchivesInSqlite(tmpWs41, { dbPath: tmpPlansDb41, collection: 'LibDiary', readonly: true }).archives.length, 4, 'Confirmed delete must remove 1 row');
+
+    const ttlDb41 = new DatabaseSync41(tmpPlansDb41);
+    const pastIso = new Date(Date.now() - 48 * 3600 * 1000).toISOString();
+    ttlDb41.prepare("UPDATE plan_archives SET expires_at = ? WHERE retention_mode = 'rolling'").run(pastIso);
+    ttlDb41.close();
+    const purgeRes41 = pgDb41.purgeExpiredRollingArchives(tmpWs41, { dbPath: tmpPlansDb41 });
+    assert.ok(purgeRes41.ok && purgeRes41.purged >= 1, `Expected expired rolling archive purge >= 1, got ${JSON.stringify(purgeRes41)}`);
+    assert.strictEqual(pgDb41.listPlanArchivesInSqlite(tmpWs41, { dbPath: tmpPlansDb41, collection: 'LibDiary', readonly: true }).archives.length, 4, 'Rolling TTL purge must NEVER delete permanent pinned LibDiary rows');
+
+    // 9. module_invariants CRUD + cplan auto-attach
+    const invSave41 = srv41.handleToolCall('planning_archive', {
+      action: 'invariant',
+      sub_action: 'save',
+      collection: 'LibDiary',
+      target_pattern: '*diary*',
+      rule_text: 'Never drop audit timestamps in LibDiary tables',
+      severity: 'P0',
+      workspace_path: tmpWs41
+    });
+    assert.ok(!invSave41.isError && invSave41.content[0].text.includes('MODULE_INVARIANT_SAVED'), `Invariant save failed: ${invSave41.content[0].text}`);
+    const invIdMatch41 = invSave41.content[0].text.match(/`(INV-[A-Za-z0-9_-]+)`/);
+    assert.ok(invIdMatch41, `Could not parse invariant_id: ${invSave41.content[0].text}`);
+
+    const cplan41C = srv41.handleToolCall('planning_cplan', {
+      feature: 'LibDiary Wave 6 Polish',
+      collection: 'LibDiary',
+      plan_path: planPath41B,
+      bypass_model_gate: true,
+      workspace_path: tmpWs41
+    });
+    assert.ok(!cplan41C.isError, `Collection cplan failed: ${cplan41C.content[0].text}`);
+    assert.ok(cplan41C.content[0].text.includes('[MODULE_INVARIANTS:') && cplan41C.content[0].text.includes('Never drop audit timestamps'), `cplan must auto-attach matching [MODULE_INVARIANTS]: ${cplan41C.content[0].text}`);
+    assert.ok(cplan41C.content[0].text.includes('[COLLECTION_CONTEXT: LibDiary'), `cplan must auto-attach [COLLECTION_CONTEXT]: ${cplan41C.content[0].text}`);
+
+    const invDel41 = srv41.handleToolCall('planning_archive', {
+      action: 'invariant',
+      sub_action: 'delete',
+      invariant_id: invIdMatch41[1],
+      workspace_path: tmpWs41
+    });
+    assert.ok(!invDel41.isError && invDel41.content[0].text.includes('MODULE_INVARIANT_DELETED'), `Invariant delete failed: ${invDel41.content[0].text}`);
+
+    // 10. ui_baselines save & whitespace/Tabulator regression diff
+    const baseSave41 = srv41.handleToolCall('planning_archive', {
+      action: 'baseline',
+      sub_action: 'save',
+      collection: 'LibDiary',
+      route_or_modal: '/diary/grid',
+      viewport: '1920x1080',
+      geometry: {
+        whitespace_ratio: 0.24,
+        horizontal_overflow_px: 0,
+        clipped_elements: 0,
+        dialog_clipped: false,
+        tabulator_headers: 6,
+        tabulator_rows: 25,
+        tabulator_misaligned_cols: 0
+      },
+      workspace_path: tmpWs41
+    });
+    assert.ok(!baseSave41.isError && baseSave41.content[0].text.includes('UI_BASELINE_SAVED'), `Baseline save failed: ${baseSave41.content[0].text}`);
+
+    const baseDiffOk41 = srv41.handleToolCall('planning_archive', {
+      action: 'baseline',
+      sub_action: 'diff',
+      collection: 'LibDiary',
+      route_or_modal: '/diary/grid',
+      viewport: '1920x1080',
+      geometry: {
+        whitespace_ratio: 0.28,
+        horizontal_overflow_px: 0,
+        clipped_elements: 0,
+        dialog_clipped: false,
+        tabulator_headers: 6,
+        tabulator_rows: 25,
+        tabulator_misaligned_cols: 0
+      },
+      workspace_path: tmpWs41
+    });
+    assert.ok(!baseDiffOk41.isError && baseDiffOk41.content[0].text.includes('[UI_BASELINE_PASS:'), `Clean UI baseline diff must pass: ${baseDiffOk41.content[0].text}`);
+
+    const baseDiffFail41 = srv41.handleToolCall('planning_archive', {
+      action: 'baseline',
+      sub_action: 'diff',
+      collection: 'LibDiary',
+      route_or_modal: '/diary/grid',
+      viewport: '1920x1080',
+      geometry: {
+        whitespace_ratio: 0.41,
+        horizontal_overflow_px: 18,
+        clipped_elements: 2,
+        dialog_clipped: true,
+        tabulator_headers: 5,
+        tabulator_rows: 0,
+        tabulator_misaligned_cols: 2
+      },
+      workspace_path: tmpWs41
+    });
+    const diffFailTxt = baseDiffFail41.content[0].text;
+    assert.ok(
+      diffFailTxt.includes('[UI_BASELINE_REGRESSION:') &&
+      diffFailTxt.includes('WHITESPACE_JUMP') &&
+      diffFailTxt.includes('HORIZONTAL_OVERFLOW') &&
+      diffFailTxt.includes('DIALOG_CLIPPED') &&
+      diffFailTxt.includes('TABULATOR_COLUMN_MISALIGNMENT') &&
+      diffFailTxt.includes('TABULATOR_EMPTY_ROWS'),
+      `UI baseline regression diff missed expected codes: ${diffFailTxt}`
+    );
+
+    // 11. browser_plan Part 1/Part 2 + help + metrics + 13 tools (lazy) + 112 exports
+    const bpRes41 = srv41.handleToolCall('planning_archive', {
+      action: 'browser_plan',
+      collection: 'LibDiary',
+      workspace_path: tmpWs41
+    });
+    const bpTxt = bpRes41.content[0].text;
+    assert.ok(!bpRes41.isError, `browser_plan failed: ${bpTxt}`);
+    assert.ok(
+      bpTxt.includes('Part 1: Complete Job / Collection Coverage Matrix') &&
+      bpTxt.includes('LATEST_WAVE') &&
+      bpTxt.includes('PRIOR_WAVE') &&
+      bpTxt.includes('Part 2: Adversarial Dialog, Tabulator & Whitespace DOM Audit Rubric') &&
+      bpTxt.includes('1920x1080') &&
+      bpTxt.includes('1366x768') &&
+      bpTxt.includes('tabulator_misaligned_cols'),
+      `browser_plan missing required Part 1 / Part 2 markers:\n${bpTxt}`
+    );
+
+    const helpRes41 = srv41.handleToolCall('planning_archive', { action: 'help', workspace_path: tmpWs41 });
+    assert.ok(!helpRes41.isError && helpRes41.content[0].text.includes('Retention Consequence') && helpRes41.content[0].text.includes('confirm: true'), 'planning_archive(help) missing guidance');
+
+    const metRes41 = srv41.handleToolCall('planning_archive', { action: 'metrics', workspace_path: tmpWs41 });
+    assert.ok(
+      !metRes41.isError &&
+      metRes41.content[0].text.includes('[ARCHIVE_METRICS:') &&
+      metRes41.content[0].text.includes('[JOB_METRICS: JOBS=1 | FIRST_PASS=100%'),
+      `planning_archive(metrics) must report real camelCase job metrics (JOBS=1 | FIRST_PASS=100%): ${metRes41.content[0].text}`
+    );
+
+    // 12. Wave 2 remediation regression checks (DEF-5dbd09ee, DEF-39530a62, DEF-f4efa729, DEF-f1a71b0d)
+    const tmpWave1RoDb41 = path.join(tmpStateDir41, 'plans_wave1_ro.db');
+    const seedRoDb41 = pgDb41.openPlansDb(tmpWave1RoDb41);
+    seedRoDb41.exec('DROP TABLE IF EXISTS plan_archives; DROP TABLE IF EXISTS module_invariants; DROP TABLE IF EXISTS ui_baselines; PRAGMA user_version = 4;');
+    pgDb41.closePlansDb(seedRoDb41);
+    const roArc41 = pgDb41.listPlanArchivesInSqlite(tmpWs41, { dbPath: tmpWave1RoDb41, readonly: true });
+    assert.strictEqual(roArc41.ok && roArc41.archives.length === 0, true, `Read-only listPlanArchivesInSqlite must not throw on Wave-1 DB: ${JSON.stringify(roArc41)}`);
+    const roInv41 = pgDb41.queryMatchingInvariantsInSqlite(tmpWs41, { targetFiles: ['src/diary_grid.js'] }, { dbPath: tmpWave1RoDb41 });
+    assert.strictEqual(roInv41.ok && roInv41.invariants.length === 0, true, `Read-only queryMatchingInvariantsInSqlite must not throw on Wave-1 DB: ${JSON.stringify(roInv41)}`);
+
+    const snapObjWs41 = path.join(tmpWs41, 'snap_fallback_ws');
+    const snapObjRes41 = pgDb41.archiveActivePlanInSqlite(snapObjWs41, {
+      dbPath: tmpPlansDb41,
+      status: 'SUPERSEDED',
+      retentionMode: 'rolling',
+      ttlDays: 30,
+      collectionName: 'SupersededSnap',
+      feature: 'Snapshot Fallback Object Steps',
+      stateSnapshot: {
+        feature: 'Snapshot Fallback Object Steps',
+        collection: 'SupersededSnap',
+        steps: ['Step 1 obj completed'],
+        completed_steps: [{ step: 1, status: 'COMPLETED' }],
+        target_files: ['src/snap_fallback.js']
+      }
+    });
+    assert.strictEqual(snapObjRes41.ok && snapObjRes41.archived, true, 'Snapshot fallback archive failed');
+    const snapObjGet41 = pgDb41.getPlanArchiveInSqlite(snapObjWs41, snapObjRes41.archiveId, { dbPath: tmpPlansDb41 });
+    assert.strictEqual(snapObjGet41.ok && snapObjGet41.archive.steps_completed === 1, true, 'Object completed_steps entry must normalise to steps_completed=1');
+
+    const supCollRes41 = pgDb41.archiveActivePlanInSqlite(tmpWs41, {
+      dbPath: tmpPlansDb41,
+      status: 'SUPERSEDED',
+      retentionMode: 'rolling',
+      ttlDays: 30,
+      collectionName: 'SupersededColl',
+      feature: 'Superseded Collection Draft',
+      stateSnapshot: {
+        feature: 'Superseded Collection Draft',
+        collection: 'SupersededColl',
+        steps: ['Step 1'],
+        completed_steps: [],
+        target_files: ['src/superseded.js']
+      }
+    });
+    assert.strictEqual(supCollRes41.ok && supCollRes41.archived, true, 'Rolling SUPERSEDED collection archive failed');
+    const listAll41 = srv41.handleToolCall('planning_archive', { action: 'list', workspace_path: tmpWs41 });
+    const listAllTxt = listAll41.content[0].text;
+    assert.ok(
+      !listAll41.isError &&
+      listAllTxt.includes('collection=SupersededColl rolling (') &&
+      !listAllTxt.includes('collection=SupersededColl (permanent)') &&
+      !/- \*\*Pinned Collections\*\*:[^\n]*SupersededColl/.test(listAllTxt),
+      `Rolling SUPERSEDED collection archive must not be labelled permanent or pinned:\n${listAllTxt}`
+    );
+
+    const scopedInv41 = pgDb41.saveModuleInvariantInSqlite(tmpWs41, {
+      collection: 'LibDiary',
+      target_pattern: '*diary**',
+      rule_text: 'Scoped LibDiary wildcard rule',
+      severity: 'P1'
+    }, { dbPath: tmpPlansDb41 });
+    assert.strictEqual(scopedInv41.ok, true, 'Scoped invariant save failed');
+    const crossCollInv41 = pgDb41.queryMatchingInvariantsInSqlite(tmpWs41, {
+      collection: 'OtherApp',
+      targetFiles: ['src/diary_grid.js'],
+      feature: 'OtherApp Diary'
+    }, { dbPath: tmpPlansDb41 });
+    assert.strictEqual(crossCollInv41.invariants.length, 0, 'Collection-scoped invariant must NOT leak into OtherApp');
+    const nonMatchPatInv41 = pgDb41.queryMatchingInvariantsInSqlite(tmpWs41, {
+      collection: 'LibDiary',
+      targetFiles: ['src/unrelated.js'],
+      feature: 'Generic Util'
+    }, { dbPath: tmpPlansDb41 });
+    assert.strictEqual(nonMatchPatInv41.invariants.length, 0, 'Same-collection invariant must NOT match unrelated target_pattern');
+    const matchScopedInv41 = pgDb41.queryMatchingInvariantsInSqlite(tmpWs41, {
+      collection: 'LibDiary',
+      targetFiles: ['src/diary_grid.js'],
+      feature: 'Generic'
+    }, { dbPath: tmpPlansDb41 });
+    assert.strictEqual(matchScopedInv41.invariants.length, 1, 'Same-collection invariant must match collapsed wildcard target_pattern');
+
+    const brotliFifthRes41 = pgDb41.archiveActivePlanInSqlite(tmpWs41, {
+      dbPath: tmpPlansDb41,
+      status: 'XPLAN_PASSED',
+      collectionName: 'LibDiary',
+      feature: 'LibDiary Wave 6 Brotli Byte Parity',
+      waveNum: 6,
+      planContent: `# Wave 6\n${paddingBlock}`,
+      stateSnapshot: {
+        feature: 'LibDiary Wave 6 Brotli Byte Parity',
+        collection: 'LibDiary',
+        steps: ['Step 1 for Wave 6'],
+        completed_steps: [1],
+        target_files: ['src/diary_wave_6.js']
+      }
+    });
+    assert.strictEqual(brotliFifthRes41.ok && brotliFifthRes41.codec === 'brotli', true, `Expected brotli upgrade on 5th LibDiary archive: ${JSON.stringify(brotliFifthRes41)}`);
+    const brotliCheckDb41 = new DatabaseSync41(tmpPlansDb41, { readOnly: true });
+    const brotliRow41 = brotliCheckDb41.prepare('SELECT compression_codec, stored_bytes FROM plan_archives WHERE archive_id = ?').get(brotliFifthRes41.archiveId);
+    brotliCheckDb41.close();
+    assert.strictEqual(brotliFifthRes41.storedBytes, Number(brotliRow41.stored_bytes), `archiveActivePlanInSqlite storedBytes (${brotliFifthRes41.storedBytes}) must equal post-Brotli SQLite stored_bytes (${brotliRow41.stored_bytes})`);
+
+    const archiveToolDef = srv41.TOOLS.find(t => t.name === 'planning_archive');
+    assert.ok(archiveToolDef && !(archiveToolDef._meta && archiveToolDef._meta['antigravity/alwaysLoad']), 'planning_archive must be lazy-loaded (no alwaysLoad)');
+    assert.strictEqual(srv41.TOOLS.length, 13, `Expected 13 tools in server.js, got ${srv41.TOOLS.length}`);
+    assert.strictEqual(Object.keys(srv41).length, 112, `Expected exact 112 server.js exports, got ${Object.keys(srv41).length}`);
+
+    const g41Elapsed = Date.now() - g41Start;
+    results.push({ name: g41Name, status: 'PASSED', elapsed: g41Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${g41Name}... PASSED [OK] (${g41Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const g41Elapsed = Date.now() - g41Start;
+    results.push({ name: g41Name, status: 'FAILED', elapsed: g41Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${g41Name}... FAILED [ERR] (${g41Elapsed}ms): ${err.message}`);
+  } finally {
+    try { pgDb41.closeAllPlansDbs(); } catch (closeErr) { void closeErr; }
+    if (prevPlansDbEnv41 === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+    else process.env.PLANNING_GUARD_PLANS_DB = prevPlansDbEnv41;
+    if (prevDefectsEnv41 === undefined) delete process.env.PLANNING_GUARD_DEFECT_LEDGER;
+    else process.env.PLANNING_GUARD_DEFECT_LEDGER = prevDefectsEnv41;
+    try { if (fs.existsSync(tmpWs41)) fs.rmSync(tmpWs41, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+    try { if (fs.existsSync(tmpStateDir41)) fs.rmSync(tmpStateDir41, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+    try { if (fs.existsSync(stateFile41)) fs.unlinkSync(stateFile41); } catch (cleanupErr) { void cleanupErr; }
+    try { if (manifestFile41 && fs.existsSync(manifestFile41)) fs.unlinkSync(manifestFile41); } catch (cleanupErr) { void cleanupErr; }
+    try { if (waveDir41 && fs.existsSync(waveDir41)) fs.rmSync(waveDir41, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+    try { srv41.clearWorkspaceBackups(tmpWs41); } catch (cleanupErr) { void cleanupErr; }
+  }
+
+  // Gate 42: RFC-003 v5.1.0 Wave 3 - Persistent SQLite File-Hash Cache, Cold-Start Hydration, Invalidation & Release Parity
+  total++;
+  const g42Start = Date.now();
+  const g42Name = '1.42 RFC-003 v5.1.0 Wave 3: Persistent SQLite File-Hash Cache, Cold-Start Hydration, Invalidation & Release Parity';
+  const srv42 = require(SERVER_PATH);
+  const pgState42 = require(path.join(__dirname, 'pg_state.js'));
+  const pgDb42 = require(path.join(__dirname, 'pg_db.js'));
+  const prevPlansDbEnv42 = process.env.PLANNING_GUARD_PLANS_DB;
+  const tmpBase42 = fs.mkdtempSync(path.join(os.tmpdir(), 'pg_gate42_'));
+  const tmpWs42 = path.join(tmpBase42, 'ws');
+  const tmpPlansDb42 = path.join(tmpBase42, 'plans.db');
+  const tmpPreW3Db42 = path.join(tmpBase42, 'pre_w3_plans.db');
+  try {
+    // 1. Zero spurious plans.db creation when absent
+    process.env.PLANNING_GUARD_PLANS_DB = tmpPlansDb42;
+    const absentLoad42 = pgDb42.loadFileHashCacheForWorkspaceInSqlite(tmpWs42, { dbPath: tmpPlansDb42 });
+    assert.strictEqual(absentLoad42.ok && !absentLoad42.available && absentLoad42.entries.length === 0, true, 'Missing plans.db must return available=false without error');
+    const absentUpsert42 = pgDb42.upsertCachedFileHashesInSqlite(
+      tmpWs42,
+      [{ filePath: path.join(tmpWs42, 'src', 'ghost.js'), size: 12, mtimeMs: 1000, digest: '0011223344556677' }],
+      { dbPath: tmpPlansDb42 }
+    );
+    assert.strictEqual(absentUpsert42.ok && !absentUpsert42.available && absentUpsert42.upserted === 0, true, 'Upsert without createIfMissing must skip missing plans.db');
+    const absentInv42 = pgDb42.invalidateFileHashCacheInSqlite(tmpWs42, { dbPath: tmpPlansDb42 });
+    assert.strictEqual(absentInv42.ok && !absentInv42.available && absentInv42.deleted === 0, true, 'Invalidate must skip missing plans.db');
+    assert.strictEqual(fs.existsSync(tmpPlansDb42), false, 'File-hash cache helpers must never create plans.db spuriously when absent');
+
+    // 2. Pre-Wave-3 v4 database upgrade via ensurePlansDbMigrated (keeping user_version = 4)
+    const preDb42 = pgDb42.openPlansDb(tmpPreW3Db42);
+    assert.ok(preDb42, 'Failed to create temporary pre-Wave-3 v4 database');
+    preDb42.exec('DROP TABLE IF EXISTS file_hash_cache; PRAGMA user_version = 4;');
+    pgDb42.closePlansDb(preDb42);
+    const migRes42 = pgDb42.ensurePlansDbMigrated(tmpPreW3Db42);
+    assert.strictEqual(migRes42.ok && migRes42.migrated && migRes42.userVersion === 4, true, `Expected pre-Wave-3 v4 migration with userVersion=4: ${JSON.stringify(migRes42)}`);
+    const migCheck42 = pgDb42.ensurePlansDbMigrated(tmpPreW3Db42);
+    assert.strictEqual(migCheck42.ok && migCheck42.alreadyCurrent && !migCheck42.migrated && migCheck42.userVersion === 4, true, 'Second ensurePlansDbMigrated call must report alreadyCurrent=true');
+    const DatabaseSync42 = pgDb42.getDatabaseSync();
+    const roPreCheck42 = new DatabaseSync42(tmpPreW3Db42, { readOnly: true });
+    const fhcRow42 = roPreCheck42.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'file_hash_cache'").get();
+    const verRow42 = roPreCheck42.prepare('PRAGMA user_version').get();
+    roPreCheck42.close();
+    assert.ok(fhcRow42 && fhcRow42.name === 'file_hash_cache', 'ensurePlansDbMigrated must recreate file_hash_cache table');
+    assert.strictEqual(Number(verRow42 && verRow42.user_version), 4, 'PLANS_DB_SCHEMA_VERSION must remain 4');
+
+    // 3. Cold-start hydration across cache clear + DB reopen, plus getSanitisedTreeHash & LRU prune
+    const seedMig42 = pgDb42.ensurePlansDbMigrated(tmpPlansDb42);
+    assert.strictEqual(seedMig42.ok && seedMig42.userVersion === 4, true, 'Failed to initialise isolated Gate 42 plans.db');
+    fs.mkdirSync(path.join(tmpWs42, '.svn'), { recursive: true });
+    fs.mkdirSync(path.join(tmpWs42, 'src'), { recursive: true });
+    const sampleFile42 = path.join(tmpWs42, 'src', 'cached_sample.js');
+    fs.writeFileSync(sampleFile42, 'function cachedHashSample() { return 42; }\nmodule.exports = { cachedHashSample };\n', 'utf8');
+    pgState42.invalidateTreeHashCache(tmpWs42);
+    const vcsStatus42 = { root: tmpWs42, isSvn: true, rawStatus: 'M       src/cached_sample.js\n' };
+    const hashFirst42 = pgState42.getSanitisedTreeHash(tmpWs42, [], vcsStatus42);
+    assert.ok(hashFirst42 && hashFirst42 !== 'untracked', `Expected valid sanitised tree hash, got ${hashFirst42}`);
+    assert.strictEqual(pgState42.fileSha256Cache.has(path.resolve(sampleFile42)), true, 'fileSha256Cache must store computed file digest');
+
+    const loadedFirst42 = pgDb42.loadFileHashCacheForWorkspaceInSqlite(tmpWs42, { dbPath: tmpPlansDb42 });
+    assert.strictEqual(loadedFirst42.ok && loadedFirst42.available && loadedFirst42.entries.length === 1, true, `Expected 1 persisted file_hash_cache row, got ${JSON.stringify(loadedFirst42)}`);
+    const persistedDigest42 = loadedFirst42.entries[0].digest;
+    assert.strictEqual(persistedDigest42, pgState42.fileSha256Cache.get(path.resolve(sampleFile42)).digest, 'Persisted SQLite digest must match memory digest');
+
+    // Simulate cold start: clear memory maps and close DB pool, then verify hydration restores identical tree hash & cache entry
+    pgState42.fileSha256Cache.clear();
+    pgState42.treeHashCache.clear();
+    pgDb42.closeAllPlansDbs();
+    const hashHydrated42 = pgState42.getSanitisedTreeHash(tmpWs42, [], vcsStatus42);
+    assert.strictEqual(hashHydrated42, hashFirst42, 'Cold-start hydrated tree hash must equal initial tree hash');
+    assert.strictEqual(pgState42.fileSha256Cache.has(path.resolve(sampleFile42)), true, 'Cold-start hydration must repopulate fileSha256Cache');
+    assert.strictEqual(pgState42.fileSha256Cache.get(path.resolve(sampleFile42)).digest, persistedDigest42, 'Hydrated fileSha256Cache digest must match SQLite row');
+
+    // LRU cap pruning check
+    const lruBatch42 = Array.from({ length: 5 }, (_, idx) => ({
+      filePath: path.join(tmpWs42, 'src', `lru_${idx}.js`),
+      size: 100 + idx,
+      mtimeMs: 2000 + idx,
+      digest: `000000000000000${idx}`,
+      updatedAt: new Date(Date.now() + idx * 1000).toISOString()
+    }));
+    const lruWs42 = path.join(tmpBase42, 'ws_lru');
+    const lruRes42 = pgDb42.upsertCachedFileHashesInSqlite(lruWs42, lruBatch42, { dbPath: tmpPlansDb42, maxRows: 3 });
+    assert.strictEqual(lruRes42.ok && lruRes42.upserted === 5 && lruRes42.pruned === 2, true, `Expected LRU prune of 2 rows when maxRows=3: ${JSON.stringify(lruRes42)}`);
+    const lruLoaded42 = pgDb42.loadFileHashCacheForWorkspaceInSqlite(lruWs42, { dbPath: tmpPlansDb42 });
+    assert.strictEqual(lruLoaded42.entries.length, 3, 'LRU prune must retain exact maxRows entries');
+
+    // 4. invalidateTreeHashCache clears both in-memory cache and SQLite rows
+    pgState42.invalidateTreeHashCache(tmpWs42);
+    assert.strictEqual(pgState42.fileSha256Cache.has(path.resolve(sampleFile42)), false, 'invalidateTreeHashCache must purge memory fileSha256Cache');
+    const afterInv42 = pgDb42.loadFileHashCacheForWorkspaceInSqlite(tmpWs42, { dbPath: tmpPlansDb42 });
+    assert.strictEqual(afterInv42.ok && afterInv42.entries.length === 0, true, 'invalidateTreeHashCache must purge SQLite file_hash_cache rows');
+
+    // 5. v5.1.0 release parity (metadata, 13 tools, 112 exports)
+    const pkg42 = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
+    assert.strictEqual(pkg42.version, '5.1.0', `Expected package.json version 5.1.0, got ${pkg42.version}`);
+    assert.strictEqual(srv42.SERVER_VERSION, '5.1.0', 'server.js SERVER_VERSION must be 5.1.0');
+    assert.strictEqual(pgState42.SERVER_VERSION, '5.1.0', 'pg_state.js SERVER_VERSION must be 5.1.0');
+    assert.strictEqual(pgDb42.PLANS_DB_SCHEMA_VERSION, 4, 'PLANS_DB_SCHEMA_VERSION must remain 4');
+    assert.strictEqual(srv42.TOOLS.length, 13, `Expected 13 tools, got ${srv42.TOOLS.length}`);
+    assert.strictEqual(Object.keys(srv42).length, 112, `Expected 112 exports, got ${Object.keys(srv42).length}`);
+
+    const g42Elapsed = Date.now() - g42Start;
+    results.push({ name: g42Name, status: 'PASSED', elapsed: g42Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${g42Name}... PASSED [OK] (${g42Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const g42Elapsed = Date.now() - g42Start;
+    results.push({ name: g42Name, status: 'FAILED', elapsed: g42Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${g42Name}... FAILED [ERR] (${g42Elapsed}ms): ${err.message}`);
+  } finally {
+    try { pgDb42.closeAllPlansDbs(); } catch (closeErr) { void closeErr; }
+    if (prevPlansDbEnv42 === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+    else process.env.PLANNING_GUARD_PLANS_DB = prevPlansDbEnv42;
+    try { pgState42.invalidateTreeHashCache(tmpWs42); } catch (invErr) { void invErr; }
+    try { if (fs.existsSync(tmpBase42)) fs.rmSync(tmpBase42, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
   }
 
   try {

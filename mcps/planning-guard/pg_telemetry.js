@@ -1,5 +1,5 @@
 /**
- * planning-guard v5.0.0 - L1 Telemetry, Model Routing & Operator Intent Layer (pg_telemetry.js)
+ * planning-guard v5.1.0 - L1 Telemetry, Model Routing & Operator Intent Layer (pg_telemetry.js)
  * Architecture: Flat 8-File Acyclic DAG (L1: imports strictly from ./pg_state)
  * Author: Tom Zafred (Biomed Systems Limited)
  */
@@ -1276,6 +1276,12 @@ function formatOperatorOptionsFooter(opts = {}) {
   }
   if (opts.runnersLine && String(opts.runnersLine).trim()) {
     extras.push(String(opts.runnersLine).trim());
+  }
+  if (opts.archiveNotice && String(opts.archiveNotice).trim()) {
+    extras.push(String(opts.archiveNotice).trim());
+  }
+  if (opts.consequenceHint && String(opts.consequenceHint).trim()) {
+    extras.push(String(opts.consequenceHint).trim());
   }
   const extraBlock = extras.length > 0 ? `\n${extras.join('\n')}` : '';
 

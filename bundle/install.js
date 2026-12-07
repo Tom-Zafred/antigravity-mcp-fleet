@@ -31,7 +31,7 @@ const { execSync, spawn, spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
 
 // --- 1. CONSTANTS & FLEET MANIFEST ---
-const FLEET_VERSION = '2.4.0';
+const FLEET_VERSION = '2.5.0';
 const SUITE_NAME = 'Antigravity Universal Fleet Suite';
 const PRIMARY_COMMAND = '/agyfleet';
 const LOOPBACK_ADDR_RX = /^(?:127\.0\.0\.1|localhost|\[::1\]):(\d{1,5})$/i;
@@ -155,9 +155,9 @@ const FLEET_MANIFEST = {
   'session-guard': {
     name: 'session-guard',
     rfc: 'RFC-002',
-    version: '2.9.0',
+    version: '2.10.0',
     gistId: 'fd61ce85b081e43de5c3d36fb976e5c6',
-    description: 'Pure-Google Neon/Hydrogen Live Prompt-Token Watchdog, SEP-1865 Session Cockpit, Read-Only SQLite plans.db WAL State & Defect Reader, Unified NEXT_DROPDOWN & Turn-0 Wrong-Model Halt, Wave Queue & Unclosed-Step Handoff, Anti-Zombie Channel Resurrection Guard, Boot-Hash STALE_MCP Sentinel & Eager /resume',
+    description: 'Pure-Google Neon/Hydrogen Live Prompt-Token Watchdog, SEP-1865 Session Cockpit (Plans & Archives WAL Bridge), Read-Only SQLite plans.db WAL State & Defect Reader, Unified NEXT_DROPDOWN & Turn-0 Wrong-Model Halt, Wave Queue & Unclosed-Step Handoff, Anti-Zombie Channel Resurrection Guard, Boot-Hash STALE_MCP Sentinel & Eager /resume',
     serverFile: 'server.js',
     toolCount: 7,
     files: ['server.js', 'context_telemetry.js', 'cockpit.html', 'verify.js', 'package.json', 'install.js', 'uninstall.js', 'instructions.md', 'README.md', 'NOTICE', 'LICENSE']
@@ -165,11 +165,11 @@ const FLEET_MANIFEST = {
   'planning-guard': {
     name: 'planning-guard',
     rfc: 'RFC-003',
-    version: '5.0.0',
+    version: '5.1.0',
     gistId: '8b9baeb32cb2451c2c4d115a4e49ae8e',
-    description: 'Flat 8-File SQLite plans.db v3 & ANIR-ISA v5.0 Plan VM (Step DAG, FTS5 Defect Memory, STRICT Triggers, WAL Pool, plan_view.md & VACUUM), 12 Tools (planning_get_step), Turn-0 Model Halt, Auto-Companion Scope, Deterministic Blueprint Verifier, Zero-Nit P0/P1/P2 Gate, Wave Queue/Ledger, Adaptive 96KB Routing, Shift-Left Engine, Bounded planning_amend_step (<=3/+3), ANIR-Plan v4.1/v4.2/v5.0 & Quick-Fix Fast-Path',
+    description: 'Flat 8-File SQLite plans.db v4 (file_hash_cache, plan_archives, module_invariants, ui_baselines) & ANIR-ISA v5.0 Plan VM, 13 Tools (planning_get_step, planning_archive), Turn-0 Model Halt, Auto-Companion Scope, Deterministic Blueprint Verifier, Zero-Nit P0/P1/P2 Gate, Wave Queue/Ledger, Adaptive 96KB Routing, Shift-Left Engine, Bounded planning_amend_step (<=3/+3), ANIR-Plan v4.1/v4.2/v5.0 & Quick-Fix Fast-Path',
     serverFile: 'server.js',
-    toolCount: 12,
+    toolCount: 13,
     files: ['pg_db.js', 'pg_state.js', 'pg_telemetry.js', 'pg_defects.js', 'pg_verifier.js', 'pg_compiler.js', 'pg_handlers.js', 'server.js', 'verify.js', 'package.json', 'install.js', 'uninstall.js', 'instructions.md', 'README.md', 'NOTICE', 'LICENSE']
   },
   'governance-guard': {

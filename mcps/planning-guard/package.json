@@ -1,7 +1,7 @@
 {
   "name": "planning-guard",
-  "version": "5.0.0",
-  "description": "Deterministic Two-Stage Planning Gate (Flat 8-File DAG), SQLite Relational Plan Engine (plans.db v3 + plan_view.md + VACUUM), ANIR-ISA v5.0 Plan VM, Step DAG & FTS5 Defect Memory, Turn-0 Model Halt, Auto-Companion Scope, Full-File Preflight & Bounded Sprint MCP Server",
+  "version": "5.1.0",
+  "description": "Deterministic Two-Stage Planning Gate (Flat 8-File DAG), SQLite Relational Plan Engine (plans.db v4 + file_hash_cache + planning_archive + plan_view.md + VACUUM), ANIR-ISA v5.0 Plan VM, Step DAG & FTS5 Defect Memory, Turn-0 Model Halt, Auto-Companion Scope, Full-File Preflight & Bounded Sprint MCP Server",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"

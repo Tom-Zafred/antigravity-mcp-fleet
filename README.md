@@ -12,15 +12,15 @@ A zero-dependency Model Context Protocol (MCP) engineering governance suite for 
 
 ---
 
-## Fleet Architecture Matrix (68 Registered Tools)
+## Fleet Architecture Matrix (69 Registered Tools)
 
 | Guard Server | Version | Tools | Core / Mode Notes | Primary Specification |
 | --- | --- | --- | --- | --- |
 | `workbench-guard` | `v1.11.0` | `27` | `--profile=core` exposes `15` essential tools for lean context budgets; multi-wave `all_waves` & full-file Markdown em-dash/BOM XPLAN audit | [RFC-001](rfcs/Antigravity_RFC_Autonomous_Developer_Workbench.md) / [README](mcps/workbench-guard/README.md) |
-| `session-guard` | `v2.9.0` | `7` | Read-Only SQLite `plans.db` WAL State & Defect Reader, SEP-1865 MCP App cockpit, context telemetry, rolling-median ETR, Turn-0 halt, unified `NEXT_DROPDOWN`, Wave Queue / Unclosed-Step `/migrate` & `/resume` handoff | [RFC-002](rfcs/Antigravity_RFC_Session_Lifecycle_and_Context_Watchdog.md) / [README](mcps/session-guard/README.md) |
-| `planning-guard` | `v5.0.0` | `12` | Flat 8-file SQLite `plans.db` v3 & ANIR-ISA v5.0 Plan VM (`pg_db.js` STRICT tables, kernel triggers, wave-scoped snapshots, WAL pool, `step_deps` Step DAG, `workspace_state` SSOT, `defect_history_fts` FTS5 defect memory, read-only `plan_view.md`), `112` exports, `planning_get_step`, Turn-0 halt, `checksums.json` auto-companion, post-job `VACUUM`, Zero-Nit P0/P1/P2 gate, HMAC v2 receipts, defect ledger | [RFC-003](rfcs/Antigravity_RFC_Two_Stage_Planning_and_Alignment.md) / [README](mcps/planning-guard/README.md) |
+| `session-guard` | `v2.10.0` | `7` | Read-Only SQLite `plans.db` WAL State & Defect Reader, SEP-1865 MCP App cockpit (Plans & Archives tab), context telemetry, rolling-median ETR, Turn-0 halt, unified `NEXT_DROPDOWN`, Wave Queue / Unclosed-Step `/migrate` & `/resume` handoff | [RFC-002](rfcs/Antigravity_RFC_Session_Lifecycle_and_Context_Watchdog.md) / [README](mcps/session-guard/README.md) |
+| `planning-guard` | `v5.1.0` | `13` | Flat 8-file SQLite `plans.db` v4 (`file_hash_cache`, `plan_archives`, `module_invariants`, `ui_baselines`) & ANIR-ISA v5.0 Plan VM (`pg_db.js` STRICT tables, kernel triggers, wave-scoped snapshots, WAL pool, `step_deps` Step DAG, `workspace_state` SSOT, `defect_history_fts` FTS5 defect memory, read-only `plan_view.md`), `112` exports, `planning_archive` + `planning_get_step`, Turn-0 halt, `checksums.json` auto-companion, post-job `VACUUM`, Zero-Nit P0/P1/P2 gate, HMAC v2 receipts, defect ledger | [RFC-003](rfcs/Antigravity_RFC_Two_Stage_Planning_and_Alignment.md) / [README](mcps/planning-guard/README.md) |
 | `governance-guard` | `v1.8.0` | `22` | Multi-repository rule families, hardlink or `AGY_GOVERNANCE_SYNC_MODE=copy-hash` projection, atomic rollback | [RFC-004](rfcs/Antigravity_RFC_Enterprise_Rule_Governance_Engine.md) / [README](mcps/governance-guard/README.md) |
-| **Universal Fleet Suite (`/agyfleet`)** | `v2.4.0` | `68` total | Single-engine installer, manifest parity verifier, and clean uninstaller | [Fleet Spec](rfcs/Antigravity_Universal_Fleet_Suite.md) / [Bundle README](bundle/README.md) |
+| **Universal Fleet Suite (`/agyfleet`)** | `v2.5.0` | `69` total | Single-engine installer, manifest parity verifier, and clean uninstaller | [Fleet Spec](rfcs/Antigravity_Universal_Fleet_Suite.md) / [Bundle README](bundle/README.md) |
 
 ### Adversarial Verification Reference Fixture
 
@@ -97,10 +97,10 @@ All 6 canonical Gist mirrors remain synchronised alongside this repository:
 | # | Component | Gist ID | Direct Link |
 | --- | --- | --- | --- |
 | 1 | `RFC-001` (`workbench-guard` v1.11.0) | `770b1de81b74670f778be1375a3322a7` | [gist.github.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7](https://gist.github.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7) |
-| 2 | `RFC-002` (`session-guard` v2.9.0) | `fd61ce85b081e43de5c3d36fb976e5c6` | [gist.github.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6](https://gist.github.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6) |
-| 3 | `RFC-003` (`planning-guard` v5.0.0) | `8b9baeb32cb2451c2c4d115a4e49ae8e` | [gist.github.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e](https://gist.github.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e) |
+| 2 | `RFC-002` (`session-guard` v2.10.0) | `fd61ce85b081e43de5c3d36fb976e5c6` | [gist.github.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6](https://gist.github.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6) |
+| 3 | `RFC-003` (`planning-guard` v5.1.0) | `8b9baeb32cb2451c2c4d115a4e49ae8e` | [gist.github.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e](https://gist.github.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e) |
 | 4 | `RFC-004` (`governance-guard` v1.8.0) | `7be8e3efcf9b76d27945eaa3dc44ae49` | [gist.github.com/Tom-Zafred/7be8e3efcf9b76d27945eaa3dc44ae49](https://gist.github.com/Tom-Zafred/7be8e3efcf9b76d27945eaa3dc44ae49) |
-| 5 | Universal Fleet Suite (`/agyfleet` v2.4.0) | `e8529ed33c82a4831912de120042cf9d` | [gist.github.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d](https://gist.github.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d) |
+| 5 | Universal Fleet Suite (`/agyfleet` v2.5.0) | `e8529ed33c82a4831912de120042cf9d` | [gist.github.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d](https://gist.github.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d) |
 | 6 | Adversarial Verification Fixture (`v1.1.0`) | `6fd92cfee53d48fcfe10b8cf31689020` | [gist.github.com/Tom-Zafred/6fd92cfee53d48fcfe10b8cf31689020](https://gist.github.com/Tom-Zafred/6fd92cfee53d48fcfe10b8cf31689020) |
 
 ---

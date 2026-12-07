@@ -336,7 +336,7 @@ async function main() {
       `  1. Provision ${FRIENDLY_NAME} directory in ~/.gemini/mcp-servers/${SERVER_NAME}.\n` +
       `  2. Deploy two-stage discussion/execution state machine and uninstaller.\n` +
       `  3. Initialise state.json in STAGE_1_DISCUSSION mode.\n` +
-      `  4. Introspect 12 tool schemas in ~/.gemini/antigravity/mcp/${SERVER_NAME}.\n` +
+      `  4. Introspect 13 tool schemas in ~/.gemini/antigravity/mcp/${SERVER_NAME}.\n` +
       `  5. Register ${SERVER_NAME} in ~/.gemini/antigravity/mcp_config.json.\n\n` +
       `Do you accept the licence terms and wish to proceed with installation? [y/N]: `,
       false
@@ -392,11 +392,11 @@ async function main() {
     }
   }
 
-  // BS-15: Copy local package.json or synthesise v5.0.0 manifest (zero remote 404 risk)
+  // BS-15: Copy local package.json or synthesise v5.1.0 manifest (zero remote 404 risk)
   const localPkg = localCandidates.map(d => path.join(d, 'package.json')).find(p => fs.existsSync(p));
   const pkgContent = localPkg
     ? fs.readFileSync(localPkg, 'utf8')
-    : JSON.stringify({ name: SERVER_NAME, version: '5.0.0', description: 'Two-Stage Planning Gate, SQLite Relational Plan Engine (plans.db v3), ANIR-ISA v5.0 Plan VM, Step DAG & FTS5 Defect Memory MCP', main: 'server.js', license: 'MIT' }, null, 2) + '\n';
+    : JSON.stringify({ name: SERVER_NAME, version: '5.1.0', description: 'Two-Stage Planning Gate, SQLite Relational Plan Engine (plans.db v4, file_hash_cache, planning_archive), ANIR-ISA v5.0 Plan VM, Step DAG & FTS5 Defect Memory MCP', main: 'server.js', license: 'MIT' }, null, 2) + '\n';
   fs.writeFileSync(path.join(mcpServerDir, 'package.json'), pkgContent, 'utf8');
 
   // LB-3: Purge legacy .bak and .py orphans from workstation directory
@@ -508,7 +508,7 @@ async function main() {
   const invariantSection = [
     '',
     startTag,
-    '# PLANNING GUARD INVARIANTS (RFC-003 v5.0.0 | ANIR-Plan v4.2/v5.0 | SQLite plans.db v3)',
+    '# PLANNING GUARD INVARIANTS (RFC-003 v5.1.0 | ANIR-Plan v4.2/v5.0 | SQLite plans.db v4)',
     '- [PLAN: cplan=Neon(High/XHigh)->PROFILE:HYDROGEN(<=50%NEON_HIGH) | nplan=NEON_HIGH(auto on replan/xplan<=3S/3F) | auto_ccplan->CCPLAN_PASSED(locked,inline blockers,!BOM/!EMDASH+CMD_FIREWALL+OPEN_DEFECTS,!AUTO_STAMP_GROUNDING) | disk-first plan_path+plan_view.md | !ASK_TO_PLAN !WAVE_BACKLOG_PUNTING(ALL_FOUND_DEFECTS_IN_PLAN) | <=8S/<=16KB+[WAVE_PROGRAM] | !EXECUTE_ON_CPLAN | RequestFeedback=false | Blind-Spot Countermeasures + <=3 code files/step]',
     '- [ANIR_v4.2: ([STEP_k],[OP_k.m<=200L+ANCHOR/@sym|pipe-v4.2],[NO_COLLISION_k],[CONTRACT_k],[PROBE_k],[HYGIENE_k(!EMDASH/!NONASCII)],[SWEEP_k],[ASSERT_k],[VERIFY_k(60s,pwsh-safe)],[COMPLETE_k]) | <<<REPLACE+sentSliceHashes | planning_get_step(k) | shift-left(!jQuery,!EMDASH,debris,final .min.*/-mini.*,checksums.json auto-companion) | amend<=3/+3+Strike#1 SELF_HEAL_RETRY | defect_ledger(P0/P1/P2)+SQLite FK | [CONTEXT_RADAR](96KB cross/150KB/210KB) | !PROSE !OVERSIZED_OP]',
     '- [MODELS: TURN0_WRONG_MODEL_HALT | Stage1=Neon(High)+MCP+<15_reads(!Hydrogen_Stage1 !research_clones) | Stage2=Neon(High) on NEON_HIGH, Hydrogen(High/XHigh) on HYDROGEN_* (!Neon_XHigh !retired !non-browser_subagents) | NEON_ANTI_EOF(<=2 edits/turn,<=3K out,120KB warn,H4 EOF escape) | SVN:!swarm_add/!worktree | /migrate>=160KB]',
@@ -543,7 +543,7 @@ async function main() {
     if (wasReadOnly) try { fs.chmodSync(geminiMdPath, 0o444); } catch (_) {}
   }
 
-  // 5a. Idempotently upgrade BOTH ~/.gemini/config/skills/ccplan/SKILL.md and xplan/SKILL.md (v5.0.0 Zero-Nit, !WAVE_BACKLOG_PUNTING, !ASK_TO_PLAN & Turn-0 Halt)
+  // 5a. Idempotently upgrade BOTH ~/.gemini/config/skills/ccplan/SKILL.md and xplan/SKILL.md (v5.1.0 Zero-Nit, !WAVE_BACKLOG_PUNTING, !ASK_TO_PLAN & Turn-0 Halt)
   const ccplanSkillPath = path.join(home, '.gemini', 'config', 'skills', 'ccplan', 'SKILL.md');
   const ccplanSkillContent = [
     '---',
@@ -551,7 +551,7 @@ async function main() {
     'description: "[SKILL:CCPLAN|TRIG:ccplan,/ccplan|MODE:ZERO_ROUNDTRIP_MACHINE_AUDIT_AND_AUTO_PROMOTE|LOCK:PRESERVE]"',
     '---',
     '',
-    '# Blueprint Deterministic Audit & Zero-Roundtrip Auto-Promote (`ccplan` v5.0.0)',
+    '# Blueprint Deterministic Audit & Zero-Roundtrip Auto-Promote (`ccplan` v5.1.0)',
     '[CONTRACT:STRICT_EN_GB|!EM_DASH|!EDIT_REPO_CODE|!CALL_APPROVE_EXECUTION|!UNSOLICITED_SVN_COMMIT|!UNSOLICITED_GIST_SYNC|!SCAN_FULL_REPO|ALL_FOUND_DEFECTS_IN_PLAN|!WAVE_BACKLOG_PUNTING|!ASK_TO_PLAN|TURN0_WRONG_MODEL_HALT|MAX_READS:8|MAX_REPAIR_RETRIES:1|PRESERVE_GATE:AWAITING_APPROVAL]',
     '',
     '1. `[TURN0_MODEL_GUARD+VERIFY:1_CALL]` Enforce Turn-0 wrong-model halt: verify active selector is `Gemini 4 Neon (High/XHigh)` before auditing (on wrong model, emit `[BLOCKED] **TURN0_WRONG_MODEL_HALT**` and stop). Call `mcp_planning-guard_planning_get_status(workspace_path, verify_blueprint: true)` (add `probe_baseline: true` when test baselines are unverified). Deterministic preflight checks full-file `!BOM` and `!EMDASH` across all non-deleted `[OP]` targets even when `[HYGIENE_k]` is omitted, `[CMD_k]` private-asset/root-write firewall (`private/`, `.env`, `secrets/`, `credentials`, unguarded root writes), manifest parity for new `pg_*.js` modules, and closure of all open defects (`BLOCKED_BY_UNADDRESSED_OPEN_DEFECTS`). If `Workflow Phase` is `AWAITING_XPLAN`, **HALT** immediately and render the **Next Step Guide** directing the operator to `/xplan`.',
@@ -567,7 +567,7 @@ async function main() {
     'description: "[SKILL:XPLAN|TRIG:xplan,/xplan|MODE:ZERO_NIT_DIFF_AUDIT_AND_WAVE_REMEDIATION|LOCK:PRESERVE]"',
     '---',
     '',
-    '# Post-Sprint Zero-Nit Diff Audit & Wave Remediation (`xplan` v5.0.0)',
+    '# Post-Sprint Zero-Nit Diff Audit & Wave Remediation (`xplan` v5.1.0)',
     '[CONTRACT:STRICT_EN_GB|!EM_DASH|!EDIT_REPO_CODE|!CALL_APPROVE_EXECUTION|!UNSOLICITED_SVN_COMMIT|!UNSOLICITED_GIST_SYNC|DIFF_SCOPED_ONLY|ZERO_NIT_P0_P1_P2|ALL_FOUND_DEFECTS_IN_PLAN|!WAVE_BACKLOG_PUNTING|!ASK_TO_PLAN|TURN0_WRONG_MODEL_HALT|MAX_READS:8|PRESERVE_GATE:LOCKED]',
     '',
     '1. `[TURN0_MODEL_GUARD+UNCLOSED_GUARD]` Enforce Turn-0 wrong-model halt: verify active selector is `Gemini 4 Neon (High/XHigh)` before auditing (if Hydrogen or retired/weak model, emit `[BLOCKED] **TURN0_WRONG_MODEL_HALT**` and stop). Call `mcp_planning-guard_planning_get_status(workspace_path)` + `mcp_session-guard_session_get_health`. If `[UNCLOSED_EXECUTING_STEPS]` is flagged (active `STAGE_2_EXECUTION` step still unclosed) and the operator did NOT pass `--force`, **HALT** immediately and instruct the operator to close the in-flight step via `planning_step_complete` first. If `Workflow Phase` is `PLAN_LOCKED` or `CCPLAN_PASSED` (`0` steps executed) without `--force`, **HALT** and direct the operator to type `sprint` or `go 1`.',
@@ -585,7 +585,7 @@ async function main() {
       const existing = fs.existsSync(targetSkillPath) ? fs.readFileSync(targetSkillPath, 'utf8') : null;
       if (existing !== desiredSkillContent) {
         fs.writeFileSync(targetSkillPath, desiredSkillContent, 'utf8');
-        console.log(`  ✓ Upgraded ${skillLabel} skill (${targetSkillPath}) to v5.0.0 Zero-Nit invariants`);
+        console.log(`  ✓ Upgraded ${skillLabel} skill (${targetSkillPath}) to v5.1.0 Zero-Nit invariants`);
       }
     } catch (skillErr) {
       console.warn(`  ⚠️ Could not upgrade ${skillLabel} skill (${targetSkillPath}): ${skillErr.message}`);

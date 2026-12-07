@@ -3,10 +3,10 @@
   "algorithm": "sha256-lf",
   "gistId": "7be8e3efcf9b76d27945eaa3dc44ae49",
   "files": {
-    "Antigravity_RFC_Enterprise_Rule_Governance_Engine.md": "5ed01496a3c79db55be4371cc7d61c046a9a98a141894ae7f86cd72f22c372de",
+    "Antigravity_RFC_Enterprise_Rule_Governance_Engine.md": "3ee86ca445e45d97e8a5b5d9016bbc48fabd7cb606e105ec30051541ec044467",
     "LICENSE": "a86c56ae1cb16fed0db8fa14805154ceea4121f0289f8a316a5abc62fb47f51e",
     "NOTICE": "e4a443a997d410d32a9d7f326b85006832c6f2fd9e3ea7ae6cb073be1244767f",
-    "README.md": "4575bcccf9e80393c41bbaa07ffa5e38e2ded6b3f758fe2a925ebb52f8246fb6",
+    "README.md": "1e1e47ee5a431dc4b79621b9f8ed658becc0bba67450edc7c2fb937ac839896e",
     "governance-cli.js": "2e0343035a71c5449b28f0e320e87153adc9ed65268ca49e7b17fb7ee58ffe3f",
     "governance-engine.js": "b4e3e920017960396ed29c065a18a3f533b103821a8adb720b24e46c839d1762",
     "governance-guard.js": "35a0368ff97f54704e28cec39f77dcc85493e5610392a1c1511c6daf634462f1",

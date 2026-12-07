@@ -23,7 +23,7 @@ const pgDb = require('./pg_db');
 const pgCompiler = require('./pg_compiler');
 const pgHandlers = require('./pg_handlers');
 
-const SERVER_VERSION = '5.0.0';
+const SERVER_VERSION = '5.1.0';
 const RUNTIME_MODULE_FILES = Object.freeze([
   'pg_state.js',
   'pg_telemetry.js',
@@ -127,7 +127,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         feature: { type: 'string', description: 'Feature title' },
-        plan_path: { type: 'string', description: 'Plan markdown path' },
+        plan_path: { type: 'string', description: 'Plan markdown path (optional when ir_ops is provided)' },
         steps: { type: 'array', items: { type: 'string' }, description: 'Planned steps' },
         preserve_progress: { type: 'boolean', description: 'Preserve completed_steps' },
         require_grounding: { type: 'boolean', description: 'Require [GROUNDING: VERIFIED]' },
@@ -141,12 +141,13 @@ const TOOLS = [
         xplan_remediation: { type: 'boolean', description: 'xplan NEON_HIGH carry-over' },
         wave_queue: { description: 'Wave queue specification (array or [WAVE_PROGRAM: ...] string)' },
         wave_num: { type: 'integer', description: 'Target wave number (1-indexed)' },
+        collection: { type: 'string', description: 'Optional permanent archive collection name (e.g. LibDiary)' },
         bypass_model_gate: { type: 'boolean', description: 'Bypass planner model sentry' },
         force_takeover: { type: 'boolean', description: 'Override active concurrent sprint lock' },
         transcript_path: { type: 'string', description: 'Explicit transcript.jsonl path' },
         workspace_path: { type: 'string', description: 'Workspace root path' }
       },
-      required: ['feature', 'plan_path']
+      required: ['feature']
     }
   },
   {
@@ -286,6 +287,35 @@ const TOOLS = [
         workspace_path: { type: 'string', description: 'Workspace root path' }
       },
       required: []
+    }
+  },
+  {
+    name: 'planning_archive',
+    description: '[PG:ARCHIVE] Manage plan archives, permanent collections, module invariants, UI baselines, precision browser verification plans & storage metrics.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'get', 'pin', 'delete', 'browser_plan', 'baseline', 'invariant', 'export', 'metrics', 'help'],
+          description: 'Archive operation to execute'
+        },
+        archive_id: { type: 'string', description: 'Target archive ID (e.g. ARC-...)' },
+        collection: { type: 'string', description: 'Named collection (e.g. LibDiary)' },
+        confirm: { type: 'boolean', description: 'Explicit confirmation for destructive delete (default: false dry-run preview)' },
+        out_path: { type: 'string', description: 'Target Markdown export path inside workspace or brain directory' },
+        route_or_modal: { type: 'string', description: 'UI baseline route or modal identifier' },
+        viewport: { type: 'string', description: 'Viewport geometry tag (e.g. 1920x1080 or 1366x768)' },
+        geometry: { description: 'DOM geometry metrics object or JSON string for baseline save/diff' },
+        target_pattern: { type: 'string', description: 'File or module glob/substring pattern for module_invariants' },
+        rule_text: { type: 'string', description: 'Invariant rule text enforced on matching future blueprints' },
+        severity: { type: 'string', enum: ['P0', 'P1', 'P2'], description: 'Invariant severity (default: P1)' },
+        invariant_id: { type: 'string', description: 'Target invariant ID for update or delete' },
+        sub_action: { type: 'string', enum: ['save', 'list', 'delete', 'diff'], description: 'Sub-action for baseline (save|list|diff) or invariant (save|list|delete)' },
+        limit: { type: 'integer', description: 'Maximum rows to return (default: 50)' },
+        workspace_path: { type: 'string', description: 'Workspace root path' }
+      },
+      required: ['action']
     }
   }
 ];
@@ -439,6 +469,11 @@ if (require.main === module) {
   }
 
   global.__PLANNING_GUARD_STDIO_ACTIVE__ = true;
+  try {
+    if (pgDb && typeof pgDb.ensurePlansDbMigrated === 'function') {
+      pgDb.ensurePlansDbMigrated();
+    }
+  } catch (_) {}
 
   function getMaxRuntimeMtimeMs() {
     let maxMtime = 0;
@@ -468,6 +503,12 @@ if (require.main === module) {
         if (reloaded && typeof reloaded.handleToolCall === 'function') {
           activeModule = reloaded;
           lastLoadedMtimeMs = currentMtime;
+          try {
+            const reloadedDb = require('./pg_db');
+            if (reloadedDb && typeof reloadedDb.ensurePlansDbMigrated === 'function') {
+              reloadedDb.ensurePlansDbMigrated();
+            }
+          } catch (_) {}
         }
       }
     } catch (_) {}

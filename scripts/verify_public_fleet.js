@@ -53,7 +53,7 @@ const SERVER_SPECS = [
   {
     name: 'planning-guard',
     serverRel: 'mcps/planning-guard/server.js',
-    expectedTools: 12,
+    expectedTools: 13,
     docRels: ['mcps/planning-guard/README.md', 'rfcs/Antigravity_RFC_Two_Stage_Planning_and_Alignment.md']
   },
   {
@@ -263,12 +263,12 @@ function gate1LiveToolCountsVsDocs() {
       );
     }
   }
-  assert.strictEqual(totalTools, 68, `Expected 68 total fleet tools (27+7+12+22), got ${totalTools}`);
+  assert.strictEqual(totalTools, 69, `Expected 69 total fleet tools (27+7+13+22), got ${totalTools}`);
   for (const fleetRel of ['bundle/README.md', 'rfcs/Antigravity_Universal_Fleet_Suite.md']) {
     const fleetText = fs.readFileSync(path.join(ROOT_DIR, fleetRel), 'utf8');
     assert.ok(
-      fleetText.includes('`68`') || /\b68\s+(?:registered|total)\s+tools\b/i.test(fleetText),
-      `${fleetRel} must accurately state 68 total tools`
+      fleetText.includes('`69`') || /\b69\s+(?:registered|total)\s+tools\b/i.test(fleetText),
+      `${fleetRel} must accurately state 69 total tools`
     );
     for (const spec of SERVER_SPECS) {
       assert.ok(
@@ -277,7 +277,7 @@ function gate1LiveToolCountsVsDocs() {
       );
     }
   }
-  return `68 live stdio tools (27/7/12/22) + workbench-guard --profile=core (${coreCount} tools) verified`;
+  return `69 live stdio tools (27/7/13/22) + workbench-guard --profile=core (${coreCount} tools) verified`;
 }
 
 function gate2ZeroEvalCalls() {

@@ -29,7 +29,7 @@ const readline = require('node:readline');
 const { execSync } = require('node:child_process');
 
 // --- 1. CONSTANTS & FLEET IDENTIFIERS ---
-const FLEET_VERSION = '2.4.0';
+const FLEET_VERSION = '2.5.0';
 const SUITE_NAME = 'Antigravity Universal Fleet Suite';
 const FLEET_GUARDS = ['workbench-guard', 'session-guard', 'planning-guard', 'governance-guard'];
 

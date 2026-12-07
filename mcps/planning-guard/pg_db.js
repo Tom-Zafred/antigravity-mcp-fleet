@@ -1,5 +1,5 @@
 /**
- * planning-guard v5.0.0 - L1 SQLite Relational Plan Engine (pg_db.js)
+ * planning-guard v5.1.0 - L1 SQLite Relational Plan Engine (pg_db.js)
  * Architecture: Flat 8-File Acyclic DAG (L1: imports strictly ./pg_state + Node builtins)
  * Author: Tom Zafred (Biomed Systems Limited)
  */
@@ -10,10 +10,30 @@ const crypto = require('node:crypto');
 const zlib = require('node:zlib');
 const pgState = require('./pg_state');
 
-const PLANS_DB_SCHEMA_VERSION = 3;
+const PLANS_DB_SCHEMA_VERSION = 4;
 const openConnPool = new Map();
 const pooledDbSet = new WeakSet();
+const stmtCache = new WeakMap();
 let cachedDatabaseSync = undefined;
+
+function prep(db, sql) {
+  if (!db || typeof db.prepare !== 'function') return null;
+  let cacheMap = stmtCache.get(db);
+  if (!cacheMap) {
+    cacheMap = new Map();
+    stmtCache.set(db, cacheMap);
+  }
+  let stmt = cacheMap.get(sql);
+  if (!stmt) {
+    stmt = db.prepare(sql);
+    cacheMap.set(sql, stmt);
+  }
+  return stmt;
+}
+
+function clearStmtCache(db) {
+  if (db) stmtCache.delete(db);
+}
 
 function getDatabaseSync() {
   if (cachedDatabaseSync !== undefined) return cachedDatabaseSync;
@@ -166,37 +186,270 @@ function ensureV3DagStateAndFts(db) {
       updated_at TEXT NOT NULL
     ) STRICT;
 
-    CREATE TABLE IF NOT EXISTS defect_history (
-      defect_id TEXT PRIMARY KEY,
+    CREATE INDEX IF NOT EXISTS idx_step_deps_dep ON step_deps(depends_on_step_id);
+    CREATE INDEX IF NOT EXISTS idx_workspace_state_root ON workspace_state(workspace_root);
+  `);
+}
+
+function ensureV4MetricsHotspotsAndExternalFts(db) {
+  const dhTbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'defect_history'").get();
+  const dhCols = dhTbl ? db.prepare('PRAGMA table_info(defect_history)').all() : [];
+  const hasIdPk = dhCols.some(c => String(c && c.name).toLowerCase() === 'id' && Number(c.pk) > 0);
+  const ftsRow = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'defect_history_fts'").get();
+  const ftsSql = ftsRow && ftsRow.sql ? String(ftsRow.sql) : '';
+  const ftsIsExternal = /content\s*=\s*['"]?defect_history['"]?/i.test(ftsSql) && /content_rowid\s*=\s*['"]?id['"]?/i.test(ftsSql);
+  const trgCountRow = db.prepare("SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'trigger' AND name IN ('trg_defect_history_ai', 'trg_defect_history_ad', 'trg_defect_history_au')").get();
+  const hasAllFtsTrg = trgCountRow && Number(trgCountRow.cnt) === 3;
+
+  if (!dhTbl || !hasIdPk || !ftsIsExternal || !hasAllFtsTrg) {
+    let recreatedTable = false;
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      if (dhTbl && !hasIdPk) {
+        db.exec(`
+          CREATE TABLE defect_history_v4_mig (
+            id INTEGER PRIMARY KEY,
+            defect_id TEXT UNIQUE NOT NULL,
+            workspace_hash TEXT NOT NULL,
+            workspace_root TEXT,
+            severity TEXT NOT NULL DEFAULT 'P1' CHECK (severity IN ('P0', 'P1', 'P2')),
+            status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'RESOLVED', 'WONTFIX')),
+            wave_num INTEGER,
+            step_num INTEGER,
+            target_file TEXT,
+            summary TEXT NOT NULL,
+            source TEXT DEFAULT 'planning-guard',
+            resolution TEXT,
+            created_at TEXT NOT NULL,
+            resolved_at TEXT,
+            archived_at TEXT NOT NULL
+          ) STRICT;
+          INSERT INTO defect_history_v4_mig (
+            defect_id, workspace_hash, workspace_root, severity, status, wave_num, step_num,
+            target_file, summary, source, resolution, created_at, resolved_at, archived_at
+          )
+          SELECT
+            defect_id, workspace_hash, workspace_root, severity, status, wave_num, step_num,
+            target_file, summary, source, resolution, created_at, resolved_at, archived_at
+          FROM defect_history;
+          DROP TRIGGER IF EXISTS trg_defect_history_ai;
+          DROP TRIGGER IF EXISTS trg_defect_history_ad;
+          DROP TRIGGER IF EXISTS trg_defect_history_au;
+          DROP TABLE IF EXISTS defect_history_fts;
+          DROP TABLE defect_history;
+          ALTER TABLE defect_history_v4_mig RENAME TO defect_history;
+        `);
+        recreatedTable = true;
+      } else if (!dhTbl) {
+        db.exec(`
+          CREATE TABLE defect_history (
+            id INTEGER PRIMARY KEY,
+            defect_id TEXT UNIQUE NOT NULL,
+            workspace_hash TEXT NOT NULL,
+            workspace_root TEXT,
+            severity TEXT NOT NULL DEFAULT 'P1' CHECK (severity IN ('P0', 'P1', 'P2')),
+            status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'RESOLVED', 'WONTFIX')),
+            wave_num INTEGER,
+            step_num INTEGER,
+            target_file TEXT,
+            summary TEXT NOT NULL,
+            source TEXT DEFAULT 'planning-guard',
+            resolution TEXT,
+            created_at TEXT NOT NULL,
+            resolved_at TEXT,
+            archived_at TEXT NOT NULL
+          ) STRICT;
+        `);
+        recreatedTable = true;
+      }
+
+      db.exec('CREATE INDEX IF NOT EXISTS idx_defect_history_ws ON defect_history(workspace_hash, status);');
+
+      if (recreatedTable || !ftsIsExternal) {
+        db.exec(`
+          DROP TRIGGER IF EXISTS trg_defect_history_ai;
+          DROP TRIGGER IF EXISTS trg_defect_history_ad;
+          DROP TRIGGER IF EXISTS trg_defect_history_au;
+          DROP TABLE IF EXISTS defect_history_fts;
+          CREATE VIRTUAL TABLE defect_history_fts USING fts5(
+            target_file,
+            summary,
+            resolution,
+            content='defect_history',
+            content_rowid='id',
+            tokenize='porter unicode61'
+          );
+          INSERT INTO defect_history_fts(defect_history_fts) VALUES ('rebuild');
+        `);
+      }
+
+      db.exec(`
+        CREATE TRIGGER IF NOT EXISTS trg_defect_history_ai AFTER INSERT ON defect_history BEGIN
+          INSERT INTO defect_history_fts(rowid, target_file, summary, resolution)
+          VALUES (NEW.id, NEW.target_file, NEW.summary, NEW.resolution);
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_defect_history_ad AFTER DELETE ON defect_history BEGIN
+          INSERT INTO defect_history_fts(defect_history_fts, rowid, target_file, summary, resolution)
+          VALUES ('delete', OLD.id, OLD.target_file, OLD.summary, OLD.resolution);
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_defect_history_au AFTER UPDATE ON defect_history BEGIN
+          INSERT INTO defect_history_fts(defect_history_fts, rowid, target_file, summary, resolution)
+          VALUES ('delete', OLD.id, OLD.target_file, OLD.summary, OLD.resolution);
+          INSERT INTO defect_history_fts(rowid, target_file, summary, resolution)
+          VALUES (NEW.id, NEW.target_file, NEW.summary, NEW.resolution);
+        END;
+      `);
+      db.exec('COMMIT;');
+      clearStmtCache(db);
+    } catch (migErr) {
+      try { db.exec('ROLLBACK;'); } catch (_) {}
+      throw migErr;
+    }
+  }
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS job_metrics (
+      metric_id TEXT PRIMARY KEY,
       workspace_hash TEXT NOT NULL,
       workspace_root TEXT,
-      severity TEXT NOT NULL DEFAULT 'P1' CHECK (severity IN ('P0', 'P1', 'P2')),
-      status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'RESOLVED', 'WONTFIX')),
-      wave_num INTEGER,
-      step_num INTEGER,
-      target_file TEXT,
-      summary TEXT NOT NULL,
-      source TEXT DEFAULT 'planning-guard',
-      resolution TEXT,
-      created_at TEXT NOT NULL,
-      resolved_at TEXT,
-      archived_at TEXT NOT NULL
+      program_id TEXT,
+      feature TEXT,
+      wave_num INTEGER NOT NULL DEFAULT 1,
+      executor_profile TEXT,
+      steps_total INTEGER NOT NULL DEFAULT 0,
+      first_pass_steps INTEGER NOT NULL DEFAULT 0,
+      retry_count INTEGER NOT NULL DEFAULT 0,
+      amendments_count INTEGER NOT NULL DEFAULT 0,
+      remediation_passes INTEGER NOT NULL DEFAULT 0,
+      defects_caught INTEGER NOT NULL DEFAULT 0,
+      defects_resolved INTEGER NOT NULL DEFAULT 0,
+      slice_cache_hits INTEGER NOT NULL DEFAULT 0,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      completed_at TEXT NOT NULL
     ) STRICT;
 
-    CREATE VIRTUAL TABLE IF NOT EXISTS defect_history_fts USING fts5(
-      defect_id UNINDEXED,
-      workspace_hash UNINDEXED,
-      severity UNINDEXED,
-      status UNINDEXED,
-      target_file,
-      summary,
-      resolution,
-      tokenize='porter unicode61'
-    );
+    CREATE TABLE IF NOT EXISTS file_risk_stats (
+      workspace_hash TEXT NOT NULL,
+      target_file TEXT NOT NULL,
+      touch_count INTEGER NOT NULL DEFAULT 0,
+      retry_count INTEGER NOT NULL DEFAULT 0,
+      rollback_count INTEGER NOT NULL DEFAULT 0,
+      defect_count INTEGER NOT NULL DEFAULT 0,
+      last_defect_severity TEXT,
+      last_event_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_hash, target_file)
+    ) STRICT;
 
-    CREATE INDEX IF NOT EXISTS idx_step_deps_dep ON step_deps(depends_on_step_id);
-    CREATE INDEX IF NOT EXISTS idx_defect_history_ws ON defect_history(workspace_hash, status);
-    CREATE INDEX IF NOT EXISTS idx_workspace_state_root ON workspace_state(workspace_root);
+    CREATE INDEX IF NOT EXISTS idx_job_metrics_ws ON job_metrics(workspace_hash, completed_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_file_risk_ws ON file_risk_stats(workspace_hash, defect_count DESC, rollback_count DESC, retry_count DESC);
+  `);
+}
+
+const ARCHIVE_ZLIB_THRESHOLD_BYTES = 2048;
+const ARCHIVE_BROTLI_MIN_JOBS = 5;
+const ARCHIVE_BROTLI_MIN_RAW_BYTES = 256 * 1024;
+const DEFAULT_ROLLING_TTL_DAYS = 30;
+
+function hasWave2Tables(db) {
+  try {
+    const row = db.prepare(
+      "SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'table' AND name IN ('plan_archives', 'module_invariants', 'ui_baselines')"
+    ).get();
+    return Boolean(row && Number(row.cnt) >= 3);
+  } catch (_) {
+    return false;
+  }
+}
+
+function hasWave3FileHashCacheTable(db) {
+  try {
+    const row = db.prepare(
+      "SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'table' AND name = 'file_hash_cache'"
+    ).get();
+    return Boolean(row && Number(row.cnt) >= 1);
+  } catch (_) {
+    return false;
+  }
+}
+
+function ensureV4FileHashCache(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS file_hash_cache (
+      file_path TEXT PRIMARY KEY,
+      workspace_hash TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      mtime_ms REAL NOT NULL,
+      sha256_16 TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    ) STRICT;
+
+    CREATE INDEX IF NOT EXISTS idx_file_hash_cache_ws
+      ON file_hash_cache(workspace_hash, updated_at DESC);
+  `);
+}
+
+function ensureV4ArchivesInvariantsAndBaselines(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS plan_archives (
+      archive_id TEXT PRIMARY KEY,
+      workspace_hash TEXT NOT NULL,
+      workspace_root TEXT NOT NULL,
+      collection_name TEXT,
+      feature TEXT NOT NULL,
+      wave_num INTEGER NOT NULL DEFAULT 1,
+      total_waves INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL CHECK (status IN ('XPLAN_PASSED', 'SUPERSEDED', 'MANUAL', 'COMPLETED')),
+      retention_mode TEXT NOT NULL DEFAULT 'rolling' CHECK (retention_mode IN ('rolling', 'permanent')),
+      ttl_days INTEGER,
+      expires_at TEXT,
+      executor_profile TEXT DEFAULT 'hydrogen',
+      steps_total INTEGER NOT NULL DEFAULT 0,
+      steps_completed INTEGER NOT NULL DEFAULT 0,
+      defects_caught INTEGER NOT NULL DEFAULT 0,
+      defects_resolved INTEGER NOT NULL DEFAULT 0,
+      coverage_json TEXT NOT NULL,
+      compression_codec TEXT NOT NULL DEFAULT 'raw' CHECK (compression_codec IN ('raw', 'zlib', 'brotli')),
+      raw_bytes INTEGER NOT NULL DEFAULT 0,
+      stored_bytes INTEGER NOT NULL DEFAULT 0,
+      payload_sha256 TEXT NOT NULL,
+      payload_blob BLOB NOT NULL,
+      plan_path TEXT,
+      archived_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    ) STRICT;
+
+    CREATE TABLE IF NOT EXISTS module_invariants (
+      invariant_id TEXT PRIMARY KEY,
+      workspace_hash TEXT NOT NULL,
+      workspace_root TEXT NOT NULL,
+      collection_name TEXT,
+      target_pattern TEXT NOT NULL,
+      rule_text TEXT NOT NULL,
+      severity TEXT NOT NULL DEFAULT 'P1' CHECK (severity IN ('P0', 'P1', 'P2')),
+      active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    ) STRICT;
+
+    CREATE TABLE IF NOT EXISTS ui_baselines (
+      baseline_id TEXT PRIMARY KEY,
+      workspace_hash TEXT NOT NULL,
+      workspace_root TEXT NOT NULL,
+      collection_name TEXT NOT NULL DEFAULT 'default',
+      route_or_modal TEXT NOT NULL,
+      viewport TEXT NOT NULL,
+      geometry_json TEXT NOT NULL,
+      recorded_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(workspace_hash, collection_name, route_or_modal, viewport)
+    ) STRICT;
+
+    CREATE INDEX IF NOT EXISTS idx_plan_archives_lookup
+      ON plan_archives(workspace_hash, collection_name, retention_mode, archived_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_module_invariants_ws
+      ON module_invariants(workspace_hash, active, collection_name, severity);
+    CREATE INDEX IF NOT EXISTS idx_ui_baselines_ws
+      ON ui_baselines(workspace_hash, collection_name, route_or_modal);
   `);
 }
 
@@ -207,6 +460,9 @@ function ensureSchema(db) {
   if (currentVersion >= PLANS_DB_SCHEMA_VERSION) {
     ensureWaveScopedSnapshotsAndTriggers(db);
     ensureV3DagStateAndFts(db);
+    ensureV4MetricsHotspotsAndExternalFts(db);
+    ensureV4ArchivesInvariantsAndBaselines(db);
+    ensureV4FileHashCache(db);
     return;
   }
 
@@ -409,6 +665,9 @@ function ensureSchema(db) {
   `);
 
   ensureV3DagStateAndFts(db);
+  ensureV4MetricsHotspotsAndExternalFts(db);
+  ensureV4ArchivesInvariantsAndBaselines(db);
+  ensureV4FileHashCache(db);
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_step_deps_dep ON step_deps(depends_on_step_id);
     CREATE INDEX IF NOT EXISTS idx_defect_history_ws ON defect_history(workspace_hash, status);
@@ -418,6 +677,7 @@ function ensureSchema(db) {
 
   ensureWaveScopedSnapshotsAndTriggers(db);
   db.exec('CREATE INDEX IF NOT EXISTS idx_snapshots_step ON op_snapshots(program_id, wave_num, step_num);');
+  clearStmtCache(db);
 }
 
 function openPlansDb(opts = {}) {
@@ -485,8 +745,10 @@ function closePlansDb(db, opts = {}) {
       }
     }
     db.close();
+    clearStmtCache(db);
     return true;
   } catch (_) {
+    clearStmtCache(db);
     return false;
   }
 }
@@ -495,7 +757,10 @@ function closeAllPlansDbs() {
   let closed = 0;
   for (const [key, db] of Array.from(openConnPool.entries())) {
     openConnPool.delete(key);
-    if (db) pooledDbSet.delete(db);
+    if (db) {
+      pooledDbSet.delete(db);
+      clearStmtCache(db);
+    }
     if (db && typeof db.close === 'function') {
       try {
         db.close();
@@ -505,6 +770,83 @@ function closeAllPlansDbs() {
   }
   openConnPool.clear();
   return closed;
+}
+
+function ensurePlansDbMigrated(dbPathOverride) {
+  const dbPath = getPlansDbPath(dbPathOverride);
+  if (!dbPath) return { ok: false, available: false, migrated: false, userVersion: 0, dbPath: '' };
+  const DatabaseSync = getDatabaseSync();
+  if (!DatabaseSync) return { ok: false, available: false, migrated: false, userVersion: 0, dbPath };
+
+  const poolKey = `${path.resolve(dbPath).toLowerCase()}::rw`;
+  if (openConnPool.has(poolKey)) {
+    const pooled = openConnPool.get(poolKey);
+    try {
+      const verRow = pooled.prepare('PRAGMA user_version').get();
+      const curVer = verRow ? Number(verRow.user_version) : 0;
+      if (curVer < PLANS_DB_SCHEMA_VERSION || !hasWave2Tables(pooled) || !hasWave3FileHashCacheTable(pooled)) {
+        ensureSchema(pooled);
+        const verAfter = pooled.prepare('PRAGMA user_version').get();
+        return {
+          ok: true,
+          available: true,
+          migrated: true,
+          created: false,
+          userVersion: verAfter ? Number(verAfter.user_version) : PLANS_DB_SCHEMA_VERSION,
+          dbPath
+        };
+      }
+      return { ok: true, available: true, migrated: false, alreadyCurrent: true, userVersion: curVer, dbPath };
+    } catch (_) {
+      openConnPool.delete(poolKey);
+      pooledDbSet.delete(pooled);
+      clearStmtCache(pooled);
+    }
+  }
+
+  const existed = fs.existsSync(dbPath);
+  if (existed) {
+    let roDb = null;
+    try {
+      roDb = new DatabaseSync(dbPath, { readOnly: true });
+      const verRow = roDb.prepare('PRAGMA user_version').get();
+      const curVer = verRow ? Number(verRow.user_version) : 0;
+      const wave3Ready = curVer >= PLANS_DB_SCHEMA_VERSION && hasWave2Tables(roDb) && hasWave3FileHashCacheTable(roDb);
+      roDb.close();
+      roDb = null;
+      if (wave3Ready) {
+        return { ok: true, available: true, migrated: false, alreadyCurrent: true, userVersion: curVer, dbPath };
+      }
+    } catch (_) {
+      if (roDb) {
+        try { roDb.close(); } catch (__) {}
+      }
+    }
+  }
+
+  const db = openPlansDb(dbPath);
+  if (!db) return { ok: false, available: false, migrated: false, userVersion: 0, dbPath };
+  try {
+    const verCheck = db.prepare('PRAGMA user_version').get();
+    let userVersion = verCheck ? Number(verCheck.user_version) : 0;
+    if (userVersion < PLANS_DB_SCHEMA_VERSION || !hasWave2Tables(db) || !hasWave3FileHashCacheTable(db)) {
+      ensureSchema(db);
+      const verAfter = db.prepare('PRAGMA user_version').get();
+      userVersion = verAfter ? Number(verAfter.user_version) : PLANS_DB_SCHEMA_VERSION;
+    }
+    return {
+      ok: true,
+      available: true,
+      migrated: true,
+      created: !existed,
+      userVersion,
+      dbPath
+    };
+  } finally {
+    if (!pooledDbSet.has(db)) {
+      closePlansDb(db);
+    }
+  }
 }
 
 if (typeof global.__pgDbActiveCloseAll__ === 'function') {
@@ -857,7 +1199,7 @@ function upsertDefectHistoryEntry(db, wsHash, rec, nowIso) {
   const archivedAt = nowIso || new Date().toISOString();
   const wsRoot = rec.workspace_root ? normaliseWorkspaceRoot(rec.workspace_root) : null;
 
-  db.prepare(`
+  prep(db, `
     INSERT INTO defect_history (
       defect_id, workspace_hash, workspace_root, severity, status, wave_num, step_num,
       target_file, summary, source, resolution, created_at, resolved_at, archived_at
@@ -889,21 +1231,6 @@ function upsertDefectHistoryEntry(db, wsHash, rec, nowIso) {
     createdAt,
     resolvedAt,
     archivedAt
-  );
-
-  db.prepare('DELETE FROM defect_history_fts WHERE defect_id = ?').run(String(rec.defect_id));
-  db.prepare(`
-    INSERT INTO defect_history_fts (
-      defect_id, workspace_hash, severity, status, target_file, summary, resolution
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    String(rec.defect_id),
-    wsHash,
-    severity,
-    status,
-    targetFile || '',
-    summary,
-    resolution || ''
   );
   return true;
 }
@@ -2299,35 +2626,517 @@ function recordReceiptInSqlite(workspaceRoot, receiptObj = {}, opts = {}) {
   }
 }
 
+function compressArchivePayload(rawTextOrBuf, opts = {}) {
+  const rawBuf = Buffer.isBuffer(rawTextOrBuf)
+    ? rawTextOrBuf
+    : Buffer.from(String(rawTextOrBuf == null ? '' : rawTextOrBuf), 'utf8');
+  const rawBytes = rawBuf.length;
+  const payloadSha256 = crypto.createHash('sha256').update(rawBuf).digest('hex');
+  const requested = opts && opts.codec ? String(opts.codec).toLowerCase() : '';
+  let codec = 'raw';
+  let payloadBlob = rawBuf;
+
+  if (requested === 'brotli' || (opts && opts.preferBrotli === true)) {
+    codec = 'brotli';
+    payloadBlob = zlib.brotliCompressSync(rawBuf, {
+      params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 6 }
+    });
+  } else if (requested === 'zlib' || (requested !== 'raw' && rawBytes >= ARCHIVE_ZLIB_THRESHOLD_BYTES)) {
+    codec = 'zlib';
+    payloadBlob = zlib.deflateSync(rawBuf, { level: 6 });
+  }
+
+  return {
+    codec,
+    rawBytes,
+    storedBytes: payloadBlob.length,
+    payloadSha256,
+    payloadBlob
+  };
+}
+
+function decompressArchivePayload(payloadBlob, codec, expectedSha256) {
+  if (!payloadBlob) {
+    return { ok: false, error: 'EMPTY_PAYLOAD', detail: 'Archive payload_blob is missing or empty.' };
+  }
+  const inBuf = Buffer.isBuffer(payloadBlob) ? payloadBlob : Buffer.from(payloadBlob);
+  const normCodec = String(codec || 'raw').toLowerCase();
+  let rawBuf = null;
+  try {
+    if (normCodec === 'raw') {
+      rawBuf = inBuf;
+    } else if (normCodec === 'zlib') {
+      rawBuf = zlib.inflateSync(inBuf);
+    } else if (normCodec === 'brotli') {
+      rawBuf = zlib.brotliDecompressSync(inBuf);
+    } else {
+      return { ok: false, error: 'UNSUPPORTED_CODEC', detail: `Unsupported compression codec: ${normCodec}` };
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      error: 'CHECKSUM_MISMATCH',
+      detail: `Archive decompression failed for codec '${normCodec}': ${sanitiseAscii(err && err.message || String(err))}`
+    };
+  }
+  const actualSha256 = crypto.createHash('sha256').update(rawBuf).digest('hex');
+  const exp = expectedSha256 ? String(expectedSha256).trim().toLowerCase() : '';
+  if (exp && actualSha256 !== exp) {
+    return {
+      ok: false,
+      error: 'CHECKSUM_MISMATCH',
+      expectedSha256: exp,
+      actualSha256,
+      detail: `SHA-256 verification failed: expected ${exp}, got ${actualSha256}`
+    };
+  }
+  return {
+    ok: true,
+    rawText: rawBuf.toString('utf8'),
+    rawBytes: rawBuf.length,
+    actualSha256
+  };
+}
+
+function upgradeCollectionToBrotliInSqlite(workspaceRoot, collectionName, opts = {}) {
+  const cleanColl = sanitiseAscii(collectionName || '').trim();
+  if (!cleanColl) {
+    return { ok: true, available: true, upgraded: 0, skipped: true, thresholdMet: false, totalJobs: 0, totalRawBytes: 0, bytesSaved: 0 };
+  }
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb(opts.dbPath);
+  if (!db) return { ok: false, available: false, upgraded: 0, thresholdMet: false };
+  try {
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const rows = prep(db, `
+      SELECT archive_id, compression_codec, raw_bytes, stored_bytes, payload_sha256, payload_blob
+      FROM plan_archives
+      WHERE workspace_hash = ? AND collection_name = ? AND retention_mode = 'permanent'
+    `).all(wsHash, cleanColl);
+    const totalJobs = rows.length;
+    const totalRawBytes = rows.reduce((acc, r) => acc + (Number(r.raw_bytes) || 0), 0);
+    const thresholdMet = Boolean(opts.force === true || totalJobs >= ARCHIVE_BROTLI_MIN_JOBS || totalRawBytes >= ARCHIVE_BROTLI_MIN_RAW_BYTES);
+    if (!thresholdMet) {
+      return { ok: true, available: true, upgraded: 0, skipped: false, thresholdMet: false, totalJobs, totalRawBytes, bytesSaved: 0 };
+    }
+    const nowIso = opts.nowIso || new Date().toISOString();
+    let upgraded = 0;
+    let bytesSaved = 0;
+    const errors = [];
+    for (const row of rows) {
+      if (String(row.compression_codec || '').toLowerCase() === 'brotli') continue;
+      const dec = decompressArchivePayload(row.payload_blob, row.compression_codec, row.payload_sha256);
+      if (!dec.ok) {
+        errors.push({ archive_id: row.archive_id, error: dec.error, detail: dec.detail });
+        continue;
+      }
+      const comp = compressArchivePayload(dec.rawText, { codec: 'brotli' });
+      prep(db, `
+        UPDATE plan_archives
+        SET compression_codec = 'brotli',
+            stored_bytes = ?,
+            payload_blob = ?,
+            updated_at = ?
+        WHERE archive_id = ?
+      `).run(comp.storedBytes, comp.payloadBlob, nowIso, row.archive_id);
+      upgraded++;
+      bytesSaved += Math.max(0, (Number(row.stored_bytes) || 0) - comp.storedBytes);
+    }
+    return { ok: true, available: true, upgraded, thresholdMet: true, totalJobs, totalRawBytes, bytesSaved, errors };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function purgeExpiredRollingArchives(workspaceRoot, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb(opts.dbPath);
+  if (!db) return { ok: false, available: false, purged: 0 };
+  try {
+    const nowIso = opts.nowIso || new Date().toISOString();
+    let res;
+    if (opts.allWorkspaces === true || !workspaceRoot) {
+      res = prep(db, `
+        DELETE FROM plan_archives
+        WHERE retention_mode = 'rolling'
+          AND expires_at IS NOT NULL
+          AND expires_at <= ?
+      `).run(nowIso);
+    } else {
+      const wsHash = computeWorkspaceHash(workspaceRoot);
+      res = prep(db, `
+        DELETE FROM plan_archives
+        WHERE workspace_hash = ?
+          AND retention_mode = 'rolling'
+          AND expires_at IS NOT NULL
+          AND expires_at <= ?
+      `).run(wsHash, nowIso);
+    }
+    return { ok: true, available: true, purged: Number(res && res.changes) || 0 };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function extractCompletedStepSet(completedSteps) {
+  const out = new Set();
+  if (!Array.isArray(completedSteps)) return out;
+  for (const item of completedSteps) {
+    if (typeof item === 'number' && Number.isFinite(item)) {
+      out.add(Math.trunc(item));
+    } else if (typeof item === 'string' && /^\d+$/.test(item.trim())) {
+      out.add(parseInt(item.trim(), 10));
+    } else if (item && typeof item === 'object') {
+      const statusStr = item.status ? String(item.status).toUpperCase() : '';
+      if (statusStr === 'FAILED') continue;
+      const stepVal = item.step != null ? item.step : item.step_num;
+      if (stepVal != null && Number.isFinite(Number(stepVal))) {
+        out.add(Math.trunc(Number(stepVal)));
+      }
+    }
+  }
+  return out;
+}
+
+function archiveActivePlanInSqlite(workspaceRoot, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb(opts.dbPath);
+  if (!db) return { ok: false, available: false, archived: false };
+  try {
+    const wsRoot = normaliseWorkspaceRoot(workspaceRoot);
+    const wsHash = computeWorkspaceHash(wsRoot);
+    const programId = `PRG-${wsHash}`;
+    const nowIso = opts.nowIso || new Date().toISOString();
+    const nowMs = Date.parse(nowIso) || Date.now();
+    const snap = (opts.stateSnapshot && typeof opts.stateSnapshot === 'object') ? opts.stateSnapshot : null;
+
+    const progRow = prep(db, 'SELECT * FROM programs WHERE program_id = ?').get(programId);
+    const waveRows = prep(db, 'SELECT * FROM waves WHERE program_id = ? ORDER BY wave_num ASC').all(programId);
+    const stepRows = prep(db, 'SELECT s.*, COALESCE(w.wave_num, 1) AS wave_num FROM steps s LEFT JOIN waves w ON w.wave_id = s.wave_id WHERE s.program_id = ? ORDER BY wave_num ASC, s.step_num ASC').all(programId);
+    const opRows = prep(db, 'SELECT step_id, op_code, verb, target_file, start_line, end_line, anchor_text, spec_text FROM ops WHERE program_id = ? ORDER BY step_id ASC, op_code ASC').all(programId);
+    const defRows = prep(db, 'SELECT defect_id, wave_num, severity, summary, target_file, status, created_at, resolved_at FROM defects WHERE program_id = ?').all(programId);
+    const recRows = prep(db, 'SELECT receipt_id, step_num, status, command, passed_count, failed_count, working_tree_hash, created_at FROM receipts WHERE program_id = ? ORDER BY step_num ASC').all(programId);
+
+    const rawColl = opts.collectionName != null
+      ? opts.collectionName
+      : (snap && (snap.collection || snap.collection_name) ? (snap.collection || snap.collection_name) : null);
+    const collectionName = rawColl ? sanitiseAscii(String(rawColl).trim()) : null;
+    const validStatuses = new Set(['XPLAN_PASSED', 'SUPERSEDED', 'MANUAL', 'COMPLETED']);
+    const archiveStatus = validStatuses.has(String(opts.status || '').toUpperCase())
+      ? String(opts.status).toUpperCase()
+      : 'XPLAN_PASSED';
+
+    const requestedRetention = opts.retentionMode ? String(opts.retentionMode).toLowerCase() : '';
+    const retentionMode = (requestedRetention === 'permanent' || requestedRetention === 'rolling')
+      ? requestedRetention
+      : (collectionName && archiveStatus !== 'SUPERSEDED' ? 'permanent' : 'rolling');
+    const ttlDays = retentionMode === 'permanent'
+      ? null
+      : Math.max(1, Number(opts.ttlDays) || DEFAULT_ROLLING_TTL_DAYS);
+    const expiresAt = retentionMode === 'permanent'
+      ? null
+      : new Date(nowMs + ttlDays * 86400000).toISOString();
+
+    const feature = sanitiseAscii(
+      opts.feature || (progRow && progRow.feature) || (snap && snap.feature) || 'Archived Plan'
+    ).trim() || 'Archived Plan';
+    const planPath = (opts.planPath || (progRow && progRow.plan_path) || (snap && snap.plan_path) || null);
+    const executorProfile = String(
+      opts.executorProfile || (progRow && progRow.executor_profile) || (snap && snap.executor_profile) || 'hydrogen'
+    );
+    const waveNum = Number(
+      opts.waveNum != null ? opts.waveNum : ((progRow && progRow.active_wave) || (snap && snap.wave_num) || 1)
+    ) || 1;
+    const totalWaves = Math.max(
+      waveNum,
+      waveRows.length || 0,
+      Array.isArray(snap && snap.wave_queue) ? snap.wave_queue.length : 0,
+      1
+    );
+
+    let planMarkdown = typeof opts.planContent === 'string' ? opts.planContent : '';
+    if (!planMarkdown && planPath) {
+      try {
+        if (fs.existsSync(planPath)) {
+          planMarkdown = fs.readFileSync(planPath, 'utf8');
+        }
+      } catch (_) {}
+    }
+
+    const filesSet = new Set();
+    for (const op of opRows) {
+      if (op && op.target_file) filesSet.add(sanitiseAscii(op.target_file).replace(/\\/g, '/'));
+    }
+    if (snap && Array.isArray(snap.target_files)) {
+      for (const tf of snap.target_files) {
+        if (tf) filesSet.add(sanitiseAscii(tf).replace(/\\/g, '/'));
+      }
+    }
+
+    const completedStepSet = extractCompletedStepSet(snap && snap.completed_steps);
+    const stepTitles = stepRows.length > 0
+      ? stepRows.map(s => ({
+        wave_num: Number(s.wave_num) || 1,
+        step_num: Number(s.step_num) || 0,
+        title: sanitiseAscii(s.title || ''),
+        status: String(s.status || 'PENDING')
+      }))
+      : (Array.isArray(snap && snap.steps)
+        ? snap.steps.map((t, idx) => ({
+          wave_num: waveNum,
+          step_num: idx + 1,
+          title: sanitiseAscii(typeof t === 'string' ? t : (t && t.title) || `Step ${idx + 1}`),
+          status: completedStepSet.has(idx + 1) ? 'COMPLETED' : 'PENDING'
+        }))
+        : []);
+
+    const stepsTotal = stepTitles.length;
+    const stepsCompleted = stepTitles.filter(s => s.status === 'COMPLETED').length;
+    const defectsCaught = defRows.length;
+    const defectsResolved = defRows.filter(d => String(d.status || '').toUpperCase() === 'RESOLVED').length;
+
+    const waveSummaries = waveRows.map(w => ({
+      wave_num: Number(w.wave_num) || 1,
+      title: sanitiseAscii(w.label || w.title || ''),
+      status: String(w.status || 'PENDING'),
+      remediation_pass_count: Number(w.remediation_pass_count) || 0
+    }));
+
+    const coverage = {
+      feature,
+      collection: collectionName,
+      wave_num: waveNum,
+      total_waves: totalWaves,
+      status: archiveStatus,
+      executor_profile: executorProfile,
+      steps_total: stepsTotal,
+      steps_completed: stepsCompleted,
+      defects_caught: defectsCaught,
+      defects_resolved: defectsResolved,
+      files_touched: Array.from(filesSet).sort(),
+      step_titles: stepTitles,
+      wave_summaries: waveSummaries,
+      archived_at: nowIso
+    };
+    const coverageJson = JSON.stringify(coverage);
+
+    const payloadObj = {
+      schema: 'anir-plan-archive-v1',
+      archived_at: nowIso,
+      workspace_root: wsRoot,
+      collection_name: collectionName,
+      feature,
+      wave_num: waveNum,
+      total_waves: totalWaves,
+      status: archiveStatus,
+      executor_profile: executorProfile,
+      plan_path: planPath ? sanitiseAscii(planPath) : null,
+      plan_markdown: planMarkdown,
+      coverage,
+      waves: waveSummaries,
+      steps: stepTitles,
+      ops: opRows.map(o => ({
+        op_code: o.op_code,
+        verb: o.verb,
+        target_file: o.target_file,
+        start_line: o.start_line,
+        end_line: o.end_line,
+        anchor_text: o.anchor_text,
+        spec_text: o.spec_text
+      })),
+      defects: defRows,
+      receipts: recRows
+    };
+    const payloadStr = JSON.stringify(payloadObj);
+    const comp = compressArchivePayload(payloadStr, { codec: opts.codec });
+
+    const randHex = crypto.randomBytes(3).toString('hex');
+    const archiveId = `ARC-${wsHash.slice(0, 8)}-${nowMs.toString(36)}-${randHex}`;
+
+    prep(db, `
+      INSERT INTO plan_archives (
+        archive_id, workspace_hash, workspace_root, collection_name, feature,
+        wave_num, total_waves, status, retention_mode, ttl_days, expires_at,
+        executor_profile, steps_total, steps_completed, defects_caught, defects_resolved,
+        coverage_json, compression_codec, raw_bytes, stored_bytes, payload_sha256,
+        payload_blob, plan_path, archived_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      archiveId,
+      wsHash,
+      wsRoot,
+      collectionName,
+      feature,
+      waveNum,
+      totalWaves,
+      archiveStatus,
+      retentionMode,
+      ttlDays,
+      expiresAt,
+      executorProfile,
+      stepsTotal,
+      stepsCompleted,
+      defectsCaught,
+      defectsResolved,
+      coverageJson,
+      comp.codec,
+      comp.rawBytes,
+      comp.storedBytes,
+      comp.payloadSha256,
+      comp.payloadBlob,
+      planPath ? sanitiseAscii(planPath) : null,
+      nowIso,
+      nowIso
+    );
+
+    let brotliUpgrade = null;
+    if (retentionMode === 'permanent' && collectionName) {
+      brotliUpgrade = upgradeCollectionToBrotliInSqlite(wsRoot, collectionName, { db, nowIso });
+    }
+    const purgeRes = purgeExpiredRollingArchives(wsRoot, { db, nowIso });
+    let finalCodec = comp.codec;
+    let finalStoredBytes = comp.storedBytes;
+    if (brotliUpgrade && brotliUpgrade.upgraded > 0) {
+      const refreshedRow = prep(db, 'SELECT compression_codec, stored_bytes FROM plan_archives WHERE archive_id = ?').get(archiveId);
+      if (refreshedRow) {
+        finalCodec = refreshedRow.compression_codec || finalCodec;
+        finalStoredBytes = Number(refreshedRow.stored_bytes) || finalStoredBytes;
+      }
+    }
+
+    return {
+      ok: true,
+      available: true,
+      archived: true,
+      archiveId,
+      collectionName,
+      feature,
+      waveNum,
+      totalWaves,
+      status: archiveStatus,
+      retentionMode,
+      ttlDays,
+      expiresAt,
+      codec: finalCodec,
+      rawBytes: comp.rawBytes,
+      storedBytes: finalStoredBytes,
+      payloadSha256: comp.payloadSha256,
+      filesTouchedCount: filesSet.size,
+      purgedExpired: purgeRes && purgeRes.ok ? purgeRes.purged : 0,
+      brotliUpgrade
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
 function cleanupCompletedJob(workspaceRoot, opts = {}) {
   const dbPath = getPlansDbPath(opts.dbPath);
   if (!dbPath || (!opts.db && !fs.existsSync(dbPath))) {
-    return { ok: true, skipped: true, cleanedRows: 0, archivedDefects: 0, walTruncated: false, vacuumed: false, dbPath };
+    return {
+      ok: true,
+      skipped: true,
+      cleanedRows: 0,
+      archivedDefects: 0,
+      walTruncated: false,
+      vacuumed: false,
+      freelistCount: 0,
+      metricsSaved: false,
+      archivedPlan: null,
+      dbPath
+    };
   }
   const localDb = !opts.db;
   const db = opts.db || openPlansDb(dbPath);
   if (!db) {
-    return { ok: false, available: false, cleanedRows: 0, archivedDefects: 0, walTruncated: false, vacuumed: false, dbPath };
+    return {
+      ok: false,
+      available: false,
+      cleanedRows: 0,
+      archivedDefects: 0,
+      walTruncated: false,
+      vacuumed: false,
+      freelistCount: 0,
+      metricsSaved: false,
+      archivedPlan: null,
+      dbPath
+    };
   }
   try {
     const wsHash = computeWorkspaceHash(workspaceRoot);
     const programId = `PRG-${wsHash}`;
     let cleanedRows = 0;
     let archivedDefects = 0;
+    let metricsSaved = false;
+    let archivedPlan = null;
     db.exec('BEGIN IMMEDIATE;');
     try {
-      const progRow = db.prepare('SELECT workspace_root FROM programs WHERE program_id = ?').get(programId);
+      const progRow = prep(db, 'SELECT workspace_root, feature, active_wave, executor_profile, created_at FROM programs WHERE program_id = ?').get(programId);
       const archWsRoot = (progRow && progRow.workspace_root) || normaliseWorkspaceRoot(workspaceRoot);
       const archNow = new Date().toISOString();
-      const defRows = db.prepare('SELECT * FROM defects WHERE program_id = ?').all(programId);
+      const defRows = prep(db, 'SELECT * FROM defects WHERE program_id = ?').all(programId);
       for (const d of defRows) {
         if (upsertDefectHistoryEntry(db, wsHash, { ...d, workspace_root: archWsRoot }, archNow)) {
           archivedDefects++;
         }
       }
 
+      if (opts.skipArchive !== true && (progRow || opts.stateSnapshot || opts.planContent)) {
+        const snapColl = opts.stateSnapshot && (opts.stateSnapshot.collection || opts.stateSnapshot.collection_name);
+        archivedPlan = archiveActivePlanInSqlite(archWsRoot, {
+          db,
+          nowIso: archNow,
+          status: opts.archiveStatus || 'XPLAN_PASSED',
+          collectionName: opts.collectionName != null ? opts.collectionName : (snapColl || null),
+          retentionMode: opts.retentionMode,
+          ttlDays: opts.ttlDays,
+          stateSnapshot: opts.stateSnapshot || null,
+          planContent: opts.planContent || null,
+          feature: opts.feature || (opts.metricsPayload && opts.metricsPayload.feature) || null
+        });
+      }
+
+      const explicitMetrics = (opts.metricsPayload && typeof opts.metricsPayload === 'object') ? opts.metricsPayload : null;
+      if (progRow || explicitMetrics) {
+        const totalStepsRow = prep(db, 'SELECT COUNT(*) AS cnt FROM steps WHERE program_id = ?').get(programId);
+        const firstPassRow = prep(db, `
+          SELECT COUNT(*) AS cnt FROM steps s
+          WHERE s.program_id = ?
+            AND s.status = 'COMPLETED'
+            AND NOT EXISTS (
+              SELECT 1 FROM receipts r
+              WHERE r.step_id = s.step_id
+                AND r.status IN ('FAIL', 'FAILED', 'VERIFIED_FAIL', 'ERROR')
+            )
+        `).get(programId);
+        const remRow = prep(db, 'SELECT COALESCE(MAX(remediation_pass_count), 0) AS cnt FROM waves WHERE program_id = ?').get(programId);
+        const defCaughtRow = prep(db, 'SELECT COUNT(*) AS cnt FROM defects WHERE program_id = ?').get(programId);
+        const defResolvedRow = prep(db, "SELECT COUNT(*) AS cnt FROM defects WHERE program_id = ? AND status = 'RESOLVED'").get(programId);
+        const sliceRow = prep(db, 'SELECT COUNT(*) AS cnt FROM slice_cache WHERE program_id = ?').get(programId);
+        const createdMs = progRow && progRow.created_at ? Date.parse(progRow.created_at) : NaN;
+        const fallbackDurationMs = Number.isFinite(createdMs) ? Math.max(0, Date.now() - createdMs) : 0;
+
+        const mergedMetrics = {
+          program_id: programId,
+          feature: (explicitMetrics && explicitMetrics.feature) || (progRow && progRow.feature) || 'Completed Job',
+          wave_num: (explicitMetrics && explicitMetrics.wave_num != null) ? explicitMetrics.wave_num : ((progRow && progRow.active_wave) || 1),
+          executor_profile: (explicitMetrics && explicitMetrics.executor_profile) || (progRow && progRow.executor_profile) || 'hydrogen',
+          steps_total: (explicitMetrics && explicitMetrics.steps_total != null) ? explicitMetrics.steps_total : (totalStepsRow ? Number(totalStepsRow.cnt) : 0),
+          first_pass_steps: (explicitMetrics && explicitMetrics.first_pass_steps != null) ? explicitMetrics.first_pass_steps : (firstPassRow ? Number(firstPassRow.cnt) : 0),
+          retry_count: (explicitMetrics && explicitMetrics.retry_count != null) ? explicitMetrics.retry_count : 0,
+          amendments_count: (explicitMetrics && explicitMetrics.amendments_count != null) ? explicitMetrics.amendments_count : 0,
+          remediation_passes: (explicitMetrics && explicitMetrics.remediation_passes != null) ? explicitMetrics.remediation_passes : (remRow ? Number(remRow.cnt) : 0),
+          defects_caught: (explicitMetrics && explicitMetrics.defects_caught != null) ? explicitMetrics.defects_caught : (defCaughtRow ? Number(defCaughtRow.cnt) : 0),
+          defects_resolved: (explicitMetrics && explicitMetrics.defects_resolved != null) ? explicitMetrics.defects_resolved : (defResolvedRow ? Number(defResolvedRow.cnt) : 0),
+          slice_cache_hits: (explicitMetrics && explicitMetrics.slice_cache_hits != null) ? explicitMetrics.slice_cache_hits : (sliceRow ? Number(sliceRow.cnt) : 0),
+          duration_ms: (explicitMetrics && explicitMetrics.duration_ms != null) ? explicitMetrics.duration_ms : fallbackDurationMs
+        };
+        const metricRes = recordJobMetricsInSqlite(archWsRoot, mergedMetrics, { db, nowIso: archNow });
+        metricsSaved = Boolean(metricRes && metricRes.ok && metricRes.saved);
+      }
+
       const countQuery = (tbl) => {
-        const row = db.prepare(`SELECT COUNT(*) AS cnt FROM ${tbl} WHERE program_id = ?`).get(programId);
+        const row = prep(db, `SELECT COUNT(*) AS cnt FROM ${tbl} WHERE program_id = ?`).get(programId);
         return row ? Number(row.cnt) : 0;
       };
       cleanedRows += countQuery('slice_cache');
@@ -2339,8 +3148,8 @@ function cleanupCompletedJob(workspaceRoot, opts = {}) {
       cleanedRows += countQuery('steps');
       cleanedRows += countQuery('waves');
       cleanedRows += countQuery('programs');
-      db.prepare('DELETE FROM programs WHERE workspace_hash = ?').run(wsHash);
-      const blobDel = db.prepare(`
+      prep(db, 'DELETE FROM programs WHERE workspace_hash = ?').run(wsHash);
+      const blobDel = prep(db, `
         DELETE FROM ir_blobs
         WHERE blob_hash NOT IN (
           SELECT patch_blob_hash FROM ops WHERE patch_blob_hash IS NOT NULL
@@ -2354,9 +3163,28 @@ function cleanupCompletedJob(workspaceRoot, opts = {}) {
       try { db.exec('ROLLBACK;'); } catch (_) {}
       throw txErr;
     }
+    db.exec('PRAGMA optimize;');
     db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-    db.exec('VACUUM;');
-    return { ok: true, skipped: false, cleanedRows, archivedDefects, walTruncated: true, vacuumed: true, dbPath };
+    const flRow = prep(db, 'PRAGMA freelist_count').get();
+    const freelistCount = flRow ? Number(flRow.freelist_count || 0) : 0;
+    const shouldVacuum = Boolean(opts.forceVacuum === true || freelistCount >= 16);
+    let vacuumed = false;
+    if (shouldVacuum) {
+      db.exec('VACUUM;');
+      vacuumed = true;
+    }
+    return {
+      ok: true,
+      skipped: false,
+      cleanedRows,
+      archivedDefects,
+      walTruncated: true,
+      vacuumed,
+      freelistCount,
+      metricsSaved,
+      archivedPlan,
+      dbPath
+    };
   } finally {
     if (localDb) closePlansDb(db);
   }
@@ -2381,7 +3209,7 @@ function saveWorkspaceStateToSqlite(workspaceRoot, stateOrEntry, opts = {}) {
     };
     const stateJson = JSON.stringify(stateToPersist);
 
-    db.prepare(`
+    prep(db, `
       INSERT INTO workspace_state (
         workspace_hash, workspace_root, stage, workflow_phase, active_feature,
         plan_nonce, next_step, next_step_model, execution_mode, working_tree_hash,
@@ -2426,7 +3254,7 @@ function loadWorkspaceStateFromSqlite(workspaceRoot, opts = {}) {
   try {
     const wsNormLower = normaliseWorkspaceRoot(workspaceRoot).toLowerCase();
     const wsHash = computeWorkspaceHash(workspaceRoot);
-    const row = db.prepare(`
+    const row = prep(db, `
       SELECT * FROM workspace_state
       WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
       LIMIT 1
@@ -2804,7 +3632,7 @@ function queryHistoricalDefectMemory(workspaceRoot, queryOrOpts, opts = {}) {
   if (!db) return { ok: true, available: false, hits: [], queryUsed: '', anirBanner: '' };
 
   try {
-    const ftsTbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'defect_history_fts'").get();
+    const ftsTbl = prep(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'defect_history_fts'").get();
     if (!ftsTbl) {
       return { ok: true, available: true, hits: [], queryUsed: '', anirBanner: '' };
     }
@@ -2816,7 +3644,7 @@ function queryHistoricalDefectMemory(workspaceRoot, queryOrOpts, opts = {}) {
     const includeAll = Boolean(mergedOpts.includeAllWorkspaces === true || mergedOpts.workspaceOnly === false);
     const limit = Math.max(1, Math.min(20, parseInt(mergedOpts.limit, 10) || 5));
 
-    const rows = db.prepare(`
+    const rows = prep(db, `
       SELECT
         h.defect_id,
         h.workspace_hash,
@@ -2832,7 +3660,7 @@ function queryHistoricalDefectMemory(workspaceRoot, queryOrOpts, opts = {}) {
         h.archived_at,
         bm25(defect_history_fts) AS bm25_score
       FROM defect_history_fts
-      JOIN defect_history h ON h.defect_id = defect_history_fts.defect_id
+      JOIN defect_history h ON h.id = defect_history_fts.rowid
       WHERE defect_history_fts MATCH ?
         AND (? = 1 OR h.workspace_hash = ?)
       ORDER BY bm25(defect_history_fts) ASC, h.archived_at DESC
@@ -2983,11 +3811,18 @@ function ingestIrOpsToSqlite(workspaceRoot, irSpecOrOps, opts = {}) {
     active_feature: opts.feature || specObj.feature || 'Structured ANIR-ISA v5.0 Plan',
     plan_nonce: opts.planNonce || specObj.planNonce || null,
     workflow_phase: opts.workflowPhase || specObj.workflowPhase || 'CCPLAN_PASSED',
+    working_tree_hash: opts.workingTreeHash || specObj.workingTreeHash || specObj.working_tree_hash || null,
+    wave_program: opts.waveProgram || specObj.waveProgram || specObj.wave_program || null,
     plan: {
       plan_path: opts.planPath || specObj.planPath || null,
       plan_version: '5.0',
       wave_num: opts.waveNum || specObj.waveNum || 1,
       executor_profile: opts.executorProfile || specObj.executorProfile || 'hydrogen',
+      working_tree_hash: opts.workingTreeHash || specObj.workingTreeHash || specObj.working_tree_hash || null,
+      created_at: opts.createdAt || specObj.createdAt || specObj.created_at || null,
+      compiled_patches: Array.isArray(specObj.compiledPatches || specObj.compiled_patches || opts.compiledPatches)
+        ? (specObj.compiledPatches || specObj.compiled_patches || opts.compiledPatches)
+        : [],
       steps: stepsArr,
       ir_ops: rawOps,
       step_deps: stepDepsRaw,
@@ -3012,13 +3847,1637 @@ function ingestIrOpsToSqlite(workspaceRoot, irSpecOrOps, opts = {}) {
   };
 }
 
+function normaliseRiskTargetFile(workspaceRoot, rawFile) {
+  const rawStr = String(rawFile || '').trim();
+  if (!rawStr) return '';
+  if (workspaceRoot) {
+    try {
+      const wsAbs = path.resolve(String(workspaceRoot));
+      const absF = path.isAbsolute(rawStr) ? path.resolve(rawStr) : path.resolve(wsAbs, rawStr);
+      const rel = path.relative(wsAbs, absF).replace(/\\/g, '/').replace(/^\.\//, '');
+      if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+        return sanitiseAscii(rel).trim();
+      }
+    } catch (_) {}
+  }
+  return sanitiseAscii(rawStr.replace(/\\/g, '/').replace(/^\.\//, '')).trim();
+}
+
+function coerceNonNegInt(val, fallback = 0) {
+  const n = Number(val);
+  return Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : fallback;
+}
+
+function recordJobMetricsInSqlite(workspaceRoot, metricsPayload = {}, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb(opts.dbPath);
+  if (!db) return { ok: false, available: false, saved: false };
+  try {
+    const payload = (metricsPayload && typeof metricsPayload === 'object') ? metricsPayload : {};
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const wsNorm = normaliseWorkspaceRoot(workspaceRoot);
+    const programId = payload.program_id ? sanitiseAscii(payload.program_id) : computeProgramId(workspaceRoot);
+    const nowIso = opts.nowIso || payload.completed_at || new Date().toISOString();
+    const metricId = payload.metric_id
+      ? sanitiseAscii(payload.metric_id)
+      : `MET-${wsHash}-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+    const feature = payload.feature ? sanitiseAscii(payload.feature).slice(0, 240) : null;
+    const waveNum = Math.max(1, coerceNonNegInt(payload.wave_num, 1));
+    const execProfile = payload.executor_profile ? sanitiseAscii(payload.executor_profile) : 'hydrogen';
+    const stepsTotal = coerceNonNegInt(payload.steps_total, 0);
+    const firstPassSteps = Math.min(stepsTotal > 0 ? stepsTotal : Number.MAX_SAFE_INTEGER, coerceNonNegInt(payload.first_pass_steps, 0));
+    const retryCount = coerceNonNegInt(payload.retry_count, 0);
+    const amendmentsCount = coerceNonNegInt(payload.amendments_count, 0);
+    const remediationPasses = coerceNonNegInt(payload.remediation_passes, 0);
+    const defectsCaught = coerceNonNegInt(payload.defects_caught, 0);
+    const defectsResolved = coerceNonNegInt(payload.defects_resolved, 0);
+    const sliceCacheHits = coerceNonNegInt(payload.slice_cache_hits, 0);
+    const durationMs = coerceNonNegInt(payload.duration_ms, 0);
+
+    prep(db, `
+      INSERT INTO job_metrics (
+        metric_id, workspace_hash, workspace_root, program_id, feature, wave_num,
+        executor_profile, steps_total, first_pass_steps, retry_count, amendments_count,
+        remediation_passes, defects_caught, defects_resolved, slice_cache_hits,
+        duration_ms, completed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(metric_id) DO UPDATE SET
+        feature = COALESCE(excluded.feature, job_metrics.feature),
+        wave_num = excluded.wave_num,
+        executor_profile = COALESCE(excluded.executor_profile, job_metrics.executor_profile),
+        steps_total = excluded.steps_total,
+        first_pass_steps = excluded.first_pass_steps,
+        retry_count = excluded.retry_count,
+        amendments_count = excluded.amendments_count,
+        remediation_passes = excluded.remediation_passes,
+        defects_caught = excluded.defects_caught,
+        defects_resolved = excluded.defects_resolved,
+        slice_cache_hits = excluded.slice_cache_hits,
+        duration_ms = excluded.duration_ms,
+        completed_at = excluded.completed_at
+    `).run(
+      metricId, wsHash, wsNorm, programId, feature, waveNum,
+      execProfile, stepsTotal, firstPassSteps, retryCount, amendmentsCount,
+      remediationPasses, defectsCaught, defectsResolved, sliceCacheHits,
+      durationMs, nowIso
+    );
+    return { ok: true, available: true, saved: true, metricId, workspaceHash: wsHash };
+  } catch (_) {
+    return { ok: false, available: false, saved: false };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function queryJobMetricsInSqlite(workspaceRoot, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
+  if (!db) return { ok: true, available: false, metrics: [], summary: null };
+  try {
+    const tbl = prep(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'job_metrics'").get();
+    if (!tbl) return { ok: true, available: true, metrics: [], summary: null };
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const includeAll = Boolean(opts.includeAllWorkspaces === true);
+    const limit = Math.max(1, Math.min(100, parseInt(opts.limit, 10) || 20));
+    const rows = prep(db, `
+      SELECT * FROM job_metrics
+      WHERE (? = 1 OR workspace_hash = ?)
+      ORDER BY completed_at DESC
+      LIMIT ?
+    `).all(includeAll ? 1 : 0, wsHash, limit);
+
+    let totalSteps = 0;
+    let totalFirstPass = 0;
+    let totalRetries = 0;
+    let totalDefectsCaught = 0;
+    let totalDefectsResolved = 0;
+    for (const r of rows) {
+      totalSteps += Number(r.steps_total || 0);
+      totalFirstPass += Number(r.first_pass_steps || 0);
+      totalRetries += Number(r.retry_count || 0);
+      totalDefectsCaught += Number(r.defects_caught || 0);
+      totalDefectsResolved += Number(r.defects_resolved || 0);
+    }
+    const firstPassRate = totalSteps > 0 ? Number(((totalFirstPass / totalSteps) * 100).toFixed(1)) : 100;
+    return {
+      ok: true,
+      available: true,
+      metrics: rows,
+      summary: {
+        totalJobs: rows.length,
+        totalSteps,
+        totalFirstPassSteps: totalFirstPass,
+        firstPassRate,
+        totalRetries,
+        totalDefectsCaught,
+        totalDefectsResolved
+      }
+    };
+  } catch (_) {
+    return { ok: true, available: false, metrics: [], summary: null };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function recordFileRiskEventInSqlite(workspaceRoot, eventOrEvents = {}, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb(opts.dbPath);
+  if (!db) return { ok: false, available: false, recorded: 0, targetFiles: [] };
+  try {
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const nowIso = opts.nowIso || new Date().toISOString();
+    const events = Array.isArray(eventOrEvents) ? eventOrEvents : [eventOrEvents];
+    const upsertStmt = prep(db, `
+      INSERT INTO file_risk_stats (
+        workspace_hash, target_file, touch_count, retry_count, rollback_count,
+        defect_count, last_defect_severity, last_event_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(workspace_hash, target_file) DO UPDATE SET
+        touch_count = file_risk_stats.touch_count + excluded.touch_count,
+        retry_count = file_risk_stats.retry_count + excluded.retry_count,
+        rollback_count = file_risk_stats.rollback_count + excluded.rollback_count,
+        defect_count = file_risk_stats.defect_count + excluded.defect_count,
+        last_defect_severity = COALESCE(excluded.last_defect_severity, file_risk_stats.last_defect_severity),
+        last_event_at = excluded.last_event_at
+    `);
+
+    const recordedFiles = [];
+    for (const ev of events) {
+      if (!ev || typeof ev !== 'object') continue;
+      const rawType = String(ev.eventType || ev.event_type || ev.type || 'touch').trim().toLowerCase();
+      const rawFiles = Array.isArray(ev.targetFiles || ev.files)
+        ? (ev.targetFiles || ev.files)
+        : [ev.targetFile || ev.target_file || ev.file];
+      const touchDelta = ev.touchDelta != null ? coerceNonNegInt(ev.touchDelta, 0) : (rawType === 'touch' ? 1 : 0);
+      const retryDelta = ev.retryDelta != null ? coerceNonNegInt(ev.retryDelta, 0) : ((rawType === 'retry' || rawType === 'fail') ? 1 : 0);
+      const rollbackDelta = ev.rollbackDelta != null ? coerceNonNegInt(ev.rollbackDelta, 0) : (rawType === 'rollback' ? 1 : 0);
+      const defectDelta = ev.defectDelta != null ? coerceNonNegInt(ev.defectDelta, 0) : (rawType === 'defect' ? 1 : 0);
+      const severity = /^P[012]$/i.test(String(ev.severity || '')) ? String(ev.severity).toUpperCase() : null;
+
+      for (const rf of rawFiles) {
+        const normFile = normaliseRiskTargetFile(workspaceRoot, rf);
+        if (!normFile) continue;
+        upsertStmt.run(
+          wsHash,
+          normFile,
+          touchDelta,
+          retryDelta,
+          rollbackDelta,
+          defectDelta,
+          severity,
+          nowIso
+        );
+        recordedFiles.push(normFile);
+      }
+    }
+    return { ok: true, available: true, recorded: recordedFiles.length, targetFiles: recordedFiles };
+  } catch (_) {
+    return { ok: false, available: false, recorded: 0, targetFiles: [] };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function queryFileHotspotsInSqlite(workspaceRoot, targetFilesOrOpts = [], opts = {}) {
+  const isArr = Array.isArray(targetFilesOrOpts);
+  const qObj = (!isArr && targetFilesOrOpts && typeof targetFilesOrOpts === 'object') ? targetFilesOrOpts : {};
+  const mergedOpts = { ...qObj, ...(opts && typeof opts === 'object' ? opts : {}) };
+  const rawTargets = isArr ? targetFilesOrOpts : (Array.isArray(mergedOpts.targetFiles) ? mergedOpts.targetFiles : []);
+  const localDb = !mergedOpts.db;
+  const db = mergedOpts.db || openPlansDb({ dbPath: mergedOpts.dbPath, readonly: true });
+  if (!db) return { ok: true, available: false, hotspots: [], anirBanner: '' };
+  try {
+    const tbl = prep(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'file_risk_stats'").get();
+    if (!tbl) return { ok: true, available: true, hotspots: [], anirBanner: '' };
+
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const limit = Math.max(1, Math.min(20, parseInt(mergedOpts.limit, 10) || 5));
+    const normTargets = [];
+    const seen = new Set();
+    for (const rf of rawTargets) {
+      const nf = normaliseRiskTargetFile(workspaceRoot, rf);
+      if (!nf) continue;
+      const key = nf.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      normTargets.push(nf);
+    }
+
+    const allRows = prep(db, `
+      SELECT
+        target_file,
+        touch_count,
+        retry_count,
+        rollback_count,
+        defect_count,
+        last_defect_severity,
+        last_event_at,
+        (defect_count * 5 + rollback_count * 3 + retry_count * 2 + CASE WHEN touch_count >= 5 THEN 1 ELSE 0 END) AS risk_score
+      FROM file_risk_stats
+      WHERE workspace_hash = ?
+        AND (defect_count > 0 OR rollback_count > 0 OR retry_count > 0 OR touch_count >= 5)
+      ORDER BY risk_score DESC, defect_count DESC, rollback_count DESC, retry_count DESC, last_event_at DESC
+    `).all(wsHash);
+
+    const filtered = normTargets.length > 0
+      ? allRows.filter(r => seen.has(String(r.target_file || '').toLowerCase()))
+      : allRows;
+
+    const hotspots = filtered.slice(0, limit).map(r => ({
+      target_file: r.target_file,
+      touch_count: Number(r.touch_count || 0),
+      retry_count: Number(r.retry_count || 0),
+      rollback_count: Number(r.rollback_count || 0),
+      defect_count: Number(r.defect_count || 0),
+      last_defect_severity: r.last_defect_severity || null,
+      last_event_at: r.last_event_at,
+      risk_score: Number(r.risk_score || 0)
+    }));
+
+    const anirBanner = hotspots.length > 0
+      ? `[HOTSPOT: ${hotspots.length} risky file(s) | ${hotspots.slice(0, 4).map(h => `${h.target_file}(defects:${h.defect_count},rollbacks:${h.rollback_count},retries:${h.retry_count},touches:${h.touch_count}${h.last_defect_severity ? `,last:${h.last_defect_severity}` : ''})`).join(' ; ')}]`
+      : '';
+
+    return { ok: true, available: true, hotspots, anirBanner };
+  } catch (_) {
+    return { ok: true, available: false, hotspots: [], anirBanner: '' };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+const SHARED_ADVERSARIAL_DOM_AUDIT_VIEWPORTS = Object.freeze(['1920x1080', '1366x768']);
+
+const SHARED_ADVERSARIAL_DOM_AUDIT_RUBRIC = [
+  '### Part 2: Adversarial Dialog, Tabulator & Whitespace DOM Audit Rubric',
+  '- **Mandatory Viewports**: Execute the DOM audit probe at both `1920x1080` (desktop) and `1366x768` (laptop) before sign-off.',
+  '- **Dialog / Modal Geometry**: Every open dialog must fit strictly within `window.innerWidth` and `window.innerHeight`, with primary/cancel footer actions fully visible and clickable without vertical clipping.',
+  '- **Tabulator / Data Grid Integrity**: Verify `.tabulator` header cells align with body columns (`misaligned_cols === 0`), headers are not dropped, horizontal scrollbar is absent unless intentional, and populated grids do not collapse to zero visible rows.',
+  '- **Whitespace & Density Budget**: Compute visible content coverage vs viewport area. Flag any >10% whitespace jump relative to recorded `ui_baselines`, horizontal overflow (`scrollWidth > innerWidth`), or hidden-overflow text clipping.',
+  '- **Runtime Hygiene**: Zero uncaught exceptions or console errors across route transitions and modal open/close cycles.',
+  '- **Baseline Regression Diff**: Pass the probe JSON output to `planning_archive(action: "baseline", sub_action: "diff", ...)` to check against stored `ui_baselines`.'
+].join('\n');
+
+const SHARED_ADVERSARIAL_DOM_AUDIT_PROBE = [
+  '(() => {',
+  '  const vw = window.innerWidth || 1;',
+  '  const vh = window.innerHeight || 1;',
+  '  const docEl = document.documentElement;',
+  '  const horizontalOverflowPx = Math.max(0, (docEl ? docEl.scrollWidth : 0) - vw);',
+  '  let clippedElements = 0;',
+  '  let occupiedArea = 0;',
+  '  const nodes = document.querySelectorAll("main, section, article, table, form, .tabulator, [role=dialog], .modal, button, input, select, textarea");',
+  '  for (const el of nodes) {',
+  '    const st = window.getComputedStyle(el);',
+  '    if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity || "1") === 0) continue;',
+  '    const r = el.getBoundingClientRect();',
+  '    if (r.width <= 0 || r.height <= 0) continue;',
+  '    const ix = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));',
+  '    const iy = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));',
+  '    occupiedArea += (ix * iy);',
+  '    if ((st.overflowX === "hidden" || st.overflow === "hidden") && el.scrollWidth > el.clientWidth + 2) clippedElements++;',
+  '    if ((st.overflowY === "hidden" || st.overflow === "hidden") && el.scrollHeight > el.clientHeight + 2) clippedElements++;',
+  '  }',
+  '  const coverageRatio = Math.min(1, occupiedArea / Math.max(1, vw * vh));',
+  '  const whitespaceRatio = Number(Math.max(0, 1 - coverageRatio).toFixed(4));',
+  '  let dialogClipped = false;',
+  '  const dialogs = document.querySelectorAll("[role=dialog], dialog[open], .modal.show, .modal-dialog");',
+  '  for (const dlg of dialogs) {',
+  '    const r = dlg.getBoundingClientRect();',
+  '    if (r.width > 0 && r.height > 0 && (r.left < -1 || r.top < -1 || r.right > vw + 1 || r.bottom > vh + 1)) {',
+  '      dialogClipped = true;',
+  '    }',
+  '  }',
+  '  const tabHeaders = document.querySelectorAll(".tabulator .tabulator-col").length;',
+  '  const tabRows = document.querySelectorAll(".tabulator .tabulator-row").length;',
+  '  let tabMisalignedCols = 0;',
+  '  const firstRowCells = document.querySelectorAll(".tabulator .tabulator-row:first-child .tabulator-cell");',
+  '  const headerCols = document.querySelectorAll(".tabulator .tabulator-col");',
+  '  const pairCount = Math.min(firstRowCells.length, headerCols.length);',
+  '  for (let i = 0; i < pairCount; i++) {',
+  '    const hr = headerCols[i].getBoundingClientRect();',
+  '    const cr = firstRowCells[i].getBoundingClientRect();',
+  '    if (Math.abs(hr.left - cr.left) > 3 || Math.abs(hr.width - cr.width) > 3) tabMisalignedCols++;',
+  '  }',
+  '  return {',
+  '    viewport: vw + "x" + vh,',
+  '    whitespace_ratio: whitespaceRatio,',
+  '    horizontal_overflow_px: horizontalOverflowPx,',
+  '    clipped_elements: clippedElements,',
+  '    dialog_clipped: dialogClipped,',
+  '    tabulator_headers: tabHeaders,',
+  '    tabulator_rows: tabRows,',
+  '    tabulator_misaligned_cols: tabMisalignedCols',
+  '  };',
+  '})()'
+].join('\n');
+
+function formatBytesCompact(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function listPlanArchivesInSqlite(workspaceRoot, opts = {}) {
+  const readonly = Boolean(opts && opts.readonly);
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly });
+  if (!db) {
+    return {
+      ok: true,
+      available: false,
+      archives: [],
+      totals: {
+        count: 0,
+        pinnedCount: 0,
+        rollingCount: 0,
+        expiringSoonCount: 0,
+        collections: [],
+        totalRawBytes: 0,
+        totalStoredBytes: 0,
+        totalSavedBytes: 0,
+        totalSavingsPct: 0
+      },
+      savingsSummary: 'No plan archives stored.'
+    };
+  }
+  try {
+    if (!hasWave2Tables(db)) {
+      return {
+        ok: true,
+        available: true,
+        archives: [],
+        totals: {
+          count: 0,
+          pinnedCount: 0,
+          rollingCount: 0,
+          expiringSoonCount: 0,
+          collections: [],
+          totalRawBytes: 0,
+          totalStoredBytes: 0,
+          totalSavedBytes: 0,
+          totalSavingsPct: 0
+        },
+        savingsSummary: 'No plan archives stored.'
+      };
+    }
+    if (!readonly && opts.skipPurge !== true) {
+      try { purgeExpiredRollingArchives(workspaceRoot, { db, nowIso: opts.nowIso }); } catch (_) {}
+    }
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const clauses = ['workspace_hash = ?'];
+    const params = [wsHash];
+    if (opts.collection) {
+      clauses.push('collection_name = ?');
+      params.push(sanitiseAscii(String(opts.collection).trim()));
+    }
+    if (opts.retentionMode === 'rolling' || opts.retentionMode === 'permanent') {
+      clauses.push('retention_mode = ?');
+      params.push(opts.retentionMode);
+    }
+    if (opts.status) {
+      clauses.push('status = ?');
+      params.push(String(opts.status).toUpperCase());
+    }
+    const limit = Math.max(1, Math.min(200, Number(opts.limit) || 50));
+    params.push(limit);
+
+    const rows = prep(db, `
+      SELECT archive_id, workspace_hash, workspace_root, collection_name, feature,
+             wave_num, total_waves, status, retention_mode, ttl_days, expires_at,
+             executor_profile, steps_total, steps_completed, defects_caught, defects_resolved,
+             coverage_json, compression_codec, raw_bytes, stored_bytes, payload_sha256,
+             plan_path, archived_at, updated_at
+      FROM plan_archives
+      WHERE ${clauses.join(' AND ')}
+      ORDER BY archived_at DESC, archive_id DESC
+      LIMIT ?
+    `).all(...params);
+
+    const nowMs = Date.parse(opts.nowIso || new Date().toISOString()) || Date.now();
+    const soonThresholdMs = nowMs + 7 * 86400000;
+    let totalRawBytes = 0;
+    let totalStoredBytes = 0;
+    let pinnedCount = 0;
+    let rollingCount = 0;
+    let expiringSoonCount = 0;
+    const collSet = new Set();
+
+    const archives = rows.map(r => {
+      const rawB = Number(r.raw_bytes) || 0;
+      const storedB = Number(r.stored_bytes) || 0;
+      const savedB = Math.max(0, rawB - storedB);
+      const savingsPct = rawB > 0 ? Math.round((savedB / rawB) * 100) : 0;
+      totalRawBytes += rawB;
+      totalStoredBytes += storedB;
+      if (r.retention_mode === 'permanent') {
+        pinnedCount++;
+        if (r.collection_name) collSet.add(r.collection_name);
+      } else {
+        rollingCount++;
+      }
+      if (r.retention_mode === 'rolling' && r.expires_at) {
+        const expMs = Date.parse(r.expires_at);
+        if (Number.isFinite(expMs) && expMs <= soonThresholdMs) expiringSoonCount++;
+      }
+      let coverage = null;
+      try { coverage = JSON.parse(r.coverage_json || '{}'); } catch (_) {}
+      return {
+        archive_id: r.archive_id,
+        collection_name: r.collection_name || null,
+        feature: r.feature,
+        wave_num: Number(r.wave_num) || 1,
+        total_waves: Number(r.total_waves) || 1,
+        status: r.status,
+        retention_mode: r.retention_mode,
+        ttl_days: r.ttl_days != null ? Number(r.ttl_days) : null,
+        expires_at: r.expires_at || null,
+        executor_profile: r.executor_profile,
+        steps_total: Number(r.steps_total) || 0,
+        steps_completed: Number(r.steps_completed) || 0,
+        defects_caught: Number(r.defects_caught) || 0,
+        defects_resolved: Number(r.defects_resolved) || 0,
+        compression_codec: r.compression_codec,
+        raw_bytes: rawB,
+        stored_bytes: storedB,
+        savings_pct: savingsPct,
+        savings_line: `${r.compression_codec}: ${formatBytesCompact(storedB)} vs ${formatBytesCompact(rawB)} raw (${savingsPct}% saved)`,
+        payload_sha256: r.payload_sha256,
+        plan_path: r.plan_path || null,
+        archived_at: r.archived_at,
+        updated_at: r.updated_at,
+        coverage
+      };
+    });
+
+    const totalSavedBytes = Math.max(0, totalRawBytes - totalStoredBytes);
+    const totalSavingsPct = totalRawBytes > 0 ? Math.round((totalSavedBytes / totalRawBytes) * 100) : 0;
+    const collections = Array.from(collSet).sort();
+    const savingsSummary = archives.length > 0
+      ? `Stored ${formatBytesCompact(totalStoredBytes)} vs ${formatBytesCompact(totalRawBytes)} raw (${totalSavingsPct}% saved across ${archives.length} archive(s): ${pinnedCount} pinned, ${rollingCount} rolling)`
+      : 'No plan archives stored for this workspace.';
+
+    return {
+      ok: true,
+      available: true,
+      archives,
+      totals: {
+        count: archives.length,
+        pinnedCount,
+        rollingCount,
+        expiringSoonCount,
+        collections,
+        totalRawBytes,
+        totalStoredBytes,
+        totalSavedBytes,
+        totalSavingsPct
+      },
+      savingsSummary
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function getPlanArchiveInSqlite(workspaceRoot, archiveId, opts = {}) {
+  const cleanId = sanitiseAscii(archiveId || '').trim();
+  if (!cleanId) return { ok: false, available: true, error: 'ARCHIVE_ID_REQUIRED', detail: 'archive_id is required.' };
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
+  if (!db) return { ok: false, available: false, error: 'DB_UNAVAILABLE' };
+  try {
+    if (!hasWave2Tables(db)) {
+      return { ok: false, available: true, error: 'ARCHIVE_NOT_FOUND', archiveId: cleanId };
+    }
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const row = opts.anyWorkspace === true
+      ? prep(db, 'SELECT * FROM plan_archives WHERE archive_id = ?').get(cleanId)
+      : prep(db, 'SELECT * FROM plan_archives WHERE archive_id = ? AND workspace_hash = ?').get(cleanId, wsHash);
+    if (!row) {
+      return { ok: false, available: true, error: 'ARCHIVE_NOT_FOUND', archiveId: cleanId };
+    }
+    const dec = decompressArchivePayload(row.payload_blob, row.compression_codec, row.payload_sha256);
+    if (!dec.ok) {
+      return {
+        ok: false,
+        available: true,
+        error: dec.error,
+        detail: dec.detail,
+        expectedSha256: dec.expectedSha256 || row.payload_sha256,
+        actualSha256: dec.actualSha256 || null,
+        archiveId: cleanId
+      };
+    }
+    let coverage = null;
+    let payload = null;
+    try { coverage = JSON.parse(row.coverage_json || '{}'); } catch (_) {}
+    try { payload = JSON.parse(dec.rawText); } catch (_) { payload = { raw: dec.rawText }; }
+    const rawB = Number(row.raw_bytes) || dec.rawBytes;
+    const storedB = Number(row.stored_bytes) || 0;
+    const savingsPct = rawB > 0 ? Math.round((Math.max(0, rawB - storedB) / rawB) * 100) : 0;
+
+    return {
+      ok: true,
+      available: true,
+      archive: {
+        archive_id: row.archive_id,
+        workspace_root: row.workspace_root,
+        collection_name: row.collection_name || null,
+        feature: row.feature,
+        wave_num: Number(row.wave_num) || 1,
+        total_waves: Number(row.total_waves) || 1,
+        status: row.status,
+        retention_mode: row.retention_mode,
+        ttl_days: row.ttl_days != null ? Number(row.ttl_days) : null,
+        expires_at: row.expires_at || null,
+        executor_profile: row.executor_profile,
+        steps_total: Number(row.steps_total) || 0,
+        steps_completed: Number(row.steps_completed) || 0,
+        defects_caught: Number(row.defects_caught) || 0,
+        defects_resolved: Number(row.defects_resolved) || 0,
+        compression_codec: row.compression_codec,
+        raw_bytes: rawB,
+        stored_bytes: storedB,
+        savings_pct: savingsPct,
+        payload_sha256: row.payload_sha256,
+        verified_sha256: dec.actualSha256,
+        plan_path: row.plan_path || null,
+        archived_at: row.archived_at,
+        updated_at: row.updated_at,
+        coverage,
+        payload,
+        rawText: dec.rawText
+      }
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function pinPlanArchiveInSqlite(workspaceRoot, archiveId, collectionName, opts = {}) {
+  const cleanId = sanitiseAscii(archiveId || '').trim();
+  const cleanColl = sanitiseAscii(collectionName || '').trim();
+  if (!cleanId) return { ok: false, available: true, error: 'ARCHIVE_ID_REQUIRED', detail: 'archive_id is required to pin an archive.' };
+  if (!cleanColl) return { ok: false, available: true, error: 'COLLECTION_REQUIRED', detail: 'A non-empty collection name is required to pin an archive permanently.' };
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb(opts.dbPath);
+  if (!db) return { ok: false, available: false, error: 'DB_UNAVAILABLE' };
+  try {
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const existing = prep(db, 'SELECT archive_id, compression_codec, stored_bytes, raw_bytes FROM plan_archives WHERE archive_id = ? AND workspace_hash = ?').get(cleanId, wsHash);
+    if (!existing) {
+      return { ok: false, available: true, error: 'ARCHIVE_NOT_FOUND', archiveId: cleanId };
+    }
+    const nowIso = opts.nowIso || new Date().toISOString();
+    prep(db, `
+      UPDATE plan_archives
+      SET collection_name = ?,
+          retention_mode = 'permanent',
+          ttl_days = NULL,
+          expires_at = NULL,
+          updated_at = ?
+      WHERE archive_id = ? AND workspace_hash = ?
+    `).run(cleanColl, nowIso, cleanId, wsHash);
+
+    const brotliUpgrade = upgradeCollectionToBrotliInSqlite(workspaceRoot, cleanColl, { db, nowIso, force: opts.forceBrotli === true });
+    const updated = prep(db, 'SELECT compression_codec, stored_bytes, raw_bytes FROM plan_archives WHERE archive_id = ? AND workspace_hash = ?').get(cleanId, wsHash);
+    return {
+      ok: true,
+      available: true,
+      pinned: true,
+      archiveId: cleanId,
+      collectionName: cleanColl,
+      retentionMode: 'permanent',
+      expiresAt: null,
+      codec: updated ? updated.compression_codec : existing.compression_codec,
+      storedBytes: updated ? Number(updated.stored_bytes) : Number(existing.stored_bytes),
+      rawBytes: updated ? Number(updated.raw_bytes) : Number(existing.raw_bytes),
+      brotliUpgrade
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function deletePlanArchiveInSqlite(workspaceRoot, opts = {}) {
+  const cleanId = opts.archiveId ? sanitiseAscii(opts.archiveId).trim() : '';
+  const cleanColl = opts.collection ? sanitiseAscii(opts.collection).trim() : '';
+  if (!cleanId && !cleanColl) {
+    return { ok: false, available: true, error: 'TARGET_REQUIRED', detail: 'Provide archive_id or collection to delete.' };
+  }
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb(opts.dbPath);
+  if (!db) return { ok: false, available: false, error: 'DB_UNAVAILABLE' };
+  try {
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const rows = cleanId
+      ? prep(db, `
+          SELECT archive_id, collection_name, feature, wave_num, status, retention_mode, stored_bytes, archived_at
+          FROM plan_archives
+          WHERE workspace_hash = ? AND archive_id = ?
+        `).all(wsHash, cleanId)
+      : prep(db, `
+          SELECT archive_id, collection_name, feature, wave_num, status, retention_mode, stored_bytes, archived_at
+          FROM plan_archives
+          WHERE workspace_hash = ? AND collection_name = ?
+          ORDER BY archived_at DESC
+        `).all(wsHash, cleanColl);
+
+    if (rows.length === 0) {
+      return { ok: false, available: true, error: 'ARCHIVE_NOT_FOUND', matchedCount: 0 };
+    }
+
+    const targets = rows.map(r => ({
+      archive_id: r.archive_id,
+      collection_name: r.collection_name || null,
+      feature: r.feature,
+      wave_num: Number(r.wave_num) || 1,
+      status: r.status,
+      retention_mode: r.retention_mode,
+      stored_bytes: Number(r.stored_bytes) || 0,
+      archived_at: r.archived_at
+    }));
+
+    if (opts.confirm !== true) {
+      return {
+        ok: true,
+        available: true,
+        dryRun: true,
+        deleted: false,
+        confirmRequired: true,
+        matchedCount: targets.length,
+        targets,
+        warning: `DRY-RUN PREVIEW ONLY: Zero rows deleted. ${targets.length} archive(s) matched. Re-run with confirm: true to permanently delete.`
+      };
+    }
+
+    const delRes = cleanId
+      ? prep(db, 'DELETE FROM plan_archives WHERE workspace_hash = ? AND archive_id = ?').run(wsHash, cleanId)
+      : prep(db, 'DELETE FROM plan_archives WHERE workspace_hash = ? AND collection_name = ?').run(wsHash, cleanColl);
+    return {
+      ok: true,
+      available: true,
+      dryRun: false,
+      deleted: true,
+      confirmRequired: false,
+      deletedCount: Number(delRes && delRes.changes) || 0,
+      targets
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function isPathInsideRoot(candidatePath, rootDir) {
+  if (!candidatePath || !rootDir) return false;
+  const resolvedCand = path.resolve(candidatePath);
+  const resolvedRoot = path.resolve(rootDir);
+  const normCand = process.platform === 'win32' ? resolvedCand.toLowerCase() : resolvedCand;
+  const normRoot = process.platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
+  const rel = path.relative(normRoot, normCand);
+  return Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function getAllowedExportRoots(workspaceRoot, extraRoots = []) {
+  const roots = [];
+  if (workspaceRoot) roots.push(path.resolve(String(workspaceRoot)));
+  const userHome = (pgState && pgState.USER_HOME) || process.env.USERPROFILE || process.env.HOME || '';
+  if (userHome) {
+    roots.push(path.resolve(path.join(userHome, '.gemini', 'antigravity', 'brain')));
+  }
+  if (Array.isArray(extraRoots)) {
+    for (const r of extraRoots) {
+      if (r && String(r).trim()) roots.push(path.resolve(String(r).trim()));
+    }
+  }
+  return roots;
+}
+
+function exportPlanArchiveMarkdown(workspaceRoot, opts = {}) {
+  const rawOutPath = opts.outPath || opts.out_path || '';
+  if (!rawOutPath || typeof rawOutPath !== 'string' || rawOutPath.includes('\0')) {
+    return { ok: false, available: true, error: 'INVALID_OUT_PATH', detail: 'A valid out_path inside the workspace or brain directory is required.' };
+  }
+  const resolvedOut = path.isAbsolute(rawOutPath)
+    ? path.resolve(rawOutPath)
+    : path.resolve(String(workspaceRoot || '.'), rawOutPath);
+  const allowedRoots = getAllowedExportRoots(workspaceRoot, opts.allowedRoots);
+  const isAllowed = allowedRoots.some(root => isPathInsideRoot(resolvedOut, root));
+  if (!isAllowed) {
+    return {
+      ok: false,
+      available: true,
+      error: 'PATH_TRAVERSAL_BLOCKED',
+      outPath: resolvedOut,
+      detail: 'out_path must reside strictly inside the active workspace or Antigravity brain directory.'
+    };
+  }
+
+  const cleanId = opts.archiveId ? sanitiseAscii(opts.archiveId).trim() : '';
+  const cleanColl = opts.collection ? sanitiseAscii(opts.collection).trim() : '';
+  if (!cleanId && !cleanColl) {
+    return { ok: false, available: true, error: 'TARGET_REQUIRED', detail: 'Provide archive_id or collection to export.' };
+  }
+
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
+  if (!db) return { ok: false, available: false, error: 'DB_UNAVAILABLE' };
+  try {
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const idRows = cleanId
+      ? prep(db, 'SELECT archive_id FROM plan_archives WHERE workspace_hash = ? AND archive_id = ?').all(wsHash, cleanId)
+      : prep(db, 'SELECT archive_id FROM plan_archives WHERE workspace_hash = ? AND collection_name = ? ORDER BY archived_at ASC, archive_id ASC').all(wsHash, cleanColl);
+
+    if (idRows.length === 0) {
+      return { ok: false, available: true, error: 'ARCHIVE_NOT_FOUND' };
+    }
+
+    const loaded = [];
+    for (const r of idRows) {
+      const res = getPlanArchiveInSqlite(workspaceRoot, r.archive_id, { db });
+      if (!res.ok) return res;
+      loaded.push(res.archive);
+    }
+
+    const lines = [
+      `# Plan Archive Export${cleanColl ? `: ${cleanColl}` : ''}`,
+      '',
+      `- **Workspace**: \`${normaliseWorkspaceRoot(workspaceRoot)}\``,
+      `- **Exported At**: ${new Date().toISOString()}`,
+      `- **Archives Included**: ${loaded.length}`,
+      ''
+    ];
+
+    for (const arc of loaded) {
+      const cov = arc.coverage || {};
+      const files = Array.isArray(cov.files_touched) ? cov.files_touched : [];
+      const steps = Array.isArray(cov.step_titles) ? cov.step_titles : [];
+      lines.push(`## ${sanitiseAscii(arc.feature)} (${arc.archive_id})`);
+      lines.push('');
+      lines.push(`- **Collection**: ${arc.collection_name || 'rolling (unassigned)'}`);
+      lines.push(`- **Wave**: ${arc.wave_num}/${arc.total_waves} | **Status**: ${arc.status} | **Retention**: ${arc.retention_mode}`);
+      lines.push(`- **Compression**: ${arc.compression_codec} (${arc.stored_bytes} B stored vs ${arc.raw_bytes} B raw, ${arc.savings_pct}% saved)`);
+      lines.push(`- **Verified SHA-256**: \`${arc.verified_sha256}\``);
+      lines.push(`- **Steps**: ${arc.steps_completed}/${arc.steps_total} | **Defects**: ${arc.defects_resolved}/${arc.defects_caught} resolved`);
+      lines.push(`- **Archived At**: ${arc.archived_at}`);
+      if (files.length > 0) {
+        lines.push(`- **Files Touched (${files.length})**: ${files.map(f => `\`${sanitiseAscii(f)}\``).join(', ')}`);
+      }
+      if (steps.length > 0) {
+        lines.push('');
+        lines.push('### Steps');
+        for (const s of steps) {
+          lines.push(`- [W${s.wave_num || arc.wave_num} S${s.step_num}] (${s.status}) ${sanitiseAscii(s.title)}`);
+        }
+      }
+      const mdBody = arc.payload && typeof arc.payload.plan_markdown === 'string' ? arc.payload.plan_markdown.trim() : '';
+      if (mdBody) {
+        lines.push('');
+        lines.push('### Original Blueprint');
+        lines.push('```markdown');
+        lines.push(sanitiseAscii(mdBody));
+        lines.push('```');
+      }
+      lines.push('');
+    }
+
+    const outContent = sanitiseAscii(lines.join('\n').replace(/\r\n/g, '\n')) + '\n';
+    const parentDir = path.dirname(resolvedOut);
+    if (!fs.existsSync(parentDir)) {
+      fs.mkdirSync(parentDir, { recursive: true });
+    }
+    fs.writeFileSync(resolvedOut, outContent, 'utf8');
+    const outBuf = Buffer.from(outContent, 'utf8');
+    const fileSha256 = crypto.createHash('sha256').update(outBuf).digest('hex');
+
+    return {
+      ok: true,
+      available: true,
+      exported: true,
+      outPath: resolvedOut,
+      archiveCount: loaded.length,
+      bytesWritten: outBuf.length,
+      fileSha256
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function saveModuleInvariantInSqlite(workspaceRoot, invariantObj = {}, opts = {}) {
+  const targetPattern = sanitiseAscii(invariantObj.target_pattern || invariantObj.targetPattern || '').trim();
+  const ruleText = sanitiseAscii(invariantObj.rule_text || invariantObj.ruleText || '').trim();
+  if (!targetPattern || !ruleText) {
+    return { ok: false, available: true, error: 'INVARIANT_FIELDS_REQUIRED', detail: 'Both target_pattern and rule_text are required.' };
+  }
+  const sevRaw = String(invariantObj.severity || 'P1').toUpperCase();
+  const severity = (sevRaw === 'P0' || sevRaw === 'P1' || sevRaw === 'P2') ? sevRaw : 'P1';
+  const rawColl = invariantObj.collection_name != null ? invariantObj.collection_name : invariantObj.collection;
+  const collectionName = rawColl ? sanitiseAscii(String(rawColl).trim()) : null;
+  const active = invariantObj.active === false || invariantObj.active === 0 ? 0 : 1;
+
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb(opts.dbPath);
+  if (!db) return { ok: false, available: false, error: 'DB_UNAVAILABLE' };
+  try {
+    const wsRoot = normaliseWorkspaceRoot(workspaceRoot);
+    const wsHash = computeWorkspaceHash(wsRoot);
+    const nowIso = opts.nowIso || new Date().toISOString();
+    const invariantId = invariantObj.invariant_id || invariantObj.invariantId
+      ? sanitiseAscii(invariantObj.invariant_id || invariantObj.invariantId).trim()
+      : `INV-${wsHash.slice(0, 8)}-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
+
+    prep(db, `
+      INSERT INTO module_invariants (
+        invariant_id, workspace_hash, workspace_root, collection_name,
+        target_pattern, rule_text, severity, active, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(invariant_id) DO UPDATE SET
+        collection_name = excluded.collection_name,
+        target_pattern = excluded.target_pattern,
+        rule_text = excluded.rule_text,
+        severity = excluded.severity,
+        active = excluded.active,
+        updated_at = excluded.updated_at
+    `).run(invariantId, wsHash, wsRoot, collectionName, targetPattern, ruleText, severity, active, nowIso, nowIso);
+
+    return {
+      ok: true,
+      available: true,
+      saved: true,
+      invariantId,
+      collectionName,
+      targetPattern,
+      ruleText,
+      severity,
+      active: Boolean(active)
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function listModuleInvariantsInSqlite(workspaceRoot, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
+  if (!db) return { ok: true, available: false, invariants: [] };
+  try {
+    if (!hasWave2Tables(db)) return { ok: true, available: true, invariants: [] };
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const clauses = ['workspace_hash = ?'];
+    const params = [wsHash];
+    if (opts.includeInactive !== true) {
+      clauses.push('active = 1');
+    }
+    if (opts.collection) {
+      clauses.push('collection_name = ?');
+      params.push(sanitiseAscii(String(opts.collection).trim()));
+    }
+    const rows = prep(db, `
+      SELECT invariant_id, collection_name, target_pattern, rule_text, severity, active, created_at, updated_at
+      FROM module_invariants
+      WHERE ${clauses.join(' AND ')}
+      ORDER BY CASE severity WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END ASC, updated_at DESC
+    `).all(...params);
+    return {
+      ok: true,
+      available: true,
+      invariants: rows.map(r => ({
+        invariant_id: r.invariant_id,
+        collection_name: r.collection_name || null,
+        target_pattern: r.target_pattern,
+        rule_text: r.rule_text,
+        severity: r.severity,
+        active: Boolean(r.active),
+        created_at: r.created_at,
+        updated_at: r.updated_at
+      }))
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function deleteModuleInvariantInSqlite(workspaceRoot, invariantId, opts = {}) {
+  const cleanId = sanitiseAscii(invariantId || '').trim();
+  if (!cleanId) return { ok: false, available: true, error: 'INVARIANT_ID_REQUIRED', detail: 'invariant_id is required.' };
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb(opts.dbPath);
+  if (!db) return { ok: false, available: false, error: 'DB_UNAVAILABLE' };
+  try {
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const res = prep(db, 'DELETE FROM module_invariants WHERE workspace_hash = ? AND invariant_id = ?').run(wsHash, cleanId);
+    const deletedCount = Number(res && res.changes) || 0;
+    return {
+      ok: deletedCount > 0,
+      available: true,
+      deleted: deletedCount > 0,
+      deletedCount,
+      invariantId: cleanId,
+      error: deletedCount > 0 ? undefined : 'INVARIANT_NOT_FOUND'
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function matchesInvariantPattern(pattern, targetFiles, feature, rowCollection, queryCollection) {
+  const pat = String(pattern || '').trim();
+  if (!pat) return false;
+  const qColl = queryCollection ? String(queryCollection).trim().toLowerCase() : '';
+  const rColl = rowCollection ? String(rowCollection).trim().toLowerCase() : '';
+  if (rColl && qColl && rColl !== qColl) return false;
+  if (pat === '*') return !rColl || (Boolean(qColl) && rColl === qColl);
+
+  const collapsed = pat.replace(/\*+/g, '*');
+  const escaped = collapsed.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+  const re = new RegExp(escaped, 'i');
+  const normFiles = Array.isArray(targetFiles) ? targetFiles.map(f => String(f || '').replace(/\\/g, '/')) : [];
+  if (normFiles.some(f => re.test(f))) return true;
+  if (feature && re.test(String(feature))) return true;
+  return false;
+}
+
+function queryMatchingInvariantsInSqlite(workspaceRoot, matchOpts = {}, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
+  if (!db) return { ok: true, available: false, invariants: [], anirBanner: '' };
+  try {
+    if (!hasWave2Tables(db)) return { ok: true, available: true, invariants: [], anirBanner: '' };
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const rows = prep(db, `
+      SELECT invariant_id, collection_name, target_pattern, rule_text, severity, updated_at
+      FROM module_invariants
+      WHERE workspace_hash = ? AND active = 1
+      ORDER BY CASE severity WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END ASC, updated_at DESC
+    `).all(wsHash);
+
+    const targetFiles = Array.isArray(matchOpts.targetFiles) ? matchOpts.targetFiles : [];
+    const feature = String(matchOpts.feature || '');
+    const collection = matchOpts.collection || matchOpts.collectionName || null;
+
+    const matched = rows.filter(r =>
+      matchesInvariantPattern(r.target_pattern, targetFiles, feature, r.collection_name, collection)
+    ).map(r => ({
+      invariant_id: r.invariant_id,
+      collection_name: r.collection_name || null,
+      target_pattern: r.target_pattern,
+      rule_text: r.rule_text,
+      severity: r.severity,
+      updated_at: r.updated_at
+    }));
+
+    const anirBanner = matched.length > 0
+      ? `[MODULE_INVARIANTS: ${matched.length} active rule(s) | ${matched.slice(0, 6).map(m => `${m.invariant_id}(${m.severity},${m.target_pattern}): ${m.rule_text}`).join(' ; ')}]`
+      : '';
+
+    return { ok: true, available: true, invariants: matched, anirBanner };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function normaliseWhitespaceRatio(val) {
+  const num = Number(val);
+  if (!Number.isFinite(num) || num < 0) return null;
+  return num > 1 ? num / 100 : num;
+}
+
+function recordUiBaselineInSqlite(workspaceRoot, baselineObj = {}, opts = {}) {
+  const routeOrModal = sanitiseAscii(baselineObj.route_or_modal || baselineObj.routeOrModal || '').trim();
+  const viewport = sanitiseAscii(baselineObj.viewport || '').trim();
+  if (!routeOrModal || !viewport) {
+    return { ok: false, available: true, error: 'BASELINE_FIELDS_REQUIRED', detail: 'Both route_or_modal and viewport are required.' };
+  }
+  let geometryObj = baselineObj.geometry;
+  if (typeof geometryObj === 'string') {
+    try { geometryObj = JSON.parse(geometryObj); } catch (_) {
+      return { ok: false, available: true, error: 'INVALID_GEOMETRY_JSON', detail: 'geometry must be a valid JSON object.' };
+    }
+  }
+  if (!geometryObj || typeof geometryObj !== 'object' || Array.isArray(geometryObj)) {
+    return { ok: false, available: true, error: 'INVALID_GEOMETRY', detail: 'geometry must be a non-null object.' };
+  }
+  const rawColl = baselineObj.collection_name != null ? baselineObj.collection_name : baselineObj.collection;
+  const collectionName = rawColl ? sanitiseAscii(String(rawColl).trim()) : 'default';
+
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb(opts.dbPath);
+  if (!db) return { ok: false, available: false, error: 'DB_UNAVAILABLE' };
+  try {
+    const wsRoot = normaliseWorkspaceRoot(workspaceRoot);
+    const wsHash = computeWorkspaceHash(wsRoot);
+    const nowIso = opts.nowIso || new Date().toISOString();
+    const baselineId = `UIB-${wsHash.slice(0, 8)}-${crypto.createHash('sha256').update(`${collectionName}|${routeOrModal}|${viewport}`).digest('hex').slice(0, 10)}`;
+    const geometryJson = JSON.stringify(geometryObj);
+
+    prep(db, `
+      INSERT INTO ui_baselines (
+        baseline_id, workspace_hash, workspace_root, collection_name,
+        route_or_modal, viewport, geometry_json, recorded_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(workspace_hash, collection_name, route_or_modal, viewport) DO UPDATE SET
+        geometry_json = excluded.geometry_json,
+        updated_at = excluded.updated_at
+    `).run(baselineId, wsHash, wsRoot, collectionName, routeOrModal, viewport, geometryJson, nowIso, nowIso);
+
+    return {
+      ok: true,
+      available: true,
+      saved: true,
+      baselineId,
+      collectionName,
+      routeOrModal,
+      viewport,
+      geometry: geometryObj,
+      updatedAt: nowIso
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function listUiBaselinesInSqlite(workspaceRoot, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
+  if (!db) return { ok: true, available: false, baselines: [] };
+  try {
+    if (!hasWave2Tables(db)) return { ok: true, available: true, baselines: [] };
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const clauses = ['workspace_hash = ?'];
+    const params = [wsHash];
+    if (opts.collection) {
+      clauses.push('collection_name = ?');
+      params.push(sanitiseAscii(String(opts.collection).trim()));
+    }
+    if (opts.routeOrModal) {
+      clauses.push('route_or_modal = ?');
+      params.push(sanitiseAscii(String(opts.routeOrModal).trim()));
+    }
+    if (opts.viewport) {
+      clauses.push('viewport = ?');
+      params.push(sanitiseAscii(String(opts.viewport).trim()));
+    }
+    const rows = prep(db, `
+      SELECT baseline_id, collection_name, route_or_modal, viewport, geometry_json, recorded_at, updated_at
+      FROM ui_baselines
+      WHERE ${clauses.join(' AND ')}
+      ORDER BY collection_name ASC, route_or_modal ASC, viewport ASC
+    `).all(...params);
+    return {
+      ok: true,
+      available: true,
+      baselines: rows.map(r => {
+        let geom = {};
+        try { geom = JSON.parse(r.geometry_json || '{}'); } catch (_) {}
+        return {
+          baseline_id: r.baseline_id,
+          collection_name: r.collection_name,
+          route_or_modal: r.route_or_modal,
+          viewport: r.viewport,
+          geometry: geom,
+          recorded_at: r.recorded_at,
+          updated_at: r.updated_at
+        };
+      })
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function diffUiBaselineInSqlite(workspaceRoot, currentObj = {}, opts = {}) {
+  const routeOrModal = sanitiseAscii(currentObj.route_or_modal || currentObj.routeOrModal || '').trim();
+  const viewport = sanitiseAscii(currentObj.viewport || '').trim();
+  if (!routeOrModal || !viewport) {
+    return { ok: false, available: true, error: 'BASELINE_FIELDS_REQUIRED', detail: 'Both route_or_modal and viewport are required for diff.' };
+  }
+  let currGeom = currentObj.geometry;
+  if (typeof currGeom === 'string') {
+    try { currGeom = JSON.parse(currGeom); } catch (_) {
+      return { ok: false, available: true, error: 'INVALID_GEOMETRY_JSON', detail: 'geometry must be a valid JSON object.' };
+    }
+  }
+  if (!currGeom || typeof currGeom !== 'object' || Array.isArray(currGeom)) {
+    return { ok: false, available: true, error: 'INVALID_GEOMETRY', detail: 'geometry must be a non-null object.' };
+  }
+  const rawColl = currentObj.collection_name != null ? currentObj.collection_name : currentObj.collection;
+  const collectionName = rawColl ? sanitiseAscii(String(rawColl).trim()) : 'default';
+
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
+  if (!db) return { ok: false, available: false, error: 'DB_UNAVAILABLE' };
+  try {
+    if (!hasWave2Tables(db)) {
+      return {
+        ok: true,
+        available: true,
+        baselineFound: false,
+        passed: true,
+        regressions: [],
+        collectionName,
+        routeOrModal,
+        viewport,
+        currentGeometry: currGeom,
+        summary: `No prior UI baseline recorded for ${collectionName} | ${routeOrModal} @ ${viewport}.`
+      };
+    }
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const row = prep(db, `
+      SELECT baseline_id, geometry_json, updated_at
+      FROM ui_baselines
+      WHERE workspace_hash = ? AND collection_name = ? AND route_or_modal = ? AND viewport = ?
+    `).get(wsHash, collectionName, routeOrModal, viewport);
+
+    if (!row) {
+      return {
+        ok: true,
+        available: true,
+        baselineFound: false,
+        passed: true,
+        regressions: [],
+        collectionName,
+        routeOrModal,
+        viewport,
+        currentGeometry: currGeom,
+        summary: `No prior UI baseline recorded for ${collectionName} | ${routeOrModal} @ ${viewport}.`
+      };
+    }
+
+    let baseGeom = {};
+    try { baseGeom = JSON.parse(row.geometry_json || '{}'); } catch (_) {}
+
+    const regressions = [];
+    const baseWs = normaliseWhitespaceRatio(baseGeom.whitespace_ratio != null ? baseGeom.whitespace_ratio : baseGeom.whitespace_pct);
+    const currWs = normaliseWhitespaceRatio(currGeom.whitespace_ratio != null ? currGeom.whitespace_ratio : currGeom.whitespace_pct);
+    if (baseWs !== null && currWs !== null && (currWs - baseWs) > 0.10) {
+      regressions.push({
+        code: 'WHITESPACE_JUMP',
+        severity: 'P1',
+        detail: `Whitespace ratio jumped by +${((currWs - baseWs) * 100).toFixed(1)}% (${(baseWs * 100).toFixed(1)}% -> ${(currWs * 100).toFixed(1)}%, threshold >10.0%).`
+      });
+    }
+
+    const baseOverflow = Number(baseGeom.horizontal_overflow_px) || 0;
+    const currOverflow = Number(currGeom.horizontal_overflow_px) || 0;
+    if (currOverflow > 0 && currOverflow > baseOverflow) {
+      regressions.push({
+        code: 'HORIZONTAL_OVERFLOW',
+        severity: 'P0',
+        detail: `Horizontal overflow regressed from ${baseOverflow}px to ${currOverflow}px.`
+      });
+    }
+
+    const baseClipped = Number(baseGeom.clipped_elements) || 0;
+    const currClipped = Number(currGeom.clipped_elements) || 0;
+    if (currClipped > baseClipped) {
+      regressions.push({
+        code: 'CLIPPING_REGRESSION',
+        severity: 'P0',
+        detail: `Clipped elements increased from ${baseClipped} to ${currClipped}.`
+      });
+    }
+    if (currGeom.dialog_clipped === true && baseGeom.dialog_clipped !== true) {
+      regressions.push({
+        code: 'DIALOG_CLIPPED',
+        severity: 'P0',
+        detail: 'Dialog/modal bounding box now clips outside the viewport.'
+      });
+    }
+
+    const baseMisaligned = Number(baseGeom.tabulator_misaligned_cols) || 0;
+    const currMisaligned = Number(currGeom.tabulator_misaligned_cols) || 0;
+    if (currMisaligned > baseMisaligned) {
+      regressions.push({
+        code: 'TABULATOR_COLUMN_MISALIGNMENT',
+        severity: 'P1',
+        detail: `Tabulator misaligned columns increased from ${baseMisaligned} to ${currMisaligned}.`
+      });
+    }
+
+    const baseTabRows = Number(baseGeom.tabulator_rows) || 0;
+    const currTabRows = currGeom.tabulator_rows != null ? Number(currGeom.tabulator_rows) : baseTabRows;
+    if (baseTabRows > 0 && currTabRows === 0) {
+      regressions.push({
+        code: 'TABULATOR_EMPTY_ROWS',
+        severity: 'P0',
+        detail: `Tabulator visible rows collapsed from ${baseTabRows} to 0.`
+      });
+    }
+
+    const baseTabHeaders = Number(baseGeom.tabulator_headers) || 0;
+    const currTabHeaders = currGeom.tabulator_headers != null ? Number(currGeom.tabulator_headers) : baseTabHeaders;
+    if (baseTabHeaders > 0 && currTabHeaders < baseTabHeaders) {
+      regressions.push({
+        code: 'TABULATOR_HEADER_LOSS',
+        severity: 'P1',
+        detail: `Tabulator header count dropped from ${baseTabHeaders} to ${currTabHeaders}.`
+      });
+    }
+
+    if (currGeom.tabulator_broken === true && baseGeom.tabulator_broken !== true) {
+      regressions.push({
+        code: 'TABULATOR_LAYOUT_BROKEN',
+        severity: 'P0',
+        detail: 'Tabulator grid reported broken layout state.'
+      });
+    }
+
+    const baseErrors = Number(baseGeom.console_errors) || 0;
+    const currErrors = Number(currGeom.console_errors) || 0;
+    if (currErrors > baseErrors) {
+      regressions.push({
+        code: 'CONSOLE_ERROR_REGRESSION',
+        severity: 'P1',
+        detail: `Console error count increased from ${baseErrors} to ${currErrors}.`
+      });
+    }
+
+    const passed = regressions.length === 0;
+    return {
+      ok: true,
+      available: true,
+      baselineFound: true,
+      baselineId: row.baseline_id,
+      passed,
+      regressions,
+      collectionName,
+      routeOrModal,
+      viewport,
+      baselineGeometry: baseGeom,
+      currentGeometry: currGeom,
+      summary: passed
+        ? `UI baseline PASS for ${collectionName} | ${routeOrModal} @ ${viewport} (0 regressions).`
+        : `UI baseline REGRESSION for ${collectionName} | ${routeOrModal} @ ${viewport}: ${regressions.length} issue(s) [${regressions.map(r => r.code).join(', ')}].`
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function buildPrecisionBrowserPlanInSqlite(workspaceRoot, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
+  if (!db) return { ok: false, available: false, error: 'DB_UNAVAILABLE' };
+  try {
+    if (!hasWave2Tables(db)) {
+      return {
+        ok: false,
+        available: true,
+        error: 'NO_ARCHIVES_FOR_SCOPE',
+        detail: 'No archived plans available yet (Wave 2 tables not initialised).'
+      };
+    }
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const cleanId = opts.archiveId ? sanitiseAscii(opts.archiveId).trim() : '';
+    const cleanColl = opts.collection ? sanitiseAscii(opts.collection).trim() : '';
+
+    let rows = [];
+    let scopeLabel = '';
+    if (cleanId) {
+      rows = prep(db, `
+        SELECT archive_id, collection_name, feature, wave_num, total_waves, status,
+               retention_mode, coverage_json, archived_at
+        FROM plan_archives
+        WHERE workspace_hash = ? AND archive_id = ?
+      `).all(wsHash, cleanId);
+      scopeLabel = `Archive ${cleanId}`;
+    } else if (cleanColl) {
+      rows = prep(db, `
+        SELECT archive_id, collection_name, feature, wave_num, total_waves, status,
+               retention_mode, coverage_json, archived_at
+        FROM plan_archives
+        WHERE workspace_hash = ? AND collection_name = ?
+        ORDER BY wave_num DESC, archived_at DESC
+      `).all(wsHash, cleanColl);
+      scopeLabel = `Collection ${cleanColl}`;
+    } else {
+      rows = prep(db, `
+        SELECT archive_id, collection_name, feature, wave_num, total_waves, status,
+               retention_mode, coverage_json, archived_at
+        FROM plan_archives
+        WHERE workspace_hash = ?
+        ORDER BY archived_at DESC
+        LIMIT 1
+      `).all(wsHash);
+      scopeLabel = rows.length > 0 ? `Latest Archive (${rows[0].archive_id})` : 'Active Workspace';
+    }
+
+    if (rows.length === 0) {
+      return {
+        ok: false,
+        available: true,
+        error: 'NO_ARCHIVES_FOR_SCOPE',
+        detail: `No archived plans matched scope (${scopeLabel}). Archive or pin a plan first.`
+      };
+    }
+
+    const latestWaveNum = rows.reduce((mx, r) => Math.max(mx, Number(r.wave_num) || 1), 1);
+    const newestArchivedAt = rows.reduce((mx, r) => (r.archived_at > mx ? r.archived_at : mx), '');
+    const allFiles = new Set();
+    const matrix = [];
+
+    for (let idx = 0; idx < rows.length; idx++) {
+      const r = rows[idx];
+      let cov = {};
+      try { cov = JSON.parse(r.coverage_json || '{}'); } catch (_) {}
+      const files = Array.isArray(cov.files_touched) ? cov.files_touched : [];
+      for (const f of files) allFiles.add(f);
+      const isLatest = (idx === 0) || ((Number(r.wave_num) || 1) === latestWaveNum && r.archived_at === newestArchivedAt);
+      const waveTag = isLatest ? 'LATEST_WAVE' : 'PRIOR_WAVE';
+      matrix.push({
+        archive_id: r.archive_id,
+        collection_name: r.collection_name || null,
+        feature: r.feature,
+        wave_num: Number(r.wave_num) || 1,
+        total_waves: Number(r.total_waves) || 1,
+        wave_tag: waveTag,
+        status: r.status,
+        retention_mode: r.retention_mode,
+        steps_total: Number(cov.steps_total) || 0,
+        steps_completed: Number(cov.steps_completed) || 0,
+        files_touched: files,
+        step_titles: Array.isArray(cov.step_titles) ? cov.step_titles : [],
+        archived_at: r.archived_at
+      });
+    }
+
+    const effectiveColl = cleanColl || (rows[0] && rows[0].collection_name) || null;
+    const invRes = queryMatchingInvariantsInSqlite(workspaceRoot, {
+      collection: effectiveColl,
+      targetFiles: Array.from(allFiles),
+      feature: rows.map(r => r.feature).join(' ')
+    }, { db });
+    const baseRes = listUiBaselinesInSqlite(workspaceRoot, {
+      db,
+      collection: effectiveColl || undefined
+    });
+
+    const lines = [
+      `# Precision Browser Verification Plan (${scopeLabel})`,
+      '',
+      '### Part 1: Complete Job / Collection Coverage Matrix',
+      `- **Scope**: ${scopeLabel} (${matrix.length} archived wave/job record(s))`,
+      `- **Target Viewports**: ${SHARED_ADVERSARIAL_DOM_AUDIT_VIEWPORTS.join(', ')}`,
+      `- **Distinct Files Touched**: ${allFiles.size}`,
+      `- **Active Module Invariants Matched**: ${invRes.invariants.length}`,
+      `- **Recorded UI Baselines**: ${baseRes.baselines.length}`,
+      '',
+      '| Tag | Wave | Archive ID | Feature | Status | Steps | Files |',
+      '| :--- | :--- | :--- | :--- | :--- | :--- | :--- |'
+    ];
+
+    for (const m of matrix) {
+      const filesCell = m.files_touched.length > 0
+        ? m.files_touched.slice(0, 4).map(f => `\`${sanitiseAscii(f)}\``).join(', ') + (m.files_touched.length > 4 ? ` (+${m.files_touched.length - 4})` : '')
+        : '(none)';
+      lines.push(`| \`${m.wave_tag}\` | W${m.wave_num}/${m.total_waves} | \`${m.archive_id}\` | ${sanitiseAscii(m.feature)} | ${m.status} | ${m.steps_completed}/${m.steps_total} | ${filesCell} |`);
+    }
+
+    if (invRes.invariants.length > 0) {
+      lines.push('');
+      lines.push('#### Active Module Invariants to Enforce');
+      for (const inv of invRes.invariants) {
+        lines.push(`- **[${inv.severity}]** \`${inv.invariant_id}\` (\`${inv.target_pattern}\`): ${sanitiseAscii(inv.rule_text)}`);
+      }
+    }
+
+    if (baseRes.baselines.length > 0) {
+      lines.push('');
+      lines.push('#### Recorded UI Baselines for Regression Diff');
+      for (const b of baseRes.baselines) {
+        lines.push(`- \`${b.collection_name}\` | \`${b.route_or_modal}\` @ \`${b.viewport}\` (updated ${b.updated_at})`);
+      }
+    }
+
+    lines.push('');
+    lines.push(SHARED_ADVERSARIAL_DOM_AUDIT_RUBRIC);
+    lines.push('');
+    lines.push('#### Shared Adversarial DOM Audit JS Probe');
+    lines.push('```javascript');
+    lines.push(SHARED_ADVERSARIAL_DOM_AUDIT_PROBE);
+    lines.push('```');
+
+    return {
+      ok: true,
+      available: true,
+      scope: scopeLabel,
+      collection: effectiveColl,
+      archiveCount: matrix.length,
+      latestWave: latestWaveNum,
+      viewports: [...SHARED_ADVERSARIAL_DOM_AUDIT_VIEWPORTS],
+      invariantsCount: invRes.invariants.length,
+      baselinesCount: baseRes.baselines.length,
+      matrix,
+      invariants: invRes.invariants,
+      baselines: baseRes.baselines,
+      probeScript: SHARED_ADVERSARIAL_DOM_AUDIT_PROBE,
+      markdown: sanitiseAscii(lines.join('\n'))
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+const FILE_HASH_CACHE_MAX_ROWS_PER_WS = 4096;
+
+function loadFileHashCacheForWorkspaceInSqlite(workspaceRoot, opts = {}) {
+  const localDb = !opts.db;
+  let db = opts.db || null;
+  if (!db) {
+    const dbPath = getPlansDbPath(opts.dbPath);
+    if (!dbPath || !fs.existsSync(dbPath)) {
+      return { ok: true, available: false, entries: [] };
+    }
+    db = openPlansDb({ dbPath, readonly: true });
+  }
+  if (!db) return { ok: false, available: false, entries: [] };
+  try {
+    if (!hasWave3FileHashCacheTable(db)) {
+      return { ok: true, available: false, entries: [] };
+    }
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const limit = Number.isFinite(Number(opts.limit))
+      ? Math.max(1, parseInt(opts.limit, 10))
+      : FILE_HASH_CACHE_MAX_ROWS_PER_WS;
+    const rows = prep(db, `
+      SELECT file_path, workspace_hash, size_bytes, mtime_ms, sha256_16, updated_at
+      FROM file_hash_cache
+      WHERE workspace_hash = ?
+      ORDER BY updated_at DESC, rowid DESC
+      LIMIT ?
+    `).all(wsHash, limit);
+    const entries = rows.map(r => ({
+      filePath: r.file_path,
+      workspaceHash: r.workspace_hash,
+      size: Number(r.size_bytes),
+      mtimeMs: Number(r.mtime_ms),
+      digest: r.sha256_16,
+      updatedAt: r.updated_at
+    }));
+    return {
+      ok: true,
+      available: true,
+      workspaceHash: wsHash,
+      count: entries.length,
+      entries
+    };
+  } catch (_) {
+    return { ok: false, available: false, entries: [] };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function upsertCachedFileHashesInSqlite(workspaceRoot, entries = [], opts = {}) {
+  const items = Array.isArray(entries)
+    ? entries.filter(e => e && e.filePath && e.digest && Number.isFinite(Number(e.size)) && Number.isFinite(Number(e.mtimeMs)))
+    : [];
+  if (items.length === 0) {
+    return { ok: true, available: false, upserted: 0, pruned: 0 };
+  }
+  const localDb = !opts.db;
+  let db = opts.db || null;
+  if (!db) {
+    const dbPath = getPlansDbPath(opts.dbPath);
+    if (!dbPath) return { ok: true, available: false, upserted: 0, pruned: 0 };
+    if (!fs.existsSync(dbPath) && opts.createIfMissing !== true) {
+      return { ok: true, available: false, upserted: 0, pruned: 0 };
+    }
+    db = openPlansDb(dbPath);
+  }
+  if (!db) return { ok: false, available: false, upserted: 0, pruned: 0 };
+  try {
+    if (!hasWave3FileHashCacheTable(db)) {
+      return { ok: true, available: false, upserted: 0, pruned: 0 };
+    }
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const nowIso = new Date().toISOString();
+    const maxRows = Number.isFinite(Number(opts.maxRows))
+      ? Math.max(1, parseInt(opts.maxRows, 10))
+      : FILE_HASH_CACHE_MAX_ROWS_PER_WS;
+    const upsertStmt = prep(db, `
+      INSERT INTO file_hash_cache (file_path, workspace_hash, size_bytes, mtime_ms, sha256_16, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(file_path) DO UPDATE SET
+        workspace_hash = excluded.workspace_hash,
+        size_bytes = excluded.size_bytes,
+        mtime_ms = excluded.mtime_ms,
+        sha256_16 = excluded.sha256_16,
+        updated_at = excluded.updated_at
+    `);
+    const countStmt = prep(db, 'SELECT COUNT(*) AS cnt FROM file_hash_cache WHERE workspace_hash = ?');
+    const pruneStmt = prep(db, `
+      DELETE FROM file_hash_cache
+      WHERE workspace_hash = ?
+        AND file_path NOT IN (
+          SELECT file_path FROM file_hash_cache
+          WHERE workspace_hash = ?
+          ORDER BY updated_at DESC, rowid DESC
+          LIMIT ?
+        )
+    `);
+    let upserted = 0;
+    let pruned = 0;
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      for (const item of items) {
+        const fp = path.resolve(String(item.filePath));
+        upsertStmt.run(
+          fp,
+          wsHash,
+          Math.trunc(Number(item.size)),
+          Number(item.mtimeMs),
+          String(item.digest),
+          String(item.updatedAt || nowIso)
+        );
+        upserted++;
+      }
+      const cntRow = countStmt.get(wsHash);
+      if (cntRow && Number(cntRow.cnt) > maxRows) {
+        const delInfo = pruneStmt.run(wsHash, wsHash, maxRows);
+        pruned = Number(delInfo && delInfo.changes) || 0;
+      }
+      db.exec('COMMIT;');
+    } catch (txErr) {
+      try { db.exec('ROLLBACK;'); } catch (_) {}
+      throw txErr;
+    }
+    return {
+      ok: true,
+      available: true,
+      workspaceHash: wsHash,
+      upserted,
+      pruned
+    };
+  } catch (_) {
+    return { ok: false, available: false, upserted: 0, pruned: 0 };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function invalidateFileHashCacheInSqlite(workspaceRoot, opts = {}) {
+  const localDb = !opts.db;
+  let db = opts.db || null;
+  if (!db) {
+    const dbPath = getPlansDbPath(opts.dbPath);
+    if (!dbPath || !fs.existsSync(dbPath)) {
+      return { ok: true, available: false, deleted: 0 };
+    }
+    const roCheck = openPlansDb({ dbPath, readonly: true });
+    if (!roCheck) return { ok: false, available: false, deleted: 0 };
+    const tableReady = hasWave3FileHashCacheTable(roCheck);
+    closePlansDb(roCheck);
+    if (!tableReady) {
+      return { ok: true, available: false, deleted: 0 };
+    }
+    db = openPlansDb(dbPath);
+  }
+  if (!db) return { ok: false, available: false, deleted: 0 };
+  try {
+    if (!hasWave3FileHashCacheTable(db)) {
+      return { ok: true, available: false, deleted: 0 };
+    }
+    if (!workspaceRoot) {
+      const info = prep(db, 'DELETE FROM file_hash_cache').run();
+      return { ok: true, available: true, deleted: Number(info && info.changes) || 0 };
+    }
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const info = prep(db, 'DELETE FROM file_hash_cache WHERE workspace_hash = ?').run(wsHash);
+    return { ok: true, available: true, workspaceHash: wsHash, deleted: Number(info && info.changes) || 0 };
+  } catch (_) {
+    return { ok: false, available: false, deleted: 0 };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+if (pgState && typeof pgState.registerSqliteStateLoader === 'function') {
+  pgState.registerSqliteStateLoader(loadWorkspaceStateFromSqlite);
+}
+
+if (pgState && typeof pgState.registerFileHashCacheBackend === 'function') {
+  pgState.registerFileHashCacheBackend({
+    loadForWorkspace: loadFileHashCacheForWorkspaceInSqlite,
+    upsertBatch: upsertCachedFileHashesInSqlite,
+    invalidateWorkspace: invalidateFileHashCacheInSqlite
+  });
+}
+
 module.exports = {
   PLANS_DB_SCHEMA_VERSION,
+  SHARED_ADVERSARIAL_DOM_AUDIT_VIEWPORTS,
+  SHARED_ADVERSARIAL_DOM_AUDIT_RUBRIC,
+  SHARED_ADVERSARIAL_DOM_AUDIT_PROBE,
   getDatabaseSync,
   getPlansDbPath,
   openPlansDb,
   closePlansDb,
   closeAllPlansDbs,
+  ensurePlansDbMigrated,
   syncPlanToSqlite,
   renderPlanViewMarkdown,
   getStepMicroPayload,
@@ -3043,5 +5502,30 @@ module.exports = {
   getReadyStepsInSqlite,
   queryHistoricalDefectMemory,
   queryCrossMcpEncyclopediaAttach,
-  ingestIrOpsToSqlite
+  ingestIrOpsToSqlite,
+  recordJobMetricsInSqlite,
+  queryJobMetricsInSqlite,
+  recordFileRiskEventInSqlite,
+  queryFileHotspotsInSqlite,
+  compressArchivePayload,
+  decompressArchivePayload,
+  upgradeCollectionToBrotliInSqlite,
+  purgeExpiredRollingArchives,
+  archiveActivePlanInSqlite,
+  listPlanArchivesInSqlite,
+  getPlanArchiveInSqlite,
+  pinPlanArchiveInSqlite,
+  deletePlanArchiveInSqlite,
+  exportPlanArchiveMarkdown,
+  saveModuleInvariantInSqlite,
+  listModuleInvariantsInSqlite,
+  deleteModuleInvariantInSqlite,
+  queryMatchingInvariantsInSqlite,
+  recordUiBaselineInSqlite,
+  listUiBaselinesInSqlite,
+  diffUiBaselineInSqlite,
+  buildPrecisionBrowserPlanInSqlite,
+  loadFileHashCacheForWorkspaceInSqlite,
+  upsertCachedFileHashesInSqlite,
+  invalidateFileHashCacheInSqlite
 };
