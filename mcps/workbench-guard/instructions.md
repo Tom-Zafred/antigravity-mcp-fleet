@@ -1,4 +1,4 @@
-# Workbench Guard: Protocol Instructions (RFC-001 v1.11.0)
+# Workbench Guard: Protocol Instructions (RFC-001 v1.12.0)
 Pure Node.js stdio MCP server (zero external npm dependencies, British English `en-GB`).
 
 ## 1. Core Exploration & Editing Rules
@@ -10,7 +10,7 @@ Pure Node.js stdio MCP server (zero external npm dependencies, British English `
 - **Codebase Studio:** `workbench_extract_signatures`, `workbench_get_symbol_body`, `workbench_replace_symbol_body`, `workbench_analyze_impact`, `workbench_refactor_symbol`, `workbench_find_duplicates`, `workbench_inspect_changes`, `workbench_map_dependencies`, `workbench_run_tests`.
 - **Search & Discovery:** `workbench_fast_search` (Eager), `workbench_find_files`.
 - **Toolchain & Hygiene:** `workbench_workspace_doctor`, `workbench_ensure_tool`, `workbench_check_tool_updates`, `workbench_prune_conversations`, `workbench_restore_conversation`.
-- **Verification & Build Gates:** `workbench_verify_compiler_gate`, `workbench_verify_ast_lint`, `workbench_asset_minimiser` (`preserve_bom`, `eol`), `workbench_archive_packer`, `workbench_verify_pre_commit_gate` (`diff_only: true` default), `workbench_xplan_audit` (1-call post-sprint diff/hygiene/plan-parity audit enforcing full-file `.md` U+2014 em-dash and `SINGLE_BOM` hygiene across BOM and non-BOM repos while keeping `.md` exempt from `MISSING_BOM`; pass `all_waves: true` for cumulative cross-wave regression auditing across `wave-*.json` manifests).
+- **Verification & Build Gates:** `workbench_verify_compiler_gate`, `workbench_verify_ast_lint`, `workbench_asset_minimiser` (`preserve_bom`, `eol`), `workbench_archive_packer`, `workbench_verify_pre_commit_gate` (`diff_only: true` default), `workbench_xplan_audit` (1-call post-sprint diff/hygiene/plan-parity audit enforcing full-file `.md` U+2014 em-dash and `SINGLE_BOM` hygiene across BOM and non-BOM repos while keeping `.md` exempt from `MISSING_BOM`; supports read-only `{ readOnly: true }` `plans.db` WAL `sprint_manifests`/`wave_manifests`/`receipts` hydration with zero WAL side effects alongside explicit JSON manifests).
 - **Telemetry & Encyclopaedia:** `workbench_audit_delegation`, `workbench_prompt_telemetry`, `workbench_encyclopedia_query`, `workbench_encyclopedia_learn`, `workbench_encyclopedia_gaps`.
 
 ## 3. Truth Attestation & Pre-Commit Invariants

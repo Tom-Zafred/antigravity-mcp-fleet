@@ -66,7 +66,9 @@ function createTerminalReader() {
 
   try {
     if (!process.stdin.isTTY) {
-      if (IS_WINDOWS) {
+      if (process.env.AGY_FORCE_CONIN !== '1') {
+        inputSource = process.stdin;
+      } else if (IS_WINDOWS) {
         const fd = fs.openSync('CONIN$', 'r+');
         inputSource = new fs.ReadStream(null, { fd });
         closeFd = fd;
@@ -83,7 +85,7 @@ function createTerminalReader() {
   const rl = readline.createInterface({
     input: inputSource,
     output: process.stdout,
-    terminal: true
+    terminal: Boolean(inputSource.isTTY)
   });
 
   return {

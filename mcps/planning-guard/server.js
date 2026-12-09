@@ -11,6 +11,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
@@ -23,7 +24,7 @@ const pgDb = require('./pg_db');
 const pgCompiler = require('./pg_compiler');
 const pgHandlers = require('./pg_handlers');
 
-const SERVER_VERSION = '5.1.0';
+const SERVER_VERSION = '5.3.0';
 const RUNTIME_MODULE_FILES = Object.freeze([
   'pg_state.js',
   'pg_telemetry.js',
@@ -38,27 +39,75 @@ const RUNTIME_MODULE_FILES = Object.freeze([
 const { handleToolCall } = pgHandlers;
 
 // --- TOOL DEFINITIONS (tools/list) ---
+const APPROACH_ITEM_SCHEMA = {
+  type: 'object',
+  properties: {
+    name: { type: 'string', description: 'Approach title' },
+    title: { type: 'string', description: 'Alias for name' },
+    pros: { type: 'array', items: { type: 'string' }, description: 'Benefits' },
+    cons: { type: 'array', items: { type: 'string' }, description: 'Trade-offs' },
+    is_recommended: { type: 'boolean', description: 'Recommended flag' },
+    recommended: { type: 'boolean', description: 'Alias for is_recommended' },
+    chosen: { type: 'boolean', description: 'Alias for is_recommended' }
+  },
+  required: ['name']
+};
+
+const WAVE_ITEM_SCHEMA = {
+  type: 'object',
+  properties: {
+    wave_num: { type: 'integer' },
+    label: { type: 'string' },
+    status: {
+      type: 'string',
+      enum: ['PENDING', 'ACTIVE', 'REMEDIATING', 'EXECUTED_UNAUDITED', 'XPLAN_PASSED', 'FAILED', 'SKIPPED']
+    },
+    remediation_pass_count: { type: 'integer' }
+  },
+  required: ['wave_num', 'label']
+};
+
+const UI_GEOMETRY_SCHEMA = {
+  type: 'object',
+  description: 'DOM geometry metrics object for UI baseline save/diff (runtime also accepts a JSON string)',
+  properties: {
+    whitespace_ratio: { type: 'number', description: 'Whitespace ratio (0..1 or 0..100)' },
+    whitespace_pct: { type: 'number', description: 'Alias for whitespace_ratio as percentage' },
+    horizontal_overflow_px: { type: 'number', description: 'Horizontal overflow width in pixels' },
+    clipped_elements: { type: 'integer', description: 'Count of clipped DOM elements' },
+    dialog_clipped: { type: 'boolean', description: 'Whether a dialog or modal clips outside the viewport' },
+    tabulator_misaligned_cols: { type: 'integer', description: 'Count of misaligned Tabulator columns' },
+    tabulator_rows: { type: 'integer', description: 'Visible Tabulator row count' },
+    tabulator_headers: { type: 'integer', description: 'Visible Tabulator header count' },
+    tabulator_broken: { type: 'boolean', description: 'Whether Tabulator grid layout is broken' },
+    console_errors: { type: 'integer', description: 'Browser console error count' }
+  }
+};
+
 const TOOLS = [
   {
     name: 'planning_get_status',
     _meta: { 'antigravity/alwaysLoad': true },
-    description: '[PG:STATUS] Current planning gate state, workflow phase, step progress, deterministic blueprint verifier & defect ledger.',
+    description: '[PG:STATUS] Gate state, phase, step progress, blueprint verifier & defect ledger.',
     inputSchema: {
       type: 'object',
       properties: {
-        verbose: { type: 'boolean', description: 'Include protocol prose (default: false)' },
-        mark_ccplan_passed: { type: 'boolean', description: 'Record CCPLAN_PASSED for active plan nonce' },
-        mark_xplan_verdict: { type: 'string', enum: ['PASS', 'FAIL'], description: 'Record post-sprint xplan verdict' },
-        verify_blueprint: { type: 'boolean', description: 'Run deterministic blueprint verifier and auto-promote CCPLAN_PASSED if 0 blockers' },
-        probe_baseline: { type: 'boolean', description: 'Execute read-only [PROBE_k] commands during verify_blueprint' },
-        list_defects: { type: 'boolean', description: 'List open workspace defects from defect_ledger.jsonl' },
-        log_defect: { type: 'string', description: 'Append a defect summary to defect_ledger.jsonl' },
-        resolve_defect: { type: 'string', description: 'Resolve an open defect ID in defect_ledger.jsonl' },
-        defects_observed: { type: 'array', items: { type: 'string' }, description: 'Defects observed during xplan FAIL' },
-        register_waves: { description: 'Register or update wave queue (array or [WAVE_PROGRAM: ...] string)' },
-        wave_num: { type: 'integer', description: 'Target wave number (1-indexed)' },
-        transcript_path: { type: 'string', description: 'Explicit transcript.jsonl path' },
-        workspace_path: { type: 'string', description: 'Workspace root path' }
+        verbose: { type: 'boolean' },
+        mark_ccplan_passed: { type: 'boolean' },
+        mark_xplan_verdict: { type: 'string', enum: ['PASS', 'FAIL'] },
+        force: { type: 'boolean' },
+        verify_blueprint: { type: 'boolean' },
+        verify_audit_chain: { type: 'boolean' },
+        probe_baseline: { type: 'boolean' },
+        list_defects: { type: 'boolean' },
+        log_defect: { type: 'string' },
+        resolve_defect: { type: 'string' },
+        defects_observed: { type: 'array', items: { type: 'string' } },
+        register_waves: { type: 'array', items: WAVE_ITEM_SCHEMA },
+        wave_num: { type: 'integer' },
+        reset_waves: { type: 'boolean' },
+        transcript_path: { type: 'string' },
+        workspace_path: { type: 'string' }
       },
       required: []
     }
@@ -72,24 +121,10 @@ const TOOLS = [
         feature: { type: 'string', description: 'Feature title' },
         title: { type: 'string', description: 'Alias for feature' },
         topic: { type: 'string', description: 'Alias for feature' },
-        candidate_approaches: {
-          type: 'array',
-          description: 'Candidate approaches',
-          items: {
-            type: 'object',
-            properties: {
-              name: { type: 'string', description: 'Approach title' },
-              pros: { type: 'array', items: { type: 'string' }, description: 'Benefits' },
-              cons: { type: 'array', items: { type: 'string' }, description: 'Trade-offs' },
-              is_recommended: { type: 'boolean', description: 'Recommended flag' },
-              recommended: { type: 'boolean', description: 'Alias for is_recommended' }
-            },
-            required: ['name']
-          }
-        },
-        approaches: { type: 'array', description: 'Alias for candidate_approaches' },
-        tradeoffs: { type: 'array', description: 'Alias for candidate_approaches' },
-        options: { type: 'array', description: 'Alias for candidate_approaches' },
+        candidate_approaches: { type: 'array', items: APPROACH_ITEM_SCHEMA, description: 'Candidate approaches' },
+        approaches: { type: 'array', items: APPROACH_ITEM_SCHEMA, description: 'Alias for candidate_approaches' },
+        tradeoffs: { type: 'array', items: APPROACH_ITEM_SCHEMA, description: 'Alias for candidate_approaches' },
+        options: { type: 'array', items: APPROACH_ITEM_SCHEMA, description: 'Alias for candidate_approaches' },
         recommendation_rationale: { type: 'string', description: 'Architectural rationale' },
         rationale: { type: 'string', description: 'Alias for recommendation_rationale' },
         workspace_path: { type: 'string', description: 'Workspace root path' }
@@ -122,30 +157,26 @@ const TOOLS = [
   {
     name: 'planning_cplan',
     _meta: { 'antigravity/alwaysLoad': true },
-    description: '[PG:CPLAN] Records Phase 2 blueprint (disk-first plan_path; omit redundant plan_content) and sets AWAITING_APPROVAL (never executes).',
+    description: '[PG:CPLAN] Locks disk-first <ArtifactDir>/plan.md into SQLite plans.db and sets AWAITING_APPROVAL (never executes).',
     inputSchema: {
       type: 'object',
       properties: {
         feature: { type: 'string', description: 'Feature title' },
-        plan_path: { type: 'string', description: 'Plan markdown path (optional when ir_ops is provided)' },
-        steps: { type: 'array', items: { type: 'string' }, description: 'Planned steps' },
-        preserve_progress: { type: 'boolean', description: 'Preserve completed_steps' },
-        require_grounding: { type: 'boolean', description: 'Require [GROUNDING: VERIFIED]' },
-        enforce_preflight_audit: { type: 'boolean', description: 'Force preflight audit' },
-        skip_preflight_audit: { type: 'boolean', description: 'Bypass preflight audit' },
-        plan_content: { type: 'string', description: 'ANIR-Plan v4.1/v4.2/v5.0 pure bytecode / Markdown content' },
-        ir_ops: { type: 'array', items: { type: 'object' }, description: 'Structured ANIR-ISA v5.0 operations' },
-        step_deps: { description: 'Step dependency DAG map or edge list (e.g. {"2":[1]})' },
-        executor_profile: { type: 'string', enum: ['hydrogen', 'neon_high'], description: 'Executor profile' },
-        auto_ccplan: { type: 'boolean', description: 'Auto-verify and promote 0-blocker v4.1/v4.2/v5.0 blueprints to CCPLAN_PASSED (default: true)' },
-        xplan_remediation: { type: 'boolean', description: 'xplan NEON_HIGH carry-over' },
-        wave_queue: { description: 'Wave queue specification (array or [WAVE_PROGRAM: ...] string)' },
-        wave_num: { type: 'integer', description: 'Target wave number (1-indexed)' },
-        collection: { type: 'string', description: 'Optional permanent archive collection name (e.g. LibDiary)' },
-        bypass_model_gate: { type: 'boolean', description: 'Bypass planner model sentry' },
-        force_takeover: { type: 'boolean', description: 'Override active concurrent sprint lock' },
-        transcript_path: { type: 'string', description: 'Explicit transcript.jsonl path' },
-        workspace_path: { type: 'string', description: 'Workspace root path' }
+        plan_path: { type: 'string', description: 'Path to <ArtifactDir>/plan.md' },
+        auto_ccplan: { type: 'boolean' },
+        executor_profile: { type: 'string', enum: ['hydrogen', 'neon_high'] },
+        xplan_remediation: { type: 'boolean' },
+        wave_num: { type: 'integer' },
+        reset_waves: { type: 'boolean' },
+        wave_queue: { type: 'array', items: WAVE_ITEM_SCHEMA },
+        preserve_progress: { type: 'boolean' },
+        require_grounding: { type: 'boolean' },
+        render_view: { type: 'boolean' },
+        collection: { type: 'string' },
+        bypass_model_gate: { type: 'boolean' },
+        force_takeover: { type: 'boolean' },
+        transcript_path: { type: 'string' },
+        workspace_path: { type: 'string' }
       },
       required: ['feature']
     }
@@ -153,21 +184,21 @@ const TOOLS = [
   {
     name: 'planning_approve_execution',
     _meta: { 'antigravity/alwaysLoad': true },
-    description: '[PG:UNLOCK] Unlocks Stage 2 on human command ("go", "go <N>", "go all"/"sprint") or fast_path ("db_error_log"|"quick_fix").',
+    description: '[PG:UNLOCK] Unlocks Stage 2 ("go", "go <N>", "go all"/"sprint") or fast_path ("db_error_log"|"quick_fix").',
     inputSchema: {
       type: 'object',
       properties: {
-        developer_confirmation: { type: 'string', description: 'Human command (go, go <N>, go all, sprint)' },
-        approved_by: { type: 'string', description: 'Alias for developer_confirmation' },
-        fast_path: { type: 'string', enum: ['db_error_log', 'quick_fix'], description: 'Bounded fast-path (db_error_log | quick_fix)' },
-        target_files: { type: 'array', items: { type: 'string' }, description: 'Hotfix (<=3) or quick-fix (<=5 source, .min.* excluded) target files' },
-        error_summary: { type: 'string', description: 'DB error log summary' },
-        action_summary: { type: 'string', description: 'Quick-fix action summary' },
-        bypass_compaction_barrier: { type: 'boolean', description: 'Override compaction barrier' },
-        bypass_model_gate: { type: 'boolean', description: 'Bypass step model sentry' },
-        apply_compiled_patches: { type: 'boolean', description: 'Apply compiled ANIR patches' },
-        transcript_path: { type: 'string', description: 'Explicit transcript.jsonl path' },
-        workspace_path: { type: 'string', description: 'Workspace root path' }
+        developer_confirmation: { type: 'string', description: 'go, go <N>, go all, sprint' },
+        approved_by: { type: 'string' },
+        fast_path: { type: 'string', enum: ['db_error_log', 'quick_fix'] },
+        target_files: { type: 'array', items: { type: 'string' } },
+        error_summary: { type: 'string' },
+        action_summary: { type: 'string' },
+        bypass_compaction_barrier: { type: 'boolean' },
+        bypass_model_gate: { type: 'boolean' },
+        apply_compiled_patches: { type: 'boolean' },
+        transcript_path: { type: 'string' },
+        workspace_path: { type: 'string' }
       },
       required: []
     }
@@ -175,27 +206,27 @@ const TOOLS = [
   {
     name: 'planning_step_complete',
     _meta: { 'antigravity/alwaysLoad': true },
-    description: '[PG:STEP] Marks step(s) complete with tree-hash, batching, auto_verify HMAC receipt & Goal Auto-Lock.',
+    description: '[PG:STEP] Completes step(s) with tree-hash, batching, auto_verify HMAC receipt & Goal Auto-Lock.',
     inputSchema: {
       type: 'object',
       properties: {
-        step_number: { type: 'integer', description: 'Step number (1-indexed)' },
-        step: { type: 'integer', description: 'Alias for step_number' },
-        steps_completed: { type: 'array', items: { type: 'integer' }, description: 'Batch completed step numbers' },
-        step_summary: { type: 'string', description: 'Brief action summary' },
-        summary: { type: 'string', description: 'Alias for step_summary' },
-        description: { type: 'string', description: 'Alias for step_summary' },
-        verification_proof: { type: 'string', description: 'Verification proof' },
-        verify_tree_change: { type: 'boolean', description: 'Require tree delta' },
-        require_verified_receipt: { type: 'boolean', description: 'Require VERIFIED_PASS receipt' },
-        skip_delta_check: { type: 'boolean', description: 'Bypass target file delta check' },
-        ignore_stale_receipt: { type: 'boolean', description: 'Ignore stale receipt check' },
-        auto_verify: { type: 'boolean', description: 'Run verify_cmd & sign HMAC v2 receipt' },
-        verify_cmd: { type: 'string', description: 'Command for auto_verify' },
-        verify_timeout_ms: { type: 'integer', description: 'Auto-verify command timeout in ms (5000..120000, default: 60000)' },
-        defects_observed: { type: 'array', items: { type: 'string' }, description: 'Defects observed during step execution' },
-        transcript_path: { type: 'string', description: 'Explicit transcript.jsonl path' },
-        workspace_path: { type: 'string', description: 'Workspace root path' }
+        step_number: { type: 'integer' },
+        step: { type: 'integer' },
+        steps_completed: { type: 'array', items: { type: 'integer' } },
+        step_summary: { type: 'string' },
+        summary: { type: 'string' },
+        description: { type: 'string' },
+        verification_proof: { type: 'string' },
+        verify_tree_change: { type: 'boolean' },
+        require_verified_receipt: { type: 'boolean' },
+        skip_delta_check: { type: 'boolean' },
+        ignore_stale_receipt: { type: 'boolean' },
+        auto_verify: { type: 'boolean' },
+        verify_cmd: { type: 'string' },
+        verify_timeout_ms: { type: 'integer', description: '5000..140000ms (adaptive default: 60000)' },
+        defects_observed: { type: 'array', items: { type: 'string' } },
+        transcript_path: { type: 'string' },
+        workspace_path: { type: 'string' }
       },
       required: []
     }
@@ -284,6 +315,7 @@ const TOOLS = [
       properties: {
         step_number: { type: 'integer', description: 'Step number (1-indexed)' },
         step: { type: 'integer', description: 'Alias for step_number' },
+        include_slices: { type: 'boolean', description: 'Opt-in: append bounded live [TARGET_SLICE] disk context for this step ops (default: false)' },
         workspace_path: { type: 'string', description: 'Workspace root path' }
       },
       required: []
@@ -297,7 +329,7 @@ const TOOLS = [
       properties: {
         action: {
           type: 'string',
-          enum: ['list', 'get', 'pin', 'delete', 'browser_plan', 'baseline', 'invariant', 'export', 'metrics', 'help'],
+          enum: ['list', 'get', 'pin', 'delete', 'browser_plan', 'baseline', 'invariant', 'export', 'metrics', 'prune_legacy', 'help'],
           description: 'Archive operation to execute'
         },
         archive_id: { type: 'string', description: 'Target archive ID (e.g. ARC-...)' },
@@ -306,7 +338,7 @@ const TOOLS = [
         out_path: { type: 'string', description: 'Target Markdown export path inside workspace or brain directory' },
         route_or_modal: { type: 'string', description: 'UI baseline route or modal identifier' },
         viewport: { type: 'string', description: 'Viewport geometry tag (e.g. 1920x1080 or 1366x768)' },
-        geometry: { description: 'DOM geometry metrics object or JSON string for baseline save/diff' },
+        geometry: UI_GEOMETRY_SCHEMA,
         target_pattern: { type: 'string', description: 'File or module glob/substring pattern for module_invariants' },
         rule_text: { type: 'string', description: 'Invariant rule text enforced on matching future blueprints' },
         severity: { type: 'string', enum: ['P0', 'P1', 'P2'], description: 'Invariant severity (default: P1)' },
@@ -437,6 +469,14 @@ module.exports = {
 };
 
 // --- CLI ENGINE & JSON-RPC 2.0 PROTOCOL ENGINE ---
+function computeToolsHash(toolsList) {
+  return crypto.createHash('sha256').update(JSON.stringify(Array.isArray(toolsList) ? toolsList : [])).digest('hex');
+}
+
+if (!global.__PLANNING_GUARD_BOOT_TOOLS_HASH__) {
+  global.__PLANNING_GUARD_BOOT_TOOLS_HASH__ = computeToolsHash(TOOLS);
+}
+
 function send(msg) {
   process.stdout.write(JSON.stringify(msg) + '\n');
 }
@@ -488,6 +528,9 @@ if (require.main === module) {
 
   let activeModule = { TOOLS, handleToolCall, SERVER_VERSION };
   let lastLoadedMtimeMs = getMaxRuntimeMtimeMs();
+  let clientKnownToolsHash = computeToolsHash(TOOLS);
+  let lastLoadedToolsHash = clientKnownToolsHash;
+  global.__PLANNING_GUARD_SCHEMA_DRIFT__ = false;
 
   function getHotModule() {
     try {
@@ -509,6 +552,18 @@ if (require.main === module) {
               reloadedDb.ensurePlansDbMigrated();
             }
           } catch (_) {}
+          const nextToolsHash = computeToolsHash(reloaded.TOOLS || TOOLS);
+          if (nextToolsHash !== lastLoadedToolsHash) {
+            lastLoadedToolsHash = nextToolsHash;
+            if (nextToolsHash !== clientKnownToolsHash) {
+              global.__PLANNING_GUARD_SCHEMA_DRIFT__ = true;
+              try {
+                send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+              } catch (_) {}
+            } else {
+              global.__PLANNING_GUARD_SCHEMA_DRIFT__ = false;
+            }
+          }
         }
       }
     } catch (_) {}
@@ -554,7 +609,7 @@ if (require.main === module) {
           id,
           result: {
             protocolVersion: '2024-11-05',
-            capabilities: { tools: {} },
+            capabilities: { tools: { listChanged: true } },
             serverInfo: {
               name: 'planning-guard',
               version: mod.SERVER_VERSION || SERVER_VERSION
@@ -564,13 +619,19 @@ if (require.main === module) {
         break;
       }
 
-      case 'tools/list':
+      case 'tools/list': {
+        const currentTools = mod.TOOLS || TOOLS;
+        clientKnownToolsHash = computeToolsHash(currentTools);
+        lastLoadedToolsHash = clientKnownToolsHash;
+        global.__PLANNING_GUARD_BOOT_TOOLS_HASH__ = clientKnownToolsHash;
+        global.__PLANNING_GUARD_SCHEMA_DRIFT__ = false;
         send({
           jsonrpc: '2.0',
           id,
-          result: { tools: mod.TOOLS || TOOLS }
+          result: { tools: currentTools }
         });
         break;
+      }
 
       case 'tools/call': {
         const toolName = params?.name;

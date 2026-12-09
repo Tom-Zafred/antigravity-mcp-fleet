@@ -37,12 +37,13 @@ const cmd = rawCmd ? rawCmd.replace(/^\/+/, '').trim().toLowerCase() : '';
 
 // Handle clean Ctrl+C interrupt
 process.on('SIGINT', () => {
-  console.log('\n\n❌ Operation aborted by operator (SIGINT). Zero files modified.\n');
+  console.log('\n\n\u274C Operation aborted by operator (SIGINT). Zero files modified.\n');
   process.exit(0);
 });
 
 function isInteractiveTerminal() {
   if (process.stdin.isTTY) return true;
+  if (process.env.AGY_FORCE_CONIN !== '1') return false;
   if (process.platform === 'win32') {
     try {
       const fd = fs.openSync('\\\\.\\CONIN$', 'r');
@@ -68,6 +69,9 @@ function askInput(question, defaultValue = '') {
     let cleanup = () => {};
 
     if (!process.stdin.isTTY) {
+      if (process.env.AGY_FORCE_CONIN !== '1') {
+        return resolve(defaultValue);
+      }
       try {
         const ttyPath = process.platform === 'win32' ? '\\\\.\\CONIN$' : '/dev/tty';
         const fd = fs.openSync(ttyPath, 'r');
@@ -97,7 +101,7 @@ function askConfirmation(question, defaultChoice = null) {
     while (true) {
       if (!interactive) {
         if (defaultChoice !== null) return resolve(defaultChoice);
-        console.log('⚠️ Non-interactive environment detected. Use -y or --yes flag to proceed automatically.');
+        console.log('\u26A0\uFE0F Non-interactive environment detected. Use -y or --yes flag to proceed automatically.');
         return resolve(false);
       }
 
@@ -117,9 +121,19 @@ function askConfirmation(question, defaultChoice = null) {
         return resolve(false);
       }
 
-      console.log("⚠️ Please explicitly type 'y' (or 'yes') to proceed, or 'n' (or 'no') to cancel.\n");
+      console.log("\u26A0\uFE0F Please explicitly type 'y' (or 'yes') to proceed, or 'n' (or 'no') to cancel.\n");
     }
   });
+}
+
+function isTargetDaemonCmd(cmdLine, serverDir) {
+  if (!cmdLine || !serverDir) return false;
+  const normCmd = String(cmdLine).replace(/\\/g, '/').toLowerCase();
+  const normDir = path.normalize(String(serverDir)).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  if (!normDir) return false;
+  if (normCmd.includes('install.js') || normCmd.includes('uninstall.js') || normCmd.includes('verify.js')) return false;
+  if (normCmd.includes('--version') || normCmd.includes('--status')) return false;
+  return normCmd.includes(`${normDir}/server.js`);
 }
 
 function terminateTargetProcesses(serverName, serverDir) {
@@ -128,7 +142,9 @@ function terminateTargetProcesses(serverName, serverDir) {
     // Tier 1: Instantaneous O(1) PID file check (< 1ms)
     try {
       const home = process.env.USERPROFILE || process.env.HOME || '';
-      const pidFile = path.join(home, '.gemini', 'antigravity', 'governance', 'server.pid');
+      const pidFile = serverDir
+        ? path.join(serverDir, 'server.pid')
+        : path.join(home, '.gemini', 'antigravity', 'governance', 'server.pid');
       if (fs.existsSync(pidFile)) {
         const rawPid = fs.readFileSync(pidFile, 'utf8').trim();
         const pid = parseInt(rawPid, 10);
@@ -170,9 +186,7 @@ function terminateTargetProcesses(serverName, serverDir) {
         const pid = parseInt(parts[0], 10);
         const cmdLine = (parts.slice(1).join('|') || '').toLowerCase();
         if (pid && pid !== process.pid) {
-          const isTarget = cmdLine.includes(serverName.toLowerCase()) ||
-            (serverDir && cmdLine.includes(serverDir.toLowerCase()));
-          if (isTarget) {
+          if (isTargetDaemonCmd(cmdLine, serverDir)) {
             try {
               execSync(`taskkill /F /PID ${pid}`, { stdio: 'ignore' });
               killedPids.push(pid);
@@ -192,7 +206,7 @@ function terminateTargetProcesses(serverName, serverDir) {
         for (const proc of list) {
           if (!proc || !proc.ProcessId || proc.ProcessId === process.pid) continue;
           const cmdLine = (proc.CommandLine || '').toLowerCase();
-          if (cmdLine.includes(serverName.toLowerCase()) || (serverDir && cmdLine.includes(serverDir.toLowerCase()))) {
+          if (isTargetDaemonCmd(cmdLine, serverDir)) {
             try {
               execSync(`taskkill /F /PID ${proc.ProcessId}`, { stdio: 'ignore' });
               killedPids.push(proc.ProcessId);
@@ -203,22 +217,26 @@ function terminateTargetProcesses(serverName, serverDir) {
     }
   } else {
     try {
-      const output = execSync('ps -ef | grep node', { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] });
+      const { execFileSync } = require('node:child_process');
+      const output = execFileSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] });
       const lines = output.split(/\r?\n/).filter(Boolean);
       for (const line of lines) {
-        const lower = line.toLowerCase();
-        if (lower.includes(serverName.toLowerCase()) || (serverDir && lower.includes(serverDir.toLowerCase()))) {
-          const parts = line.trim().split(/\s+/);
-          const pid = parseInt(parts[1], 10);
-          if (pid && pid !== process.pid) {
-            try {
-              process.kill(pid, 'SIGTERM');
-              killedPids.push(pid);
-            } catch (_) {}
+        const m = line.trim().match(/^(\d+)\s+(.+)$/);
+        if (!m) continue;
+        const pid = parseInt(m[1], 10);
+        const cmdLine = m[2];
+        if (pid && pid !== process.pid && isTargetDaemonCmd(cmdLine, serverDir)) {
+          try {
+            process.kill(pid, 'SIGTERM');
+            killedPids.push(pid);
+          } catch (killErr) {
+            void killErr;
           }
         }
       }
-    } catch (_) {}
+    } catch (psErr) {
+      void psErr;
+    }
   }
   return killedPids;
 }
@@ -369,7 +387,7 @@ async function resolveInputRules(args, defaultPhase = 'DURING') {
         const res = engine.resolveFamily(process.cwd());
         if (res && res.familyId) {
           targetFamily = res.familyId;
-          console.log(`ℹ️ Auto-detected active family: [${targetFamily}]`);
+          console.log(`\u2139\uFE0F Auto-detected active family: [${targetFamily}]`);
         }
       } catch (_) {}
     }
@@ -378,7 +396,7 @@ async function resolveInputRules(args, defaultPhase = 'DURING') {
       const familyKeys = Object.keys(registry.families);
       if (familyKeys.length === 1) {
         targetFamily = familyKeys[0];
-        console.log(`ℹ️ Defaulting to single registered family: [${targetFamily}]`);
+        console.log(`\u2139\uFE0F Defaulting to single registered family: [${targetFamily}]`);
       }
     }
 
@@ -624,7 +642,7 @@ Active Family:     ${resolvedFamily}
 --- Complete System Teardown ---
   [0] uninstall        - 1-Click complete uninstallation & multi-repo rollback
 
---- Enterprise Advisory & Custom MCP Engineering (Biomed Systems Limited · UK) ---
+--- Enterprise Advisory & Custom MCP Engineering (Biomed Systems Limited \u00B7 UK) ---
   Packages: ENQ-AUDIT (Workflow Audit) | ENQ-MCP (Custom MCPs) | ENQ-FLEET (Rollout)
   Direct 1-Click Commercial Dispatch via https://biobanking.co.uk/contact | https://gist.github.com/Tom-Zafred
 ================================================================
@@ -633,7 +651,7 @@ Active Family:     ${resolvedFamily}
 
 function printInvalidAction(invalidArg) {
   console.error(`
-❌ Invalid action: "${invalidArg}". Please select a valid action:
+\u274C Invalid action: "${invalidArg}". Please select a valid action:
   [?] help             - View operator manual (/gov?)
   [1] status           - Inspect active workspace & vault
   [2] explain          - Decompile rules into British English
@@ -679,7 +697,7 @@ async function executeAction(action, actionArgs = null) {
 
         if (isGate) {
           if (!modelAudit.compliant) {
-            console.error(`\n⛔ [Governance Model Sentry] ${modelAudit.violation}\n`);
+            console.error(`\n\u26D4 [Governance Model Sentry] ${modelAudit.violation}\n`);
             process.exit(1);
           }
           const integrity = engine.checkLinkIntegrity(targetPath);
@@ -690,7 +708,7 @@ async function executeAction(action, actionArgs = null) {
             }
             process.exit(0);
           }
-          console.error(`\n⚠️ [Governance Sentinel] Link severed in workspace '${path.basename(targetPath)}' (${integrity.reason}, nlink=${integrity.nlink}).`);
+          console.error(`\n\u26A0\uFE0F [Governance Sentinel] Link severed in workspace '${path.basename(targetPath)}' (${integrity.reason}, nlink=${integrity.nlink}).`);
           console.error(`  Run '/gov heal' (or '/gov 1') to restore physical hardlink before committing.\n`);
           process.exit(1);
         }
@@ -705,55 +723,55 @@ async function executeAction(action, actionArgs = null) {
         console.log('Resolved Family:  ', resolved ? `${resolved.familyId} (${resolved.family ? resolved.family.name : 'Unknown'})` : 'Unregistered');
         console.log('Match Type:       ', resolved ? resolved.matchType : 'None');
         if (modelAudit.telemetry && modelAudit.telemetry.rawLabel) {
-          console.log(`Model Sentry:      ${modelAudit.compliant ? '🟢 COMPLIANT' : '🔴 BLOCKED'} (${modelAudit.telemetry.rawLabel} [${modelAudit.telemetry.tierCode}])`);
+          console.log(`Model Sentry:      ${modelAudit.compliant ? '\u{1F7E2} COMPLIANT' : '\u{1F534} BLOCKED'} (${modelAudit.telemetry.rawLabel} [${modelAudit.telemetry.tierCode}])`);
         } else {
-          console.log('Model Sentry:      🟢 READY (Neon High/XHigh planning / Neon High + Hydrogen High·XHigh execution; Carbon/Claude/Argon/Flash/Low/Medium retired)');
+          console.log('Model Sentry:      \u{1F7E2} READY (Neon High/XHigh planning / Neon High + Hydrogen High\u00B7XHigh execution; Carbon/Claude/Argon/Flash/Low/Medium retired)');
         }
 
         // Link Integrity Check
         const integrity = engine.checkLinkIntegrity(targetPath);
         if (integrity.isEnrolled) {
           if (integrity.isLinked) {
-            console.log(`Link Status:       🟢 INTACT (Hardlink synchronised, nlink=${integrity.nlink})`);
+            console.log(`Link Status:       \u{1F7E2} INTACT (Hardlink synchronised, nlink=${integrity.nlink})`);
           } else {
-            console.log(`Link Status:       🔴 SEVERED / DECOUPLED (${integrity.reason}, nlink=${integrity.nlink})`);
-            const shouldHeal = await askConfirmation('⚠️ Decoupled link detected! Re-link to vault now? [Y/n]: ', true);
+            console.log(`Link Status:       \u{1F534} SEVERED / DECOUPLED (${integrity.reason}, nlink=${integrity.nlink})`);
+            const shouldHeal = await askConfirmation('\u26A0\uFE0F Decoupled link detected! Re-link to vault now? [Y/n]: ', true);
             if (shouldHeal) {
               const healRes = engine.healWorkspaceLink(targetPath);
-              console.log(`✅ Physical hardlink re-established successfully! (Backup snapshot: ${healRes.backupSnapshotId})`);
+              console.log(`\u2705 Physical hardlink re-established successfully! (Backup snapshot: ${healRes.backupSnapshotId})`);
             }
           }
         } else {
-          console.log('Link Status:       ⚪ Workspace not enrolled in a governance family.');
+          console.log('Link Status:       \u26AA Workspace not enrolled in a governance family.');
         }
 
         // Legal & Attribution Integrity Check
         const legal = engine.validateLegalAttribution(targetPath);
         if (legal.isValid) {
-          console.log(`Legal Status:      🟢 COMPLIANT (Author: ${legal.author}, Sponsor: ${legal.sponsor})`);
+          console.log(`Legal Status:      \u{1F7E2} COMPLIANT (Author: ${legal.author}, Sponsor: ${legal.sponsor})`);
         } else {
-          console.log(`Legal Status:      ⚠️ INCOMPLETE (${legal.warnings.join('; ')})`);
+          console.log(`Legal Status:      \u26A0\uFE0F INCOMPLETE (${legal.warnings.join('; ')})`);
         }
 
         // Expired Rules Check
         if (resolved && resolved.familyId) {
           const expRes = engine.checkExpiredRules(resolved.familyId);
           if (expRes.expiredCount > 0) {
-            console.log(`\n⚠️ Found ${expRes.expiredCount} expired rule(s) in active family [${resolved.familyId}]:`);
+            console.log(`\n\u26A0\uFE0F Found ${expRes.expiredCount} expired rule(s) in active family [${resolved.familyId}]:`);
             for (const er of expRes.expiredRules) {
-              console.log(`  • (Index ${er.index}) [Expires: ${er.ttl}] ${er.tag ? `[Tag: ${er.tag}] ` : ''}${er.prose || er.vector}`);
+              console.log(`  \u2022 (Index ${er.index}) [Expires: ${er.ttl}] ${er.tag ? `[Tag: ${er.tag}] ` : ''}${er.prose || er.vector}`);
             }
             const shouldPrune = await askConfirmation('Clean up expired rules now? [y/N]: ', false);
             if (shouldPrune) {
               const pruneRes = engine.revokeRule(resolved.familyId, { expiredOnly: true });
-              console.log(`✅ Pruned ${pruneRes.revokedCount} expired rule(s).`);
+              console.log(`\u2705 Pruned ${pruneRes.revokedCount} expired rule(s).`);
             }
           }
         }
 
         console.log('\nRegistered Families in Vault:');
         for (const [id, fam] of Object.entries(registry.families || {})) {
-          console.log(`  • [${id}] (Mode: ${fam.mode}) - ${fam.name} (${(fam.workspaces || []).length} workspaces)`);
+          console.log(`  \u2022 [${id}] (Mode: ${fam.mode}) - ${fam.name} (${(fam.workspaces || []).length} workspaces)`);
         }
         console.log('================================================================\n');
         break;
@@ -766,9 +784,9 @@ async function executeAction(action, actionArgs = null) {
           const resolved = engine.resolveFamily(process.cwd());
           if (resolved) {
             familyId = resolved.familyId;
-            console.log(`ℹ️ Auto-detected active family: [${familyId}]`);
+            console.log(`\u2139\uFE0F Auto-detected active family: [${familyId}]`);
           } else {
-            console.error('❌ Error: No family specified and current workspace is unregistered.\nUsage: /gov explain <family_name> or /gov 2 <family_name>');
+            console.error('\u274C Error: No family specified and current workspace is unregistered.\nUsage: /gov explain <family_name> or /gov 2 <family_name>');
             process.exit(1);
           }
         }
@@ -776,7 +794,7 @@ async function executeAction(action, actionArgs = null) {
         const registry = engine.loadRegistry();
         const family = registry.families[familyId];
         if (!family) {
-          console.error(`❌ Unknown Family: '${familyId}' not found. Available: [${Object.keys(registry.families).join(', ')}]`);
+          console.error(`\u274C Unknown Family: '${familyId}' not found. Available: [${Object.keys(registry.families).join(', ')}]`);
           process.exit(1);
         }
 
@@ -793,18 +811,18 @@ async function executeAction(action, actionArgs = null) {
         const targetFile = args[2] || 'AGENTS.md';
 
         if (!familyId) {
-          console.error('❌ Error: Missing family. Usage: /gov enrol <workspace_path> <family_name> or /gov 3 <path> <family>');
+          console.error('\u274C Error: Missing family. Usage: /gov enrol <workspace_path> <family_name> or /gov 3 <path> <family>');
           process.exit(1);
         }
 
         console.log(`\nEnrolling workspace '${path.resolve(wsPath)}' into family '${familyId}'...`);
         const res = engine.enrolWorkspace(wsPath, familyId, targetFile);
-        console.log('✅ Enrolment Succeeded!');
+        console.log('\u2705 Enrolment Succeeded!');
         console.log('  Link Type:       ', res.linkResult.type);
         console.log('  Backup Snapshot: ', res.backupSnapshotId);
         console.log('  Linked Target:   ', path.join(path.resolve(wsPath), targetFile));
         if (res.gitIgnoreNotice && res.gitIgnoreNotice.collision) {
-          console.log(`  🛡️ [Git Collision Guard] Detected exclusion in .gitignore (${res.gitIgnoreNotice.ignoredBy}) -> Auto-appended '!${targetFile}' to ensure version control persistence.`);
+          console.log(`  \u{1F6E1}\uFE0F [Git Collision Guard] Detected exclusion in .gitignore (${res.gitIgnoreNotice.ignoredBy}) -> Auto-appended '!${targetFile}' to ensure version control persistence.`);
         }
         console.log(`\nTip: To revert anytime: /gov rollback ${path.basename(wsPath)}\n`);
         break;
@@ -816,19 +834,19 @@ async function executeAction(action, actionArgs = null) {
         const targetFile = args[2] || 'AGENTS.md';
 
         if (!wsPath || !familyId) {
-          console.error('❌ Error: Usage: /gov create-workspace <new_path> <family_name> or /gov 4 <path> <family>');
+          console.error('\u274C Error: Usage: /gov create-workspace <new_path> <family_name> or /gov 4 <path> <family>');
           process.exit(1);
         }
 
         console.log(`\nInitialising brand-new workspace '${path.resolve(wsPath)}' under family '${familyId}'...`);
         const res = engine.initWorkspace(wsPath, familyId, targetFile);
-        console.log('✅ Workspace Created & Enrolled!');
+        console.log('\u2705 Workspace Created & Enrolled!');
         console.log('  Location:        ', res.workspace);
         console.log('  Assigned Family: ', res.familyId);
         console.log('  Link Type:       ', res.linkResult.type);
         console.log('  Rule File:       ', path.join(res.workspace, targetFile));
         if (res.gitIgnoreNotice && res.gitIgnoreNotice.collision) {
-          console.log(`  🛡️ [Git Collision Guard] Detected exclusion in .gitignore (${res.gitIgnoreNotice.ignoredBy}) -> Auto-appended '!${targetFile}' to ensure version control persistence.`);
+          console.log(`  \u{1F6E1}\uFE0F [Git Collision Guard] Detected exclusion in .gitignore (${res.gitIgnoreNotice.ignoredBy}) -> Auto-appended '!${targetFile}' to ensure version control persistence.`);
         }
         console.log('');
         break;
@@ -848,27 +866,27 @@ async function executeAction(action, actionArgs = null) {
         const targetDesc = isCleanStart ? 'pristine pre-installation origin configurations' : (targetSlugOrId ? `workspace "${targetSlugOrId}"` : 'current workspace');
 
         if (!isForceYes) {
-          const confirmed = await askConfirmation(`\n⚠️  Execute 1-click nuclear rollback for ${targetDesc}? This will restore pre-migration files. [y/N]: `, false);
+          const confirmed = await askConfirmation(`\n\u26A0\uFE0F  Execute 1-click nuclear rollback for ${targetDesc}? This will restore pre-migration files. [y/N]: `, false);
           if (!confirmed) {
-            console.log('\n❌ Rollback cancelled by operator. Zero files modified.\n');
+            console.log('\n\u274C Rollback cancelled by operator. Zero files modified.\n');
             break;
           }
         }
 
         console.log(`\nExecuting 1-click nuclear rollback for: ${targetSlugOrId || 'current workspace'}...`);
         const res = engine.rollback(targetSlugOrId);
-        console.log('✅ Nuclear Rollback Succeeded!');
+        console.log('\u2705 Nuclear Rollback Succeeded!');
         console.log('  Restored Target:    ', res.workspaceName || res.workspacePath);
         console.log('  Snapshot ID:        ', res.snapshotId);
         console.log('  Restored Files:');
         if (res.restoredDetails) {
           for (const item of res.restoredDetails) {
-            const vStr = item.isVerified ? '✅ [SHA-256 Verified]' : '⚠️ [Hash Mismatch]';
-            console.log(`    • ${item.name} (${item.path}) -> ${vStr}`);
+            const vStr = item.isVerified ? '\u2705 [SHA-256 Verified]' : '\u26A0\uFE0F [Hash Mismatch]';
+            console.log(`    \u2022 ${item.name} (${item.path}) -> ${vStr}`);
           }
         } else {
           for (const f of res.restoredFiles) {
-            console.log(`    • ${f}`);
+            console.log(`    \u2022 ${f}`);
           }
         }
         console.log('  System restored to historical state bit-for-bit with zero data loss.\n');
@@ -880,13 +898,13 @@ async function executeAction(action, actionArgs = null) {
         const mode = (args[1] || 'machine').toLowerCase();
 
         if (!familyName) {
-          console.error('❌ Error: Missing family name. Usage: /gov create-family <family_name> [mode: machine|human]');
+          console.error('\u274C Error: Missing family name. Usage: /gov create-family <family_name> [mode: machine|human]');
           process.exit(1);
         }
 
         console.log(`\nProvisioning new governance family: "${familyName}"...`);
         const res = engine.createFamily(familyName, { mode });
-        console.log('✅ Family Created Successfully!');
+        console.log('\u2705 Family Created Successfully!');
         console.log('  Family Slug: ', res.familyId);
         console.log('  Display Name:', res.name);
         console.log('  Format Mode: ', res.mode);
@@ -904,13 +922,13 @@ async function executeAction(action, actionArgs = null) {
 
         for (const item of rules) {
           const res = engine.validateRule(item.text, scope === 'family' ? familyId : null, item.phase);
-          const badge = res.isValid ? '✅ PASS' : res.hasConflict ? '❌ CONFLICT' : '⚠️ REDUNDANT';
+          const badge = res.isValid ? '\u2705 PASS' : res.hasConflict ? '\u274C CONFLICT' : '\u26A0\uFE0F REDUNDANT';
           console.log(`\n[${badge}] Phase: ${item.phase}`);
           console.log('  Rule:         ', item.text);
           console.log('  Compiled ANIR:', res.compiled.anir);
           if (res.hasConflict) console.log('  Conflict:     ', res.conflictReason);
           if (res.mismatch && res.mismatch.isMismatch) {
-            console.log('  ⚠️ Sentinel:  ', res.mismatch.warning);
+            console.log('  \u26A0\uFE0F Sentinel:  ', res.mismatch.warning);
           }
         }
         console.log('');
@@ -930,7 +948,7 @@ async function executeAction(action, actionArgs = null) {
             const mismatch = engine.checkDomainFamilyMismatch(item.text, item.targetFamily || familyId, item.phase);
             if (mismatch.isMismatch) {
               console.log(`\n================================================================`);
-              console.log(`           ⚠️ MISROUTED DIRECTIVE SENTINEL ADVISORY             `);
+              console.log(`           \u26A0\uFE0F MISROUTED DIRECTIVE SENTINEL ADVISORY             `);
               console.log(`================================================================`);
               console.log(`Rule:               "${item.text}"`);
               console.log(`Domain:             [${mismatch.domain}]`);
@@ -949,12 +967,12 @@ async function executeAction(action, actionArgs = null) {
                   });
                 });
                 if (ans === 'c' || ans === 'cancel' || ans === 'abort') {
-                  console.log('\n❌ Commit cancelled by operator. Zero files modified.\n');
+                  console.log('\n\u274C Commit cancelled by operator. Zero files modified.\n');
                   cancelAll = true;
                   break;
                 } else if (ans === '1') {
                   item.targetFamily = mismatch.recommendedFamilyId;
-                  console.log(`  ✓ Re-routed directive to family '${mismatch.recommendedFamilyId}'.\n`);
+                  console.log(`  \u2713 Re-routed directive to family '${mismatch.recommendedFamilyId}'.\n`);
                 }
               }
             }
@@ -974,7 +992,7 @@ async function executeAction(action, actionArgs = null) {
               console.log(simRes.unifiedDiff);
               hasDiff = true;
             } catch (err) {
-              console.error(`❌ Simulation Failed for "${item.text.slice(0, 50)}": ${err.message}`);
+              console.error(`\u274C Simulation Failed for "${item.text.slice(0, 50)}": ${err.message}`);
             }
           }
           console.log(`================================================================\n`);
@@ -983,7 +1001,7 @@ async function executeAction(action, actionArgs = null) {
           }
           const proceed = await askConfirmation('Apply this diff to vault now? [Y/n]: ', true);
           if (!proceed) {
-            console.log('\n❌ Commit cancelled by operator. Zero files modified.\n');
+            console.log('\n\u274C Commit cancelled by operator. Zero files modified.\n');
             break;
           }
         }
@@ -1005,16 +1023,16 @@ async function executeAction(action, actionArgs = null) {
               tag
             });
             committedCount++;
-            console.log(`  ✅ [${item.phase}] ${res.committedRule}`);
+            console.log(`  \u2705 [${item.phase}] ${res.committedRule}`);
           } catch (err) {
             if (err.message && err.message.includes('redundant')) {
               redundantCount++;
-              console.log(`  ⚠️ [${item.phase}] Redundant (Skipped): "${item.text.slice(0, 60)}"`);
+              console.log(`  \u26A0\uFE0F [${item.phase}] Redundant (Skipped): "${item.text.slice(0, 60)}"`);
             } else if (err.message && err.message.includes('Validation Failed')) {
               conflictCount++;
-              console.error(`  ❌ [${item.phase}] Conflict Blocked: ${err.message}`);
+              console.error(`  \u274C [${item.phase}] Conflict Blocked: ${err.message}`);
             } else {
-              console.error(`  ❌ Error committing "${item.text.slice(0, 40)}": ${err.message}`);
+              console.error(`  \u274C Error committing "${item.text.slice(0, 40)}": ${err.message}`);
             }
           }
         }
@@ -1074,19 +1092,19 @@ async function executeAction(action, actionArgs = null) {
         if (!isForceYes) {
           const confirmed = await askConfirmation(`\nApply governance hierarchy across ${workspaces.length} workspace(s)? [Y/n]: `, true);
           if (!confirmed) {
-            console.log('\n❌ Operation cancelled by operator. Zero files modified.\n');
+            console.log('\n\u274C Operation cancelled by operator. Zero files modified.\n');
             break;
           }
         }
 
         console.log('\nExecuting governance hierarchy creation...');
         const execRes = engine.executeHierarchy(hierarchy);
-        console.log('✅ Governance Vault Onboarding Complete!');
+        console.log('\u2705 Governance Vault Onboarding Complete!');
         console.log('  Families Created:    ', execRes.familiesCreated.length ? execRes.familiesCreated.join(', ') : 'None (already provisioned)');
         console.log('  Workspaces Enrolled: ', execRes.workspacesEnrolled.length);
         for (const item of execRes.workspacesEnrolled) {
-          const detail = item.status === 'ERROR' ? `❌ ERROR: ${item.error}` : `✅ ${item.linkType || 'linked'}`;
-          console.log(`    • [${item.familyId}] ${path.basename(item.workspace)} (${detail})`);
+          const detail = item.status === 'ERROR' ? `\u274C ERROR: ${item.error}` : `\u2705 ${item.linkType || 'linked'}`;
+          console.log(`    \u2022 [${item.familyId}] ${path.basename(item.workspace)} (${detail})`);
         }
         console.log('\nRun "/gov 1" to inspect vault status or "/gov 2" to explain rules.\n');
         break;
@@ -1097,7 +1115,7 @@ async function executeAction(action, actionArgs = null) {
         const isForceYes = flag === '-y' || flag === '--yes';
 
         console.log('\n================================================================');
-        console.log('       ⚠️ ANTIGRAVITY GOVERNANCE GUARD UNINSTALLATION           ');
+        console.log('       \u26A0\uFE0F ANTIGRAVITY GOVERNANCE GUARD UNINSTALLATION           ');
         console.log('================================================================');
 
         const home = process.env.USERPROFILE || process.env.HOME || '';
@@ -1113,7 +1131,7 @@ async function executeAction(action, actionArgs = null) {
 
         let restoreStrategy = '1'; // Default: Hybrid Merge
         if (changes.hasChanges && changes.addedRules.length > 0) {
-          console.log(`\n⚠️ GOVERNANCE DIRECTIVES DETECTED SINCE CLEAN START ORIGIN:`);
+          console.log(`\n\u26A0\uFE0F GOVERNANCE DIRECTIVES DETECTED SINCE CLEAN START ORIGIN:`);
           console.log(`  ${changes.addedRules.length} rule(s) were committed or modified after initial Clean Start.`);
           console.log('\nRestoration Strategies:');
           console.log('  [1] Hybrid Merge (Recommended): Restore original prose instructions and append');
@@ -1126,7 +1144,7 @@ async function executeAction(action, actionArgs = null) {
             const ans = (await askInput('Select restoration strategy [1/2/q] (default: 1): ', '1')).toLowerCase();
 
             if (ans === 'q' || ans === 'abort' || ans === 'cancel') {
-              console.log('\n❌ Uninstallation cancelled by operator. Zero files modified.\n');
+              console.log('\n\u274C Uninstallation cancelled by operator. Zero files modified.\n');
               break;
             }
             restoreStrategy = ans === '2' ? '2' : '1';
@@ -1146,7 +1164,7 @@ async function executeAction(action, actionArgs = null) {
             null
           );
           if (!confirmed) {
-            console.log('\n❌ Uninstallation cancelled by operator. Zero files modified.\n');
+            console.log('\n\u274C Uninstallation cancelled by operator. Zero files modified.\n');
             break;
           }
         }
@@ -1165,24 +1183,24 @@ async function executeAction(action, actionArgs = null) {
         console.log('\n[1/6] Terminating active background server daemons...');
         const killed = terminateTargetProcesses('governance-guard', mcpServerDir);
         if (killed.length > 0) {
-          console.log(`  ✓ Terminated ${killed.length} running background server daemon(s).`);
+          console.log(`  \u2713 Terminated ${killed.length} running background server daemon(s).`);
         } else {
-          console.log('  ✓ Zero active background daemons detected.');
+          console.log('  \u2713 Zero active background daemons detected.');
         }
 
         console.log('[2/6] Restoring enrolled repositories and configurations...');
         if (restoreStrategy === '1' && changes.hasChanges) {
           console.log('  Applying Hybrid Merge restoration (reverting prose + preserving new rules)...');
           const hRes = engine.hybridMergeRestore();
-          console.log(`  ✓ Restored ${hRes.restoredFiles.length} file(s) with ${hRes.preservedRulesCount} preserved rule(s).`);
+          console.log(`  \u2713 Restored ${hRes.restoredFiles.length} file(s) with ${hRes.preservedRulesCount} preserved rule(s).`);
         } else {
           console.log('  Applying Clean 1:1 origin restore...');
           const res = engine.uninstall();
           if (res.cleanStartRestored && res.cleanStartRestored.restoredFiles) {
             console.log(`  Restored pristine origin snapshot (${res.cleanStartRestored.snapshotId}):`);
             for (const f of res.cleanStartRestored.restoredFiles) {
-              const status = f.isVerified ? '✅ [SHA-256 Verified]' : '⚠️ [Hash Mismatch]';
-              console.log(`    • ${f.name} (${f.path}) -> ${status}`);
+              const status = f.isVerified ? '\u2705 [SHA-256 Verified]' : '\u26A0\uFE0F [Hash Mismatch]';
+              console.log(`    \u2022 ${f.name} (${f.path}) -> ${status}`);
             }
           }
         }
@@ -1192,9 +1210,9 @@ async function executeAction(action, actionArgs = null) {
           const archiveDir = path.join(home, '.gemini', 'antigravity', `governance_archive_${timestamp}`);
           try {
             fs.cpSync(govRoot, archiveDir, { recursive: true });
-            console.log(`  ✓ Safety Archive preserved in: ${archiveDir}`);
+            console.log(`  \u2713 Safety Archive preserved in: ${archiveDir}`);
           } catch (err) {
-            console.warn(`  ⚠️ Failed to archive vault: ${err.message}`);
+            console.warn(`  \u26A0\uFE0F Failed to archive vault: ${err.message}`);
           }
         }
 
@@ -1286,7 +1304,7 @@ async function executeAction(action, actionArgs = null) {
         }
 
         console.log('\n================================================================');
-        console.log('      🎉 GOVERNANCE GUARD COMPLETELY UNINSTALLED!              ');
+        console.log('      \u{1F389} GOVERNANCE GUARD COMPLETELY UNINSTALLED!              ');
         console.log('================================================================');
         console.log('All repositories have been restored cleanly.');
         console.log('Zero background services or orphaned files remain.\n');
@@ -1307,7 +1325,7 @@ async function executeAction(action, actionArgs = null) {
 
         if (isDryRun) {
           console.log('\n================================================================');
-          console.log('          ⚠️ SIMULATION MODE ONLY: ZERO FILES MODIFIED          ');
+          console.log('          \u26A0\uFE0F SIMULATION MODE ONLY: ZERO FILES MODIFIED          ');
           console.log('================================================================\n');
         }
 
@@ -1316,7 +1334,7 @@ async function executeAction(action, actionArgs = null) {
         const allCandidates = [...primaryCandidates, ...auxCandidates];
 
         if (allCandidates.length === 0) {
-          console.log('ℹ️ No uncompiled markdown instruction files detected.\n');
+          console.log('\u2139\uFE0F No uncompiled markdown instruction files detected.\n');
           break;
         }
 
@@ -1360,7 +1378,7 @@ async function executeAction(action, actionArgs = null) {
           });
 
           if (!ans || ans === 'n' || ans === 'no' || ans === 'q') {
-            console.log('\n❌ Clean Start aborted by operator. Zero files modified.\n');
+            console.log('\n\u274C Clean Start aborted by operator. Zero files modified.\n');
             break;
           }
 
@@ -1378,7 +1396,7 @@ async function executeAction(action, actionArgs = null) {
         const res = engine.compileExistingConfigs({ preview: isDryRun, candidates: selectedCandidates });
 
         if (!isDryRun && res.snapshot) {
-          console.log('\n✅ Pristine Origin Snapshot Created Successfully!');
+          console.log('\n\u2705 Pristine Origin Snapshot Created Successfully!');
           console.log('  Snapshot ID:        ', res.snapshot.snapshotId);
           console.log('  Snapshot Directory: ', res.snapshot.snapshotDir);
           console.log('  Rescue Script Path: ', res.snapshot.rescueScriptPath);
@@ -1402,9 +1420,9 @@ async function executeAction(action, actionArgs = null) {
         const totDelta = (`-${res.totals.reductionPercent}%`).padStart(10);
         console.log(`  TOTAL PER TURN             ${totLeg}  ${totAnir}  ${totDelta}`);
         console.log('================================================================');
-        console.log(`  🚀 Immediate Pre-Fill Reduction:  ${res.totals.savedTokens} tokens saved per turn!`);
-        console.log(`  📈 Projected 50-Turn Savings:    ~${res.totals.savedTokens * 50} tokens freed from KV-Cache`);
-        console.log(`  ⚡ Latency Benefit:              ~3.5x faster Time-To-First-Token (TTFT)\n`);
+        console.log(`  \u{1F680} Immediate Pre-Fill Reduction:  ${res.totals.savedTokens} tokens saved per turn!`);
+        console.log(`  \u{1F4C8} Projected 50-Turn Savings:    ~${res.totals.savedTokens * 50} tokens freed from KV-Cache`);
+        console.log(`  \u26A1 Latency Benefit:              ~3.5x faster Time-To-First-Token (TTFT)\n`);
         break;
       }
 
@@ -1456,7 +1474,7 @@ async function executeAction(action, actionArgs = null) {
           const targetParam = tagToPrune || remaining.join(' ').trim();
           console.log(`\nPruning rule matching '${targetParam}' from Global Tier (~/.gemini/GEMINI.md)...`);
           const res = engine.revokeRule('global', { tag: tagToPrune, ruleQuery: targetParam });
-          console.log(`✅ Successfully pruned ${res.revokedCount} rule(s) from Global Tier.`);
+          console.log(`\u2705 Successfully pruned ${res.revokedCount} rule(s) from Global Tier.`);
           console.log(`  Pruned: ${res.revokedRule}\n`);
           break;
         }
@@ -1466,7 +1484,7 @@ async function executeAction(action, actionArgs = null) {
         if (tagToPrune) {
           console.log(`\nPruning all rules with tag '${tagToPrune}' from family [${familyId}]...`);
           const res = engine.revokeRule(familyId, { tag: tagToPrune });
-          console.log(`✅ Successfully pruned ${res.revokedCount} rule(s) tagged '${tagToPrune}' from [${familyId}].`);
+          console.log(`\u2705 Successfully pruned ${res.revokedCount} rule(s) tagged '${tagToPrune}' from [${familyId}].`);
           console.log(`  Remaining: ${res.remainingRulesCount} active rule(s) in family.\n`);
           break;
         }
@@ -1474,7 +1492,7 @@ async function executeAction(action, actionArgs = null) {
         if (expiredOnly) {
           console.log(`\nPruning all expired rules from family [${familyId}]...`);
           const res = engine.revokeRule(familyId, { expiredOnly: true });
-          console.log(`✅ Successfully pruned ${res.revokedCount} expired rule(s) from [${familyId}].`);
+          console.log(`\u2705 Successfully pruned ${res.revokedCount} expired rule(s) from [${familyId}].`);
           console.log(`  Remaining: ${res.remainingRulesCount} active rule(s) in family.\n`);
           break;
         }
@@ -1482,7 +1500,7 @@ async function executeAction(action, actionArgs = null) {
 
         const rules = engine.listRules(familyId);
         if (rules.length === 0) {
-          console.log(`ℹ️ Family [${familyId}] contains zero active rules.\n`);
+          console.log(`\u2139\uFE0F Family [${familyId}] contains zero active rules.\n`);
           break;
         }
 
@@ -1511,7 +1529,7 @@ async function executeAction(action, actionArgs = null) {
           });
 
           if (!ans || ans.toLowerCase() === 'q') {
-            console.log('❌ Revocation cancelled by operator.\n');
+            console.log('\u274C Revocation cancelled by operator.\n');
             break;
           }
 
@@ -1523,7 +1541,7 @@ async function executeAction(action, actionArgs = null) {
         }
 
         const res = engine.revokeRule(familyId, { ruleIndex, ruleQuery });
-        console.log(`\n✅ Rule Successfully Revoked from [${familyId}]!`);
+        console.log(`\n\u2705 Rule Successfully Revoked from [${familyId}]!`);
         const revokedDesc = res.revokedRule ? (res.revokedRule.vector || res.revokedRule.text) : `${res.revokedCount} rule(s)`;
         console.log(`  Revoked:   ${revokedDesc}`);
         console.log(`  Remaining: ${res.remainingRulesCount} active rule(s) in family.\n`);
@@ -1555,7 +1573,7 @@ async function executeAction(action, actionArgs = null) {
 
         const rules = engine.listRules(familyId);
         if (rules.length === 0) {
-          console.log(`ℹ️ Family [${familyId}] contains zero active rules to edit.\n`);
+          console.log(`\u2139\uFE0F Family [${familyId}] contains zero active rules to edit.\n`);
           break;
         }
 
@@ -1577,7 +1595,7 @@ async function executeAction(action, actionArgs = null) {
           });
 
           if (!ans || ans.toLowerCase() === 'q') {
-            console.log('❌ Edit cancelled by operator.\n');
+            console.log('\u274C Edit cancelled by operator.\n');
             break;
           }
           ruleIndex = parseInt(ans, 10);
@@ -1585,7 +1603,7 @@ async function executeAction(action, actionArgs = null) {
 
         const targetRule = rules.find(r => r.index === ruleIndex);
         if (!targetRule) {
-          console.error(`❌ Error: Rule index ${ruleIndex} not found in family [${familyId}].\n`);
+          console.error(`\u274C Error: Rule index ${ruleIndex} not found in family [${familyId}].\n`);
           break;
         }
 
@@ -1601,12 +1619,12 @@ async function executeAction(action, actionArgs = null) {
         }
 
         if (!newRuleText) {
-          console.log('❌ Edit cancelled: No rule text entered.\n');
+          console.log('\u274C Edit cancelled: No rule text entered.\n');
           break;
         }
 
         const res = engine.editRule(familyId, { ruleIndex, newRuleText });
-        console.log(`\n✅ Rule #${ruleIndex} Successfully Updated in [${familyId}]!`);
+        console.log(`\n\u2705 Rule #${ruleIndex} Successfully Updated in [${familyId}]!`);
         console.log(`  Previous: ${res.previousRule.vector || res.previousRule.text}`);
         console.log(`  Updated:  ${res.updatedRule}\n`);
         break;
@@ -1627,7 +1645,7 @@ async function executeAction(action, actionArgs = null) {
 
         const familyEntries = Object.entries(registry.families || {});
         if (familyEntries.length === 0) {
-          console.log('❌ No governance families found in registry. Create one first using /gov 6 (or /gov cfamily).\n');
+          console.log('\u274C No governance families found in registry. Create one first using /gov 6 (or /gov cfamily).\n');
           break;
         }
 
@@ -1649,7 +1667,7 @@ async function executeAction(action, actionArgs = null) {
           const familyList = [];
           for (const [fId, fam] of familyEntries) {
             const isCurrent = fId === currentFamilyId;
-            console.log(`  [${idx}] ${fam.name} (${fId}) ${isCurrent ? '👈 [CURRENT]' : `[${(fam.workspaces || []).length} workspaces]`}`);
+            console.log(`  [${idx}] ${fam.name} (${fId}) ${isCurrent ? '\u{1F448} [CURRENT]' : `[${(fam.workspaces || []).length} workspaces]`}`);
             familyList.push(fId);
             idx++;
           }
@@ -1664,13 +1682,13 @@ async function executeAction(action, actionArgs = null) {
           });
 
           if (!choice || choice.toLowerCase() === 'q') {
-            console.log('❌ Reassignment cancelled by operator.\n');
+            console.log('\u274C Reassignment cancelled by operator.\n');
             break;
           }
 
           const num = parseInt(choice, 10);
           if (isNaN(num) || num < 1 || num > idx) {
-            console.log('❌ Invalid selection.\n');
+            console.log('\u274C Invalid selection.\n');
             break;
           }
 
@@ -1683,37 +1701,37 @@ async function executeAction(action, actionArgs = null) {
               });
             });
             if (!newFamName) {
-              console.log('❌ Family creation cancelled.\n');
+              console.log('\u274C Family creation cancelled.\n');
               break;
             }
             const created = engine.createFamily(newFamName);
             chosenFamilyId = created.familyId;
-            console.log(`✅ Provisioned new family: [${chosenFamilyId}] (${created.name})`);
+            console.log(`\u2705 Provisioned new family: [${chosenFamilyId}] (${created.name})`);
           } else {
             chosenFamilyId = familyList[num - 1];
           }
         }
 
         if (chosenFamilyId === currentFamilyId) {
-          console.log(`ℹ️ Workspace is already assigned to family [${chosenFamilyId}]. Zero changes made.\n`);
+          console.log(`\u2139\uFE0F Workspace is already assigned to family [${chosenFamilyId}]. Zero changes made.\n`);
           break;
         }
 
         const targetFamilyName = registry.families[chosenFamilyId]?.name || chosenFamilyId;
         const isForceYes = args.some(a => a === '-y' || a === '--yes');
         const confirmed = isForceYes || await askConfirmation(
-          `⚠️ Are you sure you want to reassign this workspace to "${targetFamilyName}"? [y/N]: `,
+          `\u26A0\uFE0F Are you sure you want to reassign this workspace to "${targetFamilyName}"? [y/N]: `,
           false
         );
 
         if (!confirmed) {
-          console.log('\n❌ Reassignment aborted by operator. Zero files modified.\n');
+          console.log('\n\u274C Reassignment aborted by operator. Zero files modified.\n');
           break;
         }
 
         console.log(`\nReassigning workspace to [${chosenFamilyId}]...`);
         const res = engine.switchWorkspaceFamily(targetWs, chosenFamilyId);
-        console.log('✅ Workspace Successfully Reassigned!');
+        console.log('\u2705 Workspace Successfully Reassigned!');
         console.log('  New Family:       ', res.newFamilyId);
         console.log('  Previous Family:  ', res.oldFamilyId || 'None');
         console.log('  Pre-Switch Backup:', res.backupSnapshotId);
@@ -1739,10 +1757,10 @@ async function executeAction(action, actionArgs = null) {
         const emptyFamilies = families.filter(([id, fam]) => !fam.workspaces || fam.workspaces.length === 0);
 
         if (emptyFamilies.length === 0) {
-          console.log('🛡️ Anti-Orphan Protection: No families are eligible for deletion.\n');
+          console.log('\u{1F6E1}\uFE0F Anti-Orphan Protection: No families are eligible for deletion.\n');
           console.log('Every existing governance family currently has active workspaces enrolled:');
           for (const [id, fam] of families) {
-            console.log(`  • ${fam.name} (${id}): ${(fam.workspaces || []).length} active workspace(s)`);
+            console.log(`  \u2022 ${fam.name} (${id}): ${(fam.workspaces || []).length} active workspace(s)`);
             if (fam.workspaces && fam.workspaces.length > 0) {
               for (const ws of fam.workspaces.slice(0, 3)) {
                 console.log(`    - ${ws}`);
@@ -1764,7 +1782,7 @@ async function executeAction(action, actionArgs = null) {
           if (match) {
             targetFamId = match[0];
           } else if (registry.families[directCand]) {
-            console.log(`\n❌ Anti-Orphan Safeguard: Cannot delete family '${directCand}' because it has active workspaces attached.\n`);
+            console.log(`\n\u274C Anti-Orphan Safeguard: Cannot delete family '${directCand}' because it has active workspaces attached.\n`);
             break;
           }
         }
@@ -1786,13 +1804,13 @@ async function executeAction(action, actionArgs = null) {
           });
 
           if (!choice || choice.toLowerCase() === 'q') {
-            console.log('❌ Deletion cancelled by operator.\n');
+            console.log('\u274C Deletion cancelled by operator.\n');
             break;
           }
 
           const num = parseInt(choice, 10);
           if (isNaN(num) || num < 1 || num > emptyFamilies.length) {
-            console.log('❌ Invalid selection.\n');
+            console.log('\u274C Invalid selection.\n');
             break;
           }
 
@@ -1802,17 +1820,17 @@ async function executeAction(action, actionArgs = null) {
         const targetFam = registry.families[targetFamId];
         const isForceYes = args.some(a => a === '-y' || a === '--yes');
         const confirmed = isForceYes || await askConfirmation(
-          `⚠️ Are you sure you want to permanently delete the family "${targetFam.name}" (${targetFamId})? [y/N]: `,
+          `\u26A0\uFE0F Are you sure you want to permanently delete the family "${targetFam.name}" (${targetFamId})? [y/N]: `,
           false
         );
 
         if (!confirmed) {
-          console.log('\n❌ Deletion aborted by operator. Zero files modified.\n');
+          console.log('\n\u274C Deletion aborted by operator. Zero files modified.\n');
           break;
         }
 
         const res = engine.deleteFamily(targetFamId);
-        console.log(`\n✅ ${res.message}\n`);
+        console.log(`\n\u2705 ${res.message}\n`);
         break;
       }
 
@@ -1823,7 +1841,7 @@ async function executeAction(action, actionArgs = null) {
         console.log('\n================================================================');
         console.log('             RENAME FAMILY DISPLAY TITLE (/gov 15)              ');
         console.log('================================================================');
-        console.log('ℹ️ Invariant Safeguard: Renaming modifies only the human display title');
+        console.log('\u2139\uFE0F Invariant Safeguard: Renaming modifies only the human display title');
         console.log('   and metadata. The semantic slug and vault directory remain 100% untouched.\n');
 
         if (families.length === 0) {
@@ -1859,13 +1877,13 @@ async function executeAction(action, actionArgs = null) {
           });
 
           if (!choice || choice.toLowerCase() === 'q') {
-            console.log('❌ Renaming cancelled by operator.\n');
+            console.log('\u274C Renaming cancelled by operator.\n');
             break;
           }
 
           const num = parseInt(choice, 10);
           if (isNaN(num) || num < 1 || num > families.length) {
-            console.log('❌ Invalid selection.\n');
+            console.log('\u274C Invalid selection.\n');
             break;
           }
 
@@ -1886,23 +1904,23 @@ async function executeAction(action, actionArgs = null) {
         }
 
         if (!newTitle) {
-          console.log('❌ Renaming cancelled: Empty title provided.\n');
+          console.log('\u274C Renaming cancelled: Empty title provided.\n');
           break;
         }
 
         const isForceYes = args.some(a => a === '-y' || a === '--yes');
         const confirmed = isForceYes || await askConfirmation(
-          `⚠️ Are you sure you want to rename "${targetFam.name}" to "${newTitle}"? (Slug "${targetFamId}" remains invariant) [y/N]: `,
+          `\u26A0\uFE0F Are you sure you want to rename "${targetFam.name}" to "${newTitle}"? (Slug "${targetFamId}" remains invariant) [y/N]: `,
           false
         );
 
         if (!confirmed) {
-          console.log('\n❌ Renaming aborted by operator. Zero files modified.\n');
+          console.log('\n\u274C Renaming aborted by operator. Zero files modified.\n');
           break;
         }
 
         const res = engine.renameFamilyDisplay(targetFamId, newTitle);
-        console.log(`\n✅ Family Display Title Successfully Renamed!`);
+        console.log(`\n\u2705 Family Display Title Successfully Renamed!`);
         console.log('  Family Slug:     ', res.familyId, '(Invariant)');
         console.log('  Previous Title:  ', res.oldDisplayName);
         console.log('  New Title:       ', res.newDisplayName);
@@ -1916,20 +1934,20 @@ async function executeAction(action, actionArgs = null) {
         console.log(`\nChecking hardlink integrity for workspace '${path.resolve(wsPath)}'...`);
         const integrity = engine.checkLinkIntegrity(wsPath);
         if (!integrity.isEnrolled) {
-          console.error(`❌ Workspace '${path.resolve(wsPath)}' is not enrolled in a governance family.`);
+          console.error(`\u274C Workspace '${path.resolve(wsPath)}' is not enrolled in a governance family.`);
           console.log('Run "/gov 3" to enrol this workspace.\n');
           break;
         }
 
         if (integrity.isLinked) {
-          console.log(`🟢 Hardlink is already intact and synchronised (nlink=${integrity.nlink}).\n`);
+          console.log(`\u{1F7E2} Hardlink is already intact and synchronised (nlink=${integrity.nlink}).\n`);
           break;
         }
 
-        console.log(`🔴 Severed or decoupled link detected (${integrity.reason}, nlink=${integrity.nlink}).`);
+        console.log(`\u{1F534} Severed or decoupled link detected (${integrity.reason}, nlink=${integrity.nlink}).`);
         console.log('Re-establishing physical hardlink to governance vault...');
         const healRes = engine.healWorkspaceLink(wsPath);
-        console.log('✅ Physical hardlink successfully re-established!');
+        console.log('\u2705 Physical hardlink successfully re-established!');
         console.log(`  Link Type:       ${healRes.linkResult.type}`);
         console.log(`  Pre-Heal Backup: ${healRes.backupSnapshotId}\n`);
         break;
@@ -1959,28 +1977,28 @@ async function executeAction(action, actionArgs = null) {
 
         console.log('\n--- Cross-Tier Redundancies & Token Bleed ---');
         if (report.crossTierRedundancies.length > 0) {
-          console.log(`⚠️ Shadowed Global Directives (${report.crossTierRedundancies.length}):`);
+          console.log(`\u26A0\uFE0F Shadowed Global Directives (${report.crossTierRedundancies.length}):`);
           for (const red of report.crossTierRedundancies) {
-            console.log(`  • [${red.familyId}] Index ${red.ruleIndex}: ${red.vector} -> ${red.reason}`);
+            console.log(`  \u2022 [${red.familyId}] Index ${red.ruleIndex}: ${red.vector} -> ${red.reason}`);
           }
         } else {
-          console.log('✅ Zero redundant global shadowing detected.');
+          console.log('\u2705 Zero redundant global shadowing detected.');
         }
 
         if (report.expiredRules.length > 0) {
-          console.log(`\n⏳ Expired TTL Rules (${report.expiredRules.length}):`);
+          console.log(`\n\u23F3 Expired TTL Rules (${report.expiredRules.length}):`);
           for (const exp of report.expiredRules) {
-            console.log(`  • [${exp.familyId}] Index ${exp.ruleIndex}: ${exp.vector} (TTL: ${exp.ttl})`);
+            console.log(`  \u2022 [${exp.familyId}] Index ${exp.ruleIndex}: ${exp.vector} (TTL: ${exp.ttl})`);
           }
         }
 
         if (report.decoupledWorkspaces.length > 0) {
-          console.log(`\n🔴 Decoupled Workspaces (${report.decoupledWorkspaces.length}):`);
+          console.log(`\n\u{1F534} Decoupled Workspaces (${report.decoupledWorkspaces.length}):`);
           for (const dec of report.decoupledWorkspaces) {
-            console.log(`  • [${dec.familyId}] ${dec.workspacePath} (Link type: ${dec.linkType})`);
+            console.log(`  \u2022 [${dec.familyId}] ${dec.workspacePath} (Link type: ${dec.linkType})`);
           }
         } else {
-          console.log('\n🟢 All enrolled workspaces verified synchronised.');
+          console.log('\n\u{1F7E2} All enrolled workspaces verified synchronised.');
         }
 
         console.log('\n================================================================');
@@ -1994,10 +2012,10 @@ async function executeAction(action, actionArgs = null) {
         if (autoHeal) {
           console.log(`\nRemediation Actions Executed (${report.healedActions.length}):`);
           for (const act of report.healedActions) {
-            console.log(`  ✓ ${act}`);
+            console.log(`  \u2713 ${act}`);
           }
         } else if (report.crossTierRedundancies.length > 0 || report.expiredRules.length > 0 || report.decoupledWorkspaces.length > 0) {
-          console.log('\n💡 Run "/gov 17 --heal" to autonomously prune redundancies and re-synchronise copies.');
+          console.log('\n\u{1F4A1} Run "/gov 17 --heal" to autonomously prune redundancies and re-synchronise copies.');
         }
         console.log('================================================================\n');
         break;
@@ -2020,14 +2038,14 @@ async function runInteractiveStudio() {
   const integrity = engine.checkLinkIntegrity(currentWs);
   if (integrity.isEnrolled && !integrity.isLinked) {
     console.log('\n================================================================');
-    console.log('       ⚠️ AUTONOMOUS GOVERNANCE WATCHDOG: LINK SEVERED          ');
+    console.log('       \u26A0\uFE0F AUTONOMOUS GOVERNANCE WATCHDOG: LINK SEVERED          ');
     console.log('================================================================');
     console.log(`Workspace '${currentWs}' is decoupled from family [${integrity.familyId}].`);
     console.log(`Reason: ${integrity.reason} (nlink=${integrity.nlink})`);
     const shouldHeal = await askConfirmation('Re-establish hardlink synchronisation now? [Y/n]: ', true);
     if (shouldHeal) {
       const healRes = engine.healWorkspaceLink(currentWs);
-      console.log(`✅ Hardlink restored! Pre-heal backup: ${healRes.backupSnapshotId}\n`);
+      console.log(`\u2705 Hardlink restored! Pre-heal backup: ${healRes.backupSnapshotId}\n`);
     }
   }
 
@@ -2035,8 +2053,8 @@ async function runInteractiveStudio() {
     ? `${resolved.familyId} (${resolved.family.name})`
     : (resolved && resolved.isUnmanaged ? 'Unmanaged Sandbox' : 'Unregistered');
   const linkStatusStr = !integrity.isEnrolled
-    ? '⚪ Not Enrolled'
-    : (integrity.isLinked ? `🟢 INTACT (Hardlink synchronised, nlink=${integrity.nlink})` : '🔴 DECOUPLED');
+    ? '\u26AA Not Enrolled'
+    : (integrity.isLinked ? `\u{1F7E2} INTACT (Hardlink synchronised, nlink=${integrity.nlink})` : '\u{1F534} DECOUPLED');
 
   console.log(`
 ================================================================
@@ -2129,7 +2147,7 @@ async function run() {
     const suggestion = findClosestAction(cmd);
     if (suggestion) {
       if (process.stdin.isTTY) {
-        console.log(`\n💡 Action '${rawCmd}' not recognised.`);
+        console.log(`\n\u{1F4A1} Action '${rawCmd}' not recognised.`);
         const proceed = await askConfirmation(`Did you mean '/gov ${suggestion.action}'? [Y/n]: `, true);
         if (proceed) {
           action = suggestion.action;
@@ -2138,7 +2156,7 @@ async function run() {
           process.exit(1);
         }
       } else {
-        console.error(`\n❌ Unknown action: "${rawCmd}". Did you mean "/gov ${suggestion.action}"?`);
+        console.error(`\n\u274C Unknown action: "${rawCmd}". Did you mean "/gov ${suggestion.action}"?`);
         console.error(`Run "/gov ?" for help.\n`);
         process.exit(1);
       }
@@ -2152,7 +2170,7 @@ async function run() {
     await executeAction(action, args);
     process.exit(0);
   } catch (err) {
-    console.error(`\n❌ Error: ${err.message}\n`);
+    console.error(`\n\u274C Error: ${err.message}\n`);
     process.exit(1);
   }
 }
@@ -2160,7 +2178,7 @@ async function run() {
 const isDirectCliExecution = require.main === module || !require.main || module.id === '[stdin]';
 if (isDirectCliExecution) {
   run().catch((err) => {
-    console.error(`\n❌ Fatal Error: ${err.message}\n`);
+    console.error(`\n\u274C Fatal Error: ${err.message}\n`);
     process.exit(1);
   });
 }

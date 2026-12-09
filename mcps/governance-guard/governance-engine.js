@@ -394,18 +394,34 @@ function isWorkspaceRegistered(workspacePath) {
 }
 
 function setWorkspaceUnmanaged(workspacePath) {
+  if (!workspacePath || typeof workspacePath !== 'string' || !workspacePath.trim()) {
+    throw new Error('Workspace path is required and cannot be empty or whitespace.');
+  }
   const registry = loadRegistry();
-  const normalizedWs = path.normalize(path.resolve(workspacePath)).toLowerCase();
+  const resolvedWs = normaliseWorkspacePath(workspacePath);
+  const normalizedWs = resolvedWs.toLowerCase();
   if (!registry.workspaces) registry.workspaces = {};
+  for (const existingKey of Object.keys(registry.workspaces)) {
+    if (normaliseWorkspacePath(existingKey).toLowerCase() === normalizedWs && existingKey !== normalizedWs) {
+      delete registry.workspaces[existingKey];
+    }
+  }
   registry.workspaces[normalizedWs] = {
     status: 'unmanaged',
-    path: path.resolve(workspacePath),
+    path: resolvedWs,
     optedOutAt: new Date().toISOString()
   };
+  if (registry.families) {
+    for (const fam of Object.values(registry.families)) {
+      if (fam && Array.isArray(fam.workspaces)) {
+        fam.workspaces = fam.workspaces.filter(w => normaliseWorkspacePath(w).toLowerCase() !== normalizedWs);
+      }
+    }
+  }
   saveRegistry(registry);
   return {
     success: true,
-    workspacePath: path.resolve(workspacePath),
+    workspacePath: resolvedWs,
     status: 'unmanaged'
   };
 }
@@ -438,7 +454,11 @@ function extractAnirTokens(content) {
 
   if (!content) return createResult();
 
-  const lines = String(content).split(/\r?\n/);
+  const strippedContent = String(content).replace(
+    /<!--\s*BEGIN_PLANNING_GUARD_INVARIANTS\s*-->[\s\S]*?<!--\s*END_PLANNING_GUARD_INVARIANTS\s*-->/gi,
+    ''
+  );
+  const lines = strippedContent.split(/\r?\n/);
   for (const line of lines) {
     const match = line.match(/\[([A-Z0-9_]+):\s*([^\]]+)\]/);
     if (!match) continue;
@@ -627,37 +647,51 @@ function compileToAnir(ruleText, phase = 'DURING', options = {}) {
   let mandatory = [];
   let prohibited = [];
 
-  let posClause = clean;
-  const semiZeroMatch = clean.match(/^(.*?);\s*(?:zero|no|without|never|prohibit\w*|forbid\w*|do\s+not(?:\s+market|\s+expose|\s+push|\s+use)?)\s+(.+)$/i);
-  if (semiZeroMatch) {
-    posClause = semiZeroMatch[1].trim();
-    const negItems = semiZeroMatch[2].split(/,|(?:\s+or\s+)|(?:\s+and\s+)/i).map(s => s.trim()).filter(Boolean);
-    for (const item of negItems) {
-      const tok = item.toUpperCase().replace(/[^A-Z0-9_]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
-      if (tok && tok !== 'ZERO') prohibited.push(tok);
-    }
-  }
+  const clauses = clean.split(/;/).map(c => c.trim()).filter(Boolean);
+  const positiveClauses = [];
+  const negLeadRe = /^(?:zero|no|without|never|prohibit\w*|forbid\w*|avoid\w*|ban\w*|do\s+not(?:\s+(?:market|expose|push|use))?)\b/i;
 
-  // Extract mandatory
-  if (/\b(?:always|strictly|mandate|require|use|enforce|have\s+to|must|shall)\b/i.test(posClause)) {
-    const matches = posClause.match(/\b(?:use|enforce|mandate|require|have\s+to|must|shall)\b\s+(?:strictly\s+)?([A-Za-z0-9_.\- ()/]+?)(?:\s+(?:exclusively|only|instead|over|rather\s+than\b|and\s+(?:prohibit\w*|forbid\w*|avoid|never|do\s+not\b))|[.;,:]|$)/i);
-    if (matches && matches[1]) {
-      mandatory.push(matches[1].trim().toUpperCase().replace(/[^A-Z0-9_]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, ''));
-    }
-  }
-
-  // Extract prohibited with strict word boundaries
-  if (/\b(?:never|prohibit\w*|forbid\w*|avoid\w*|do\s+not|ban\w*|prevent\w*|instead\s+of|over)\b/i.test(clean)) {
-    const pMatches = clean.match(/\b(?:never|prohibit\w*|forbid\w*|avoid\w*|do\s+not(?:\s+use)?|ban\w*|prevent\w*|instead\s+of|over)\b(?:\s+(?:of|the\s+usage\s+of|using))?\s+([A-Za-z0-9_.\- ]+?)(?:\s+\b(?:across|in|for)\b|[.;,]|$)/i);
-    if (pMatches && pMatches[1]) {
-      const pTok = pMatches[1].trim().toUpperCase().replace(/[^A-Z0-9_]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
-      if (!prohibited.includes(pTok)) {
-        prohibited.push(pTok);
+  for (const clause of clauses) {
+    const isNegLed = negLeadRe.test(clause);
+    if (!isNegLed) {
+      positiveClauses.push(clause);
+      if (/\b(?:always|strictly|mandate|require|use|enforce|have\s+to|must|shall)\b/i.test(clause)) {
+        const matches = clause.match(/\b(?:use|enforce|mandate|require|have\s+to|must|shall)\b\s+(?:strictly\s+)?([A-Za-z0-9_.\- ()/]+?)(?:\s+(?:exclusively|only|instead|over|rather\s+than\b|and\s+(?:prohibit\w*|forbid\w*|avoid|never|do\s+not\b))|[.;,:]|$)/i);
+        if (matches && matches[1]) {
+          const mTok = matches[1].trim().toUpperCase().replace(/[^A-Z0-9_]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
+          if (mTok && !mandatory.includes(mTok)) mandatory.push(mTok);
+        }
+      }
+      if (/\b(?:never|prohibit\w*|forbid\w*|avoid\w*|do\s+not|ban\w*|prevent\w*|instead\s+of|over)\b/i.test(clause)) {
+        const pMatches = clause.match(/\b(?:never(?:\s+use)?|prohibit\w*|forbid\w*|avoid\w*|do\s+not(?:\s+use)?|ban\w*|prevent\w*|instead\s+of|over)\b(?:\s+(?:of|the\s+usage\s+of|using|use\b))?\s+([A-Za-z0-9_.\- ()/]+?)(?:\s+\b(?:across|in|for)\b|[.;,]|$)/i);
+        if (pMatches && pMatches[1]) {
+          const negItems = pMatches[1].split(/,\s*(?:or\s+|and\s+)?|(?:\s+or\s+)|(?:\s+and\s+)/i).map(s => s.trim()).filter(Boolean);
+          for (const item of negItems) {
+            const pTok = item.toUpperCase().replace(/[^A-Z0-9_]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
+            if (pTok && pTok !== 'ZERO' && !prohibited.includes(pTok)) {
+              prohibited.push(pTok);
+            }
+          }
+        }
+      }
+    } else {
+      const nMatches = clause.match(/^(?:zero|no|without|never(?:\s+use)?|prohibit\w*|forbid\w*|avoid\w*|ban\w*|do\s+not(?:\s+(?:market|expose|push|use))?)\b(?:\s+(?:of|the\s+usage\s+of|using|use\b))?\s+([A-Za-z0-9_.\- ()/]+?)(?:\s+\b(?:across|in|for)\b|[.;]|$)/i);
+      if (nMatches && nMatches[1]) {
+        const negItems = nMatches[1].split(/,\s*(?:or\s+|and\s+)?|(?:\s+or\s+)|(?:\s+and\s+)/i).map(s => s.trim()).filter(Boolean);
+        for (const item of negItems) {
+          const strippedItem = item.replace(/^(?:never(?:\s+use)?|do\s+not(?:\s+use)?|forbid\w*|prohibit\w*|avoid\w*|ban\w*)\s+/i, '').trim();
+          const pTok = strippedItem.toUpperCase().replace(/[^A-Z0-9_]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
+          if (pTok && pTok !== 'ZERO' && !prohibited.includes(pTok)) {
+            prohibited.push(pTok);
+          }
+        }
       }
     }
   }
 
-  if (mandatory.length === 0 && (prohibited.length === 0 || semiZeroMatch)) {
+  const posClause = positiveClauses.join(' ').trim();
+
+  if (mandatory.length === 0 && (prohibited.length === 0 || positiveClauses.length > 0)) {
     const negPrefixMatch = clean.match(/^\*?(?:Negative Constraint|Prohibited|Negative)\*?:\s*(.*)$/i);
     const posPrefixMatch = clean.match(/^\*?(?:Positive Mandate|Mandatory|Positive)\*?:\s*(.*)$/i);
     if (negPrefixMatch) {
@@ -665,7 +699,7 @@ function compileToAnir(ruleText, phase = 'DURING', options = {}) {
       const token = stripped.replace(/[^A-Za-z0-9_]/g, '_').replace(/_+/g, '_').toUpperCase().replace(/^_+|_+$/g, '');
       if (token) prohibited.push(token);
     } else {
-      let targetText = posPrefixMatch ? posPrefixMatch[1].trim() : posClause;
+      let targetText = posPrefixMatch ? posPrefixMatch[1].trim() : (posClause || clean);
       targetText = targetText.replace(/^[-*+]\s+/, '').replace(/^\*\*[^*]+\*\*:\s*/, '');
       let words = targetText.split(/\s+/);
       if (words.length > 8) {
@@ -684,6 +718,16 @@ function compileToAnir(ruleText, phase = 'DURING', options = {}) {
       return `${domain}_SAFETY_BOUNDARY_INVARIANT`;
     }
     return tok;
+  });
+
+  // Deduplicate mandatory and prohibited tokens case-insensitively and strip redundant wrapper tokens
+  mandatory = [...new Set(mandatory.map(t => String(t || '').trim().toUpperCase()).filter(Boolean))];
+  const normProh = [...new Set(prohibited.map(t => String(t || '').trim().toUpperCase()).filter(Boolean))];
+  const prohSet = new Set(normProh);
+  prohibited = normProh.filter(tok => {
+    const bareMatch = tok.match(/^(?:USE|USING|NO|ZERO|NEVER|DO_NOT|PROHIBIT|FORBID|AVOID)_(.+)$/);
+    if (bareMatch && bareMatch[1] && prohSet.has(bareMatch[1])) return false;
+    return true;
   });
 
   // Handle TTL and TAG metadata
@@ -799,15 +843,13 @@ function adaptRuleForAgent(rawRuleOrVector, options = {}) {
 
 function compressPlanningGuardInvariants(footerBlock) {
   const raw = String(footerBlock || '').trim();
-  if (!raw.includes('<!-- BEGIN_PLANNING_GUARD_INVARIANTS -->')) return raw;
-  return [
-    '<!-- BEGIN_PLANNING_GUARD_INVARIANTS -->',
-    '# RFC-003 v3.3.0 ANIR-PLAN PROTOCOL (PURE GOOGLE NEON -> HYDROGEN 3-TIER ROUTER)',
-    '[PLAN: CPLAN_AUTHOR_GEMINI_4_NEON_HIGH_OR_OPTIN_NEON_XHIGH&SINGLE_CALL_PLAN_CONTENT&BLIND_SPOT_SECTION ("Blind-Spot / Edge-Case Countermeasures")&MAX_3_CODE_FILES_PER_STEP&MAX_3_CONTIGUOUS_PHASES !EDIT_ON_CPLAN !RETIRED_CARBON_ARGON_FLASH_CLAUDE_DROPDOWN !PROSE_CODE_FENCE_OVER_60_LINES !KV_CACHE_PING_PONG]',
-    '[EXEC: THREE_TIER_ROUTER (NEON_HIGH | HYDROGEN_XHIGH | HYDROGEN_HIGH)&NEON_HIGH_STAGE2_EXCLUSIVELY_ON_NEON_HIGH_STEPS&UNINTERRUPTED_HYDROGEN_SPRINT&TWO_STRIKE_ESCALATION_LADDER&STOP_ON_CPLAN_AWAITING_APPROVAL&EXPLICIT_HUMAN_CMD ("go" | "go <N>" | "go all" | "sprint" | "proceed" | "execute")&AUTO_VERIFY_HMAC_V2 !SYNTHETIC_APPROVAL !NEON_XHIGH_IN_STAGE_2 !NEON_HIGH_ON_HYDROGEN_STEPS !SUBAGENT_PRO_NEON_CARBON_ARGON_OR_NON_BROWSER_FLASH]',
-    '[FASTPATH: DB_ERROR_LOG_MAX_3_NON_DESTRUCTIVE_FILES !DROP_TABLE !TRUNCATE !DROP_COLUMN] [PF1: DEPLOY_LIVE_AND_SYNC_ALL_GISTS_FINAL_STEP (sync_all_gists.js)] [SHIELD: RFC002_V250_NEON_HYDROGEN_BUDGETS&MIGRATE_AT_160KB&ARTEFACT_SPELLING]',
-    '<!-- END_PLANNING_GUARD_INVARIANTS -->'
-  ].join('\n');
+  if (
+    raw.includes('<!-- BEGIN_PLANNING_GUARD_INVARIANTS -->') &&
+    raw.includes('<!-- END_PLANNING_GUARD_INVARIANTS -->')
+  ) {
+    return raw;
+  }
+  return raw;
 }
 
 function formatCanonicalAnir(anirContent, options = {}) {
@@ -989,7 +1031,7 @@ function checkDomainFamilyMismatch(candidateText, familyId, phase = 'DURING') {
   }
 
   if (isMismatch) {
-    const warning = `⚠️ [Misrouted Directive Sentinel] Rule domain [${domain}] appears misaligned with target family '${familyId}' (${familyName}). ${reason} (Recommended target: '${recommendedFamilyId}')`;
+    const warning = `\u26A0\uFE0F [Misrouted Directive Sentinel] Rule domain [${domain}] appears misaligned with target family '${familyId}' (${familyName}). ${reason} (Recommended target: '${recommendedFamilyId}')`;
     return {
       isMismatch: true,
       domain,
@@ -1009,6 +1051,10 @@ function checkDomainFamilyMismatch(candidateText, familyId, phase = 'DURING') {
   };
 }
 
+function escapePolarityRegex(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 const _polarityRegexCache = new Map();
 
 function isPolarityContradiction(mand, proh, domain = null) {
@@ -1016,11 +1062,12 @@ function isPolarityContradiction(mand, proh, domain = null) {
   const cleanM = String(mand).replace(/^_+|_+$/g, '');
   const cleanP = String(proh).replace(/^_+|_+$/g, '');
   if (cleanM === cleanP) return true;
+  const escapedP = escapePolarityRegex(cleanP);
 
   // If cleanM contains cleanP preceded by an anti/refactor/purge modifier, it is NOT mandating cleanP
   let antiRegex = _polarityRegexCache.get(`anti_${cleanP}`);
   if (!antiRegex) {
-    antiRegex = new RegExp(`(?:ZERO|NO|WITHOUT|ANTI|AVOID|PROHIBIT\\w*|BAN\\w*|PREVENT\\w*|BLOCK\\w*|REFACTOR\\w*|REMOVE\\w*|DELETE\\w*|PURGE\\w*|STRIP\\w*|ERADICAT\\w*)_+(?:LEGACY_)?${cleanP}`, 'i');
+    antiRegex = new RegExp(`(?:ZERO|NO|WITHOUT|ANTI|AVOID|PROHIBIT\\w*|BAN\\w*|PREVENT\\w*|BLOCK\\w*|REFACTOR\\w*|REMOVE\\w*|DELETE\\w*|PURGE\\w*|STRIP\\w*|ERADICAT\\w*)_+(?:LEGACY_)?${escapedP}`, 'i');
     _polarityRegexCache.set(`anti_${cleanP}`, antiRegex);
   }
   if (antiRegex.test(cleanM)) return false;
@@ -1028,7 +1075,7 @@ function isPolarityContradiction(mand, proh, domain = null) {
   // If cleanM is a positive mandate of cleanP (e.g. USE_JQUERY, MANDATORY_JQUERY, GIT_COMMIT, or cleanP itself)
   let posRegex = _polarityRegexCache.get(`pos_${cleanP}`);
   if (!posRegex) {
-    posRegex = new RegExp(`^(?:USE|MANDAT\\w*|ENFORCE|REQUIRE|ENABLE|ALWAYS)?_*${cleanP}(?:_.*)?$`, 'i');
+    posRegex = new RegExp(`^(?:USE|MANDAT\\w*|ENFORCE|REQUIRE|ENABLE|ALWAYS)?_*${escapedP}(?:_.*)?$`, 'i');
     _polarityRegexCache.set(`pos_${cleanP}`, posRegex);
   }
   if (posRegex.test(cleanM)) return true;
@@ -1120,20 +1167,20 @@ function generateDecompositionRecipe(text, familyId, phase, defects) {
 function formatPedagogicalReport(text, familyId, defects, recipe) {
   const lines = [
     '================================================================================',
-    '  🚨 GOVERNANCE RULE PROPOSAL REJECTED: PEDAGOGICAL INTAKE GATE',
+    '  \u{1F6A8} GOVERNANCE RULE PROPOSAL REJECTED: PEDAGOGICAL INTAKE GATE',
     '================================================================================',
     ''
   ];
 
   defects.forEach((d, idx) => {
     lines.push(`[Defect ${idx + 1}]: ${d.name}`);
-    lines.push(`  • Context: "${text}"`);
-    lines.push(`  • Rationale: ${d.why}`);
+    lines.push(`  \u2022 Context: "${text}"`);
+    lines.push(`  \u2022 Rationale: ${d.why}`);
     lines.push('');
   });
 
   lines.push('--------------------------------------------------------------------------------');
-  lines.push('💡 HOW TO STRUCTURE THIS RULE PROPERLY (Canonical Decomposition):');
+  lines.push('\u{1F4A1} HOW TO STRUCTURE THIS RULE PROPERLY (Canonical Decomposition):');
   lines.push('--------------------------------------------------------------------------------');
   lines.push('');
   lines.push('Decompose your proposed directive into discrete, atomic rules:');
@@ -1141,9 +1188,9 @@ function formatPedagogicalReport(text, familyId, defects, recipe) {
 
   recipe.suggestions.forEach((s, idx) => {
     lines.push(`Rule ${idx + 1} (${s.archetype}):`);
-    lines.push(`  • Proposed Prose: "${s.prose}"`);
-    lines.push(`  • Target Domain:  [${s.domain}] (Phase: ${s.phase})`);
-    lines.push(`  • Action:         ${s.command}`);
+    lines.push(`  \u2022 Proposed Prose: "${s.prose}"`);
+    lines.push(`  \u2022 Target Domain:  [${s.domain}] (Phase: ${s.phase})`);
+    lines.push(`  \u2022 Action:         ${s.command}`);
     lines.push('');
   });
 
@@ -1755,7 +1802,9 @@ function checkLinkIntegrity(workspacePath, targetFile = 'AGENTS.md', autoHeal = 
             backupSnapshotId: healRes.backupSnapshotId
           };
         }
-      } catch (_) {}
+      } catch (healErr) {
+        void healErr;
+      }
     }
 
     return {
@@ -2666,8 +2715,8 @@ function createEmergencyArchive(customDestDir = null, keepCount = 5) {
     'A complete snapshot of your Governance Vault and rule history   ',
     'was automatically preserved prior to teardown/purge:            ',
     '',
-    `  📁 Archive: ${archivePath}`,
-    `  📦 Size:    ${(compressed.length / 1024).toFixed(2)} KB (Compressed)`,
+    `  \u{1F4C1} Archive: ${archivePath}`,
+    `  \u{1F4E6} Size:    ${(compressed.length / 1024).toFixed(2)} KB (Compressed)`,
     '',
     'You can inspect or restore this snapshot at any time.           ',
     '================================================================'
@@ -2754,14 +2803,29 @@ function uninstall() {
 }
 
 function initWorkspace(workspacePath, familyId, targetFile = 'AGENTS.md', options = {}) {
+  if (!workspacePath || typeof workspacePath !== 'string' || !workspacePath.trim()) {
+    throw new Error('Workspace path is required.');
+  }
   const resolvedWs = path.resolve(workspacePath);
+  if (path.parse(resolvedWs).root === resolvedWs) {
+    throw new Error(`Drive-root protection barrier: cannot initialise workspace at filesystem root '${resolvedWs}'.`);
+  }
   const normalizedWs = path.normalize(resolvedWs).toLowerCase();
-  const registry = loadRegistry();
+  const registry = (options && options.registry) || loadRegistry();
 
   if (registry.workspaces && registry.workspaces[normalizedWs]) {
     const existingFam = registry.workspaces[normalizedWs].familyId;
     throw new Error(`Collision Error: Workspace '${resolvedWs}' is already registered under family '${existingFam}'.`);
   }
+
+  const family = registry.families ? registry.families[familyId] : null;
+  if (!family) {
+    const closest = findClosestFamily(familyId, registry);
+    const suggestion = closest ? ` Did you mean '${closest}'?` : '';
+    throw new Error(`Family '${familyId}' does not exist.${suggestion}`);
+  }
+
+  resolveSyncMode(options && (options.syncMode || options.sync_mode));
 
   if (!fs.existsSync(resolvedWs)) {
     fs.mkdirSync(resolvedWs, { recursive: true });
@@ -2780,7 +2844,17 @@ function enrolWorkspace(workspacePath, familyId, targetFile = 'AGENTS.md', optio
     throw new Error(`Family '${familyId}' does not exist.${suggestion}`);
   }
 
+  if (!workspacePath || typeof workspacePath !== 'string' || !workspacePath.trim()) {
+    throw new Error('Workspace path is required.');
+  }
   const resolvedWs = normaliseWorkspacePath(workspacePath);
+  if (!fs.existsSync(resolvedWs)) {
+    if (options && options.createIfMissing === true) {
+      fs.mkdirSync(resolvedWs, { recursive: true });
+    } else {
+      throw new Error(`Workspace directory does not exist: '${resolvedWs}'. Create it first or pass createIfMissing: true.`);
+    }
+  }
   const normalizedWs = resolvedWs.toLowerCase();
   const syncMode = resolveSyncMode(options && (options.syncMode || options.sync_mode));
 
@@ -2855,6 +2929,9 @@ function enrolWorkspace(workspacePath, familyId, targetFile = 'AGENTS.md', optio
 }
 
 function switchWorkspaceFamily(workspacePath, newFamilyId, targetFile = 'AGENTS.md', options = {}) {
+  if (!workspacePath || typeof workspacePath !== 'string' || !workspacePath.trim()) {
+    throw new Error('Workspace path is required.');
+  }
   const registry = loadRegistry();
   const resolvedWs = normaliseWorkspacePath(workspacePath);
   const normalizedWs = resolvedWs.toLowerCase();
@@ -2901,10 +2978,12 @@ function switchWorkspaceFamily(workspacePath, newFamilyId, targetFile = 'AGENTS.
   const targetFilePath = path.join(resolvedWs, targetFile);
   try {
     fs.rmSync(targetFilePath, { force: true, recursive: true });
-  } catch (_) {
+  } catch (rmErr) {
+    void rmErr;
     try {
       fs.unlinkSync(targetFilePath);
-    } catch (_) {
+    } catch (unlinkErr) {
+      void unlinkErr;
       fs.writeFileSync(targetFilePath, '', 'utf8');
     }
   }
@@ -2972,7 +3051,7 @@ function syncAtomicCopyWorkspaces(familyId) {
           const targetPath = path.join(wsKey, wsData.targetFile || 'AGENTS.md');
           if (fs.existsSync(wsKey)) {
             if (wsData.linkType === 'copy-hash') {
-              try { fs.chmodSync(targetPath, 0o666); } catch (_) {}
+              try { fs.chmodSync(targetPath, 0o666); } catch (chmodErr) { void chmodErr; }
               fs.copyFileSync(rulesPath, targetPath);
             } else {
               safeGovernanceWrite(targetPath, fullContent, false);
@@ -3219,13 +3298,19 @@ function commitScopedRule(ruleText, options = {}) {
 }
 
 function simulateRuleCommit(familyId, ruleText, phase = 'DURING', options = {}) {
-  const validation = validateRule(ruleText, familyId, phase);
+  const validation = validateRule(ruleText, familyId, phase, null, options);
   if (!validation.isValid) {
+    if (validation.isPedagogicalRejection) {
+      throw new Error(`Pre-Commit Validation Failed: Rule rejected by Pedagogical Intake Gate.\n\n${validation.pedagogicalReport}`);
+    }
     if (validation.hasConflict) {
       throw new Error(`Pre-Commit Validation Failed: ${validation.conflictReason}`);
     }
     if (validation.isRedundant) {
       throw new Error(`Pre-Commit Validation Failed: Proposed rule is redundant (already enforced).`);
+    }
+    if (validation.error) {
+      throw new Error(`Pre-Commit Validation Failed: ${validation.error}`);
     }
   }
 
@@ -3283,6 +3368,89 @@ function simulateRuleCommit(familyId, ruleText, phase = 'DURING', options = {}) 
   };
 }
 
+function parseAnirRuleLines(lines, options = {}) {
+  const rules = [];
+  let currentPhase = options.initialPhase || 'DURING';
+  let counter = Number.isFinite(options.startIndex) ? options.startIndex : 1;
+  let inHtmlComment = false;
+  const tier = options.tier || 'family';
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = String(lines[i] || '');
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('<!--')) {
+      if (!trimmed.includes('-->')) inHtmlComment = true;
+      continue;
+    }
+    if (inHtmlComment) {
+      if (trimmed.includes('-->')) inHtmlComment = false;
+      continue;
+    }
+    if (trimmed.startsWith('#')) continue;
+
+    const phaseMatch = trimmed.match(/^\[PHASE:(BEFORE|DURING|AFTER)\]/i);
+    if (phaseMatch) {
+      currentPhase = phaseMatch[1].toUpperCase();
+      continue;
+    }
+
+    const ruleMatch = trimmed.match(/^\[([A-Z0-9_]+):\s*([^\]]+)\]/);
+    if (ruleMatch) {
+      const domain = ruleMatch[1];
+      const vector = trimmed;
+
+      const ttlMatch = trimmed.match(/\(TTL:([^)]+)\)/i);
+      const tagMatch = trimmed.match(/\(TAG:([^)]+)\)/i);
+      const ttlVal = ttlMatch ? ttlMatch[1].trim() : null;
+      const tagVal = tagMatch ? tagMatch[1].trim() : null;
+      let isExpired = false;
+      if (ttlVal) {
+        try {
+          const expDate = new Date(ttlVal);
+          const today = new Date(new Date().toISOString().split('T')[0]);
+          isExpired = expDate < today;
+        } catch (ttlErr) {
+          void ttlErr;
+        }
+      }
+
+      const ruleObj = {
+        index: counter++,
+        tier,
+        phase: currentPhase,
+        domain,
+        vector,
+        ttl: ttlVal,
+        tag: tagVal,
+        isExpired,
+        rawLineIndex: i
+      };
+      let _prose = null;
+      Object.defineProperty(ruleObj, 'prose', {
+        get() {
+          if (_prose === null) {
+            _prose = decompileToProse(trimmed).trim();
+          }
+          return _prose;
+        },
+        enumerable: true,
+        configurable: true
+      });
+
+      rules.push(ruleObj);
+    }
+  }
+  return rules;
+}
+
+function listGlobalRules(options = {}) {
+  const globalPath = (options && options.globalFilePath) || getGlobalGeminiPath();
+  if (!globalPath || !fs.existsSync(globalPath)) return [];
+  const raw = readUtf8Clean(globalPath);
+  return parseAnirRuleLines(raw.split(/\r?\n/), { tier: 'global' });
+}
+
 function listRules(familyId) {
   const registry = loadRegistry();
   const family = registry.families[familyId];
@@ -3307,104 +3475,59 @@ function listRules(familyId) {
 
   const raw = readUtf8Clean(rulesPath);
   const lines = raw.split(/\r?\n/);
-  const rules = [];
-  let currentPhase = 'DURING';
-  let counter = 1;
+  let rules = [];
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-
-    if (family.mode === 'machine') {
-      const phaseMatch = trimmed.match(/^\[PHASE:(BEFORE|DURING|AFTER)\]/i);
-      if (phaseMatch) {
-        currentPhase = phaseMatch[1].toUpperCase();
-        continue;
-      }
-
-      const ruleMatch = trimmed.match(/^\[([A-Z0-9_]+):\s*([^\]]+)\]/);
-      if (ruleMatch) {
-        const domain = ruleMatch[1];
-        const vector = trimmed;
-
-        const ttlMatch = trimmed.match(/\(TTL:([^)]+)\)/i);
-        const tagMatch = trimmed.match(/\(TAG:([^)]+)\)/i);
-        const ttlVal = ttlMatch ? ttlMatch[1].trim() : null;
-        const tagVal = tagMatch ? tagMatch[1].trim() : null;
-        let isExpired = false;
-        if (ttlVal) {
-          try {
-            const expDate = new Date(ttlVal);
-            const today = new Date(new Date().toISOString().split('T')[0]);
-            isExpired = expDate < today;
-          } catch (_) {}
+  if (family.mode === 'machine') {
+    rules = parseAnirRuleLines(lines, { tier: 'family' });
+  } else {
+    let currentPhase = 'DURING';
+    let counter = 1;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+        const phaseMatch = trimmed.match(/(?:phase|lifecycle)[:\s]+(before|during|after)/i);
+        if (phaseMatch) {
+          currentPhase = phaseMatch[1].toUpperCase();
+          continue;
         }
 
-        const ruleObj = {
-          index: counter++,
-          phase: currentPhase,
-          domain,
-          vector,
-          ttl: ttlVal,
-          tag: tagVal,
-          isExpired,
-          rawLineIndex: i
-        };
-        let _prose = null;
-        Object.defineProperty(ruleObj, 'prose', {
-          get() {
-            if (_prose === null) {
-              _prose = decompileToProse(trimmed).trim();
+        const bulletMatch = trimmed.match(/^[-*+]\s+(.*)$/) || trimmed.match(/^\d+\.\s+(.*)$/);
+        if (bulletMatch) {
+          const text = bulletMatch[1].trim();
+          const domMatch = text.match(/\*\*Domain\s*\[([^\]]+)\]\*\*:\s*(.*)/i);
+          const domain = domMatch ? domMatch[1] : 'GENERAL';
+          const cleanText = domMatch ? domMatch[2].trim() : text;
+
+          const ttlMatch = text.match(/\[Expires:\s*([^\]]+)\]/i);
+          const tagMatch = text.match(/\[Tag:\s*([^\]]+)\]/i);
+          const ttlVal = ttlMatch ? ttlMatch[1].trim() : null;
+          const tagVal = tagMatch ? tagMatch[1].trim() : null;
+          let isExpired = false;
+          if (ttlVal) {
+            try {
+              const expDate = new Date(ttlVal);
+              const today = new Date(new Date().toISOString().split('T')[0]);
+              isExpired = expDate < today;
+            } catch (ttlErr) {
+              void ttlErr;
             }
-            return _prose;
-          },
-          enumerable: true,
-          configurable: true
-        });
+          }
 
-        rules.push(ruleObj);
-      }
-    } else {
-      const phaseMatch = trimmed.match(/(?:phase|lifecycle)[:\s]+(before|during|after)/i);
-      if (phaseMatch) {
-        currentPhase = phaseMatch[1].toUpperCase();
-        continue;
-      }
-
-      const bulletMatch = trimmed.match(/^[-*+]\s+(.*)$/) || trimmed.match(/^\d+\.\s+(.*)$/);
-      if (bulletMatch) {
-        const text = bulletMatch[1].trim();
-        const domMatch = text.match(/\*\*Domain\s*\[([^\]]+)\]\*\*:\s*(.*)/i);
-        const domain = domMatch ? domMatch[1] : 'GENERAL';
-        const cleanText = domMatch ? domMatch[2].trim() : text;
-
-        const ttlMatch = text.match(/\[Expires:\s*([^\]]+)\]/i);
-        const tagMatch = text.match(/\[Tag:\s*([^\]]+)\]/i);
-        const ttlVal = ttlMatch ? ttlMatch[1].trim() : null;
-        const tagVal = tagMatch ? tagMatch[1].trim() : null;
-        let isExpired = false;
-        if (ttlVal) {
-          try {
-            const expDate = new Date(ttlVal);
-            const today = new Date(new Date().toISOString().split('T')[0]);
-            isExpired = expDate < today;
-          } catch (_) {}
+          rules.push({
+            index: counter++,
+            tier: 'family',
+            phase: currentPhase,
+            domain,
+            text: cleanText,
+            vector: trimmed,
+            prose: text,
+            ttl: ttlVal,
+            tag: tagVal,
+            isExpired,
+            rawLineIndex: i
+          });
         }
-
-        rules.push({
-          index: counter++,
-          phase: currentPhase,
-          domain,
-          text: cleanText,
-          vector: trimmed,
-          prose: text,
-          ttl: ttlVal,
-          tag: tagVal,
-          isExpired,
-          rawLineIndex: i
-        });
-      }
     }
   }
 
@@ -3894,16 +4017,28 @@ function editRule(familyId, options = {}) {
 
   // Smart Self-Exclusion: Exclude target rule from conflict and redundancy checks
   const excludeText = targetRule.vector || targetRule.text;
-  const validation = validateRule(newRuleText, familyId, targetPhase, excludeText);
+  const validation = validateRule(newRuleText, familyId, targetPhase, excludeText, options);
 
   if (!validation.isValid) {
+    if (validation.isPedagogicalRejection) {
+      throw new Error(`Edit Validation Failed: Rule rejected by Pedagogical Intake Gate.\n\n${validation.pedagogicalReport}`);
+    }
     if (validation.hasConflict) {
       throw new Error(`Edit Validation Failed: ${validation.conflictReason}`);
     }
     if (validation.isRedundant) {
       throw new Error(`Edit Validation Failed: Proposed updated rule is redundant with another existing rule.`);
     }
+    if (validation.error) {
+      throw new Error(`Edit Validation Failed: ${validation.error}`);
+    }
   }
+
+  const effectiveTtl = (options.ttl !== undefined && options.ttl !== null) ? options.ttl : (targetRule.ttl || null);
+  const effectiveTag = (options.tag !== undefined && options.tag !== null) ? options.tag : (targetRule.tag || null);
+  const compiledForEdit = (effectiveTtl || effectiveTag)
+    ? compileToAnir(newRuleText, targetPhase, { ...options, ttl: effectiveTtl, tag: effectiveTag })
+    : (validation.compiled || compileToAnir(newRuleText, targetPhase, options));
 
   const rulesPath = path.join(getGovernanceRoot(), family.rulesFile);
   const raw = readUtf8Clean(rulesPath);
@@ -3911,9 +4046,25 @@ function editRule(familyId, options = {}) {
 
   let replacementLine = '';
   if (family.mode === 'machine') {
-    replacementLine = validation.compiled.anir;
+    replacementLine = compiledForEdit.anir;
+    if (effectiveTtl && !/\(TTL:[^)]+\)/i.test(replacementLine) && replacementLine.endsWith(']')) {
+      const parsedTtl = parseTtlDate(effectiveTtl) || String(effectiveTtl).trim();
+      if (parsedTtl) replacementLine = `${replacementLine.slice(0, -1)} (TTL:${parsedTtl})]`;
+    }
+    if (effectiveTag && !/\(TAG:[^)]+\)/i.test(replacementLine) && replacementLine.endsWith(']')) {
+      const cleanTag = String(effectiveTag).trim().replace(/[^A-Za-z0-9_\-]/g, '');
+      if (cleanTag) replacementLine = `${replacementLine.slice(0, -1)} (TAG:${cleanTag})]`;
+    }
   } else {
-    replacementLine = `- **Domain [${validation.compiled.domain}]**: ${newRuleText.trim()}`;
+    replacementLine = `- **Domain [${compiledForEdit.domain}]**: ${newRuleText.trim()}`;
+    if (effectiveTtl && !/\[Expires:/i.test(replacementLine)) {
+      const parsedTtl = parseTtlDate(effectiveTtl) || String(effectiveTtl).trim();
+      if (parsedTtl) replacementLine += ` [Expires: ${parsedTtl}]`;
+    }
+    if (effectiveTag && !/\[Tag:/i.test(replacementLine)) {
+      const cleanTag = String(effectiveTag).trim();
+      if (cleanTag) replacementLine += ` [Tag: ${cleanTag}]`;
+    }
   }
 
   if (targetPhase === targetRule.phase) {
@@ -4212,7 +4363,7 @@ function formatAsciiTree(families) {
   lines.push('');
 
   for (const [id, fam] of Object.entries(families)) {
-    lines.push(`📁 Family: [${id}]`);
+    lines.push(`\u{1F4C1} Family: [${id}]`);
     lines.push(`   Format Mode: ${fam.mode === 'machine' ? 'Machine ANIR (75% token reduction)' : 'Human Prose (High-SNR British English)'}`);
     lines.push(`   Description: ${fam.description}`);
     lines.push('   Workspaces:');
@@ -4220,9 +4371,9 @@ function formatAsciiTree(families) {
     for (let i = 0; i < wsList.length; i++) {
       const ws = wsList[i];
       const isLast = i === wsList.length - 1;
-      const branch = isLast ? '└──' : '├──';
-      const badge = ws.isActiveChat ? ' [⚡ Active Chat]' : '';
-      lines.push(`   ${branch} 📂 ${ws.name.padEnd(30)} (${ws.path})${badge}`);
+      const branch = isLast ? '\u2514\u2500\u2500' : '\u251C\u2500\u2500';
+      const badge = ws.isActiveChat ? ' [\u26A1 Active Chat]' : '';
+      lines.push(`   ${branch} \u{1F4C2} ${ws.name.padEnd(30)} (${ws.path})${badge}`);
     }
     lines.push('');
   }
@@ -4341,18 +4492,18 @@ function renderHealthScorecard(options = {}) {
   const resolved = resolveFamily(cwd);
   const activeFamilyId = (resolved && resolved.familyId) ? resolved.familyId : 'enterprise-core';
 
-  let linkStatusBadge = '🟢 INTACT';
+  let linkStatusBadge = '\u{1F7E2} INTACT';
   try {
     const integrity = checkLinkIntegrity(cwd);
     if (integrity.isLinked) {
-      linkStatusBadge = '🟢 INTACT (Hardlink synchronised)';
+      linkStatusBadge = '\u{1F7E2} INTACT (Hardlink synchronised)';
     } else if (integrity.isEnrolled) {
-      linkStatusBadge = '🟡 UNLINKED (Pending sync)';
+      linkStatusBadge = '\u{1F7E1} UNLINKED (Pending sync)';
     } else {
-      linkStatusBadge = '⚪ UNMANAGED (Not enrolled)';
+      linkStatusBadge = '\u26AA UNMANAGED (Not enrolled)';
     }
   } catch (_) {
-    linkStatusBadge = '⚪ STANDALONE';
+    linkStatusBadge = '\u26AA STANDALONE';
   }
 
   const familiesCount = Object.keys(registry.families || {}).length;
@@ -4368,15 +4519,15 @@ function renderHealthScorecard(options = {}) {
 
   const lines = [];
   lines.push('================================================================');
-  lines.push('          🟢 AUTOMATED HEALTH VERIFICATION PASSED (7/7)        ');
+  lines.push('          \u{1F7E2} AUTOMATED HEALTH VERIFICATION PASSED (7/7)        ');
   lines.push('================================================================');
-  lines.push(`  ✓ Governance Vault Registry:    Valid (registry.json intact)`);
-  lines.push(`  ✓ Configured Families:          ${familiesCount} active families registered`);
-  lines.push(`  ✓ Enrolled Workspaces:          ${workspacesCount} repositories linked`);
-  lines.push(`  ✓ Active Workspace Resolution:  ${resolved ? '🟢 INTACT (' + activeFamilyId + ')' : '⚪ General'}`);
-  lines.push(`  ✓ Link Synchronisation:         ${linkStatusBadge}`);
-  lines.push(`  ✓ Safety Backup Archive:        ${hasBackup ? 'Archived (100% reversible via /gov 0)' : 'Protected'}`);
-  lines.push(`  ✓ Shell Command Integration:    Registered (/gov & /gov?)`);
+  lines.push(`  \u2713 Governance Vault Registry:    Valid (registry.json intact)`);
+  lines.push(`  \u2713 Configured Families:          ${familiesCount} active families registered`);
+  lines.push(`  \u2713 Enrolled Workspaces:          ${workspacesCount} repositories linked`);
+  lines.push(`  \u2713 Active Workspace Resolution:  ${resolved ? '\u{1F7E2} INTACT (' + activeFamilyId + ')' : '\u26AA General'}`);
+  lines.push(`  \u2713 Link Synchronisation:         ${linkStatusBadge}`);
+  lines.push(`  \u2713 Safety Backup Archive:        ${hasBackup ? 'Archived (100% reversible via /gov 0)' : 'Protected'}`);
+  lines.push(`  \u2713 Shell Command Integration:    Registered (/gov & /gov?)`);
   lines.push('================================================================');
   return lines.join('\n');
 }
@@ -4386,15 +4537,15 @@ function renderOperatorPlaybook() {
   lines.push('================================================================');
   lines.push('                 OPERATOR QUICKSTART PLAYBOOK                   ');
   lines.push('================================================================');
-  lines.push('  • /gov                -> Open interactive Governance Studio');
-  lines.push('  • /gov 1              -> Check health & link status anytime');
-  lines.push('  • /gov 2              -> Read rules in plain British English');
-  lines.push('  • /gov 8 "<rule>"     -> Broadcast rule across all repositories');
-  lines.push('  • /gov 10             -> 1-Click Clean Start (compiles to ANIR)');
-  lines.push('  • /gov 11 [idx]       -> Revoke a rule with AST pruning');
-  lines.push('  • /gov 12 [idx] "<r>" -> Edit a rule in-place');
-  lines.push('  • /gov 0              -> 1-Click complete uninstallation & rollback');
-  lines.push('  • /gov?               -> Display full operator manual');
+  lines.push('  \u2022 /gov                -> Open interactive Governance Studio');
+  lines.push('  \u2022 /gov 1              -> Check health & link status anytime');
+  lines.push('  \u2022 /gov 2              -> Read rules in plain British English');
+  lines.push('  \u2022 /gov 8 "<rule>"     -> Broadcast rule across all repositories');
+  lines.push('  \u2022 /gov 10             -> 1-Click Clean Start (compiles to ANIR)');
+  lines.push('  \u2022 /gov 11 [idx]       -> Revoke a rule with AST pruning');
+  lines.push('  \u2022 /gov 12 [idx] "<r>" -> Edit a rule in-place');
+  lines.push('  \u2022 /gov 0              -> 1-Click complete uninstallation & rollback');
+  lines.push('  \u2022 /gov?               -> Display full operator manual');
   lines.push('================================================================');
   return lines.join('\n');
 }
@@ -4406,6 +4557,9 @@ async function runOnboardingWizard(options = {}) {
       let input = process.stdin;
       let cleanup = () => {};
       if (!process.stdin.isTTY) {
+        if (process.env.AGY_FORCE_CONIN !== '1') {
+          return resolve(def);
+        }
         try {
           const ttyPath = process.platform === 'win32' ? '\\\\.\\CONIN$' : '/dev/tty';
           const fd = fs.openSync(ttyPath, 'r');
@@ -4450,12 +4604,12 @@ async function runOnboardingWizard(options = {}) {
 
   console.log(`Discovered ${allWorkspaces.length} workspace(s) in your development environment:`);
   for (const ws of classified.agentic) {
-    console.log(`  ✓ 📂 ${ws.name.padEnd(28)} (${ws.path}) [⚡ Active AI Workspace]`);
+    console.log(`  \u2713 \u{1F4C2} ${ws.name.padEnd(28)} (${ws.path}) [\u26A1 Active AI Workspace]`);
   }
   if (classified.unmanaged.length > 0) {
     console.log(`\nAlso detected ${classified.unmanaged.length} unmanaged repository/ies (no agent rules):`);
     for (const ws of classified.unmanaged.slice(0, 5)) {
-      console.log(`  • 📁 ${ws.name.padEnd(28)} (${ws.path})`);
+      console.log(`  \u2022 \u{1F4C1} ${ws.name.padEnd(28)} (${ws.path})`);
     }
     if (classified.unmanaged.length > 5) {
       console.log(`    ... and ${classified.unmanaged.length - 5} more.`);
@@ -4469,7 +4623,7 @@ async function runOnboardingWizard(options = {}) {
   console.log('\nProposed Family Hierarchy:');
   for (const [fid, fam] of Object.entries(hierarchy.families)) {
     const count = fam.workspaces ? fam.workspaces.length : 0;
-    console.log(`  • [${fid}] (${count} workspace(s)) - ${fam.name}`);
+    console.log(`  \u2022 [${fid}] (${count} workspace(s)) - ${fam.name}`);
   }
 
   let chosenHierarchy = hierarchy;
@@ -4530,7 +4684,7 @@ async function runOnboardingWizard(options = {}) {
   if (chosenHierarchy) {
     const enrolled = executeHierarchy(chosenHierarchy);
     results.workspacesEnrolled = enrolled.workspacesEnrolled ? enrolled.workspacesEnrolled.length : targetWorkspaces.length;
-    console.log(`  ✓ Enrolled ${results.workspacesEnrolled} workspace(s) across ${Object.keys(chosenHierarchy.families).length} families.`);
+    console.log(`  \u2713 Enrolled ${results.workspacesEnrolled} workspace(s) across ${Object.keys(chosenHierarchy.families).length} families.`);
   }
 
   // Step 2: Rule Mode Strategy
@@ -4539,15 +4693,15 @@ async function runOnboardingWizard(options = {}) {
   console.log('----------------------------------------------------------------');
   console.log('Governance Guard supports two rule formats:\n');
   console.log('  [1] Hybrid Architecture (Recommended - press Enter)');
-  console.log('      • Machine Mode (ANIR) for enterprise code (75% token reduction)');
-  console.log('      • Human Mode (Prose Markdown) for web & documentation\n');
+  console.log('      \u2022 Machine Mode (ANIR) for enterprise code (75% token reduction)');
+  console.log('      \u2022 Human Mode (Prose Markdown) for web & documentation\n');
   console.log('  [2] Machine-Optimised ANIR across all workspaces');
-  console.log('      • Maximum token efficiency (~75% reduction on every turn)');
-  console.log('      • Zero agent hallucinations; deterministic AST compliance');
-  console.log('      • Read anytime in plain British English via /gov 2\n');
+  console.log('      \u2022 Maximum token efficiency (~75% reduction on every turn)');
+  console.log('      \u2022 Zero agent hallucinations; deterministic AST compliance');
+  console.log('      \u2022 Read anytime in plain British English via /gov 2\n');
   console.log('  [3] Human-Readable Prose across all workspaces');
-  console.log('      • Traditional Markdown paragraphs and bullet points');
-  console.log('      • Higher token footprint; standard human reading format');
+  console.log('      \u2022 Traditional Markdown paragraphs and bullet points');
+  console.log('      \u2022 Higher token footprint; standard human reading format');
 
   let modeChoice = '1';
   if (!isForceYes) {
@@ -4562,7 +4716,7 @@ async function runOnboardingWizard(options = {}) {
       registry.families[fid].rulesFile = `families/${fid}/rules.anir`;
     }
     saveRegistry(registry);
-    console.log('  ✓ Set all families to Machine-Optimised ANIR mode.');
+    console.log('  \u2713 Set all families to Machine-Optimised ANIR mode.');
   } else if (modeChoice === '3') {
     results.modeStrategy = 'human';
     for (const fid of Object.keys(registry.families || {})) {
@@ -4570,7 +4724,7 @@ async function runOnboardingWizard(options = {}) {
       registry.families[fid].rulesFile = `families/${fid}/rules.md`;
     }
     saveRegistry(registry);
-    console.log('  ✓ Set all families to Human-Readable Prose mode.');
+    console.log('  \u2713 Set all families to Human-Readable Prose mode.');
   } else {
     results.modeStrategy = 'hybrid';
     if (registry.families['enterprise-core']) registry.families['enterprise-core'].mode = 'machine';
@@ -4580,7 +4734,7 @@ async function runOnboardingWizard(options = {}) {
       registry.families['commercial-web'].mode = cwRulesFile.endsWith('.anir') ? 'machine' : 'human';
     }
     saveRegistry(registry);
-    console.log('  ✓ Configured Hybrid Architecture (Machine ANIR for code, Human Prose for web).');
+    console.log('  \u2713 Configured Hybrid Architecture (Machine ANIR for code, Human Prose for web).');
   }
 
   // Step 3: Baseline Clean Start Gate
@@ -4590,14 +4744,14 @@ async function runOnboardingWizard(options = {}) {
   console.log('Would you like to compile your existing rule files into the vault now?\n');
   console.log('  If you choose [Y] (Yes - Recommended):');
   console.log('  ---------------------------------------');
-  console.log('  ✓ An immutable safety backup of all original files is archived in ~/.gemini/antigravity/governance/backups/.');
-  console.log('  ✓ Project rules are compiled into machine-optimised ANIR, reducing prompt token bloat by ~75%.');
-  console.log('  ✓ Repository files are replaced with live, synchronised hardlinks connected directly to the vault.\n');
+  console.log('  \u2713 An immutable safety backup of all original files is archived in ~/.gemini/antigravity/governance/backups/.');
+  console.log('  \u2713 Project rules are compiled into machine-optimised ANIR, reducing prompt token bloat by ~75%.');
+  console.log('  \u2713 Repository files are replaced with live, synchronised hardlinks connected directly to the vault.\n');
   console.log('  If you choose [n] (No):');
   console.log('  ------------------------');
-  console.log('  • Your existing project files are left 100% untouched on disk.');
-  console.log('  • The central Governance Vault is created, but no workspaces will be linked.');
-  console.log('  • You can manually compile or link later whenever you choose via /gov 10.');
+  console.log('  \u2022 Your existing project files are left 100% untouched on disk.');
+  console.log('  \u2022 The central Governance Vault is created, but no workspaces will be linked.');
+  console.log('  \u2022 You can manually compile or link later whenever you choose via /gov 10.');
 
   let cleanStartDecision = 'y';
   if (!isForceYes) {
@@ -4627,13 +4781,13 @@ async function runOnboardingWizard(options = {}) {
       const compileRes = compileExistingConfigs({ preview: false, autoApprove: true });
       results.cleanStartExecuted = true;
       results.savingsTokens = (compileRes.totals && compileRes.totals.savedTokens) ? compileRes.totals.savedTokens : 0;
-      console.log(`  ✓ Clean Start compiled ${compileRes.filesProcessed ? compileRes.filesProcessed.length : 0} file(s).`);
-      console.log(`  ✓ Prompt token bloat reduced by ${(compileRes.totals && compileRes.totals.reductionPercent) || '~75'}% across active repositories.`);
+      console.log(`  \u2713 Clean Start compiled ${compileRes.filesProcessed ? compileRes.filesProcessed.length : 0} file(s).`);
+      console.log(`  \u2713 Prompt token bloat reduced by ${(compileRes.totals && compileRes.totals.reductionPercent) || '~75'}% across active repositories.`);
     } catch (err) {
       console.log(`  Clean Start notice: ${err.message}`);
     }
   } else {
-    console.log('  • Clean Start deferred. Original project files remain untouched.');
+    console.log('  \u2022 Clean Start deferred. Original project files remain untouched.');
   }
 
   // Step 4: Autonomous In-Process Health Verification
@@ -4669,13 +4823,13 @@ async function runOnboardingWizard(options = {}) {
 
   // Step 7: Completion Sign-off
   console.log('\n================================================================');
-  console.log('              🎉 CONFIGURATION COMPLETE & VERIFIED             ');
+  console.log('              \u{1F389} CONFIGURATION COMPLETE & VERIFIED             ');
   console.log('================================================================');
   console.log('Author: @Tom-Zafred | Maintained by Biomed Systems Ltd (UK)');
   console.log('Compliance Standard: British English (en-GB)\n');
   console.log('Governance Guard is now actively protecting your workspaces.');
   console.log('Your setup is complete and ready for development.');
-  console.log('\n💡 Tip: In any new terminal window, simply type: /gov');
+  console.log('\n\u{1F4A1} Tip: In any new terminal window, simply type: /gov');
   return {
     success: true,
     ...results,
@@ -4753,7 +4907,7 @@ const crypto = require('crypto');
 
 const manifestPath = path.join(__dirname, 'manifest.json');
 if (!fs.existsSync(manifestPath)) {
-  console.error('❌ Error: manifest.json not found in snapshot directory.');
+  console.error('\u274C Error: manifest.json not found in snapshot directory.');
   process.exit(1);
 }
 
@@ -4773,7 +4927,7 @@ for (const fileInfo of manifest.files) {
   const target = fileInfo.originalPath;
 
   if (!fs.existsSync(source)) {
-    console.error('❌ Missing backup source:', source);
+    console.error('\u274C Missing backup source:', source);
     errors++;
     continue;
   }
@@ -4789,14 +4943,14 @@ for (const fileInfo of manifest.files) {
     const hash = crypto.createHash('sha256').update(fs.readFileSync(target)).digest('hex');
     const matches = hash === fileInfo.sha256;
     if (matches) {
-      console.log('  ✅ Restored: ' + path.basename(target) + ' (SHA-256 Verified)');
+      console.log('  \u2705 Restored: ' + path.basename(target) + ' (SHA-256 Verified)');
       restored++;
     } else {
-      console.warn('  ⚠️ Restored with checksum mismatch: ' + path.basename(target));
+      console.warn('  \u26A0\uFE0F Restored with checksum mismatch: ' + path.basename(target));
       restored++;
     }
   } catch (err) {
-    console.error('  ❌ Error restoring ' + target + ':', err.message);
+    console.error('  \u274C Error restoring ' + target + ':', err.message);
     errors++;
   }
 }
@@ -4921,7 +5075,7 @@ function restorePristineSnapshot(snapshotTarget = null) {
         isVerified
       });
     } catch (err) {
-      console.warn(`  ⚠️ Could not restore ${targetPath}: ${err.message}`);
+      console.warn(`  \u26A0\uFE0F Could not restore ${targetPath}: ${err.message}`);
     }
   }
 
@@ -5711,13 +5865,20 @@ function filterRulesByContext(familyId, options = {}) {
   let fid = familyId;
   if (!fid && options.workspacePath) {
     const res = resolveFamily(options.workspacePath);
-    fid = res ? res.familyId : 'enterprise-core';
+    fid = (res && res.familyId) ? res.familyId : 'enterprise-core';
   } else if (!fid) {
     const res = resolveFamily(process.cwd());
-    fid = res ? res.familyId : 'agentic-platform';
+    fid = (res && res.familyId) ? res.familyId : 'agentic-platform';
   }
 
-  const rules = listRules(fid, { autoPruneExpired: true });
+  const registry = loadRegistry();
+  let familyRules = [];
+  if (familyId || (fid && registry.families && registry.families[fid])) {
+    familyRules = listRules(fid, { autoPruneExpired: true }).map(r => (r.tier ? r : { ...r, tier: 'family' }));
+  }
+  const includeGlobal = options.includeGlobal !== false;
+  const globalRules = includeGlobal ? listGlobalRules(options) : [];
+  const rules = [...globalRules, ...familyRules];
   const targetPhase = options.phase ? options.phase.toUpperCase() : null;
   const targetDomain = options.domain ? options.domain.toUpperCase() : null;
   const filePaths = Array.isArray(options.filePaths) ? options.filePaths : (options.filePaths ? [options.filePaths] : []);
@@ -5755,13 +5916,13 @@ function generateCompactDigest(familyId, options = {}) {
   let fid = familyId;
   if (!fid && options.workspacePath) {
     const res = resolveFamily(options.workspacePath);
-    fid = res ? res.familyId : 'enterprise-core';
+    fid = (res && res.familyId) ? res.familyId : 'enterprise-core';
   } else if (!fid) {
     const res = resolveFamily(process.cwd());
-    fid = res ? res.familyId : 'agentic-platform';
+    fid = (res && res.familyId) ? res.familyId : 'agentic-platform';
   }
 
-  const rules = filterRulesByContext(fid, options);
+  const rules = filterRulesByContext(fid, { ...options, includeGlobal: options.includeGlobal === true });
   const maxTokens = options.maxTokens || 800;
   const lines = [];
 
@@ -5996,6 +6157,13 @@ function verifyActionCompliance(action, filePaths = [], options = {}) {
     if (!modelAudit.compliant && modelAudit.violation) {
       violations.push(modelAudit.violation);
       recommendations.push(modelAudit.recommendation);
+    }
+    if (!options.transcriptPath) {
+      const retiredActionMatch = String(action || '').match(/\b(?:claude\s+(?:sonnet|opus)(?:\s+[0-9.]+)?|gemini\s+(?:3\.1|2\.5)(?:\s+(?:pro|flash|ultra))?|gemini\s+3\.8\s+flash|gemini\s+(?:argon|carbon|pro|ultra)|gpt-4(?:o|[\s-]?turbo)?|gpt-3\.5|gpt-oss)\b/i);
+      if (retiredActionMatch) {
+        violations.push(`BLOCKED_BY_RETIRED_MODEL_ACTION: Candidate action references retired model '${retiredActionMatch[0]}'. Use Gemini 4 Neon (High) for Stage 1 planning or Gemini 4 Hydrogen (High / XHigh) for Stage 2 execution.`);
+        recommendations.push('Replace retired model references with Gemini 4 Neon (High) for Stage 1 planning or Gemini 4 Hydrogen (High / XHigh) for Stage 2 execution.');
+      }
     }
   }
 

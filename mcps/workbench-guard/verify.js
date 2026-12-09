@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Standalone Zero-Dependency Verification Harness for RFC-001 (workbench-guard v1.11.0)
+ * Standalone Zero-Dependency Verification Harness for RFC-001 (workbench-guard v1.12.0)
  * Author: Tom Zafred (Biomed Systems Limited)
  * Standard: British English (en-GB) | Pure 7-Bit ASCII Output
  */
@@ -14,7 +14,7 @@ const cp = require('node:child_process');
 const crypto = require('node:crypto');
 
 console.log('================================================================================');
-console.log('       STANDALONE VERIFICATION HARNESS: RFC-001 workbench-guard v1.11.0        ');
+console.log('       STANDALONE VERIFICATION HARNESS: RFC-001 workbench-guard v1.12.0        ');
 console.log('================================================================================\n');
 
 const SERVER_PATH = path.join(__dirname, 'server.js');
@@ -46,7 +46,7 @@ runGate('1.1 Zero-Syntax-Error Node.js Compilation', () => {
 // Gate 2: Server Version & Tool Manifest Count
 runGate('1.2 Server Metadata & 27-Tool Manifest Parity (Stdio tools/list)', () => {
   const content = fs.readFileSync(SERVER_PATH, 'utf8');
-  assert.ok(content.includes("version: '1.11.0'"), 'Expected version 1.11.0 in SERVER_INFO');
+  assert.ok(content.includes("version: '1.12.0'"), 'Expected version 1.12.0 in SERVER_INFO');
   const toolMatches = content.match(/name:\s*['"]workbench_[a-z_]+['"]/g) || [];
   assert.strictEqual(toolMatches.length, 27, `Expected 27 tools in TOOLS manifest, found ${toolMatches.length}`);
   const toolsBlockMatch = content.match(/const TOOLS = (\[[\s\S]*?\n\]);/);
@@ -631,7 +631,7 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
   const tmp17 = fs.mkdtempSync(path.join(os.tmpdir(), 'wbg-v183-'));
   try {
     const srv = require(SERVER_PATH);
-    assert.strictEqual(srv.SERVER_INFO.version, '1.11.0', 'SERVER_INFO.version must be 1.11.0');
+    assert.strictEqual(srv.SERVER_INFO.version, '1.12.0', 'SERVER_INFO.version must be 1.12.0');
     assert.strictEqual(typeof srv.readAnnotationLastViewMs, 'function');
     assert.strictEqual(typeof srv.getBrainEffectiveMtimeMs, 'function');
     assert.strictEqual(typeof srv.appendPruneLog, 'function');
@@ -1283,7 +1283,123 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
       assert.strictEqual(gitUnvJson.verdict, 'FAIL', `Nested stray/backup files must FAIL, got: ${JSON.stringify(gitUnvJson)}`);
       assert.ok(gitUnvJson.unversioned.includes('src/stray_nested.js') && gitUnvJson.unversioned.includes('other/stale.bak'), `Expected nested stray and backup files, got: ${gitUnvJson.unversioned}`);
       assert.ok(!gitUnvJson.unversioned.includes('scratch/notes.tmp') && !gitUnvJson.unversioned.includes('src/planned_new.js'), `scratch/ and declared WRITE target must be excluded, got: ${gitUnvJson.unversioned}`);
+
+      // (d) Diff-scoped added-lines empty_catch & non-BOM NON_ASCII with zero pre-existing false positives
+      const gitLintWs18 = path.join(tmp18, 'xplan_git_lint18');
+      fs.mkdirSync(gitLintWs18, { recursive: true });
+      const lintTarget18 = path.join(gitLintWs18, 'lint_target.js');
+      fs.writeFileSync(lintTarget18, [
+        'function oldEmpty() { try { return 1; } catch (e) {} }',
+        '// pre-existing \u00B5L note',
+        'function safeFn() { return 2; }',
+        ''
+      ].join('\n'), 'utf8');
+      cp.execFileSync('git', ['init'], { cwd: gitLintWs18, stdio: 'ignore', windowsHide: true });
+      cp.execFileSync('git', ['config', 'user.email', 'verify-harness-local'], { cwd: gitLintWs18, stdio: 'ignore', windowsHide: true });
+      cp.execFileSync('git', ['config', 'user.name', 'Test'], { cwd: gitLintWs18, stdio: 'ignore', windowsHide: true });
+      cp.execFileSync('git', ['add', 'lint_target.js'], { cwd: gitLintWs18, stdio: 'ignore', windowsHide: true });
+      cp.execFileSync('git', ['commit', '-m', 'init lint target'], { cwd: gitLintWs18, stdio: 'ignore', windowsHide: true });
+
+      // Untouched pre-existing empty_catch (L1) & NON_ASCII (L2) must NOT trigger when L3 uses catch (e) { void e; }
+      fs.writeFileSync(lintTarget18, [
+        'function oldEmpty() { try { return 1; } catch (e) {} }',
+        '// pre-existing \u00B5L note',
+        'function safeFn() { try { return 2; } catch (e) { void e; } }',
+        ''
+      ].join('\n'), 'utf8');
+      let lintCleanJson = null;
+      srv.runXplanAudit({ workspace_path: gitLintWs18, files: [lintTarget18], format: 'json' }, res => { lintCleanJson = JSON.parse(res.content[0].text); });
+      assert.strictEqual(lintCleanJson.verdict, 'PASS', `Untouched pre-existing empty_catch/NON_ASCII and catch (e) { void e; } must PASS, got: ${JSON.stringify(lintCleanJson)}`);
+      assert.strictEqual(lintCleanJson.diff_lint, 'OK');
+      assert.strictEqual(lintCleanJson.hygiene, 'OK');
+
+      // Added-line empty_catch must FAIL in diffLintFails
+      fs.writeFileSync(lintTarget18, [
+        'function oldEmpty() { try { return 1; } catch (e) {} }',
+        '// pre-existing \u00B5L note',
+        'function safeFn() { try { return 2; } catch (e) { void e; } }',
+        'function badCatch() { try { return 3; } catch (err) {} }',
+        ''
+      ].join('\n'), 'utf8');
+      let lintEmptyCatchJson = null;
+      srv.runXplanAudit({ workspace_path: gitLintWs18, files: [lintTarget18], format: 'json' }, res => { lintEmptyCatchJson = JSON.parse(res.content[0].text); });
+      assert.strictEqual(lintEmptyCatchJson.verdict, 'FAIL', `Added empty_catch must FAIL, got: ${JSON.stringify(lintEmptyCatchJson)}`);
+      assert.ok(lintEmptyCatchJson.diff_lint.startsWith('DIFF_LINT_FAIL('), `Expected DIFF_LINT_FAIL, got: ${lintEmptyCatchJson.diff_lint}`);
+      assert.ok(lintEmptyCatchJson.findings.some(f => f.includes('lint_target.js:empty_catch')), `Expected empty_catch finding, got: ${JSON.stringify(lintEmptyCatchJson.findings)}`);
+      assert.strictEqual(lintEmptyCatchJson.hygiene, 'OK', `Untouched L2 non-ASCII must stay ignored, got: ${JSON.stringify(lintEmptyCatchJson)}`);
+
+      // Added-line NON_ASCII in non-BOM workspace must FAIL with rel:NON_ASCII(L<n>:U+<hex>)
+      fs.writeFileSync(lintTarget18, [
+        'function oldEmpty() { try { return 1; } catch (e) {} }',
+        '// pre-existing \u00B5L note',
+        'function safeFn() { try { return 2; } catch (e) { void e; } }',
+        'function badCatch() { try { return 3; } catch (err) { void err; } }',
+        'const tempUnit = "\u00B0C";',
+        ''
+      ].join('\n'), 'utf8');
+      let lintNonAsciiJson = null;
+      srv.runXplanAudit({ workspace_path: gitLintWs18, files: [lintTarget18], format: 'json' }, res => { lintNonAsciiJson = JSON.parse(res.content[0].text); });
+      assert.strictEqual(lintNonAsciiJson.verdict, 'FAIL', `Added NON_ASCII in non-BOM repo must FAIL, got: ${JSON.stringify(lintNonAsciiJson)}`);
+      assert.strictEqual(lintNonAsciiJson.diff_lint, 'OK', `catch (err) { void err; } must pass diff_lint, got: ${JSON.stringify(lintNonAsciiJson)}`);
+      assert.ok(lintNonAsciiJson.hygiene.startsWith('HYGIENE_FAIL('), `Expected HYGIENE_FAIL, got: ${lintNonAsciiJson.hygiene}`);
+      assert.ok(lintNonAsciiJson.findings.some(f => f.includes('lint_target.js:NON_ASCII(L5:U+00B0)')), `Expected lint_target.js:NON_ASCII(L5:U+00B0), got: ${JSON.stringify(lintNonAsciiJson.findings)}`);
+
+      // Clean committed tracked file with pre-existing empty_catch & NON_ASCII must PASS (0 added lines), while untracked file must FAIL
+      const cleanCommitted18 = path.join(gitLintWs18, 'clean_committed.js');
+      fs.writeFileSync(cleanCommitted18, 'function oldEmpty() { try { return 1; } catch (e) {} }\n// pre-existing \u00B5L note\n', 'utf8');
+      cp.execFileSync('git', ['add', 'clean_committed.js'], { cwd: gitLintWs18, stdio: 'pipe', windowsHide: true });
+      cp.execFileSync('git', ['commit', '-m', 'clean committed baseline'], { cwd: gitLintWs18, stdio: 'pipe', windowsHide: true });
+      let cleanTrackedJson = null;
+      srv.runXplanAudit({ workspace_path: gitLintWs18, files: [cleanCommitted18], format: 'json' }, res => { cleanTrackedJson = JSON.parse(res.content[0].text); });
+      assert.strictEqual(cleanTrackedJson.verdict, 'PASS', `Clean tracked VCS file must PASS diff-scoped lint, got: ${JSON.stringify(cleanTrackedJson)}`);
+      assert.strictEqual(cleanTrackedJson.diff_lint, 'OK');
+      assert.strictEqual(cleanTrackedJson.hygiene, 'OK');
+
+      const untrackedBad18 = path.join(gitLintWs18, 'untracked_bad.js');
+      fs.writeFileSync(untrackedBad18, 'function f() { try { return 1; } catch (e) {} }\nconst u = "\u00B0C";\n', 'utf8');
+      let untrackedBadJson = null;
+      srv.runXplanAudit({ workspace_path: gitLintWs18, files: [untrackedBad18], format: 'json' }, res => { untrackedBadJson = JSON.parse(res.content[0].text); });
+      assert.strictEqual(untrackedBadJson.verdict, 'FAIL', `Untracked VCS file with empty_catch & NON_ASCII must FAIL, got: ${JSON.stringify(untrackedBadJson)}`);
+      assert.ok(untrackedBadJson.findings.some(f => f.includes('untracked_bad.js:empty_catch')));
+      assert.ok(untrackedBadJson.findings.some(f => f.includes('untracked_bad.js:NON_ASCII(L2:U+00B0)')));
     }
+
+    // Untracked/non-VCS empty_catch, void-silenced catch, non-BOM NON_ASCII (excluding BOM & U+2014), and BOM-workspace scientific Unicode
+    const emptyCatchJs = path.join(xplanWs, 'empty_catch_new.js');
+    const voidCatchJs = path.join(xplanWs, 'void_catch_new.js');
+    const nonAsciiJs = path.join(xplanWs, 'non_ascii_new.js');
+    const emOnlyJs = path.join(xplanWs, 'em_only_new.js');
+    const bomScientificJs = path.join(bomWs, 'bom_scientific.js');
+    fs.writeFileSync(emptyCatchJs, 'function f() { try { return 1; } catch (e) {\n}\n}\n', 'utf8');
+    fs.writeFileSync(voidCatchJs, 'function f() { try { return 1; } catch (e) { void e; } }\nconst s = "catch (e) {}";\n', 'utf8');
+    fs.writeFileSync(nonAsciiJs, 'const vol = "\u00B5L";\n', 'utf8');
+    fs.writeFileSync(emOnlyJs, 'const em = "a \u2014 b";\n', 'utf8');
+    fs.writeFileSync(bomScientificJs, Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from('const spec = "\u00B5L / \u00B0C \u00B1 0.5";\n', 'utf8')]));
+
+    let emptyCatchRes = null;
+    srv.runXplanAudit({ workspace_path: xplanWs, files: [emptyCatchJs], format: 'json' }, res => { emptyCatchRes = JSON.parse(res.content[0].text); });
+    assert.strictEqual(emptyCatchRes.verdict, 'FAIL');
+    assert.ok(emptyCatchRes.findings.some(f => f.includes('empty_catch_new.js:empty_catch')), `Expected empty_catch finding, got: ${JSON.stringify(emptyCatchRes.findings)}`);
+
+    let voidCatchRes = null;
+    srv.runXplanAudit({ workspace_path: xplanWs, files: [voidCatchJs], format: 'json' }, res => { voidCatchRes = JSON.parse(res.content[0].text); });
+    assert.strictEqual(voidCatchRes.verdict, 'PASS', `catch (e) { void e; } and string literal catch must PASS, got: ${JSON.stringify(voidCatchRes)}`);
+    assert.strictEqual(voidCatchRes.diff_lint, 'OK');
+
+    let nonAsciiRes = null;
+    srv.runXplanAudit({ workspace_path: xplanWs, files: [nonAsciiJs], format: 'json' }, res => { nonAsciiRes = JSON.parse(res.content[0].text); });
+    assert.strictEqual(nonAsciiRes.verdict, 'FAIL');
+    assert.ok(nonAsciiRes.findings.some(f => f.includes('non_ascii_new.js:NON_ASCII(L1:U+00B5)')), `Expected NON_ASCII(L1:U+00B5), got: ${JSON.stringify(nonAsciiRes.findings)}`);
+
+    let emOnlyRes = null;
+    srv.runXplanAudit({ workspace_path: xplanWs, files: [emOnlyJs], format: 'json' }, res => { emOnlyRes = JSON.parse(res.content[0].text); });
+    assert.strictEqual(emOnlyRes.verdict, 'FAIL');
+    assert.ok(emOnlyRes.findings.some(f => f.includes('em_only_new.js:EMDASH')) && !emOnlyRes.findings.some(f => f.includes('NON_ASCII')), `U+2014 must report EMDASH without duplicate NON_ASCII, got: ${JSON.stringify(emOnlyRes.findings)}`);
+
+    let bomSciRes = null;
+    srv.runXplanAudit({ workspace_path: bomWs, files: [bomScientificJs], format: 'json' }, res => { bomSciRes = JSON.parse(res.content[0].text); });
+    assert.strictEqual(bomSciRes.verdict, 'PASS', `BOM workspace scientific Unicode must PASS, got: ${JSON.stringify(bomSciRes)}`);
+    assert.strictEqual(bomSciRes.hygiene, 'OK');
 
     const gate18Elapsed = Date.now() - gate18Start;
     results.push({ name: '1.18 v1.9.0 Diff-Scoped Pre-Commit Gate, BOM/CRLF Minimiser, Terse Receipts & 1-Call workbench_xplan_audit', status: 'PASSED', elapsed: gate18Elapsed, error: null });
@@ -1650,8 +1766,8 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
     const govUninstallPath = path.resolve(__dirname, '..', 'governance-guard', 'uninstall.js');
     if (fs.existsSync(govUninstallPath)) {
       const uninstallSrc = fs.readFileSync(govUninstallPath, 'utf8');
-      assert.ok(!/execSync\(`pgrep -f/.test(uninstallSrc) && !/pgrep -f "/.test(uninstallSrc), 'governance-guard/uninstall.js must not invoke shell-interpolated pgrep');
-      assert.ok(uninstallSrc.includes("execFileSync('pgrep', ['-f', serverName]"), 'governance-guard/uninstall.js must use execFileSync for pgrep');
+      assert.ok(!/\bpgrep\b/.test(uninstallSrc), 'governance-guard/uninstall.js must not invoke pgrep');
+      assert.ok(uninstallSrc.includes("execFileSync('ps', ['-eo', 'pid=,args=']"), 'governance-guard/uninstall.js must use execFileSync ps for POSIX process inspection');
     }
   });
 
@@ -1812,6 +1928,1262 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
       try { fs.rmSync(tmp23, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
     }
   });
+
+  runGate('1.24 v1.12.0 Read-Only SQLite WAL Manifest & Receipt Hydration (Zero JSON, Zero WAL Side Effects)', () => {
+    const srv = require(SERVER_PATH);
+    assert.strictEqual(typeof srv.getPlansDbPathForReadOnly, 'function', 'getPlansDbPathForReadOnly must be exported');
+    assert.strictEqual(typeof srv.readSprintManifestFromPlansDb, 'function', 'readSprintManifestFromPlansDb must be exported');
+    assert.strictEqual(typeof srv.listWaveManifestsFromPlansDb, 'function', 'listWaveManifestsFromPlansDb must be exported');
+    assert.strictEqual(typeof srv.readPlannedOpsFromPlansDb, 'function', 'readPlannedOpsFromPlansDb must be exported');
+
+    const { DatabaseSync } = require('node:sqlite');
+    const tmp24 = fs.mkdtempSync(path.join(os.tmpdir(), 'wbg-gate24-'));
+    const prevPlansDbEnv = process.env.PLANNING_GUARD_PLANS_DB;
+    let writerDb = null;
+    try {
+      const wsWal = path.join(tmp24, 'ws_wal');
+      const srcDir = path.join(wsWal, 'src');
+      fs.mkdirSync(srcDir, { recursive: true });
+      const fS1 = path.join(srcDir, 'wal_s1.js');
+      const fW1 = path.join(srcDir, 'wal_w1.js');
+      const fW2 = path.join(srcDir, 'wal_w2.js');
+      const fJsonOnly = path.join(srcDir, 'json_only.js');
+      fs.writeFileSync(fS1, 'function walS1() { return 1; }\nmodule.exports = { walS1 };\n', 'utf8');
+      fs.writeFileSync(fW1, 'function walW1() { return 2; }\nmodule.exports = { walW1 };\n', 'utf8');
+      fs.writeFileSync(fW2, 'function walW2() {\n  // bad \u2014 emdash\n  return 3;\n}\nmodule.exports = { walW2 };\n', 'utf8');
+      fs.writeFileSync(fJsonOnly, 'function jsonOnly() {\n  // json \u2014 emdash\n  return 4;\n}\nmodule.exports = { jsonOnly };\n', 'utf8');
+
+      const dbPath24 = path.join(tmp24, 'plans.db');
+      process.env.PLANNING_GUARD_PLANS_DB = dbPath24;
+
+      const wsNorm = path.resolve(wsWal).replace(/\\/g, '/');
+      const wsHash = crypto.createHash('sha256').update(wsNorm.toLowerCase()).digest('hex').slice(0, 16);
+      const progId = `PRG-${wsHash}`;
+
+      // Keep live WAL writer open so uncommitted-to-main-db WAL frames remain in plans.db-wal
+      writerDb = new DatabaseSync(dbPath24);
+      writerDb.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE programs (
+          program_id TEXT PRIMARY KEY,
+          workspace_hash TEXT NOT NULL,
+          workspace_root TEXT NOT NULL,
+          active_wave INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE receipts (
+          receipt_id TEXT PRIMARY KEY,
+          program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE,
+          step_id TEXT,
+          step_num INTEGER NOT NULL,
+          status TEXT NOT NULL,
+          command TEXT,
+          passed_count INTEGER DEFAULT 0,
+          failed_count INTEGER DEFAULT 0,
+          working_tree_hash TEXT,
+          receipt_sig TEXT,
+          created_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE sprint_manifests (
+          workspace_hash TEXT PRIMARY KEY,
+          workspace_root TEXT NOT NULL,
+          feature TEXT,
+          plan_nonce TEXT,
+          manifest_json TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE wave_manifests (
+          workspace_hash TEXT NOT NULL,
+          wave_num INTEGER NOT NULL,
+          workspace_root TEXT NOT NULL,
+          plan_nonce TEXT,
+          xplan_verdict TEXT,
+          manifest_json TEXT NOT NULL,
+          archived_at TEXT NOT NULL,
+          PRIMARY KEY (workspace_hash, wave_num)
+        ) STRICT;
+      `);
+
+      const nowIso = new Date().toISOString();
+      const planWal24 = path.join(wsWal, 'plan24.md');
+      fs.writeFileSync(planWal24, '[ANIR_PLAN | VER: 4.2 | PROFILE: HYDROGEN]\n[STEP_1 | TITLE: WAL S1]\n[OP_1.1: EDIT src/wal_s1.js #L1-L2 | ANCHOR: "walS1" | SPEC: ok]\n', 'utf8');
+      writerDb.prepare('INSERT INTO programs (program_id, workspace_hash, workspace_root, active_wave, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run(progId, wsHash, wsNorm, 2, nowIso);
+      writerDb.prepare('INSERT INTO sprint_manifests (workspace_hash, workspace_root, feature, plan_nonce, manifest_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(wsHash, wsNorm, 'WAL Sprint 24', 'nonce24', JSON.stringify({
+          version: '5.2.0',
+          workspace_root: wsWal,
+          feature: 'WAL Sprint 24',
+          plan_path: planWal24,
+          plan_nonce: 'nonce24',
+          total_steps: 1,
+          steps: [{ step: 1, summary: 'WAL S1' }],
+          mutated_files: ['src/wal_s1.js']
+        }), nowIso);
+      writerDb.prepare('INSERT INTO wave_manifests (workspace_hash, wave_num, workspace_root, plan_nonce, xplan_verdict, manifest_json, archived_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(wsHash, 1, wsNorm, 'nonce24', 'PASS', JSON.stringify({ wave_num: 1, mutated_files: ['src/wal_w1.js'], xplan_verdict: 'PASS' }), nowIso);
+      writerDb.prepare('INSERT INTO wave_manifests (workspace_hash, wave_num, workspace_root, plan_nonce, xplan_verdict, manifest_json, archived_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(wsHash, 2, wsNorm, 'nonce24', null, JSON.stringify({ wave_num: 2, mutated_files: ['src/wal_w2.js'] }), nowIso);
+
+      // Verify WAL file exists and record exact byte snapshot before read-only audit
+      const walPath24 = `${dbPath24}-wal`;
+      assert.ok(fs.existsSync(walPath24) && fs.statSync(walPath24).size > 0, 'Expected non-empty plans.db-wal during active WAL test');
+      const dbBytesBefore = fs.readFileSync(dbPath24);
+      const walBytesBefore = fs.readFileSync(walPath24);
+
+      const dbMan = srv.readSprintManifestFromPlansDb(wsWal);
+      const dbWaves = srv.listWaveManifestsFromPlansDb(wsWal);
+      assert.ok(dbMan && dbMan.feature === 'WAL Sprint 24', 'readSprintManifestFromPlansDb must hydrate live WAL sprint_manifests row');
+      assert.strictEqual(dbWaves.length, 2, `listWaveManifestsFromPlansDb must return 2 waves, got ${dbWaves.length}`);
+
+      // Zero JSON files on disk: runXplanAudit must hydrate WAL manifests and catch em-dash in src/wal_w2.js
+      let walFailAnir = '';
+      srv.runXplanAudit({ workspace_path: wsWal, all_waves: true, format: 'anir' }, res => { walFailAnir = res.content[0].text; });
+      assert.ok(walFailAnir.includes('VERDICT=FAIL') && walFailAnir.includes('wal_w2.js:EMDASH'), `Zero-JSON WAL audit must detect wave_manifests src/wal_w2.js EMDASH, got: ${walFailAnir}`);
+
+      // Zero WAL side effects: neither plans.db nor plans.db-wal may be mutated or checkpointed
+      assert.strictEqual(Buffer.compare(dbBytesBefore, fs.readFileSync(dbPath24)), 0, 'Read-only audit must not mutate plans.db');
+      assert.strictEqual(Buffer.compare(walBytesBefore, fs.readFileSync(walPath24)), 0, 'Read-only audit must not mutate or checkpoint plans.db-wal');
+
+      // Fix src/wal_w2.js and verify PASS + waves_audited=2
+      fs.writeFileSync(fW2, 'function walW2() {\n  // clean ascii\n  return 3;\n}\nmodule.exports = { walW2 };\n', 'utf8');
+      let walPassJson = null;
+      srv.runXplanAudit({ workspace_path: wsWal, all_waves: true, format: 'json' }, res => { walPassJson = JSON.parse(res.content[0].text); });
+      assert.strictEqual(walPassJson && walPassJson.verdict, 'PASS', `Expected PASS after fixing wal_w2.js, got: ${JSON.stringify(walPassJson)}`);
+      assert.strictEqual(walPassJson.waves_audited, 2, `Expected waves_audited=2 from WAL, got ${walPassJson.waves_audited}`);
+      assert.ok(walPassJson.files_audited >= 3, `Expected >=3 files audited from WAL sprint + waves, got ${walPassJson.files_audited}`);
+
+      // Explicit JSON precedence over WAL manifests
+      const expSprint = path.join(tmp24, 'explicit_sprint.json');
+      const expWaveDir = path.join(tmp24, 'explicit_waves');
+      fs.mkdirSync(expWaveDir, { recursive: true });
+      fs.writeFileSync(expSprint, JSON.stringify({ mutated_files: ['src/json_only.js'], steps: [{ step: 1, auto_verify: true }], total_steps: 1 }), 'utf8');
+      fs.writeFileSync(path.join(expWaveDir, 'wave-1.json'), JSON.stringify({ wave_num: 1, mutated_files: ['src/json_only.js'], archived_at: '2020-01-01T00:00:00.000Z' }), 'utf8');
+      let jsonPrecAnir = '';
+      srv.runXplanAudit({ workspace_path: wsWal, sprint_manifest_path: expSprint, all_waves: true, wave_manifests_dir: expWaveDir, format: 'anir' }, res => { jsonPrecAnir = res.content[0].text; });
+      assert.ok(jsonPrecAnir.includes('VERDICT=FAIL') && jsonPrecAnir.includes('json_only.js:EMDASH'), `Explicit JSON paths must take precedence over plans.db, got: ${jsonPrecAnir}`);
+
+      // Explicit sqlite:// URI parity (DEF-364df263): PASS when present, MANIFEST_NOT_FOUND when absent, skips disk wave scan, zero WAL mutation
+      const dbBytesBeforeUri = fs.readFileSync(dbPath24);
+      const walBytesBeforeUri = fs.readFileSync(walPath24);
+      let uriPassJson = null;
+      srv.runXplanAudit({
+        workspace_path: wsWal,
+        sprint_manifest_path: `sqlite://sprint_manifests/${wsHash}`,
+        all_waves: true,
+        wave_manifests_dir: `sqlite://wave_manifests/${wsHash}`,
+        format: 'json'
+      }, res => { uriPassJson = JSON.parse(res.content[0].text); });
+      assert.strictEqual(uriPassJson && uriPassJson.verdict, 'PASS', `sqlite:// sprint+wave URIs must resolve read-only and PASS, got: ${JSON.stringify(uriPassJson)}`);
+      assert.strictEqual(uriPassJson.waves_audited, 2, `sqlite://wave_manifests/<wsHash> must hydrate 2 WAL waves, got ${uriPassJson.waves_audited}`);
+      assert.ok(uriPassJson.files_audited >= 3, `sqlite:// sprint+wave URIs must audit >=3 files, got ${uriPassJson.files_audited}`);
+
+      let uriMissingAnir = '';
+      srv.runXplanAudit({
+        workspace_path: wsWal,
+        sprint_manifest_path: 'sqlite://sprint_manifests/0000000000000000',
+        format: 'anir'
+      }, res => { uriMissingAnir = res.content[0].text; });
+      assert.ok(
+        uriMissingAnir.includes('VERDICT=FAIL') && uriMissingAnir.includes('MANIFEST_NOT_FOUND(0000000000000000)'),
+        `Missing sqlite://sprint_manifests/<hash> must fail with MANIFEST_NOT_FOUND(0000000000000000), got: ${uriMissingAnir}`
+      );
+
+      // Adversarial check (DEF-52d1af5c & DEF-364df263): newer plans.db wave_manifests supersedes stale default-dir wave-*.json AND sqlite://wave_manifests/<wsHash> skips disk waveDir scan even with future disk wave-2.json
+      const defaultWaveDir24 = path.join(os.homedir(), '.gemini', 'antigravity', 'planning-guard', 'manifests', 'waves', wsHash);
+      try {
+        fs.mkdirSync(defaultWaveDir24, { recursive: true });
+        fs.writeFileSync(
+          path.join(defaultWaveDir24, 'wave-2.json'),
+          JSON.stringify({ wave_num: 2, mutated_files: ['src/json_only.js'], archived_at: '2020-01-01T00:00:00.000Z' }),
+          'utf8'
+        );
+        let fresherDbAnir = '';
+        srv.runXplanAudit({ workspace_path: wsWal, all_waves: true, format: 'anir' }, res => { fresherDbAnir = res.content[0].text; });
+        assert.ok(
+          fresherDbAnir.includes('VERDICT=PASS') && !fresherDbAnir.includes('json_only.js:EMDASH'),
+          `Newer plans.db wave_manifests must supersede stale default-dir wave-2.json, got: ${fresherDbAnir}`
+        );
+
+        fs.writeFileSync(
+          path.join(defaultWaveDir24, 'wave-2.json'),
+          JSON.stringify({ wave_num: 2, mutated_files: ['src/json_only.js'], archived_at: '2099-01-01T00:00:00.000Z' }),
+          'utf8'
+        );
+        let sqliteWaveOnlyAnir = '';
+        srv.runXplanAudit({
+          workspace_path: wsWal,
+          sprint_manifest_path: `sqlite://sprint_manifests/${wsHash}`,
+          all_waves: true,
+          wave_manifests_dir: `sqlite://wave_manifests/${wsHash}`,
+          format: 'anir'
+        }, res => { sqliteWaveOnlyAnir = res.content[0].text; });
+        assert.ok(
+          sqliteWaveOnlyAnir.includes('VERDICT=PASS') && !sqliteWaveOnlyAnir.includes('json_only.js:EMDASH'),
+          `sqlite://wave_manifests/<wsHash> must skip disk waveDir scan, got: ${sqliteWaveOnlyAnir}`
+        );
+      } finally {
+        try { fs.rmSync(defaultWaveDir24, { recursive: true, force: true }); } catch (cleanupWaveErr) { void cleanupWaveErr; }
+      }
+      assert.strictEqual(Buffer.compare(dbBytesBeforeUri, fs.readFileSync(dbPath24)), 0, 'sqlite:// URI audit must not mutate plans.db');
+      assert.strictEqual(Buffer.compare(walBytesBeforeUri, fs.readFileSync(walPath24)), 0, 'sqlite:// URI audit must not mutate or checkpoint plans.db-wal');
+
+      // Read-only receipt fallback in runPreCommitGate when execution_receipts.json lacks workspace entry
+      writerDb.prepare('INSERT INTO receipts (receipt_id, program_id, step_id, step_num, status, command, passed_count, failed_count, working_tree_hash, receipt_sig, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run('RCP-24BAD', progId, null, 1, 'VERIFIED_PASS', 'node test.js', 5, 0, 'tree24', 'f'.repeat(64), nowIso);
+      let badReceiptGateTxt = '';
+      srv.runPreCommitGate({ files: [fS1], project_path: wsWal, diff_only: false }, res => { badReceiptGateTxt = res.content[0].text; });
+      assert.ok(badReceiptGateTxt.includes('invalid HMAC signature'), `runPreCommitGate must reject forged SQLite receipt row, got: ${badReceiptGateTxt}`);
+
+      // Authentic SQLite receipt passes receipt verification in runPreCommitGate
+      const wsKey24 = wsNorm.toLowerCase();
+      const goodTs = new Date(Date.now() + 1000).toISOString();
+      const goodSig = srv.computeReceiptSignature(wsKey24, 'tree24', 'VERIFIED_PASS', 0, 5, 0, 'node test.js', [], goodTs);
+      writerDb.prepare('INSERT INTO receipts (receipt_id, program_id, step_id, step_num, status, command, passed_count, failed_count, working_tree_hash, receipt_sig, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run('RCP-24OK', progId, null, 1, 'VERIFIED_PASS', 'node test.js', 5, 0, 'tree24', goodSig, goodTs);
+      let goodReceiptGateTxt = '';
+      srv.runPreCommitGate({ files: [fS1], project_path: wsWal, diff_only: false }, res => { goodReceiptGateTxt = res.content[0].text; });
+      assert.ok(!goodReceiptGateTxt.includes('invalid HMAC signature'), `runPreCommitGate must accept authentic SQLite HMAC receipt, got: ${goodReceiptGateTxt}`);
+
+      // Pure SQLite-only PLAN_PARITY (zero .md files on disk, zero WAL mutation)
+      const wsSq = path.join(tmp24, 'ws_sqlite_parity');
+      const sqSrcDir = path.join(wsSq, 'src');
+      fs.mkdirSync(sqSrcDir, { recursive: true });
+      const fSqKeep = path.join(sqSrcDir, 'sq_keep.js');
+      const fSqMissing = path.join(sqSrcDir, 'sq_missing.js');
+      const fSqDelete = path.join(sqSrcDir, 'sq_delete.js');
+      fs.writeFileSync(fSqKeep, 'function sqKeep() { return 1; }\nmodule.exports = { sqKeep };\n', 'utf8');
+      fs.writeFileSync(fSqDelete, 'function sqDelete() { return 2; }\nmodule.exports = { sqDelete };\n', 'utf8');
+
+      const wsSqNorm = path.resolve(wsSq).replace(/\\/g, '/');
+      const wsSqHash = crypto.createHash('sha256').update(wsSqNorm.toLowerCase()).digest('hex').slice(0, 16);
+      const progSqId = `PRG-${wsSqHash}`;
+      const waveSq1Id = `${progSqId}:W1`;
+      const waveSq2Id = `${progSqId}:W2`;
+      const stepSq1Id = `${waveSq1Id}:S1`;
+      const stepSq2Id = `${waveSq2Id}:S1`;
+
+      writerDb.exec(`
+        CREATE TABLE waves (
+          wave_id TEXT PRIMARY KEY,
+          program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE,
+          wave_num INTEGER NOT NULL,
+          label TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'ACTIVE',
+          UNIQUE(program_id, wave_num)
+        ) STRICT;
+        CREATE TABLE steps (
+          step_id TEXT PRIMARY KEY,
+          wave_id TEXT NOT NULL REFERENCES waves(wave_id) ON DELETE CASCADE,
+          program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE,
+          step_num INTEGER NOT NULL,
+          title TEXT NOT NULL,
+          verify_cmd TEXT,
+          fast_verify_cmd TEXT,
+          probe_text TEXT,
+          UNIQUE(wave_id, step_num)
+        ) STRICT;
+        CREATE TABLE ops (
+          op_id TEXT PRIMARY KEY,
+          step_id TEXT NOT NULL REFERENCES steps(step_id) ON DELETE CASCADE,
+          program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE,
+          op_code TEXT NOT NULL,
+          verb TEXT NOT NULL,
+          target_file TEXT NOT NULL
+        ) STRICT;
+      `);
+      writerDb.prepare('INSERT INTO programs (program_id, workspace_hash, workspace_root, active_wave, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run(progSqId, wsSqHash, wsSqNorm, 1, nowIso);
+      writerDb.prepare('INSERT INTO waves (wave_id, program_id, wave_num, label, status) VALUES (?, ?, ?, ?, ?)')
+        .run(waveSq1Id, progSqId, 1, 'SQLite Wave 1', 'ACTIVE');
+      writerDb.prepare('INSERT INTO steps (step_id, wave_id, program_id, step_num, title, verify_cmd) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(stepSq1Id, waveSq1Id, progSqId, 1, 'SQLite Parity Step', 'node test.js');
+      const insSqOp = writerDb.prepare('INSERT INTO ops (op_id, step_id, program_id, op_code, verb, target_file) VALUES (?, ?, ?, ?, ?, ?)');
+      insSqOp.run(`${stepSq1Id}:OP_1.1`, stepSq1Id, progSqId, 'OP_1.1', 'EDIT', 'src/sq_keep.js');
+      insSqOp.run(`${stepSq1Id}:OP_1.2`, stepSq1Id, progSqId, 'OP_1.2', 'WRITE', 'src/sq_missing.js');
+      insSqOp.run(`${stepSq1Id}:OP_1.3`, stepSq1Id, progSqId, 'OP_1.3', 'DELETE', 'src/sq_delete.js');
+      writerDb.prepare('INSERT INTO sprint_manifests (workspace_hash, workspace_root, feature, plan_nonce, manifest_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(wsSqHash, wsSqNorm, 'SQLite Parity Sprint', 'nonceSq', JSON.stringify({
+          version: '5.3.0',
+          workspace_root: wsSq,
+          feature: 'SQLite Parity Sprint',
+          plan_path: 'sqlite://plans.db',
+          plan_nonce: 'nonceSq',
+          total_steps: 1,
+          steps: [{ step: 1, summary: 'SQLite Parity Step' }],
+          mutated_files: ['src/sq_keep.js']
+        }), nowIso);
+
+      const dbBytesBeforeSq = fs.readFileSync(dbPath24);
+      const walBytesBeforeSq = fs.readFileSync(walPath24);
+      const sqPlanned = srv.readPlannedOpsFromPlansDb(wsSq);
+      assert.ok(sqPlanned && sqPlanned.ops.length === 3 && sqPlanned.cmd_count >= 1, `readPlannedOpsFromPlansDb must return 3 ops, got: ${JSON.stringify(sqPlanned)}`);
+
+      let sqMissUndel = '';
+      srv.runXplanAudit({ workspace_path: wsSq, format: 'anir' }, res => { sqMissUndel = res.content[0].text; });
+      assert.ok(
+        sqMissUndel.includes('VERDICT=FAIL') && sqMissUndel.includes('PLAN_PARITY=MISSING(1)+UNDELETED(1)'),
+        `SQLite-only PLAN_PARITY must detect MISSING(1)+UNDELETED(1), got: ${sqMissUndel}`
+      );
+
+      fs.rmSync(fSqDelete, { force: true });
+      let sqMissOnly = '';
+      srv.runXplanAudit({ workspace_path: wsSq, plan_path: 'sqlite://plans.db', format: 'anir' }, res => { sqMissOnly = res.content[0].text; });
+      assert.ok(
+        sqMissOnly.includes('VERDICT=FAIL') && sqMissOnly.includes('PLAN_PARITY=MISSING(1)'),
+        `SQLite-only PLAN_PARITY must detect MISSING(1) after DELETE, got: ${sqMissOnly}`
+      );
+
+      fs.writeFileSync(fSqMissing, 'function sqMissing() { return 3; }\nmodule.exports = { sqMissing };\n', 'utf8');
+      let sqPassAnir = '';
+      srv.runXplanAudit({ workspace_path: wsSq, format: 'anir' }, res => { sqPassAnir = res.content[0].text; });
+      assert.ok(
+        sqPassAnir.includes('VERDICT=PASS') && sqPassAnir.includes('PLAN_PARITY=OK'),
+        `SQLite-only PLAN_PARITY must PASS with zero .md files once targets align, got: ${sqPassAnir}`
+      );
+      assert.strictEqual(Buffer.compare(dbBytesBeforeSq, fs.readFileSync(dbPath24)), 0, 'SQLite PLAN_PARITY audit must not mutate plans.db');
+      assert.strictEqual(Buffer.compare(walBytesBeforeSq, fs.readFileSync(walPath24)), 0, 'SQLite PLAN_PARITY audit must not mutate plans.db-wal');
+
+      // ZERO_DECLARED_OPS & SKIP_MANIFEST_PARITY via SQLite plans.db
+      writerDb.prepare('INSERT INTO waves (wave_id, program_id, wave_num, label, status) VALUES (?, ?, ?, ?, ?)')
+        .run(waveSq2Id, progSqId, 2, 'SQLite Empty Wave 2', 'ACTIVE');
+      writerDb.prepare('INSERT INTO steps (step_id, wave_id, program_id, step_num, title, verify_cmd) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(stepSq2Id, waveSq2Id, progSqId, 1, 'Empty Step', null);
+      writerDb.prepare('UPDATE programs SET active_wave = 2 WHERE program_id = ?').run(progSqId);
+      let sqZeroOpsAnir = '';
+      srv.runXplanAudit({ workspace_path: wsSq, plan_path: 'sqlite://plans.db', format: 'anir' }, res => { sqZeroOpsAnir = res.content[0].text; });
+      assert.ok(
+        sqZeroOpsAnir.includes('VERDICT=FAIL') && sqZeroOpsAnir.includes('PLAN_PARITY=ZERO_DECLARED_OPS'),
+        `Empty SQLite wave with 0 ops/cmds must fail ZERO_DECLARED_OPS, got: ${sqZeroOpsAnir}`
+      );
+
+      writerDb.prepare('UPDATE programs SET active_wave = 1 WHERE program_id = ?').run(progSqId);
+      writerDb.prepare('UPDATE sprint_manifests SET manifest_json = ? WHERE workspace_hash = ?').run(JSON.stringify({
+        version: '5.3.0',
+        workspace_root: wsSq,
+        feature: 'SQLite Parity Sprint',
+        plan_path: 'sqlite://plans.db',
+        plan_nonce: 'nonceSq',
+        total_steps: 1,
+        steps: [{ step: 1, summary: 'SQLite Parity Step', auto_verify: true }],
+        mutated_files: ['src/sq_keep.js', 'src/sq_missing.js']
+      }), wsSqHash);
+      const dbBytesBeforeSkip = fs.readFileSync(dbPath24);
+      const walBytesBeforeSkip = fs.readFileSync(walPath24);
+      let sqSkipAnir = '';
+      srv.runXplanAudit({ workspace_path: wsSq, format: 'anir' }, res => { sqSkipAnir = res.content[0].text; });
+      assert.ok(
+        sqSkipAnir.includes('PLAN_PARITY=SKIP_MANIFEST_PARITY') && sqSkipAnir.includes('VERDICT=SKIP_MANIFEST_PARITY'),
+        `Verified SQLite sprint manifest must emit SKIP_MANIFEST_PARITY, got: ${sqSkipAnir}`
+      );
+      assert.strictEqual(Buffer.compare(dbBytesBeforeSkip, fs.readFileSync(dbPath24)), 0, 'SKIP_MANIFEST_PARITY SQLite audit must not mutate plans.db');
+      assert.strictEqual(Buffer.compare(walBytesBeforeSkip, fs.readFileSync(walPath24)), 0, 'SKIP_MANIFEST_PARITY SQLite audit must not mutate plans.db-wal');
+
+      // B6: manifest.wave_num isolates audit wave even when programs.active_wave differs
+      insSqOp.run(`${stepSq2Id}:OP_1.1`, stepSq2Id, progSqId, 'OP_1.1', 'WRITE', 'src/w2_only.js');
+      writerDb.prepare('UPDATE programs SET active_wave = 2 WHERE program_id = ?').run(progSqId);
+      writerDb.prepare('UPDATE sprint_manifests SET manifest_json = ? WHERE workspace_hash = ?').run(JSON.stringify({
+        version: '5.3.0',
+        workspace_root: wsSq,
+        feature: 'SQLite Wave 1 Isolation',
+        wave_num: 1,
+        plan_path: 'sqlite://plans.db',
+        plan_nonce: 'nonceSqW1',
+        total_steps: 1,
+        steps: [{ step: 1, summary: 'Wave 1 Step' }],
+        mutated_files: ['src/sq_keep.js', 'src/sq_missing.js']
+      }), wsSqHash);
+      let b6Anir = '';
+      srv.runXplanAudit({ workspace_path: wsSq, format: 'anir' }, res => { b6Anir = res.content[0].text; });
+      assert.ok(b6Anir.includes('PLAN_PARITY=OK') && b6Anir.includes('VERDICT=PASS'), `B6 manifest.wave_num=1 must audit Wave 1 cleanly without leaking Wave 2 missing target, got: ${b6Anir}`);
+      assert.ok(!b6Anir.includes('src/w2_only.js'), `B6 manifest.wave_num=1 must not leak Wave 2 ops when active_wave=2, got: ${b6Anir}`);
+
+      // B11: steps.cmds_json counted in readPlannedOpsFromPlansDb for CMD-only SQLite steps
+      const stepColsCheck = writerDb.prepare('PRAGMA table_info(steps)').all().map(c => String(c.name || '').toLowerCase());
+      if (!stepColsCheck.includes('cmds_json')) {
+        writerDb.exec('ALTER TABLE steps ADD COLUMN cmds_json TEXT;');
+      }
+      const waveSq3Id = `${progSqId}:W3`;
+      const stepSq3Id = `${waveSq3Id}:S1`;
+      writerDb.prepare('INSERT INTO waves (wave_id, program_id, wave_num, label, status) VALUES (?, ?, ?, ?, ?)')
+        .run(waveSq3Id, progSqId, 3, 'SQLite CMD-only Wave 3', 'ACTIVE');
+      writerDb.prepare('INSERT INTO steps (step_id, wave_id, program_id, step_num, title, verify_cmd, cmds_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(stepSq3Id, waveSq3Id, progSqId, 1, 'CMD Only Step', null, JSON.stringify(['node -v', 'echo ok']));
+      const cmdOnlyPlan = srv.readPlannedOpsFromPlansDb(wsSq, { dbPath: dbPath24, waveNum: 3 });
+      assert.ok(cmdOnlyPlan && cmdOnlyPlan.ops.length === 0 && cmdOnlyPlan.cmd_count === 2, `B11 cmds_json must contribute 2 commands to cmd_count, got: ${JSON.stringify(cmdOnlyPlan)}`);
+      writerDb.prepare('UPDATE sprint_manifests SET manifest_json = ? WHERE workspace_hash = ?').run(JSON.stringify({
+        version: '5.3.0',
+        workspace_root: wsSq,
+        feature: 'SQLite Wave 3 CMD Only',
+        wave_num: 3,
+        plan_path: 'sqlite://plans.db',
+        plan_nonce: 'nonceSqW3',
+        total_steps: 1,
+        steps: [{ step: 1, summary: 'CMD Only Step', auto_verify: true }],
+        mutated_files: []
+      }), wsSqHash);
+      let b11Anir = '';
+      srv.runXplanAudit({ workspace_path: wsSq, format: 'anir' }, res => { b11Anir = res.content[0].text; });
+      assert.ok(!b11Anir.includes('ZERO_DECLARED_OPS'), `B11 CMD-only SQLite wave with cmds_json must not fail ZERO_DECLARED_OPS, got: ${b11Anir}`);
+
+      // DEF-2d6581f1 + Gap 1: workbench-guard install.js and uninstall.js fail closed on non-TTY without CONIN$ hang
+      const { spawnSync: spawnSync25 } = require('child_process');
+      const wgInstSrc = fs.readFileSync(path.join(__dirname, 'install.js'), 'utf8');
+      assert.ok(wgInstSrc.includes("process.env.AGY_FORCE_CONIN !== '1'"), 'DEF-2d6581f1 workbench-guard/install.js must fail closed on non-TTY unless AGY_FORCE_CONIN=1');
+      const wgInstRes = spawnSync25(process.execPath, [path.join(__dirname, 'install.js')], {
+        input: '',
+        encoding: 'utf8',
+        timeout: 8000,
+        windowsHide: true,
+        env: { ...process.env, AGY_FORCE_CONIN: '', HOME: tmp24, USERPROFILE: tmp24 }
+      });
+      assert.ok(!wgInstRes.error && wgInstRes.status === 0, `DEF-2d6581f1 non-TTY workbench-guard/install.js must abort cleanly without hanging (err=${wgInstRes.error && wgInstRes.error.message}, status=${wgInstRes.status})`);
+
+      const wgUninstSrc = fs.readFileSync(path.join(__dirname, 'uninstall.js'), 'utf8');
+      assert.ok(wgUninstSrc.includes("process.env.AGY_FORCE_CONIN !== '1'"), 'Gap1 workbench-guard/uninstall.js must fail closed on non-TTY unless AGY_FORCE_CONIN=1');
+      const wgUninstRes = spawnSync25(process.execPath, [path.join(__dirname, 'uninstall.js')], {
+        input: '',
+        encoding: 'utf8',
+        timeout: 8000,
+        windowsHide: true,
+        env: { ...process.env, AGY_FORCE_CONIN: '', HOME: tmp24, USERPROFILE: tmp24 }
+      });
+      assert.ok(!wgUninstRes.error && wgUninstRes.status === 0, `Gap1 non-TTY workbench-guard/uninstall.js must abort cleanly without hanging (err=${wgUninstRes.error && wgUninstRes.error.message}, status=${wgUninstRes.status})`);
+
+      // Missing plans.db graceful fallback
+      process.env.PLANNING_GUARD_PLANS_DB = path.join(tmp24, 'does_not_exist.db');
+      assert.strictEqual(srv.readSprintManifestFromPlansDb(wsWal), null, 'Missing plans.db must return null cleanly');
+      assert.deepStrictEqual(srv.listWaveManifestsFromPlansDb(wsWal), [], 'Missing plans.db must return [] cleanly');
+      assert.strictEqual(srv.readPlannedOpsFromPlansDb(wsWal), null, 'Missing plans.db must return null cleanly from readPlannedOpsFromPlansDb');
+      let missingDbPass = '';
+      srv.runXplanAudit({ workspace_path: wsWal, all_waves: true, files: [fS1], format: 'anir' }, res => { missingDbPass = res.content[0].text; });
+      assert.ok(missingDbPass.includes('VERDICT=PASS'), `Missing plans.db must fall back gracefully, got: ${missingDbPass}`);
+    } finally {
+      if (writerDb) { try { writerDb.close(); } catch (closeErr) { void closeErr; } }
+      if (prevPlansDbEnv === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+      else process.env.PLANNING_GUARD_PLANS_DB = prevPlansDbEnv;
+      try { fs.rmSync(tmp24, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+    }
+  });
+
+  // Gate 26: v1.12.0 SQLite wave_manifests Precedence, Post-VACUUM Parity, include_summary, GATE_REGRESSION & listChanged
+  total++;
+  const gate26Name = '1.26 v1.12.0 SQLite wave_manifests Precedence, Post-VACUUM Parity, include_summary, GATE_REGRESSION & listChanged';
+  const gate26Start = Date.now();
+  const tmp26 = fs.mkdtempSync(path.join(os.tmpdir(), 'wbg-gate26-'));
+  const prevPlansDb26 = process.env.PLANNING_GUARD_PLANS_DB;
+  let db26 = null;
+  let hotChild26 = null;
+  try {
+    const { DatabaseSync: SqliteSync26 } = require('node:sqlite');
+    const srv26 = require(SERVER_PATH);
+    const ws26 = path.join(tmp26, 'ws26');
+    const fakeHome26 = path.join(tmp26, 'fake_home');
+    const dbPath26 = path.join(tmp26, 'plans26.db');
+    fs.mkdirSync(path.join(ws26, 'src'), { recursive: true });
+    fs.mkdirSync(fakeHome26, { recursive: true });
+
+    const cleanFile26 = path.join(ws26, 'src', 'clean_mod.js');
+    const dirtyDiskFile26 = path.join(ws26, 'src', 'stale_disk_em.js');
+    fs.writeFileSync(cleanFile26, 'function computeSum(a, b) {\n  return a + b;\n}\nconst helperArrow = (x) => x * 2;\nmodule.exports = { computeSum, helperArrow };\n', 'utf8');
+    fs.writeFileSync(dirtyDiskFile26, 'const badEm = "em \u2014 dash";\nmodule.exports = { badEm };\n', 'utf8');
+
+    const wsHash26 = crypto.createHash('sha256').update(path.resolve(ws26).toLowerCase().replace(/\\/g, '/')).digest('hex').slice(0, 16);
+    db26 = new SqliteSync26(dbPath26);
+    db26.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE programs (program_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL UNIQUE, workspace_root TEXT NOT NULL, feature TEXT NOT NULL, plan_path TEXT, active_wave INTEGER DEFAULT 1, updated_at TEXT);
+      CREATE TABLE waves (wave_id TEXT PRIMARY KEY, program_id TEXT NOT NULL, wave_num INTEGER NOT NULL, label TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE', updated_at TEXT);
+      CREATE TABLE steps (step_id TEXT PRIMARY KEY, wave_id TEXT NOT NULL, program_id TEXT NOT NULL, step_num INTEGER NOT NULL, title TEXT NOT NULL, verify_cmd TEXT, fast_verify_cmd TEXT, probe_text TEXT, cmds_json TEXT);
+      CREATE TABLE ops (op_id TEXT PRIMARY KEY, step_id TEXT NOT NULL, program_id TEXT NOT NULL, op_code TEXT NOT NULL, verb TEXT NOT NULL, target_file TEXT NOT NULL);
+      CREATE TABLE sprint_manifests (workspace_hash TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, manifest_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE wave_manifests (wave_manifest_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER NOT NULL, xplan_verdict TEXT, archived_at TEXT NOT NULL, manifest_json TEXT NOT NULL);
+      CREATE TABLE plan_archives (archive_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER, steps_total INTEGER, archived_at TEXT NOT NULL, coverage_json TEXT);
+    `);
+
+    const wmWave1 = {
+      wave_num: 1,
+      xplan_verdict: 'PASS',
+      gate_count: 46,
+      archived_at: '2026-01-01T00:00:00.000Z',
+      mutated_files: ['src/clean_mod.js'],
+      steps: [{ step: 1, summary: 'Wave 1 passed 46 gates', gates_passed: 46 }]
+    };
+    db26.prepare('INSERT INTO wave_manifests (wave_manifest_id, workspace_hash, workspace_root, wave_num, xplan_verdict, archived_at, manifest_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(`${wsHash26}:W1`, wsHash26, ws26, 1, 'PASS', '2026-01-01T00:00:00.000Z', JSON.stringify(wmWave1));
+    db26.prepare('INSERT INTO sprint_manifests (workspace_hash, workspace_root, manifest_json, updated_at) VALUES (?, ?, ?, ?)')
+      .run(wsHash26, ws26, JSON.stringify({
+        version: '5.3.0',
+        workspace_root: ws26,
+        wave_num: 1,
+        total_steps: 1,
+        mutated_files: ['src/clean_mod.js'],
+        steps: [{ step: 1, summary: 'Cleaned mod', auto_verify: true }]
+      }), '2026-01-01T00:00:00.000Z');
+
+    // (1) Post-VACUUM fallback: programs/waves/steps/ops empty -> readPlannedOpsFromPlansDb falls back to wave_manifests then plan_archives
+    const fbWave = srv26.readPlannedOpsFromPlansDb(ws26, { dbPath: dbPath26 });
+    assert.ok(fbWave && fbWave.source === 'wave_manifests_fallback', `Post-VACUUM must fall back to wave_manifests, got: ${JSON.stringify(fbWave)}`);
+    assert.strictEqual(fbWave.ops.length, 1, 'wave_manifests_fallback must recover 1 planned op');
+
+    process.env.PLANNING_GUARD_PLANS_DB = dbPath26;
+    let postVacAnir = '';
+    srv26.runXplanAudit({ workspace_path: ws26, plans_db_path: dbPath26, format: 'anir' }, res => { postVacAnir = res.content[0].text; });
+    assert.ok(postVacAnir.includes('PLAN_PARITY=OK') && postVacAnir.includes('VERDICT=PASS'), `Post-VACUUM wave_manifests fallback must yield PLAN_PARITY=OK & VERDICT=PASS, got: ${postVacAnir}`);
+
+    // (2) plan_archives_fallback when both programs and wave_manifests are empty for the workspace
+    const wsArcOnly = path.join(tmp26, 'ws_arc');
+    fs.mkdirSync(path.join(wsArcOnly, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(wsArcOnly, 'src', 'arc_mod.js'), 'function arcOk() { return 1; }\nmodule.exports = { arcOk };\n', 'utf8');
+    const wsArcHash = crypto.createHash('sha256').update(path.resolve(wsArcOnly).toLowerCase().replace(/\\/g, '/')).digest('hex').slice(0, 16);
+    db26.prepare('INSERT INTO plan_archives (archive_id, workspace_hash, workspace_root, wave_num, steps_total, archived_at, coverage_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run('ARC-26', wsArcHash, wsArcOnly, 1, 2, '2026-01-02T00:00:00.000Z', JSON.stringify({ files_touched: ['src/arc_mod.js'] }));
+    const fbArc = srv26.readPlannedOpsFromPlansDb(wsArcOnly, { dbPath: dbPath26 });
+    assert.ok(fbArc && fbArc.source === 'plan_archives_fallback' && fbArc.ops.length === 1, `Expected plan_archives_fallback with 1 op, got: ${JSON.stringify(fbArc)}`);
+    let arcPassAnir = '';
+    srv26.runXplanAudit({ workspace_path: wsArcOnly, plans_db_path: dbPath26, files: ['src/arc_mod.js'], format: 'anir' }, res => { arcPassAnir = res.content[0].text; });
+    assert.ok(arcPassAnir.includes('PLAN_PARITY=OK') && arcPassAnir.includes('VERDICT=PASS'), `Post-VACUUM plan_archives fallback must PASS, got: ${arcPassAnir}`);
+
+    // (3) SQLite wave_manifests precedence over stale/newer disk wave-1.json (isolated HOME/USERPROFILE child)
+    const diskWaveDir26 = path.join(fakeHome26, '.gemini', 'antigravity', 'planning-guard', 'manifests', 'waves', wsHash26);
+    fs.mkdirSync(diskWaveDir26, { recursive: true });
+    fs.writeFileSync(path.join(diskWaveDir26, 'wave-1.json'), JSON.stringify({
+      wave_num: 1,
+      archived_at: '2099-01-01T00:00:00.000Z',
+      mutated_files: ['src/stale_disk_em.js']
+    }), 'utf8');
+    const precProbe = cp.spawnSync(process.execPath, [
+      '-e',
+      'const srv = require(process.env.WBG_SRV); srv.runXplanAudit({ workspace_path: process.env.WBG_WS, all_waves: true, plans_db_path: process.env.WBG_DB, format: "anir" }, (r) => { console.log(r.content[0].text); });'
+    ], {
+      encoding: 'utf8',
+      timeout: 8000,
+      windowsHide: true,
+      env: { ...process.env, HOME: fakeHome26, USERPROFILE: fakeHome26, WBG_SRV: SERVER_PATH, WBG_WS: ws26, WBG_DB: dbPath26 }
+    });
+    assert.strictEqual(precProbe.status, 0, `Wave precedence probe failed: ${precProbe.stderr}`);
+    assert.ok(
+      precProbe.stdout.includes('VERDICT=PASS') && !precProbe.stdout.includes('stale_disk_em.js'),
+      `SQLite wave_manifests must supersede stale disk wave-1.json even with 2099 timestamp, got: ${precProbe.stdout}`
+    );
+
+    // (4) include_summary: true in both ANIR and JSON formats
+    let sumAnir = '';
+    srv26.runXplanAudit({ workspace_path: ws26, plans_db_path: dbPath26, include_summary: true, format: 'anir' }, res => { sumAnir = res.content[0].text; });
+    assert.ok(
+      sumAnir.includes('[XPLAN_SUMMARY:') && sumAnir.includes('src/clean_mod.js') && sumAnir.includes('computeSum') && sumAnir.includes('helperArrow'),
+      `include_summary:true ANIR output must emit file/line/symbol summary, got: ${sumAnir}`
+    );
+    let sumJson = null;
+    srv26.runXplanAudit({ workspace_path: ws26, plans_db_path: dbPath26, include_summary: true, format: 'json' }, res => { sumJson = JSON.parse(res.content[0].text); });
+    assert.ok(
+      Array.isArray(sumJson.summary) && sumJson.summary.some(e => e.file === 'src/clean_mod.js' && e.symbols.includes('computeSum')),
+      `include_summary:true JSON output must include structured summary array, got: ${JSON.stringify(sumJson.summary)}`
+    );
+
+    // (5) GATE_REGRESSION detection against prior wave baseline
+    db26.prepare('UPDATE sprint_manifests SET manifest_json = ? WHERE workspace_hash = ?')
+      .run(JSON.stringify({
+        version: '5.3.0',
+        workspace_root: ws26,
+        wave_num: 2,
+        total_steps: 1,
+        mutated_files: ['src/clean_mod.js'],
+        steps: [{ step: 1, summary: 'Regressed wave', gates_passed: 30 }]
+      }), wsHash26);
+    let regFailJson = null;
+    srv26.runXplanAudit({ workspace_path: ws26, plans_db_path: dbPath26, all_waves: true, format: 'json' }, res => { regFailJson = JSON.parse(res.content[0].text); });
+    assert.strictEqual(regFailJson.verdict, 'FAIL', 'Gate regression below prior wave baseline must FAIL');
+    assert.strictEqual(regFailJson.gate_regression, 'GATE_REGRESSION(30<46)', `Expected GATE_REGRESSION(30<46), got: ${regFailJson.gate_regression}`);
+
+    let regPassJson = null;
+    srv26.runXplanAudit({ workspace_path: ws26, plans_db_path: dbPath26, all_waves: true, current_gate_count: 46, format: 'json' }, res => { regPassJson = JSON.parse(res.content[0].text); });
+    assert.strictEqual(regPassJson.verdict, 'PASS', `Matching gate count 46 must PASS, got: ${JSON.stringify(regPassJson)}`);
+    assert.strictEqual(regPassJson.gate_regression, 'OK', 'Matching gate count must report gate_regression=OK');
+
+    // (5b) Regression coverage (DEF-4920bfab): 'Remediation Pass 1' prose must not be misparsed as gate count 1
+    db26.prepare('UPDATE sprint_manifests SET manifest_json = ? WHERE workspace_hash = ?')
+      .run(JSON.stringify({
+        version: '5.3.0',
+        workspace_root: ws26,
+        wave_num: 2,
+        total_steps: 1,
+        mutated_files: ['src/clean_mod.js'],
+        steps: [{ step: 1, summary: 'Wave 2 Remediation Pass 1: 46 gates passed after regex hardening' }]
+      }), wsHash26);
+    let prosePassJson = null;
+    srv26.runXplanAudit({ workspace_path: ws26, plans_db_path: dbPath26, all_waves: true, format: 'json' }, res => { prosePassJson = JSON.parse(res.content[0].text); });
+    assert.strictEqual(prosePassJson.verdict, 'PASS', `Prose 'Remediation Pass 1: 46 gates passed' must PASS, got: ${JSON.stringify(prosePassJson)}`);
+    assert.strictEqual(prosePassJson.gate_regression, 'OK', `Prose 'Remediation Pass 1' must not trigger false GATE_REGRESSION, got: ${prosePassJson.gate_regression}`);
+
+    // (5c) Regression coverage (DEF-a9810320): active sprint_manifests matched by plan_nonce supersedes historical deleted files in wave_manifests
+    db26.prepare('UPDATE wave_manifests SET manifest_json = ? WHERE wave_manifest_id = ?')
+      .run(JSON.stringify({
+        wave_num: 1,
+        xplan_verdict: 'PASS',
+        gate_count: 46,
+        archived_at: '2026-01-01T00:00:00.000Z',
+        mutated_files: ['src/clean_mod.js', 'docs/HistoricalDeleted.md', 'legacy/removed_test.py'],
+        steps: [{ step: 1, summary: 'Wave 1 passed 46 gates', gates_passed: 46 }]
+      }), `${wsHash26}:W1`);
+    db26.prepare('UPDATE sprint_manifests SET manifest_json = ? WHERE workspace_hash = ?')
+      .run(JSON.stringify({
+        version: '5.3.0',
+        workspace_root: ws26,
+        plan_path: 'sqlite://plans.db',
+        plan_nonce: 'nonce_active_5c',
+        wave_num: 1,
+        total_steps: 1,
+        mutated_files: ['src/clean_mod.js'],
+        steps: [{ step: 1, summary: 'Active sprint 46 gates passed', auto_verify: true, gates_passed: 46 }]
+      }), wsHash26);
+    const fbSm5c = srv26.readPlannedOpsFromPlansDb(ws26, { dbPath: dbPath26, waveNum: 1, planNonce: 'nonce_active_5c' });
+    assert.ok(fbSm5c && fbSm5c.source === 'sprint_manifests_fallback' && fbSm5c.ops.length === 1 && fbSm5c.ops[0].target_file === 'src/clean_mod.js', `Active planNonce fallback must resolve sprint_manifests_fallback, got: ${JSON.stringify(fbSm5c)}`);
+    let smFallbackAnir = '';
+    srv26.runXplanAudit({ workspace_path: ws26, plans_db_path: dbPath26, all_waves: true, format: 'anir' }, res => { smFallbackAnir = res.content[0].text; });
+    assert.ok(smFallbackAnir.includes('PLAN_PARITY=OK') && smFallbackAnir.includes('VERDICT=PASS'), `Active sprint_manifests fallback must ignore historically deleted wave_manifests entries and PASS, got: ${smFallbackAnir}`);
+    // Verify missing target in active sprint_manifests still fails PLAN_PARITY=MISSING(1)
+    db26.prepare('UPDATE sprint_manifests SET manifest_json = ? WHERE workspace_hash = ?')
+      .run(JSON.stringify({
+        version: '5.3.0',
+        workspace_root: ws26,
+        plan_path: 'sqlite://plans.db',
+        plan_nonce: 'nonce_active_5c_miss',
+        wave_num: 1,
+        total_steps: 1,
+        mutated_files: ['src/clean_mod.js', 'src/genuinely_missing.js'],
+        steps: [{ step: 1, summary: 'Missing active file 46 gates passed', auto_verify: true, gates_passed: 46 }]
+      }), wsHash26);
+    let smMissAnir = '';
+    srv26.runXplanAudit({ workspace_path: ws26, plans_db_path: dbPath26, format: 'anir' }, res => { smMissAnir = res.content[0].text; });
+    assert.ok(smMissAnir.includes('PLAN_PARITY=MISSING(1)') && smMissAnir.includes('VERDICT=FAIL'), `Missing file in active sprint_manifests must still fail PLAN_PARITY=MISSING(1), got: ${smMissAnir}`);
+
+    // (6) capabilities.tools.listChanged=true & notifications/tools/list_changed on hot-reload
+    const hotDir26 = path.join(tmp26, 'hot_srv');
+    fs.mkdirSync(hotDir26, { recursive: true });
+    const hotSrvPath26 = path.join(hotDir26, 'server.js');
+    fs.copyFileSync(SERVER_PATH, hotSrvPath26);
+    fs.copyFileSync(path.join(__dirname, 'context_telemetry.js'), path.join(hotDir26, 'context_telemetry.js'));
+
+    hotChild26 = cp.spawn(process.execPath, [hotSrvPath26], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      env: { ...process.env }
+    });
+    const hotLines26 = [];
+    const hotWaiters26 = [];
+    let hotBuf26 = '';
+    hotChild26.stdout.on('data', (chunk) => {
+      hotBuf26 += chunk.toString('utf8');
+      let nlIdx;
+      while ((nlIdx = hotBuf26.indexOf('\n')) !== -1) {
+        const line = hotBuf26.slice(0, nlIdx).trim();
+        hotBuf26 = hotBuf26.slice(nlIdx + 1);
+        if (!line || line[0] !== '{') continue;
+        try {
+          const parsed = JSON.parse(line);
+          hotLines26.push(parsed);
+          for (let wi = hotWaiters26.length - 1; wi >= 0; wi--) {
+            if (hotWaiters26[wi].pred(parsed)) {
+              const waiter = hotWaiters26.splice(wi, 1)[0];
+              clearTimeout(waiter.timer);
+              waiter.resolve(parsed);
+            }
+          }
+        } catch (parseErr) { void parseErr; }
+      }
+    });
+    const waitHotMsg26 = (pred, label) => new Promise((resolve, reject) => {
+      const existing = hotLines26.find(pred);
+      if (existing) return resolve(existing);
+      const entry = { pred, resolve, timer: null };
+      entry.timer = setTimeout(() => {
+        const idx = hotWaiters26.indexOf(entry);
+        if (idx !== -1) hotWaiters26.splice(idx, 1);
+        reject(new Error(`Timed out waiting for ${label}`));
+      }, 5000);
+      hotWaiters26.push(entry);
+    });
+
+    hotChild26.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n');
+    const hotInit26 = await waitHotMsg26(m => m.id === 1, 'initialize response');
+    assert.strictEqual(hotInit26.result.capabilities.tools.listChanged, true, 'workbench-guard initialize must advertise capabilities.tools.listChanged=true');
+
+    hotChild26.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
+    const hotList26 = await waitHotMsg26(m => m.id === 2, 'tools/list response');
+    assert.strictEqual(hotList26.result.tools.length, 27, 'Initial tools/list must return 27 tools');
+
+    const origHotSrc26 = fs.readFileSync(hotSrvPath26, 'utf8');
+    const updatedHotSrc26 = origHotSrc26.replace(
+      "description: 'Cached ripgrep codebase search with Node fallback.'",
+      "description: '[HOT_RELOAD_G26] Cached ripgrep codebase search with Node fallback.'"
+    );
+    assert.notStrictEqual(updatedHotSrc26, origHotSrc26, 'Expected workbench_fast_search description target in copied server.js');
+    fs.writeFileSync(hotSrvPath26, updatedHotSrc26, 'utf8');
+    const futureSec26 = (Date.now() + 5000) / 1000;
+    fs.utimesSync(hotSrvPath26, futureSec26, futureSec26);
+
+    hotChild26.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'ping', params: {} }) + '\n');
+    const listChangedNotif26 = await waitHotMsg26(m => m.method === 'notifications/tools/list_changed', 'notifications/tools/list_changed');
+    assert.strictEqual(listChangedNotif26.method, 'notifications/tools/list_changed', 'Hot-reload with TOOLS drift must emit notifications/tools/list_changed');
+    await waitHotMsg26(m => m.id === 3, 'ping response');
+
+    const hotExit26 = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('workbench-guard stdio child did not exit cleanly after EOF')), 3000);
+      hotChild26.once('exit', (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+      hotChild26.stdin.end();
+    });
+    assert.strictEqual(hotExit26, 0, `Expected clean exit 0 on EOF, got ${hotExit26}`);
+
+    const gate26Elapsed = Date.now() - gate26Start;
+    results.push({ name: gate26Name, status: 'PASSED', elapsed: gate26Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${gate26Name}... PASSED [OK] (${gate26Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const gate26Elapsed = Date.now() - gate26Start;
+    results.push({ name: gate26Name, status: 'FAILED', elapsed: gate26Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${gate26Name}... FAILED [ERR] (${gate26Elapsed}ms): ${err.message}`);
+  } finally {
+    if (hotChild26 && hotChild26.exitCode === null) {
+      try { hotChild26.kill('SIGKILL'); } catch (killErr) { void killErr; }
+    }
+    if (db26) { try { db26.close(); } catch (closeErr) { void closeErr; } }
+    if (prevPlansDb26 === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+    else process.env.PLANNING_GUARD_PLANS_DB = prevPlansDb26;
+    try { fs.rmSync(tmp26, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+  }
+
+  // Gate 27: Full 27-Tool Dispatch Smoke & DEF-A1..A6 Regression Suite (DEF-A7)
+  total++;
+  const gate27Name = '1.27 Full 27-Tool Dispatch Smoke & DEF-A1..A6 Regression Suite';
+  const gate27Start = Date.now();
+  const tmp27 = fs.mkdtempSync(path.join(os.tmpdir(), 'wbg-gate27-'));
+  const prevPlansDb27 = process.env.PLANNING_GUARD_PLANS_DB;
+  let db27 = null;
+  try {
+    const { execFileSync: execFileSync27 } = require('child_process');
+    const { DatabaseSync: SqliteSync27 } = require('node:sqlite');
+    const srv27 = require(SERVER_PATH);
+
+    assert.strictEqual(Array.isArray(srv27.TOOLS) ? srv27.TOOLS.length : 0, 27, 'workbench-guard TOOLS manifest must declare exactly 27 tools');
+
+    const callTool27 = (toolName, toolArgs) => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Timeout dispatching tool ${toolName}`)), 15000);
+      srv27.handleToolCall(toolName, toolArgs, (res) => {
+        clearTimeout(timer);
+        resolve(res);
+      });
+    });
+
+    const ws27 = path.join(tmp27, 'ws27');
+    const ws27Src = path.join(ws27, 'src');
+    const fakeHome27 = path.join(tmp27, 'fake_home27');
+    const fakeConv27 = path.join(tmp27, 'fake_conv27');
+    const encDb27 = path.join(tmp27, 'enc27.db');
+    fs.mkdirSync(ws27Src, { recursive: true });
+    fs.mkdirSync(fakeHome27, { recursive: true });
+    fs.mkdirSync(fakeConv27, { recursive: true });
+
+    const cleanJs27 = path.join(ws27Src, 'app27.js');
+    const minOut27 = path.join(ws27Src, 'app27.min.js');
+    const archiveOut27 = path.join(tmp27, 'smoke27.zip');
+    const agentsMd27 = path.join(ws27, 'AGENTS.md');
+    fs.writeFileSync(cleanJs27, [
+      'function smokeFunc27(val) {',
+      '  return val + 1;',
+      '}',
+      'module.exports = { smokeFunc27 };',
+      ''
+    ].join('\n'), 'utf8');
+    fs.writeFileSync(agentsMd27, '# AGENTS\n- Follow modular rules.\n', 'utf8');
+
+    // DEF-A6 + inspect_changes isolated SVN sandbox
+    const svnRepo27 = path.join(tmp27, 'svn_repo_27');
+    const svnWs27 = path.join(tmp27, 'svn_ws_27');
+    execFileSync27('svnadmin', ['create', svnRepo27], { stdio: 'ignore', timeout: 20000, windowsHide: true });
+    const svnRepoUrl27 = 'file:///' + svnRepo27.replace(/\\/g, '/').replace(/^([A-Za-z]:)/, (m, d) => d);
+    execFileSync27('svn', ['checkout', svnRepoUrl27, svnWs27], { stdio: 'ignore', timeout: 20000, windowsHide: true });
+    fs.mkdirSync(path.join(svnWs27, 'src'), { recursive: true });
+    const covSvn27 = path.join(svnWs27, 'src', 'covered27.js');
+    const uncovSvn27 = path.join(svnWs27, 'src', 'uncovered_dirty27.js');
+    fs.writeFileSync(covSvn27, 'function coveredFn() { return 1; }\nmodule.exports = { coveredFn };\n', 'utf8');
+    fs.writeFileSync(uncovSvn27, 'function uncoveredFn() { return 1; }\nmodule.exports = { uncoveredFn };\n', 'utf8');
+    execFileSync27('svn', ['add', '--force', 'src'], { cwd: svnWs27, stdio: 'ignore', timeout: 20000, windowsHide: true });
+    execFileSync27('svn', ['commit', '-m', 'init27'], { cwd: svnWs27, stdio: 'ignore', timeout: 20000, windowsHide: true });
+    fs.writeFileSync(covSvn27, 'function coveredFn() { return 2; }\nmodule.exports = { coveredFn };\n', 'utf8');
+    fs.writeFileSync(uncovSvn27, 'function uncoveredFn() { return 2; }\nmodule.exports = { uncoveredFn };\n', 'utf8');
+
+    const svnManifest27 = path.join(tmp27, 'sprint_manifest_27.json');
+    fs.writeFileSync(svnManifest27, JSON.stringify({
+      version: '5.3.0',
+      workspace_root: svnWs27,
+      wave_num: 1,
+      total_steps: 1,
+      mutated_files: ['src/covered27.js'],
+      steps: [{ step: 1, summary: 'Updated coveredFn', auto_verify: false }]
+    }, null, 2), 'utf8');
+
+    const plansDb27 = path.join(tmp27, 'plans27.db');
+    db27 = new SqliteSync27(plansDb27);
+    db27.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE programs (program_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL UNIQUE, workspace_root TEXT NOT NULL, feature TEXT NOT NULL, plan_path TEXT, active_wave INTEGER DEFAULT 1, updated_at TEXT);
+      CREATE TABLE waves (wave_id TEXT PRIMARY KEY, program_id TEXT NOT NULL, wave_num INTEGER NOT NULL, label TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE', updated_at TEXT);
+      CREATE TABLE steps (step_id TEXT PRIMARY KEY, wave_id TEXT NOT NULL, program_id TEXT NOT NULL, step_num INTEGER NOT NULL, title TEXT NOT NULL, verify_cmd TEXT, fast_verify_cmd TEXT, probe_text TEXT, cmds_json TEXT);
+      CREATE TABLE ops (op_id TEXT PRIMARY KEY, step_id TEXT NOT NULL, program_id TEXT NOT NULL, op_code TEXT NOT NULL, verb TEXT NOT NULL, target_file TEXT NOT NULL);
+      CREATE TABLE sprint_manifests (workspace_hash TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, manifest_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE wave_manifests (wave_manifest_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER NOT NULL, xplan_verdict TEXT, archived_at TEXT NOT NULL, manifest_json TEXT NOT NULL);
+      CREATE TABLE plan_archives (archive_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER, steps_total INTEGER, archived_at TEXT NOT NULL, coverage_json TEXT);
+    `);
+    const svnHash27 = crypto.createHash('sha256').update(path.resolve(svnWs27).toLowerCase().replace(/\\/g, '/')).digest('hex').slice(0, 16);
+    db27.prepare('INSERT INTO sprint_manifests (workspace_hash, workspace_root, manifest_json, updated_at) VALUES (?, ?, ?, ?)')
+      .run(svnHash27, svnWs27, fs.readFileSync(svnManifest27, 'utf8'), '2026-01-01T00:00:00.000Z');
+    db27.prepare('INSERT INTO programs (program_id, workspace_hash, workspace_root, feature, plan_path, active_wave, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run('PRG-27', svnHash27, svnWs27, 'Gate27 Scope', null, 1, '2026-01-01T00:00:00.000Z');
+    db27.prepare('INSERT INTO waves (wave_id, program_id, wave_num, label, status, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('WAV-27-1', 'PRG-27', 1, 'W1', 'ACTIVE', '2026-01-01T00:00:00.000Z');
+    db27.prepare('INSERT INTO steps (step_id, wave_id, program_id, step_num, title) VALUES (?, ?, ?, ?, ?)')
+      .run('STP-27-1', 'WAV-27-1', 'PRG-27', 1, 'Step 1');
+    db27.prepare('INSERT INTO ops (op_id, step_id, program_id, op_code, verb, target_file) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('OP-27-1.1', 'STP-27-1', 'PRG-27', 'OP_1.1', 'EDIT', 'src/covered27.js');
+    process.env.PLANNING_GUARD_PLANS_DB = plansDb27;
+
+    // 1. Full 27-tool dispatch smoke via handleToolCall
+    const smokeArgsByTool27 = {
+      workbench_fast_search: { query: 'smokeFunc27', path: ws27 },
+      workbench_find_files: { pattern: '*.js', path: ws27 },
+      workbench_ensure_tool: { tool_name: '__unknown_smoke_tool__' },
+      workbench_check_tool_updates: { tool_name: 'rg' },
+      workbench_workspace_doctor: { workspace_path: ws27, home_dir: fakeHome27, conversations_dir: fakeConv27 },
+      workbench_prune_conversations: { _conversationsDir: fakeConv27, _crashesDir: '', dry_run: true },
+      workbench_restore_conversation: { conversation_id: '' },
+      workbench_verify_compiler_gate: { project_path: cleanJs27, ecosystem: 'node' },
+      workbench_verify_ast_lint: { file_path: cleanJs27, compact: true },
+      workbench_asset_minimiser: { source_path: cleanJs27, output_path: minOut27, type: 'js' },
+      workbench_archive_packer: { source_path: cleanJs27, output_archive: archiveOut27, compression_level: 1 },
+      workbench_verify_pre_commit_gate: { files: [cleanJs27], project_path: ws27, diff_only: false },
+      workbench_audit_delegation: { draft_text: 'All checks passed cleanly.', compact: true },
+      workbench_prompt_telemetry: { file_path: agentsMd27 },
+      workbench_extract_signatures: { target_path: cleanJs27, compact: true },
+      workbench_get_symbol_body: { file_path: cleanJs27, symbol_name: 'smokeFunc27' },
+      workbench_replace_symbol_body: { file_path: cleanJs27, symbol_name: 'smokeFunc27', new_body: 'function smokeFunc27(val) {\n  return val + 2;\n}', dry_run: true },
+      workbench_analyze_impact: { symbol_name: 'smokeFunc27', target_dir: ws27, defining_file: cleanJs27, format: 'json' },
+      workbench_refactor_symbol: { target_symbol: 'smokeFunc27', new_name: 'smokeRenamed27', target_dir: ws27, dry_run: true },
+      workbench_find_duplicates: { target_dir: ws27, min_lines: 3, format: 'json' },
+      workbench_inspect_changes: { target_path: svnWs27, format: 'json' },
+      workbench_map_dependencies: { target_dir: ws27, format: 'json' },
+      workbench_run_tests: { target_dir: __dirname, test_pattern: 'verify.js' },
+      workbench_encyclopedia_learn: { title: 'SmokeRule27', body: 'Sandboxed learn payload for Gate 27.', db_path: encDb27, format: 'json' },
+      workbench_encyclopedia_query: { query: 'SmokeRule27', db_path: encDb27, format: 'json' },
+      workbench_encyclopedia_gaps: { db_path: encDb27, format: 'json' },
+      workbench_xplan_audit: { workspace_path: svnWs27, sprint_manifest_path: svnManifest27, plans_db_path: plansDb27, format: 'json' }
+    };
+
+    const manifestNames27 = srv27.TOOLS.map(t => t.name);
+    assert.strictEqual(Object.keys(smokeArgsByTool27).length, 27, 'Smoke fixture must cover all 27 tools');
+    const dispatchedSet27 = new Set();
+    for (const toolName of manifestNames27) {
+      assert.ok(Object.prototype.hasOwnProperty.call(smokeArgsByTool27, toolName), `Missing smoke fixture args for tool: ${toolName}`);
+      const res27 = await callTool27(toolName, smokeArgsByTool27[toolName]);
+      assert.ok(res27 && Array.isArray(res27.content) && res27.content[0] && typeof res27.content[0].text === 'string' && res27.content[0].text.length > 0, `Tool ${toolName} must return non-empty text response`);
+      if (toolName !== 'workbench_ensure_tool' && toolName !== 'workbench_restore_conversation') {
+        assert.ok(!res27.isError, `Expected non-error smoke dispatch for ${toolName}, got: ${res27.content[0].text}`);
+      }
+      dispatchedSet27.add(toolName);
+    }
+    assert.strictEqual(dispatchedSet27.size, 27, 'All 27 tools must dispatch cleanly');
+
+    // 2. DEF-A1: string-aware test diff audit
+    const diffSafe27 = [
+      '+++ b/tests/a1_safe.test.js',
+      '@@ -1,2 +1,3 @@',
+      ' assert.strictEqual(1, 1);',
+      '+const examplePattern = "try { run(); } catch (e) {}";'
+    ].join('\n');
+    const flagsSafe27 = srv27.auditTestSuiteMutations(ws27, diffSafe27);
+    assert.strictEqual(flagsSafe27.length, 0, `DEF-A1: string literal containing catch(e){} must not flag SILENT_CATCH_IN_TEST, got: ${JSON.stringify(flagsSafe27)}`);
+
+    const diffBad27 = [
+      '+++ b/tests/a1_bad.test.js',
+      '@@ -1,2 +1,3 @@',
+      ' assert.strictEqual(1, 1);',
+      '+try { run(); } catch (err) {}'
+    ].join('\n');
+    const flagsBad27 = srv27.auditTestSuiteMutations(ws27, diffBad27);
+    assert.ok(flagsBad27.includes('SILENT_CATCH_IN_TEST (a1_bad.test.js)'), `DEF-A1: real empty catch block must flag SILENT_CATCH_IN_TEST, got: ${JSON.stringify(flagsBad27)}`);
+
+    // 3. DEF-A2: missing search target path returns isError: true
+    const missingDir27 = path.join(tmp27, 'does_not_exist_dir');
+    const rgMiss27 = await callTool27('workbench_fast_search', { query: 'needle', path: missingDir27 });
+    assert.ok(rgMiss27.isError && rgMiss27.content[0].text.includes('Target path not found'), `DEF-A2: fast_search missing path must return isError, got: ${rgMiss27.content[0].text}`);
+    const fdMiss27 = await callTool27('workbench_find_files', { pattern: '*.js', path: missingDir27 });
+    assert.ok(fdMiss27.isError && fdMiss27.content[0].text.includes('Target path not found'), `DEF-A2: find_files missing path must return isError, got: ${fdMiss27.content[0].text}`);
+
+    // 4. DEF-A3: escaped Windows path detected by workbench_verify_pre_commit_gate
+    const escapedPathFile27 = path.join(ws27Src, 'escaped_path27.js');
+    fs.writeFileSync(escapedPathFile27, 'const leaked = "C:\\\\Users\\\\alice\\\\secret.txt";\nmodule.exports = { leaked };\n', 'utf8');
+    const preCommitEsc27 = await callTool27('workbench_verify_pre_commit_gate', { files: [escapedPathFile27], project_path: ws27, diff_only: false });
+    assert.ok(preCommitEsc27.isError && preCommitEsc27.content[0].text.includes('Local Absolute Windows User Path'), `DEF-A3: escaped Windows path must block pre-commit gate, got: ${preCommitEsc27.content[0].text}`);
+
+    // 5. DEF-A4: email & server.js guard exemption policy
+    const badEmailFile27 = path.join(ws27Src, 'bad_email27.js');
+    const okEmailFile27 = path.join(ws27Src, 'ok_email27.js');
+    const guardDir27 = path.join(tmp27, 'workbench-guard');
+    fs.mkdirSync(guardDir27, { recursive: true });
+    const guardServer27 = path.join(guardDir27, 'server.js');
+    fs.writeFileSync(badEmailFile27, `const contact = "${'ops' + '@' + 'customdomain.test'}";\nmodule.exports = { contact };\n`, 'utf8');
+    fs.writeFileSync(okEmailFile27, `const contact = "${'ops' + '@' + 'example.com'}";\nmodule.exports = { contact };\n`, 'utf8');
+    fs.writeFileSync(guardServer27, 'const jqPattern = "$.ajax";\nconst guardRx = /jquery/i;\nmodule.exports = { jqPattern, guardRx };\n', 'utf8');
+    const preBadEmail27 = await callTool27('workbench_verify_pre_commit_gate', { files: [badEmailFile27], project_path: ws27, diff_only: false });
+    assert.ok(preBadEmail27.isError && preBadEmail27.content[0].text.includes('Unsanitised Email Address'), `DEF-A4: non-allowlisted email must block pre-commit gate, got: ${preBadEmail27.content[0].text}`);
+    const preOkEmail27 = await callTool27('workbench_verify_pre_commit_gate', { files: [okEmailFile27], project_path: ws27, diff_only: false });
+    assert.ok(!preOkEmail27.isError, `DEF-A4: allowlisted example domain email must pass pre-commit gate, got: ${preOkEmail27.content[0].text}`);
+    const preGuardSrv27 = await callTool27('workbench_verify_pre_commit_gate', { files: [guardServer27], project_path: ws27, diff_only: false });
+    assert.ok(!preGuardSrv27.isError, `DEF-A4: workbench-guard/server.js policy exemption must avoid false-positive block, got: ${preGuardSrv27.content[0].text}`);
+
+    // 6. DEF-A5: ESM syntax verification (valid ESM passes, broken ESM fails with SyntaxError)
+    const validEsm27 = path.join(ws27Src, 'valid_esm27.mjs');
+    const badEsm27 = path.join(ws27Src, 'bad_esm27.mjs');
+    fs.writeFileSync(validEsm27, 'export const validEsmValue = 42;\n', 'utf8');
+    fs.writeFileSync(badEsm27, 'export const brokenEsmValue = ;\n', 'utf8');
+    const astValid27 = await callTool27('workbench_verify_ast_lint', { file_path: validEsm27, compact: true });
+    assert.ok(!astValid27.isError, `DEF-A5: valid ESM file must pass AST lint, got: ${astValid27.content[0].text}`);
+    const astBad27 = await callTool27('workbench_verify_ast_lint', { file_path: badEsm27, compact: true });
+    assert.ok(astBad27.isError && astBad27.content[0].text.includes('Syntax: ERR'), `DEF-A5: broken ESM file must fail AST lint, got: ${astBad27.content[0].text}`);
+    const cmpBad27 = await callTool27('workbench_verify_compiler_gate', { project_path: badEsm27, ecosystem: 'node' });
+    assert.ok(cmpBad27.isError && /SyntaxError/i.test(cmpBad27.content[0].text), `DEF-A5: broken ESM file must fail node compiler gate with SyntaxError, got: ${cmpBad27.content[0].text}`);
+
+    // 7. DEF-A6: UNCOVERED_DIRTY_FILES reported in JSON & ANIR without breaking PLAN_PARITY
+    const xplanJsonRes27 = await callTool27('workbench_xplan_audit', {
+      workspace_path: svnWs27,
+      sprint_manifest_path: svnManifest27,
+      plans_db_path: plansDb27,
+      format: 'json'
+    });
+    assert.ok(!xplanJsonRes27.isError, `DEF-A6 JSON xplan_audit must not fail solely on uncovered dirty warning: ${xplanJsonRes27.content[0].text}`);
+    const xplanJson27 = JSON.parse(xplanJsonRes27.content[0].text);
+    assert.strictEqual(xplanJson27.uncovered_dirty_files, 1, `DEF-A6: expected uncovered_dirty_files=1, got: ${xplanJsonRes27.content[0].text}`);
+    assert.ok(Array.isArray(xplanJson27.uncovered_dirty_paths) && xplanJson27.uncovered_dirty_paths.includes('src/uncovered_dirty27.js'), `DEF-A6: expected uncovered_dirty_paths to include src/uncovered_dirty27.js, got: ${JSON.stringify(xplanJson27.uncovered_dirty_paths)}`);
+    const xplanAnirRes27 = await callTool27('workbench_xplan_audit', {
+      workspace_path: svnWs27,
+      sprint_manifest_path: svnManifest27,
+      plans_db_path: plansDb27,
+      format: 'anir'
+    });
+    assert.ok(xplanAnirRes27.content[0].text.includes('UNCOVERED_DIRTY_FILES=1') && xplanAnirRes27.content[0].text.includes('PLAN_PARITY=OK'), `DEF-A6: ANIR output must report UNCOVERED_DIRTY_FILES=1 & PLAN_PARITY=OK, got: ${xplanAnirRes27.content[0].text}`);
+
+    const gate27Elapsed = Date.now() - gate27Start;
+    results.push({ name: gate27Name, status: 'PASSED', elapsed: gate27Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${gate27Name}... PASSED [OK] (${gate27Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const gate27Elapsed = Date.now() - gate27Start;
+    results.push({ name: gate27Name, status: 'FAILED', elapsed: gate27Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${gate27Name}... FAILED [ERR] (${gate27Elapsed}ms): ${err.message}`);
+  } finally {
+    if (db27) { try { db27.close(); } catch (closeErr) { void closeErr; } }
+    if (prevPlansDb27 === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+    else process.env.PLANNING_GUARD_PLANS_DB = prevPlansDb27;
+    try { fs.rmSync(tmp27, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+  }
+
+  // Gate 28: Audit Remediation Regression Gate (P1-3, P2-4, P3-4)
+  total++;
+  const gate28Name = '1.28 Audit Remediation: Telemetry Missing Path, Tool Update Reject, Phone PII & Scoped Uninstaller';
+  const gate28Start = Date.now();
+  const tmp28 = fs.mkdtempSync(path.join(os.tmpdir(), 'wbg-gate28-'));
+  let db28 = null;
+  try {
+    const { execFileSync: execFileSync28 } = require('child_process');
+    const { DatabaseSync: SqliteSync28 } = require('node:sqlite');
+    const srv28 = require(SERVER_PATH);
+    const callTool28 = (toolName, toolArgs) => new Promise((resolve) => {
+      srv28.handleToolCall(toolName, toolArgs, resolve);
+    });
+
+    // 1. P2-4a: workbench_prompt_telemetry returns isError on nonexistent explicit file_path
+    const missingFile28 = path.join(tmp28, 'does_not_exist_28.md');
+    const telErr28 = await callTool28('workbench_prompt_telemetry', { file_path: missingFile28 });
+    assert.ok(telErr28 && telErr28.isError === true, `workbench_prompt_telemetry must return isError:true for missing explicit file_path, got: ${JSON.stringify(telErr28)}`);
+    assert.ok(telErr28.content[0].text.includes('File not found'), `Expected explicit File not found message, got: ${telErr28.content[0].text}`);
+
+    // 2. P2-4b: workbench_check_tool_updates rejects unknown tool_name
+    const updErr28 = await callTool28('workbench_check_tool_updates', { tool_name: 'nonexistent_bogus_tool_99' });
+    assert.ok(updErr28 && updErr28.isError === true, `workbench_check_tool_updates must reject unknown tool_name, got: ${JSON.stringify(updErr28)}`);
+    assert.ok(updErr28.content[0].text.includes('Unknown tool_name'), `Expected Unknown tool_name error, got: ${updErr28.content[0].text}`);
+
+    // 3. P2-4c: runPreCommitGate catches UK/international telephone PII in draft_text
+    const phoneGate28 = await callTool28('workbench_verify_pre_commit_gate', {
+      draft_text: 'Please reach me on +44 20 7946 0958 for support.',
+      project_path: tmp28
+    });
+    assert.ok(phoneGate28 && phoneGate28.isError === true, `pre-commit gate must fail on phone PII in draft_text, got: ${JSON.stringify(phoneGate28)}`);
+    assert.ok(phoneGate28.content[0].text.includes('Telephone Number PII'), `Expected Telephone Number PII finding, got: ${phoneGate28.content[0].text}`);
+
+    const ukTrunkGate28 = await callTool28('workbench_verify_pre_commit_gate', {
+      draft_text: 'Switchboard: +44 (0) 20 7946 0123.',
+      project_path: tmp28
+    });
+    assert.ok(ukTrunkGate28 && ukTrunkGate28.isError === true, `pre-commit gate must fail on +44 (0) trunk format, got: ${JSON.stringify(ukTrunkGate28)}`);
+    assert.ok(ukTrunkGate28.content[0].text.includes('Telephone Number PII'), `Expected Telephone Number PII finding for +44 (0), got: ${ukTrunkGate28.content[0].text}`);
+
+    const ukMobileGate28 = await callTool28('workbench_verify_pre_commit_gate', {
+      draft_text: 'Mobile contact: 07700 900123.',
+      project_path: tmp28
+    });
+    assert.ok(ukMobileGate28 && ukMobileGate28.isError === true, `pre-commit gate must fail on UK 07xxx mobile PII, got: ${JSON.stringify(ukMobileGate28)}`);
+    assert.ok(ukMobileGate28.content[0].text.includes('Telephone Number PII'), `Expected Telephone Number PII finding for 07700 900123, got: ${ukMobileGate28.content[0].text}`);
+
+    const ukLandlineGate28 = await callTool28('workbench_verify_pre_commit_gate', {
+      draft_text: 'London desk: 020 7946 0123.',
+      project_path: tmp28
+    });
+    assert.ok(ukLandlineGate28 && ukLandlineGate28.isError === true, `pre-commit gate must fail on UK 020 landline PII, got: ${JSON.stringify(ukLandlineGate28)}`);
+    assert.ok(ukLandlineGate28.content[0].text.includes('Telephone Number PII'), `Expected Telephone Number PII finding for 020 landline, got: ${ukLandlineGate28.content[0].text}`);
+
+    const benignVerGate28 = await callTool28('workbench_verify_pre_commit_gate', {
+      draft_text: 'Released v5.3.0 (build 10.0.19045.1234, sha a1b2c3d407700900123, compat 0.12.345.6789) on 2026-12-09.',
+      project_path: tmp28
+    });
+    assert.ok(!benignVerGate28.isError, `Benign prose with versions and hex hashes must pass pre-commit gate, got: ${benignVerGate28.content[0].text}`);
+
+    // 3b. DEF-1a2abc9d: all_waves hydrates archived files_touched from plan_archives (XPLAN_PASSED, SUPERSEDED)
+    const svnRepo28 = path.join(tmp28, 'svn_repo_28');
+    const svnWs28 = path.join(tmp28, 'svn_ws_28');
+    execFileSync28('svnadmin', ['create', svnRepo28], { stdio: 'ignore', timeout: 20000, windowsHide: true });
+    const svnRepoUrl28 = 'file:///' + svnRepo28.replace(/\\/g, '/').replace(/^([A-Za-z]:)/, (m, d) => d);
+    execFileSync28('svn', ['checkout', svnRepoUrl28, svnWs28], { stdio: 'ignore', timeout: 20000, windowsHide: true });
+    fs.mkdirSync(path.join(svnWs28, 'src'), { recursive: true });
+    const legacyDel28 = path.join(svnWs28, 'src', 'legacy_state28.json');
+    const activeMod28 = path.join(svnWs28, 'src', 'current_w1_28.js');
+    const manualDirty28 = path.join(svnWs28, 'src', 'manual_only28.js');
+    fs.writeFileSync(legacyDel28, '{"legacy":true}\n', 'utf8');
+    fs.writeFileSync(activeMod28, 'function currentW1() { return 1; }\nmodule.exports = { currentW1 };\n', 'utf8');
+    fs.writeFileSync(manualDirty28, 'function manualOnly() { return 1; }\nmodule.exports = { manualOnly };\n', 'utf8');
+    execFileSync28('svn', ['add', '--force', 'src'], { cwd: svnWs28, stdio: 'ignore', timeout: 20000, windowsHide: true });
+    execFileSync28('svn', ['commit', '-m', 'init28'], { cwd: svnWs28, stdio: 'ignore', timeout: 20000, windowsHide: true });
+    execFileSync28('svn', ['delete', 'src/legacy_state28.json'], { cwd: svnWs28, stdio: 'ignore', timeout: 20000, windowsHide: true });
+    fs.writeFileSync(activeMod28, 'function currentW1() { return 2; }\nmodule.exports = { currentW1 };\n', 'utf8');
+    fs.writeFileSync(manualDirty28, 'function manualOnly() { return 2; }\nmodule.exports = { manualOnly };\n', 'utf8');
+
+    const plansDb28 = path.join(tmp28, 'plans28.db');
+    db28 = new SqliteSync28(plansDb28);
+    db28.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE programs (program_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL UNIQUE, workspace_root TEXT NOT NULL, feature TEXT NOT NULL, plan_path TEXT, active_wave INTEGER DEFAULT 1, updated_at TEXT);
+      CREATE TABLE waves (wave_id TEXT PRIMARY KEY, program_id TEXT NOT NULL, wave_num INTEGER NOT NULL, label TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE', updated_at TEXT);
+      CREATE TABLE steps (step_id TEXT PRIMARY KEY, wave_id TEXT NOT NULL, program_id TEXT NOT NULL, step_num INTEGER NOT NULL, title TEXT NOT NULL, verify_cmd TEXT, fast_verify_cmd TEXT, probe_text TEXT, cmds_json TEXT);
+      CREATE TABLE ops (op_id TEXT PRIMARY KEY, step_id TEXT NOT NULL, program_id TEXT NOT NULL, op_code TEXT NOT NULL, verb TEXT NOT NULL, target_file TEXT NOT NULL);
+      CREATE TABLE sprint_manifests (workspace_hash TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, manifest_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE wave_manifests (wave_manifest_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER NOT NULL, xplan_verdict TEXT, archived_at TEXT NOT NULL, manifest_json TEXT NOT NULL);
+      CREATE TABLE plan_archives (archive_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER, status TEXT NOT NULL, steps_total INTEGER, archived_at TEXT NOT NULL, coverage_json TEXT NOT NULL);
+    `);
+    const svnHash28 = crypto.createHash('sha256').update(path.resolve(svnWs28).toLowerCase().replace(/\\/g, '/')).digest('hex').slice(0, 16);
+    const sm28 = {
+      version: '5.3.0',
+      workspace_root: svnWs28,
+      wave_num: 1,
+      total_steps: 1,
+      mutated_files: ['src/current_w1_28.js'],
+      steps: [{ step: 1, summary: 'Updated currentW1', auto_verify: false }]
+    };
+    db28.prepare('INSERT INTO sprint_manifests (workspace_hash, workspace_root, manifest_json, updated_at) VALUES (?, ?, ?, ?)')
+      .run(svnHash28, svnWs28, JSON.stringify(sm28), '2026-01-02T00:00:00.000Z');
+    db28.prepare('INSERT INTO wave_manifests (wave_manifest_id, workspace_hash, workspace_root, wave_num, xplan_verdict, archived_at, manifest_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run('WM-28-1', svnHash28, svnWs28, 1, 'PENDING', '2026-01-02T00:00:00.000Z', JSON.stringify(sm28));
+    db28.prepare('INSERT INTO programs (program_id, workspace_hash, workspace_root, feature, plan_path, active_wave, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run('PRG-28', svnHash28, svnWs28, 'Gate28 Archive Scope', null, 1, '2026-01-02T00:00:00.000Z');
+    db28.prepare('INSERT INTO waves (wave_id, program_id, wave_num, label, status, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('WAV-28-1', 'PRG-28', 1, 'W1', 'ACTIVE', '2026-01-02T00:00:00.000Z');
+    db28.prepare('INSERT INTO steps (step_id, wave_id, program_id, step_num, title) VALUES (?, ?, ?, ?, ?)')
+      .run('STP-28-1', 'WAV-28-1', 'PRG-28', 1, 'Step 1');
+    db28.prepare('INSERT INTO ops (op_id, step_id, program_id, op_code, verb, target_file) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('OP-28-1.1', 'STP-28-1', 'PRG-28', 'OP_1.1', 'EDIT', 'src/current_w1_28.js');
+    db28.prepare('INSERT INTO plan_archives (archive_id, workspace_hash, workspace_root, wave_num, status, steps_total, archived_at, coverage_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run('ARC-28-PASS', svnHash28, svnWs28, 1, 'XPLAN_PASSED', 1, '2026-01-01T00:00:00.000Z', JSON.stringify({ files_touched: ['src/legacy_state28.json'] }));
+    db28.prepare('INSERT INTO plan_archives (archive_id, workspace_hash, workspace_root, wave_num, status, steps_total, archived_at, coverage_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run('ARC-28-MAN', svnHash28, svnWs28, 1, 'MANUAL', 1, '2026-01-01T00:00:01.000Z', JSON.stringify({ files_touched: ['src/manual_only28.js'] }));
+
+    const singleWave28 = await callTool28('workbench_xplan_audit', {
+      workspace_path: svnWs28,
+      plans_db_path: plansDb28,
+      all_waves: false,
+      format: 'json'
+    });
+    const singleJson28 = JSON.parse(singleWave28.content[0].text);
+    assert.ok(singleJson28.uncovered_dirty_paths.includes('src/legacy_state28.json'), `Single-wave audit must still report unarchived deletion as uncovered, got: ${JSON.stringify(singleJson28.uncovered_dirty_paths)}`);
+
+    const allWaves28 = await callTool28('workbench_xplan_audit', {
+      workspace_path: svnWs28,
+      plans_db_path: plansDb28,
+      all_waves: true,
+      format: 'json'
+    });
+    const allWavesJson28 = JSON.parse(allWaves28.content[0].text);
+    assert.ok(!allWavesJson28.uncovered_dirty_paths.includes('src/legacy_state28.json'), `all_waves:true must cover XPLAN_PASSED plan_archives files_touched, got: ${JSON.stringify(allWavesJson28.uncovered_dirty_paths)}`);
+    assert.ok(allWavesJson28.uncovered_dirty_paths.includes('src/manual_only28.js'), `all_waves:true must NOT cover MANUAL archive status, got: ${JSON.stringify(allWavesJson28.uncovered_dirty_paths)}`);
+
+    // 4. P3-4: Clean audit delegation label & RFC-001 v1.12.0 heading in workspace doctor
+    const cleanAudit28 = await callTool28('workbench_audit_delegation', { draft_text: 'Applied fix directly.' });
+    assert.ok(!cleanAudit28.isError && cleanAudit28.content[0].text.includes('[AUTONOMY: AUTONOMOUS_EXECUTION_MANDATE | !DELEGATE_AGENT_CAPABILITIES]'), 'Expected normalised AUTONOMY mandate label');
+    assert.ok(!cleanAudit28.content[0].text.includes('__AUTONOMOUS_EXECUTION_MANDATE___'), 'Stale triple-underscore mandate label must not remain');
+
+    const docWs28 = path.join(tmp28, 'doc_ws_28');
+    fs.mkdirSync(docWs28, { recursive: true });
+    const docRes28 = await callTool28('workbench_workspace_doctor', {
+      workspace_path: docWs28,
+      home_dir: tmp28,
+      conversations_dir: tmp28
+    });
+    assert.ok(!docRes28.isError && docRes28.content[0].text.includes('RFC-001 v1.12.0'), 'Expected updated RFC-001 v1.12.0 storage health heading');
+    assert.ok(!docRes28.content[0].text.includes('RFC-003 v1.6'), 'Stale RFC-003 v1.6 heading must be absent');
+
+    // 5. P1-3: install.js and uninstall.js scope daemon termination strictly to serverDir and avoid pgrep
+    const instSrc28 = fs.readFileSync(path.join(__dirname, 'install.js'), 'utf8');
+    const uninstSrc28 = fs.readFileSync(path.join(__dirname, 'uninstall.js'), 'utf8');
+    assert.ok(!/\bpgrep\b/.test(instSrc28) && !/\bpgrep\b/.test(uninstSrc28), 'install.js and uninstall.js must have zero pgrep references');
+    assert.ok(!instSrc28.includes('cmdLine.includes(serverName.toLowerCase())'), 'install.js must not match broad serverName');
+    assert.ok(!uninstSrc28.includes('cmdLine.includes(serverName.toLowerCase())'), 'uninstall.js must not match broad serverName');
+    assert.ok(uninstSrc28.includes('isTargetDaemonCmd(cmdLine, targetServerDir)'), 'uninstall.js verifyTeardownLegeArtis must scope to targetServerDir');
+
+    // 6. P0-2: workbench_archive_packer blocks drive roots and binds PowerShell fallback via env + -LiteralPath
+    const driveRoot28 = path.parse(tmp28).root;
+    const driveTargets28 = process.platform === 'win32'
+      ? Array.from(new Set([driveRoot28, 'C:\\', 'C:/']))
+      : [driveRoot28];
+    for (const rootSrc28 of driveTargets28) {
+      const archRootRes28 = await callTool28('workbench_archive_packer', {
+        source_path: rootSrc28,
+        output_archive: path.join(tmp28, 'should_not_exist.zip')
+      });
+      assert.strictEqual(archRootRes28.isError, true, `workbench_archive_packer must block drive root ${rootSrc28}`);
+      assert.ok(/Drive-root protection barrier/i.test(archRootRes28.content[0].text), `Expected drive-root barrier message for ${rootSrc28}`);
+    }
+    const srvSrc28 = fs.readFileSync(SERVER_PATH, 'utf8');
+    assert.ok(srvSrc28.includes('Compress-Archive -LiteralPath $env:AGY_ARCHIVE_SRC -DestinationPath $env:AGY_ARCHIVE_DST -Force'), 'PowerShell fallback must use env-bound -LiteralPath');
+    assert.ok(!srvSrc28.includes('Compress-Archive -Path "${sourcePath}"'), 'Unescaped PowerShell -Path interpolation must be removed');
+
+    // 7. P2-1: Zero triple-underscore ___ labels remain in server.js and violation-branch mandate header is normalised
+    assert.ok(!srvSrc28.includes('___'), 'Zero ___ triple-underscore labels may remain in workbench-guard/server.js');
+    const violAudit28 = await callTool28('workbench_audit_delegation', {
+      draft_text: 'Please run node verify.js manually in your terminal.'
+    });
+    assert.strictEqual(violAudit28.isError, true, 'Violation branch must trigger on manual delegation prompt');
+    assert.ok(violAudit28.content[0].text.includes('[AUTONOMY: AUTONOMOUS_EXECUTION_MANDATE | !DELEGATE_AGENT_CAPABILITIES]'), 'Violation header must use normalised AUTONOMY label');
+    assert.ok(!violAudit28.content[0].text.includes('___'), 'Violation report must not contain triple underscores');
+
+    // 8. P2-2: workbench_refactor_symbol rejects identical target_symbol === new_name and nonexistent target_dir
+    const sameSymRes28 = await callTool28('workbench_refactor_symbol', {
+      target_symbol: 'sameName28',
+      new_name: 'sameName28',
+      target_dir: docWs28,
+      dry_run: true
+    });
+    assert.strictEqual(sameSymRes28.isError, true, 'workbench_refactor_symbol must reject identical target_symbol === new_name');
+    const missingRefDir28 = path.join(tmp28, 'missing_refactor_dir_28');
+    const missRefRes28 = await callTool28('workbench_refactor_symbol', {
+      target_symbol: 'foo28',
+      new_name: 'bar28',
+      target_dir: missingRefDir28,
+      dry_run: true
+    });
+    assert.strictEqual(missRefRes28.isError, true, 'workbench_refactor_symbol must reject nonexistent target_dir');
+    assert.ok(/not found/i.test(missRefRes28.content[0].text), 'Expected Target directory not found message');
+
+    // 9. P2-3a: workbench_inspect_changes rejects nonexistent path when raw_diff_override is omitted, preserves override
+    const missingInspect28 = path.join(tmp28, 'missing_inspect_28');
+    const missInspectRes28 = await callTool28('workbench_inspect_changes', {
+      target_path: missingInspect28
+    });
+    assert.strictEqual(missInspectRes28.isError, true, 'workbench_inspect_changes must return isError true on nonexistent target_path');
+    assert.ok(/Path not found/i.test(missInspectRes28.content[0].text), 'Expected Path not found error');
+    const synthInspectRes28 = await callTool28('workbench_inspect_changes', {
+      target_path: missingInspect28,
+      raw_diff_override: 'Index: sample.js\n--- sample.js\t(revision 1)\n+++ sample.js\t(working copy)\n@@ -1,1 +1,1 @@\n-const a = 1;\n+const a = 2;\n',
+      format: 'json'
+    });
+    assert.ok(!synthInspectRes28.isError, 'workbench_inspect_changes must preserve raw_diff_override on synthetic target_path');
+
+    // 10. P2-3b: workbench_map_dependencies returns isError true on nonexistent target_dir
+    const missingMapDir28 = path.join(tmp28, 'missing_map_dir_28');
+    const missMapRes28 = await callTool28('workbench_map_dependencies', {
+      target_dir: missingMapDir28
+    });
+    assert.strictEqual(missMapRes28.isError, true, 'workbench_map_dependencies must return isError true on nonexistent target_dir');
+    assert.ok(/Directory not found/i.test(missMapRes28.content[0].text), 'Expected Directory not found error');
+
+    // 11. P2-1: workbench_archive_packer blocks outputArchive equal to or residing inside sourcePath
+    const archSrc28 = path.join(tmp28, 'arch_src_28');
+    fs.mkdirSync(path.join(archSrc28, 'nested'), { recursive: true });
+    fs.writeFileSync(path.join(archSrc28, 'hello.txt'), 'ok\n', 'utf8');
+    const insideArchRes28 = await callTool28('workbench_archive_packer', {
+      source_path: archSrc28,
+      output_archive: path.join(archSrc28, 'nested', 'inside.zip')
+    });
+    assert.strictEqual(insideArchRes28.isError, true, 'workbench_archive_packer must block output inside source_path');
+    assert.ok(/Self-containment barrier/i.test(insideArchRes28.content[0].text), `Expected self-containment barrier message, got: ${insideArchRes28.content[0].text}`);
+    const equalArchRes28 = await callTool28('workbench_archive_packer', {
+      source_path: archSrc28,
+      output_archive: process.platform === 'win32' ? archSrc28.toUpperCase() : archSrc28
+    });
+    assert.strictEqual(equalArchRes28.isError, true, 'workbench_archive_packer must block output_archive equal to source_path');
+    assert.ok(/Self-containment barrier/i.test(equalArchRes28.content[0].text));
+
+    // 12. P2-5: workbench_run_tests labels PARTIAL - INTEGRITY FLAGGED on spoof/vacuous runs and errors on vacuous with allow_empty_tests:false
+    const runWs28 = path.join(tmp28, 'run_ws_28');
+    fs.mkdirSync(runWs28, { recursive: true });
+    fs.writeFileSync(path.join(runWs28, 'vacuous28.js'), "console.log('nothing asserted');\n", 'utf8');
+    const vacRunRes28 = await callTool28('workbench_run_tests', {
+      command: 'node vacuous28.js',
+      cwd: runWs28,
+      allow_empty_tests: false
+    });
+    assert.strictEqual(vacRunRes28.isError, true, 'Vacuous run with allow_empty_tests:false must return isError:true');
+    assert.ok(vacRunRes28.content[0].text.includes('Test Runner Scorecard (PARTIAL - INTEGRITY FLAGGED'), `Expected PARTIAL - INTEGRITY FLAGGED header, got: ${vacRunRes28.content[0].text}`);
+    assert.ok(vacRunRes28.content[0].text.includes('VACUOUS_TEST_RUN_DETECTED'), 'Expected VACUOUS_TEST_RUN_DETECTED in scorecard');
+
+    const spoofRunRes28 = await callTool28('workbench_run_tests', {
+      command: "node -e \"console.log('2 passed')\"",
+      cwd: runWs28,
+      reset_baseline: true
+    });
+    assert.ok(spoofRunRes28.content[0].text.includes('Test Runner Scorecard (PARTIAL - INTEGRITY FLAGGED'), `Inline spoof run must emit PARTIAL - INTEGRITY FLAGGED header, got: ${spoofRunRes28.content[0].text}`);
+    assert.ok(spoofRunRes28.content[0].text.includes('INLINE_EVAL_TEST_SPOOF_BLOCKED'), 'Expected INLINE_EVAL_TEST_SPOOF_BLOCKED in scorecard');
+
+    // 13. P2-3: parseTrailingJsonOutput tolerates Windows py launcher banners preceding JSON payload
+    assert.deepStrictEqual(
+      srv28.parseTrailingJsonOutput('Requested Python version (3) not installed, using 3.12\r\n["a.py:py_unused_import(json@L1)"]\r\n\r\n'),
+      ['a.py:py_unused_import(json@L1)'],
+      'parseTrailingJsonOutput must ignore non-JSON launcher banner lines above JSON array'
+    );
+    assert.deepStrictEqual(
+      srv28.parseTrailingJsonOutput('py launcher warning\n[]\n'),
+      [],
+      'parseTrailingJsonOutput must parse trailing empty JSON array cleanly'
+    );
+    assert.throws(
+      () => srv28.parseTrailingJsonOutput('Fatal launcher error without JSON\n'),
+      SyntaxError,
+      'parseTrailingJsonOutput must still throw on non-JSON failure output'
+    );
+
+    const gate28Elapsed = Date.now() - gate28Start;
+    results.push({ name: gate28Name, status: 'PASSED', elapsed: gate28Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${gate28Name}... PASSED [OK] (${gate28Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const gate28Elapsed = Date.now() - gate28Start;
+    results.push({ name: gate28Name, status: 'FAILED', elapsed: gate28Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${gate28Name}... FAILED [ERR] (${gate28Elapsed}ms): ${err.message}`);
+  } finally {
+    if (db28) { try { db28.close(); } catch (closeErr) { void closeErr; } }
+    try { fs.rmSync(tmp28, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+  }
 
   console.log('\n================================================================================');
   console.log(`TOTAL GATES: ${total} | PASSED: ${passed} | FAILED: ${total - passed} | SUCCESS RATE: ${((passed / total) * 100).toFixed(1)}%`);

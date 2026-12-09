@@ -3,18 +3,18 @@
   "algorithm": "sha256-lf",
   "gistId": "7be8e3efcf9b76d27945eaa3dc44ae49",
   "files": {
-    "Antigravity_RFC_Enterprise_Rule_Governance_Engine.md": "3ee86ca445e45d97e8a5b5d9016bbc48fabd7cb606e105ec30051541ec044467",
+    "Antigravity_RFC_Enterprise_Rule_Governance_Engine.md": "35b27dc8d2a27c523ea99b3e4447a26248cdd57a5a991fd015ee8673315c44d7",
     "LICENSE": "a86c56ae1cb16fed0db8fa14805154ceea4121f0289f8a316a5abc62fb47f51e",
     "NOTICE": "e4a443a997d410d32a9d7f326b85006832c6f2fd9e3ea7ae6cb073be1244767f",
-    "README.md": "1e1e47ee5a431dc4b79621b9f8ed658becc0bba67450edc7c2fb937ac839896e",
-    "governance-cli.js": "2e0343035a71c5449b28f0e320e87153adc9ed65268ca49e7b17fb7ee58ffe3f",
-    "governance-engine.js": "b4e3e920017960396ed29c065a18a3f533b103821a8adb720b24e46c839d1762",
-    "governance-guard.js": "35a0368ff97f54704e28cec39f77dcc85493e5610392a1c1511c6daf634462f1",
-    "install.js": "fe4526d04aa71e0d4c24d1b072121ae3c92c8ec5e00879521e54d03996b96f3d",
+    "README.md": "6cd47f52e8dd6aadb98da92efad5d4e89e4302f6dfc50c2035fb4a3fa73f5c3a",
+    "governance-cli.js": "c391802bbe48c3f521b5a15ab8089d91e17b437b88d100a60780e04b1265b763",
+    "governance-engine.js": "cbb237b298ebee082bfca79e20e74b44e031795f81393219f173e0c0e07507de",
+    "governance-guard.js": "6fda1525041c58290239f119c1572cdcf9d65a6cf54ec0e2dfaed4ec527ca902",
+    "install.js": "6ff77c4bd3c358d3b1b03df7f9884aed0fc627d1cb408e499fe3beb3581b1130",
     "instructions.md": "4555d369305b55dc03d45940c210d03329c7f9c94bfef362c8e65ed224f20464",
     "package.json": "23d39362c82731677b1ceca4ff3567852983c4b92f2263a78e3c42e12cef0e39",
-    "uninstall.js": "8697153e9506433633975954b46bcff3a3e9c4d01bff828557c8ea28129da05b",
-    "verify.js": "c485d800a78460c82d9326432af35dc67bca84a147cbadd7587e2bb83762c019",
+    "uninstall.js": "25776734057810f74d1651a516c78b4ca5b51b7ac34b92f73dcbd0eb5a662ca6",
+    "verify.js": "3043e06161027dcd50c6c297acef7d5ed0dbb32e63698195c3582efb1d18936f",
     "verify_all.js": "97d2034a3d53f229081e63de5b85752473d547a630c35279d2af0c65ba4a4d18"
   }
 }

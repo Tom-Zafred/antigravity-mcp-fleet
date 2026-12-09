@@ -1,6 +1,6 @@
 {
   "name": "session-guard",
-  "version": "2.10.0",
+  "version": "2.10.1",
   "description": "Native Session Lifecycle Management, Tiered Context Health Watchdog, Unified NEXT_DROPDOWN Handoff, Turn-0 Wrong-Model Halt, Cockpit Plans & Archives Tab & Read-Only SQLite plans.db WAL Bridge MCP Server",
   "main": "server.js",
   "scripts": {

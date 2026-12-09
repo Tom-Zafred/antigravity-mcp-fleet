@@ -42,7 +42,7 @@ const CROSS_MODEL_HANDOFF_BYTES = 96 * 1024;
 
 function scanModelSelectionInChunk(chunkText) {
   let latestModel = null;
-  const rx = /changed setting\s+\\?`?Model Selection\\?`?\s+from\s+[^\n\r`]+?\s+to\s+([^<\n\r`\\]+?)(?:\.\s+No need|\.\s+If reporting|\.\s*$|\r|\n|<|\\n|`|$)/gi;
+  const rx = /changed setting\s+\\?`?Model Selection\\?`?\s+from\s+[^\n\r`]+?\s+to\s+([^<\n\r`\\"]+?)(?:\.\s+No need|\.\s+If reporting|\.\s*"|\.\s*$|\r|\n|<|\\n|`|"|$)/gi;
   for (const line of String(chunkText || '').split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;

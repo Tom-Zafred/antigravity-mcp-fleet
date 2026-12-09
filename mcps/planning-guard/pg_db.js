@@ -1,5 +1,5 @@
 /**
- * planning-guard v5.1.0 - L1 SQLite Relational Plan Engine (pg_db.js)
+ * planning-guard v5.3.0 - L1 SQLite Relational Plan Engine (pg_db.js)
  * Architecture: Flat 8-File Acyclic DAG (L1: imports strictly ./pg_state + Node builtins)
  * Author: Tom Zafred (Biomed Systems Limited)
  */
@@ -10,9 +10,11 @@ const crypto = require('node:crypto');
 const zlib = require('node:zlib');
 const pgState = require('./pg_state');
 
-const PLANS_DB_SCHEMA_VERSION = 4;
+const PLANS_DB_SCHEMA_VERSION = 5;
+const AUDIT_CHAIN_GENESIS_HASH = '0'.repeat(64);
 const openConnPool = new Map();
 const pooledDbSet = new WeakSet();
+const readonlyDbSet = new WeakSet();
 const stmtCache = new WeakMap();
 let cachedDatabaseSync = undefined;
 
@@ -135,24 +137,294 @@ function ensureWaveScopedSnapshotsAndTriggers(db) {
     }
   }
 
-  const trgRow = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_step_require_receipt'").get();
-  const trgSql = trgRow && trgRow.sql ? String(trgRow.sql) : '';
-  if (!trgRow || /\br\.step_num\s*=\s*NEW\.step_num\b/i.test(trgSql)) {
+  ensureReceiptsStatusCheck(db);
+  ensureAllKernelTriggers(db);
+}
+
+function ensureReceiptsStatusCheck(db) {
+  const rcpRow = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'receipts'").get();
+  if (!rcpRow || !rcpRow.sql) return;
+  const sql = String(rcpRow.sql);
+  if (/'SYNTAX_ONLY'/i.test(sql) && /'PARTIAL'/i.test(sql)) return;
+  const fkRow = db.prepare('PRAGMA foreign_keys').get();
+  const prevFk = fkRow ? Number(fkRow.foreign_keys) : 1;
+  db.exec('PRAGMA foreign_keys = OFF;');
+  try {
+    db.exec('BEGIN IMMEDIATE;');
     db.exec(`
+      CREATE TABLE receipts_v4_mig (
+        receipt_id TEXT PRIMARY KEY,
+        program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE,
+        step_id TEXT REFERENCES steps(step_id) ON DELETE SET NULL,
+        step_num INTEGER NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('VERIFIED_PASS', 'VERIFIED_FAIL', 'PASS', 'FAIL', 'FAILED', 'SYNTAX_ONLY', 'PARTIAL', 'SKIPPED', 'ERROR')),
+        command TEXT,
+        passed_count INTEGER DEFAULT 0,
+        failed_count INTEGER DEFAULT 0,
+        working_tree_hash TEXT,
+        receipt_sig TEXT,
+        created_at TEXT NOT NULL
+      ) STRICT;
+      INSERT INTO receipts_v4_mig (
+        receipt_id, program_id, step_id, step_num, status, command,
+        passed_count, failed_count, working_tree_hash, receipt_sig, created_at
+      )
+      SELECT
+        receipt_id, program_id, step_id, step_num, status, command,
+        passed_count, failed_count, working_tree_hash, receipt_sig, created_at
+      FROM receipts;
       DROP TRIGGER IF EXISTS trg_step_require_receipt;
-      CREATE TRIGGER trg_step_require_receipt
-      BEFORE UPDATE OF status ON steps
-      WHEN NEW.status = 'COMPLETED' AND NEW.require_receipt = 1
-        AND NOT EXISTS (
-          SELECT 1 FROM receipts r
-          WHERE r.program_id = NEW.program_id
-            AND r.step_id = NEW.step_id
-            AND r.status = 'VERIFIED_PASS'
-        )
-      BEGIN
-        SELECT RAISE(ABORT, 'ERR_KERNEL_RECEIPT_REQUIRED: step requires VERIFIED_PASS receipt before COMPLETED');
-      END;
+      DROP TABLE receipts;
+      ALTER TABLE receipts_v4_mig RENAME TO receipts;
+      CREATE INDEX IF NOT EXISTS idx_receipts_program ON receipts(program_id, step_num);
     `);
+    db.exec('COMMIT;');
+  } catch (migErr) {
+    try { db.exec('ROLLBACK;'); } catch (_) {}
+    throw migErr;
+  } finally {
+    db.exec(`PRAGMA foreign_keys = ${prevFk ? 'ON' : 'OFF'};`);
+  }
+}
+
+function ensureAllKernelTriggers(db) {
+  const tblRows = db.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('programs', 'waves', 'steps', 'step_deps', 'defects', 'receipts', 'audit_chain')"
+  ).all();
+  const tblSet = new Set(tblRows.map(r => String(r.name)));
+  const trigRows = db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'").all();
+  const trigMap = new Map();
+  for (const r of trigRows) {
+    if (r && r.name) trigMap.set(String(r.name), String(r.sql || ''));
+  }
+
+  if (tblSet.has('steps') && tblSet.has('receipts')) {
+    const trgSql = trigMap.get('trg_step_require_receipt') || '';
+    if (
+      !trigMap.has('trg_step_require_receipt') ||
+      !/ERR_KERNEL_RECEIPT_REQUIRED/i.test(trgSql) ||
+      !/r\.step_id\s*=\s*NEW\.step_id/i.test(trgSql) ||
+      /\br\.step_num\s*=\s*NEW\.step_num\b/i.test(trgSql)
+    ) {
+      db.exec(`
+        DROP TRIGGER IF EXISTS trg_step_require_receipt;
+        CREATE TRIGGER trg_step_require_receipt
+        BEFORE UPDATE OF status ON steps
+        WHEN NEW.status = 'COMPLETED' AND NEW.require_receipt = 1
+          AND NOT EXISTS (
+            SELECT 1 FROM receipts r
+            WHERE r.program_id = NEW.program_id
+              AND r.step_id = NEW.step_id
+              AND r.status = 'VERIFIED_PASS'
+          )
+        BEGIN
+          SELECT RAISE(ABORT, 'ERR_KERNEL_RECEIPT_REQUIRED: step requires VERIFIED_PASS receipt before COMPLETED');
+        END;
+      `);
+    }
+  }
+
+  if (tblSet.has('waves') && tblSet.has('defects')) {
+    const waveTrgSql = trigMap.get('trg_wave_zero_nit_xplan') || '';
+    if (
+      !trigMap.has('trg_wave_zero_nit_xplan') ||
+      !/ERR_KERNEL_OPEN_DEFECTS/i.test(waveTrgSql) ||
+      !/d\.status\s*=\s*'OPEN'/i.test(waveTrgSql) ||
+      !/OLD\.status\s*(?:!=|<>)\s*'XPLAN_PASSED'/i.test(waveTrgSql)
+    ) {
+      db.exec(`
+        DROP TRIGGER IF EXISTS trg_wave_zero_nit_xplan;
+        CREATE TRIGGER trg_wave_zero_nit_xplan
+        BEFORE UPDATE OF status ON waves
+        WHEN NEW.status = 'XPLAN_PASSED'
+          AND OLD.status != 'XPLAN_PASSED'
+          AND EXISTS (
+            SELECT 1 FROM defects d
+            WHERE d.program_id = NEW.program_id
+              AND d.status = 'OPEN'
+              AND (d.wave_num IS NULL OR d.wave_num = NEW.wave_num)
+          )
+        BEGIN
+          SELECT RAISE(ABORT, 'ERR_KERNEL_OPEN_DEFECTS: cannot mark wave XPLAN_PASSED while OPEN defects exist');
+        END;
+      `);
+    }
+  }
+
+  if (tblSet.has('receipts')) {
+    const rcpImmSql = trigMap.get('trg_receipts_immutable') || '';
+    if (
+      !trigMap.has('trg_receipts_immutable') ||
+      !/ERR_KERNEL_RECEIPTS_IMMUTABLE/i.test(rcpImmSql) ||
+      !/\breceipt_sig\b/i.test(rcpImmSql) ||
+      !/\bworking_tree_hash\b/i.test(rcpImmSql) ||
+      !/\bcreated_at\b/i.test(rcpImmSql)
+    ) {
+      db.exec(`
+        DROP TRIGGER IF EXISTS trg_receipts_immutable;
+        CREATE TRIGGER trg_receipts_immutable
+        BEFORE UPDATE OF receipt_id, program_id, step_num, status, command, passed_count, failed_count, working_tree_hash, receipt_sig, created_at ON receipts
+        BEGIN
+          SELECT RAISE(ABORT, 'ERR_KERNEL_RECEIPTS_IMMUTABLE: receipts table is append-only');
+        END;
+      `);
+    }
+
+    const rcpStepTrgSql = trigMap.get('trg_receipts_step_immutable') || '';
+    if (
+      !trigMap.has('trg_receipts_step_immutable') ||
+      !/ERR_KERNEL_RECEIPTS_IMMUTABLE/i.test(rcpStepTrgSql) ||
+      !/EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+steps\s+s\s+WHERE\s+s\.step_id\s*=\s*OLD\.step_id\s*\)/i.test(rcpStepTrgSql)
+    ) {
+      db.exec(`
+        DROP TRIGGER IF EXISTS trg_receipts_step_immutable;
+        CREATE TRIGGER trg_receipts_step_immutable
+        BEFORE UPDATE OF step_id ON receipts
+        WHEN NEW.step_id IS NOT NULL
+          OR EXISTS (SELECT 1 FROM steps s WHERE s.step_id = OLD.step_id)
+        BEGIN
+          SELECT RAISE(ABORT, 'ERR_KERNEL_RECEIPTS_IMMUTABLE: receipts table is append-only');
+        END;
+      `);
+    }
+
+    const rcpNoDelSql = trigMap.get('trg_receipts_no_delete') || '';
+    if (
+      !trigMap.has('trg_receipts_no_delete') ||
+      !/ERR_KERNEL_RECEIPTS_IMMUTABLE/i.test(rcpNoDelSql) ||
+      !/BEFORE\s+DELETE\s+ON\s+receipts/i.test(rcpNoDelSql)
+    ) {
+      db.exec(`
+        DROP TRIGGER IF EXISTS trg_receipts_no_delete;
+        CREATE TRIGGER trg_receipts_no_delete
+        BEFORE DELETE ON receipts
+        WHEN EXISTS (SELECT 1 FROM programs p WHERE p.program_id = OLD.program_id)
+        BEGIN
+          SELECT RAISE(ABORT, 'ERR_KERNEL_RECEIPTS_IMMUTABLE: direct deletion from receipts is forbidden');
+        END;
+      `);
+    }
+  }
+
+  if (tblSet.has('steps') && tblSet.has('step_deps')) {
+    const insCycSql = trigMap.get('trg_step_deps_no_cycle') || '';
+    if (
+      !trigMap.has('trg_step_deps_no_cycle') ||
+      !/ERR_KERNEL_DAG_CYCLE/i.test(insCycSql) ||
+      !/WITH\s+RECURSIVE/i.test(insCycSql) ||
+      !/BEFORE\s+INSERT\s+ON\s+step_deps/i.test(insCycSql)
+    ) {
+      db.exec(`
+        DROP TRIGGER IF EXISTS trg_step_deps_no_cycle;
+        CREATE TRIGGER trg_step_deps_no_cycle
+        BEFORE INSERT ON step_deps
+        BEGIN
+          SELECT RAISE(ABORT, 'ERR_KERNEL_DAG_CYCLE: cyclic step dependency edge rejected')
+          WHERE NEW.step_id = NEW.depends_on_step_id
+             OR EXISTS (
+               WITH RECURSIVE reach(node_id, path, depth) AS (
+                 SELECT NEW.depends_on_step_id, ',' || NEW.depends_on_step_id || ',', 0
+                 UNION ALL
+                 SELECT d.depends_on_step_id, r.path || d.depends_on_step_id || ',', r.depth + 1
+                 FROM reach r
+                 JOIN step_deps d ON d.step_id = r.node_id
+                 WHERE r.depth < 64
+                   AND INSTR(r.path, ',' || d.depends_on_step_id || ',') = 0
+               )
+               SELECT 1 FROM reach WHERE node_id = NEW.step_id
+             );
+        END;
+      `);
+    }
+
+    const updCycSql = trigMap.get('trg_step_deps_no_update_cycle') || '';
+    if (
+      !trigMap.has('trg_step_deps_no_update_cycle') ||
+      !/ERR_KERNEL_DAG_CYCLE/i.test(updCycSql) ||
+      !/WITH\s+RECURSIVE/i.test(updCycSql) ||
+      !/BEFORE\s+UPDATE\s+ON\s+step_deps/i.test(updCycSql)
+    ) {
+      db.exec(`
+        DROP TRIGGER IF EXISTS trg_step_deps_no_update_cycle;
+        CREATE TRIGGER trg_step_deps_no_update_cycle
+        BEFORE UPDATE ON step_deps
+        BEGIN
+          SELECT RAISE(ABORT, 'ERR_KERNEL_DAG_CYCLE: cyclic step dependency edge rejected')
+          WHERE NEW.step_id = NEW.depends_on_step_id
+             OR EXISTS (
+               WITH RECURSIVE reach(node_id, path, depth) AS (
+                 SELECT NEW.depends_on_step_id, ',' || NEW.depends_on_step_id || ',', 0
+                 UNION ALL
+                 SELECT d.depends_on_step_id, r.path || d.depends_on_step_id || ',', r.depth + 1
+                 FROM reach r
+                 JOIN step_deps d ON d.step_id = r.node_id
+                 WHERE NOT (d.step_id = OLD.step_id AND d.depends_on_step_id = OLD.depends_on_step_id)
+                   AND r.depth < 64
+                   AND INSTR(r.path, ',' || d.depends_on_step_id || ',') = 0
+               )
+               SELECT 1 FROM reach WHERE node_id = NEW.step_id
+             );
+        END;
+      `);
+    }
+
+    const satSql = trigMap.get('trg_step_deps_satisfied') || '';
+    if (
+      !trigMap.has('trg_step_deps_satisfied') ||
+      !/ERR_KERNEL_UNSATISFIED_DEP/i.test(satSql) ||
+      !/is_stale\s*=\s*1/i.test(satSql)
+    ) {
+      db.exec(`
+        DROP TRIGGER IF EXISTS trg_step_deps_satisfied;
+        CREATE TRIGGER trg_step_deps_satisfied
+        BEFORE UPDATE OF status ON steps
+        WHEN NEW.status = 'COMPLETED'
+          AND EXISTS (
+            SELECT 1
+            FROM step_deps d
+            JOIN steps prereq ON prereq.step_id = d.depends_on_step_id
+            WHERE d.step_id = NEW.step_id
+              AND (prereq.status != 'COMPLETED' OR prereq.is_stale = 1)
+          )
+        BEGIN
+          SELECT RAISE(ABORT, 'ERR_KERNEL_UNSATISFIED_DEP: prerequisite step is not COMPLETED or is marked stale');
+        END;
+      `);
+    }
+  }
+
+  if (tblSet.has('audit_chain')) {
+    const acUpdSql = trigMap.get('trg_audit_chain_no_update') || '';
+    if (
+      !trigMap.has('trg_audit_chain_no_update') ||
+      !/ERR_KERNEL_AUDIT_IMMUTABLE/i.test(acUpdSql) ||
+      !/BEFORE\s+UPDATE\s+ON\s+audit_chain/i.test(acUpdSql)
+    ) {
+      db.exec(`
+        DROP TRIGGER IF EXISTS trg_audit_chain_no_update;
+        CREATE TRIGGER trg_audit_chain_no_update
+        BEFORE UPDATE ON audit_chain
+        BEGIN
+          SELECT RAISE(ABORT, 'ERR_KERNEL_AUDIT_IMMUTABLE: audit_chain is append-only');
+        END;
+      `);
+    }
+
+    const acDelSql = trigMap.get('trg_audit_chain_no_delete') || '';
+    if (
+      !trigMap.has('trg_audit_chain_no_delete') ||
+      !/ERR_KERNEL_AUDIT_IMMUTABLE/i.test(acDelSql) ||
+      !/BEFORE\s+DELETE\s+ON\s+audit_chain/i.test(acDelSql)
+    ) {
+      db.exec(`
+        DROP TRIGGER IF EXISTS trg_audit_chain_no_delete;
+        CREATE TRIGGER trg_audit_chain_no_delete
+        BEFORE DELETE ON audit_chain
+        BEGIN
+          SELECT RAISE(ABORT, 'ERR_KERNEL_AUDIT_IMMUTABLE: audit_chain deletion is forbidden');
+        END;
+      `);
+    }
   }
 }
 
@@ -349,6 +621,10 @@ const ARCHIVE_ZLIB_THRESHOLD_BYTES = 2048;
 const ARCHIVE_BROTLI_MIN_JOBS = 5;
 const ARCHIVE_BROTLI_MIN_RAW_BYTES = 256 * 1024;
 const DEFAULT_ROLLING_TTL_DAYS = 30;
+const DEFAULT_MAX_DEFECT_HISTORY_PER_WS = 500;
+const DEFAULT_MAX_JOB_METRICS_PER_WS = 500;
+const DEFAULT_MAX_WAVE_MANIFESTS_PER_WS = 100;
+const DEFAULT_MAX_FILE_RISK_STATS_PER_WS = 1000;
 
 function hasWave2Tables(db) {
   try {
@@ -385,6 +661,414 @@ function ensureV4FileHashCache(db) {
 
     CREATE INDEX IF NOT EXISTS idx_file_hash_cache_ws
       ON file_hash_cache(workspace_hash, updated_at DESC);
+  `);
+}
+
+function hasV4ManifestTables(db) {
+  try {
+    const row = db.prepare(
+      "SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'table' AND name IN ('sprint_manifests', 'wave_manifests')"
+    ).get();
+    return Boolean(row && Number(row.cnt) >= 2);
+  } catch (_) {
+    return false;
+  }
+}
+
+function hasHardenedReceiptStepTrigger(db) {
+  try {
+    const row = db.prepare(
+      "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_receipts_step_immutable'"
+    ).get();
+    const sql = row && row.sql ? String(row.sql) : '';
+    return /EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+steps\s+s\s+WHERE\s+s\.step_id\s*=\s*OLD\.step_id\s*\)/i.test(sql);
+  } catch (_) {
+    return false;
+  }
+}
+
+function hasReceiptsSyntaxOnlyCheck(db) {
+  try {
+    const row = db.prepare(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'receipts'"
+    ).get();
+    if (!row || !row.sql) return true;
+    const sql = String(row.sql);
+    return /'SYNTAX_ONLY'/i.test(sql) && /'PARTIAL'/i.test(sql);
+  } catch (_) {
+    return false;
+  }
+}
+
+function ensureV4ManifestTables(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS sprint_manifests (
+      workspace_hash TEXT PRIMARY KEY,
+      workspace_root TEXT NOT NULL,
+      feature TEXT,
+      plan_nonce TEXT,
+      manifest_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE TABLE IF NOT EXISTS wave_manifests (
+      workspace_hash TEXT NOT NULL,
+      wave_num INTEGER NOT NULL,
+      workspace_root TEXT NOT NULL,
+      plan_nonce TEXT,
+      xplan_verdict TEXT,
+      manifest_json TEXT NOT NULL,
+      archived_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_hash, wave_num)
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE INDEX IF NOT EXISTS idx_sprint_manifests_root
+      ON sprint_manifests(workspace_root);
+
+    CREATE INDEX IF NOT EXISTS idx_wave_manifests_ws
+      ON wave_manifests(workspace_hash, wave_num);
+  `);
+}
+
+const CORE_STRICT_TABLES = Object.freeze(['programs', 'waves', 'steps', 'ops', 'step_companions', 'defects']);
+
+function hasTableStrict(db, tableName) {
+  try {
+    const row = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(tableName);
+    const sql = row && row.sql ? String(row.sql) : '';
+    return /\bSTRICT\b/i.test(sql);
+  } catch (_) {
+    return false;
+  }
+}
+
+function hasTableStrictWithoutRowid(db, tableName) {
+  try {
+    const row = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(tableName);
+    const sql = row && row.sql ? String(row.sql) : '';
+    return /\bSTRICT\b/i.test(sql) && /\bWITHOUT\s+ROWID\b/i.test(sql);
+  } catch (_) {
+    return false;
+  }
+}
+
+function hasWorkspaceHudVirtualCols(db, requireLatestDdl = true) {
+  try {
+    const cols = db.prepare('PRAGMA table_xinfo(workspace_state)').all();
+    const hiddenMap = new Map(cols.map(c => [String(c && c.name).toLowerCase(), Number(c && c.hidden)]));
+    const allVirtual = ['stage', 'workflow_phase', 'active_feature', 'plan_nonce', 'next_step', 'total_steps', 'completed_steps_count']
+      .every(k => hiddenMap.get(k) === 2);
+    if (!allVirtual) return false;
+    if (!requireLatestDdl) return true;
+    const row = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'workspace_state'").get();
+    const ddl = row && row.sql ? String(row.sql) : '';
+    return ddl.includes('$.completed_steps_count');
+  } catch (_) {
+    return false;
+  }
+}
+
+function hasV5EngineTurbo(db) {
+  try {
+    const coreOk = CORE_STRICT_TABLES.every(t => hasTableStrict(db, t));
+    if (!coreOk) return false;
+    const tablesOk = ['file_hash_cache', 'workspace_state', 'ir_blobs', 'sprint_manifests', 'wave_manifests']
+      .every(t => hasTableStrictWithoutRowid(db, t));
+    if (!tablesOk || !hasWorkspaceHudVirtualCols(db)) return false;
+    const idxRow = db.prepare(
+      "SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'index' AND name IN ('idx_defects_open_only', 'idx_steps_active_only', 'idx_archives_expiring', 'idx_workspace_state_hud')"
+    ).get();
+    return Boolean(idxRow && Number(idxRow.cnt) >= 4);
+  } catch (_) {
+    return false;
+  }
+}
+
+function buildWorkspaceStateV5Ddl(tableName) {
+  return `
+    CREATE TABLE ${tableName} (
+      workspace_hash TEXT PRIMARY KEY,
+      workspace_root TEXT NOT NULL,
+      next_step_model TEXT,
+      execution_mode TEXT,
+      working_tree_hash TEXT,
+      state_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      stage TEXT GENERATED ALWAYS AS (
+        CASE WHEN json_valid(state_json)
+          THEN COALESCE(CAST(json_extract(state_json, '$.stage') AS TEXT), 'STAGE_1_DISCUSSION')
+          ELSE 'STAGE_1_DISCUSSION'
+        END
+      ) VIRTUAL,
+      workflow_phase TEXT GENERATED ALWAYS AS (
+        CASE WHEN json_valid(state_json)
+          THEN COALESCE(CAST(json_extract(state_json, '$.workflow_phase') AS TEXT), 'DISCUSSION')
+          ELSE 'DISCUSSION'
+        END
+      ) VIRTUAL,
+      active_feature TEXT GENERATED ALWAYS AS (
+        CASE WHEN json_valid(state_json)
+          THEN CAST(json_extract(state_json, '$.active_feature') AS TEXT)
+          ELSE NULL
+        END
+      ) VIRTUAL,
+      plan_nonce TEXT GENERATED ALWAYS AS (
+        CASE WHEN json_valid(state_json)
+          THEN CAST(json_extract(state_json, '$.plan_nonce') AS TEXT)
+          ELSE NULL
+        END
+      ) VIRTUAL,
+      next_step INTEGER GENERATED ALWAYS AS (
+        CASE WHEN json_valid(state_json) AND typeof(json_extract(state_json, '$.next_step')) = 'integer'
+          THEN json_extract(state_json, '$.next_step')
+          ELSE NULL
+        END
+      ) VIRTUAL,
+      total_steps INTEGER GENERATED ALWAYS AS (
+        CASE WHEN json_valid(state_json) AND json_type(state_json, '$.plan.steps') = 'array'
+          THEN json_array_length(state_json, '$.plan.steps')
+          ELSE 0
+        END
+      ) VIRTUAL,
+      completed_steps_count INTEGER GENERATED ALWAYS AS (
+        CASE
+          WHEN json_valid(state_json) AND typeof(json_extract(state_json, '$.completed_steps_count')) = 'integer'
+            THEN json_extract(state_json, '$.completed_steps_count')
+          WHEN json_valid(state_json) AND json_type(state_json, '$.completed_steps') = 'array'
+            THEN json_array_length(state_json, '$.completed_steps')
+          ELSE 0
+        END
+      ) VIRTUAL
+    ) STRICT, WITHOUT ROWID
+  `;
+}
+
+function ensureV5EngineTurboAndMigrations(db) {
+  if (hasV5EngineTurbo(db)) return;
+  const fkRow = db.prepare('PRAGMA foreign_keys').get();
+  const prevFk = fkRow ? Number(fkRow.foreign_keys) : 1;
+  db.exec('PRAGMA foreign_keys = OFF;');
+  try {
+    db.exec('BEGIN IMMEDIATE;');
+    const coreRebuildSpecs = buildCoreStrictRebuildSpecs();
+    const needsCoreTableRebuild = coreRebuildSpecs.some((spec) => {
+      const tblExists = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(spec.name);
+      return Boolean(tblExists && !hasTableStrict(db, spec.name));
+    });
+    if (needsCoreTableRebuild) {
+      db.exec(`
+        DROP TRIGGER IF EXISTS trg_step_require_receipt;
+        DROP TRIGGER IF EXISTS trg_wave_zero_nit_xplan;
+        DROP TRIGGER IF EXISTS trg_receipts_step_immutable;
+        DROP TRIGGER IF EXISTS trg_receipts_no_delete;
+      `);
+    }
+
+    for (const spec of coreRebuildSpecs) {
+      const tblExists = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(spec.name);
+      if (!tblExists) {
+        db.exec(`${spec.ddl(spec.name)}; ${spec.postIndexSql}`);
+        continue;
+      }
+      if (!hasTableStrict(db, spec.name)) {
+        const existingCols = new Set(db.prepare(`PRAGMA table_info(${spec.name})`).all().map(c => String(c && c.name).toLowerCase()));
+        const tmpName = `${spec.name}_v5_mig`;
+        const colList = spec.colSpecs.map(cs => cs.name).join(', ');
+        const selectList = spec.colSpecs.map(cs => cs.expr(existingCols)).join(', ');
+        db.exec(`
+          DROP TABLE IF EXISTS ${tmpName};
+          ${spec.ddl(tmpName)};
+          INSERT INTO ${tmpName} (${colList}) SELECT ${selectList} FROM ${spec.name};
+          DROP TABLE ${spec.name};
+          ALTER TABLE ${tmpName} RENAME TO ${spec.name};
+          ${spec.postIndexSql}
+        `);
+      }
+    }
+
+    const rebuildSpecs = [
+      {
+        name: 'file_hash_cache',
+        cols: ['file_path', 'workspace_hash', 'size_bytes', 'mtime_ms', 'sha256_16', 'updated_at'],
+        ddl: (t) => `
+          CREATE TABLE ${t} (
+            file_path TEXT PRIMARY KEY,
+            workspace_hash TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            mtime_ms REAL NOT NULL,
+            sha256_16 TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+          ) STRICT, WITHOUT ROWID
+        `,
+        postIndexSql: 'CREATE INDEX IF NOT EXISTS idx_file_hash_cache_ws ON file_hash_cache(workspace_hash, updated_at DESC);'
+      },
+      {
+        name: 'ir_blobs',
+        cols: ['blob_hash', 'encoding', 'raw_bytes', 'payload', 'created_at'],
+        ddl: (t) => `
+          CREATE TABLE ${t} (
+            blob_hash TEXT PRIMARY KEY,
+            encoding TEXT NOT NULL DEFAULT 'zlib' CHECK (encoding IN ('zlib', 'raw')),
+            raw_bytes INTEGER NOT NULL,
+            payload BLOB NOT NULL,
+            created_at TEXT NOT NULL
+          ) STRICT, WITHOUT ROWID
+        `,
+        postIndexSql: ''
+      },
+      {
+        name: 'sprint_manifests',
+        cols: ['workspace_hash', 'workspace_root', 'feature', 'plan_nonce', 'manifest_json', 'updated_at'],
+        ddl: (t) => `
+          CREATE TABLE ${t} (
+            workspace_hash TEXT PRIMARY KEY,
+            workspace_root TEXT NOT NULL,
+            feature TEXT,
+            plan_nonce TEXT,
+            manifest_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+          ) STRICT, WITHOUT ROWID
+        `,
+        postIndexSql: 'CREATE INDEX IF NOT EXISTS idx_sprint_manifests_root ON sprint_manifests(workspace_root);'
+      },
+      {
+        name: 'wave_manifests',
+        cols: ['workspace_hash', 'wave_num', 'workspace_root', 'plan_nonce', 'xplan_verdict', 'manifest_json', 'archived_at'],
+        ddl: (t) => `
+          CREATE TABLE ${t} (
+            workspace_hash TEXT NOT NULL,
+            wave_num INTEGER NOT NULL,
+            workspace_root TEXT NOT NULL,
+            plan_nonce TEXT,
+            xplan_verdict TEXT,
+            manifest_json TEXT NOT NULL,
+            archived_at TEXT NOT NULL,
+            PRIMARY KEY (workspace_hash, wave_num)
+          ) STRICT, WITHOUT ROWID
+        `,
+        postIndexSql: 'CREATE INDEX IF NOT EXISTS idx_wave_manifests_ws ON wave_manifests(workspace_hash, wave_num);'
+      }
+    ];
+
+    for (const spec of rebuildSpecs) {
+      const tblExists = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(spec.name);
+      if (!tblExists) {
+        db.exec(`${spec.ddl(spec.name)}; ${spec.postIndexSql}`);
+        continue;
+      }
+      if (!hasTableStrictWithoutRowid(db, spec.name)) {
+        const tmpName = `${spec.name}_v5_mig`;
+        const colList = spec.cols.join(', ');
+        db.exec(`
+          DROP TABLE IF EXISTS ${tmpName};
+          ${spec.ddl(tmpName)};
+          INSERT INTO ${tmpName} (${colList}) SELECT ${colList} FROM ${spec.name};
+          DROP TABLE ${spec.name};
+          ALTER TABLE ${tmpName} RENAME TO ${spec.name};
+          ${spec.postIndexSql}
+        `);
+      }
+    }
+
+    const wsExists = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'workspace_state'").get();
+    if (!wsExists) {
+      db.exec(`
+        ${buildWorkspaceStateV5Ddl('workspace_state')};
+        CREATE INDEX IF NOT EXISTS idx_workspace_state_root ON workspace_state(workspace_root);
+      `);
+    } else if (!hasTableStrictWithoutRowid(db, 'workspace_state') || !hasWorkspaceHudVirtualCols(db)) {
+      const existingCols = new Set(db.prepare('PRAGMA table_info(workspace_state)').all().map(c => String(c.name).toLowerCase()));
+      const selRoot = existingCols.has('workspace_root') ? 'workspace_root' : "''";
+      const selModel = existingCols.has('next_step_model') ? 'next_step_model' : 'NULL';
+      const selMode = existingCols.has('execution_mode') ? 'execution_mode' : 'NULL';
+      const selTree = existingCols.has('working_tree_hash') ? 'working_tree_hash' : 'NULL';
+      const selUpd = existingCols.has('updated_at') ? 'updated_at' : "''";
+      db.exec(`
+        DROP TABLE IF EXISTS workspace_state_v5_mig;
+        ${buildWorkspaceStateV5Ddl('workspace_state_v5_mig')};
+        INSERT INTO workspace_state_v5_mig (
+          workspace_hash, workspace_root, next_step_model, execution_mode, working_tree_hash, state_json, updated_at
+        )
+        SELECT workspace_hash, ${selRoot}, ${selModel}, ${selMode}, ${selTree}, state_json, ${selUpd}
+        FROM workspace_state;
+        DROP TABLE workspace_state;
+        ALTER TABLE workspace_state_v5_mig RENAME TO workspace_state;
+        CREATE INDEX IF NOT EXISTS idx_workspace_state_root ON workspace_state(workspace_root);
+      `);
+    }
+
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_defects_open_only
+        ON defects(workspace_hash, severity, created_at)
+        WHERE status = 'OPEN';
+      CREATE INDEX IF NOT EXISTS idx_steps_active_only
+        ON steps(wave_id, step_num, status)
+        WHERE status != 'COMPLETED';
+      CREATE INDEX IF NOT EXISTS idx_archives_expiring
+        ON plan_archives(workspace_hash, expires_at)
+        WHERE retention_mode = 'rolling' AND expires_at IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_workspace_state_hud
+        ON workspace_state(workspace_hash, stage, workflow_phase, next_step);
+    `);
+
+    ensureAllKernelTriggers(db);
+    const fkViolations = db.prepare('PRAGMA foreign_key_check').all();
+    if (fkViolations.length > 0) {
+      throw new Error(`ERR_MIGRATION_FK_CHECK: ${JSON.stringify(fkViolations.slice(0, 3))}`);
+    }
+    db.exec('COMMIT;');
+    clearStmtCache(db);
+  } catch (migErr) {
+    try { db.exec('ROLLBACK;'); } catch (_) {}
+    throw migErr;
+  } finally {
+    db.exec(`PRAGMA foreign_keys = ${prevFk ? 'ON' : 'OFF'};`);
+  }
+}
+
+function hasV5AuditChain(db) {
+  try {
+    const tbl = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'audit_chain'").get();
+    if (!tbl || !/\bSTRICT\b/i.test(String(tbl.sql || ''))) return false;
+    const idx = db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_audit_chain_ws'").get();
+    return Boolean(idx && idx.name === 'idx_audit_chain_ws');
+  } catch (_) {
+    return false;
+  }
+}
+
+function ensureV5AuditChain(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS audit_chain (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_id TEXT NOT NULL UNIQUE,
+      workspace_hash TEXT NOT NULL,
+      workspace_root TEXT,
+      program_id TEXT,
+      wave_num INTEGER,
+      step_num INTEGER,
+      event_type TEXT NOT NULL,
+      actor TEXT,
+      payload_json TEXT NOT NULL,
+      prev_hash TEXT NOT NULL,
+      event_hash TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    ) STRICT;
+
+    CREATE INDEX IF NOT EXISTS idx_audit_chain_ws
+      ON audit_chain(workspace_hash, seq ASC);
+
+    CREATE TRIGGER IF NOT EXISTS trg_audit_chain_no_update
+    BEFORE UPDATE ON audit_chain
+    BEGIN
+      SELECT RAISE(ABORT, 'ERR_KERNEL_AUDIT_IMMUTABLE: audit_chain is append-only');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_audit_chain_no_delete
+    BEFORE DELETE ON audit_chain
+    BEGIN
+      SELECT RAISE(ABORT, 'ERR_KERNEL_AUDIT_IMMUTABLE: audit_chain deletion is forbidden');
+    END;
   `);
 }
 
@@ -453,16 +1137,73 @@ function ensureV4ArchivesInvariantsAndBaselines(db) {
   `);
 }
 
+function ensureV5SqliteNativePlanningTables(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS workspace_defaults (
+      workspace_hash TEXT PRIMARY KEY,
+      workspace_root TEXT NOT NULL,
+      default_hygiene_json TEXT,
+      default_sweep_json TEXT,
+      default_complete_json TEXT,
+      default_verify_timeout_ms INTEGER NOT NULL DEFAULT 60000 CHECK (default_verify_timeout_ms BETWEEN 5000 AND 240000),
+      default_executor_profile TEXT NOT NULL DEFAULT 'hydrogen' CHECK (default_executor_profile IN ('hydrogen', 'neon_high')),
+      extras_json TEXT,
+      updated_at TEXT NOT NULL
+    ) STRICT;
+
+    CREATE TABLE IF NOT EXISTS verify_timings (
+      timing_id INTEGER PRIMARY KEY AUTOINCREMENT,
+      workspace_hash TEXT NOT NULL,
+      cmd_hash TEXT NOT NULL,
+      cmd_preview TEXT NOT NULL,
+      duration_ms INTEGER NOT NULL CHECK (duration_ms >= 0),
+      exit_code INTEGER NOT NULL DEFAULT 0,
+      recorded_at TEXT NOT NULL
+    ) STRICT;
+
+    CREATE TABLE IF NOT EXISTS plan_drafts (
+      workspace_hash TEXT PRIMARY KEY,
+      workspace_root TEXT NOT NULL,
+      draft_id TEXT NOT NULL,
+      feature TEXT NOT NULL,
+      wave_num INTEGER NOT NULL DEFAULT 1,
+      executor_profile TEXT NOT NULL DEFAULT 'hydrogen' CHECK (executor_profile IN ('hydrogen', 'neon_high')),
+      wave_program_json TEXT,
+      blind_spots_json TEXT,
+      workspace_defaults_json TEXT,
+      step_deps_json TEXT,
+      steps_json TEXT NOT NULL,
+      ir_ops_json TEXT NOT NULL,
+      compiled_patches_json TEXT,
+      meta_json TEXT,
+      chunk_count INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    ) STRICT;
+
+    CREATE INDEX IF NOT EXISTS idx_verify_timings_lookup
+      ON verify_timings(workspace_hash, cmd_hash, recorded_at DESC);
+  `);
+  const stepsTbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'steps'").get();
+  if (stepsTbl) {
+    addColumnIfMissing(db, 'steps', 'cmds_json', 'TEXT');
+  }
+}
+
 function ensureSchema(db) {
   db.exec('PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;');
   const verRow = db.prepare('PRAGMA user_version').get();
   const currentVersion = verRow ? Number(verRow.user_version) : 0;
   if (currentVersion >= PLANS_DB_SCHEMA_VERSION) {
-    ensureWaveScopedSnapshotsAndTriggers(db);
     ensureV3DagStateAndFts(db);
     ensureV4MetricsHotspotsAndExternalFts(db);
     ensureV4ArchivesInvariantsAndBaselines(db);
     ensureV4FileHashCache(db);
+    ensureV4ManifestTables(db);
+    ensureV5EngineTurboAndMigrations(db);
+    ensureV5AuditChain(db);
+    ensureV5SqliteNativePlanningTables(db);
+    ensureWaveScopedSnapshotsAndTriggers(db);
     return;
   }
 
@@ -571,7 +1312,7 @@ function ensureSchema(db) {
       program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE,
       step_id TEXT REFERENCES steps(step_id) ON DELETE SET NULL,
       step_num INTEGER NOT NULL,
-      status TEXT NOT NULL CHECK (status IN ('VERIFIED_PASS', 'VERIFIED_FAIL', 'PASS', 'FAIL', 'FAILED', 'SKIPPED', 'ERROR')),
+      status TEXT NOT NULL CHECK (status IN ('VERIFIED_PASS', 'VERIFIED_FAIL', 'PASS', 'FAIL', 'FAILED', 'SYNTAX_ONLY', 'PARTIAL', 'SKIPPED', 'ERROR')),
       command TEXT,
       passed_count INTEGER DEFAULT 0,
       failed_count INTEGER DEFAULT 0,
@@ -631,6 +1372,7 @@ function ensureSchema(db) {
     CREATE TRIGGER IF NOT EXISTS trg_wave_zero_nit_xplan
     BEFORE UPDATE OF status ON waves
     WHEN NEW.status = 'XPLAN_PASSED'
+      AND OLD.status != 'XPLAN_PASSED'
       AND EXISTS (
         SELECT 1 FROM defects d
         WHERE d.program_id = NEW.program_id
@@ -652,6 +1394,7 @@ function ensureSchema(db) {
     CREATE TRIGGER trg_receipts_step_immutable
     BEFORE UPDATE OF step_id ON receipts
     WHEN NEW.step_id IS NOT NULL
+      OR EXISTS (SELECT 1 FROM steps s WHERE s.step_id = OLD.step_id)
     BEGIN
       SELECT RAISE(ABORT, 'ERR_KERNEL_RECEIPTS_IMMUTABLE: receipts table is append-only');
     END;
@@ -668,6 +1411,10 @@ function ensureSchema(db) {
   ensureV4MetricsHotspotsAndExternalFts(db);
   ensureV4ArchivesInvariantsAndBaselines(db);
   ensureV4FileHashCache(db);
+  ensureV4ManifestTables(db);
+  ensureV5EngineTurboAndMigrations(db);
+  ensureV5AuditChain(db);
+  ensureV5SqliteNativePlanningTables(db);
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_step_deps_dep ON step_deps(depends_on_step_id);
     CREATE INDEX IF NOT EXISTS idx_defect_history_ws ON defect_history(workspace_hash, status);
@@ -713,12 +1460,13 @@ function openPlansDb(opts = {}) {
     }
   }
   const db = readonly ? new DatabaseSync(dbPath, { readOnly: true }) : new DatabaseSync(dbPath);
+  if (readonly) readonlyDbSet.add(db);
   try {
     if (!readonly) {
-      db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 3000; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;');
+      db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 3000; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 67108864; PRAGMA cache_size = -16384; PRAGMA wal_autocheckpoint = 250; PRAGMA journal_size_limit = 2097152;');
       ensureSchema(db);
     } else {
-      db.exec('PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;');
+      db.exec('PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 67108864; PRAGMA cache_size = -8192;');
     }
   } catch (err) {
     try { db.close(); } catch (_) {}
@@ -744,6 +1492,9 @@ function closePlansDb(db, opts = {}) {
         if (v === db) openConnPool.delete(k);
       }
     }
+    if (!readonlyDbSet.has(db)) {
+      try { db.exec('PRAGMA optimize;'); } catch (_) {}
+    }
     db.close();
     clearStmtCache(db);
     return true;
@@ -763,6 +1514,9 @@ function closeAllPlansDbs() {
     }
     if (db && typeof db.close === 'function') {
       try {
+        if (!readonlyDbSet.has(db)) {
+          try { db.exec('PRAGMA optimize;'); } catch (_) {}
+        }
         db.close();
         closed++;
       } catch (_) {}
@@ -770,6 +1524,22 @@ function closeAllPlansDbs() {
   }
   openConnPool.clear();
   return closed;
+}
+
+function isPlansDbCurrent(db) {
+  const verRow = db.prepare('PRAGMA user_version').get();
+  const curVer = verRow ? Number(verRow.user_version) : 0;
+  return (
+    curVer >= PLANS_DB_SCHEMA_VERSION &&
+    hasWave2Tables(db) &&
+    hasWave3FileHashCacheTable(db) &&
+    hasV4ManifestTables(db) &&
+    hasHardenedReceiptStepTrigger(db) &&
+    hasReceiptsSyntaxOnlyCheck(db) &&
+    hasV5EngineTurbo(db) &&
+    hasV5AuditChain(db) &&
+    verifyKernelTriggersIntact({ db }).intact
+  );
 }
 
 function ensurePlansDbMigrated(dbPathOverride) {
@@ -784,7 +1554,7 @@ function ensurePlansDbMigrated(dbPathOverride) {
     try {
       const verRow = pooled.prepare('PRAGMA user_version').get();
       const curVer = verRow ? Number(verRow.user_version) : 0;
-      if (curVer < PLANS_DB_SCHEMA_VERSION || !hasWave2Tables(pooled) || !hasWave3FileHashCacheTable(pooled)) {
+      if (!isPlansDbCurrent(pooled)) {
         ensureSchema(pooled);
         const verAfter = pooled.prepare('PRAGMA user_version').get();
         return {
@@ -811,10 +1581,10 @@ function ensurePlansDbMigrated(dbPathOverride) {
       roDb = new DatabaseSync(dbPath, { readOnly: true });
       const verRow = roDb.prepare('PRAGMA user_version').get();
       const curVer = verRow ? Number(verRow.user_version) : 0;
-      const wave3Ready = curVer >= PLANS_DB_SCHEMA_VERSION && hasWave2Tables(roDb) && hasWave3FileHashCacheTable(roDb);
+      const schemaReady = isPlansDbCurrent(roDb);
       roDb.close();
       roDb = null;
-      if (wave3Ready) {
+      if (schemaReady) {
         return { ok: true, available: true, migrated: false, alreadyCurrent: true, userVersion: curVer, dbPath };
       }
     } catch (_) {
@@ -829,7 +1599,7 @@ function ensurePlansDbMigrated(dbPathOverride) {
   try {
     const verCheck = db.prepare('PRAGMA user_version').get();
     let userVersion = verCheck ? Number(verCheck.user_version) : 0;
-    if (userVersion < PLANS_DB_SCHEMA_VERSION || !hasWave2Tables(db) || !hasWave3FileHashCacheTable(db)) {
+    if (!isPlansDbCurrent(db)) {
       ensureSchema(db);
       const verAfter = db.prepare('PRAGMA user_version').get();
       userVersion = verAfter ? Number(verAfter.user_version) : PLANS_DB_SCHEMA_VERSION;
@@ -912,7 +1682,7 @@ function parseOpMeta(rawOpLine) {
           }
           if (i === 4 && anchorText === null) {
             const unquoted = tok.replace(/^"([\s\S]*)"$/, '$1').trim();
-            anchorText = unquoted || null;
+            anchorText = unquoted ? unquoted.replace(/\{\{PIPE\}\}/g, '|') : null;
             continue;
           }
           if (specText === null) {
@@ -967,7 +1737,7 @@ function parseOpMeta(rawOpLine) {
       targetFile: pipeM[3].trim().replace(/\\/g, '/'),
       startLine: pipeM[5] ? parseInt(pipeM[5], 10) : null,
       endLine: pipeM[6] ? parseInt(pipeM[6], 10) : (pipeM[5] ? parseInt(pipeM[5], 10) : null),
-      anchorText: pipeM[4] ? pipeM[4].trim() : null,
+      anchorText: pipeM[4] ? pipeM[4].trim().replace(/\{\{PIPE\}\}/g, '|') : null,
       expectedSha256: pipeM[7] ? pipeM[7].toLowerCase() : null,
       specText: pipeM[8] ? pipeM[8].trim() : null
     };
@@ -1128,12 +1898,15 @@ function collectCompanionsForStep(opsList = [], stepCmds = []) {
 function resolveSiblingPlanViewPath(planPath, workspaceRoot, dbPath) {
   if (planPath && typeof planPath === 'string' && planPath !== 'None') {
     const clean = planPath.trim().replace(/^file:\/\/\//i, '');
-    const resolved = (typeof pgState.resolvePlanDiskPath === 'function' ? pgState.resolvePlanDiskPath(clean, workspaceRoot) : null) ||
-      (path.isAbsolute(clean) ? path.resolve(clean) : path.resolve(workspaceRoot || '.', clean));
-    return path.join(path.dirname(resolved), 'plan_view.md');
+    if (clean && !/^sqlite:\/\//i.test(clean)) {
+      const resolved = (typeof pgState.resolvePlanDiskPath === 'function' ? pgState.resolvePlanDiskPath(clean, workspaceRoot) : null) ||
+        (path.isAbsolute(clean) ? path.resolve(clean) : path.resolve(workspaceRoot || '.', clean));
+      return path.join(path.dirname(resolved), 'plan_view.md');
+    }
   }
-  if (dbPath) {
-    return path.join(path.dirname(dbPath), 'plan_view.md');
+  const resolvedDbPath = dbPath || (typeof getPlansDbPath === 'function' ? getPlansDbPath() : '');
+  if (resolvedDbPath) {
+    return path.join(path.dirname(resolvedDbPath), 'plan_view.md');
   }
   return '';
 }
@@ -1189,8 +1962,9 @@ function upsertDefectHistoryEntry(db, wsHash, rec, nowIso) {
   const severity = /^P[012]$/i.test(String(rec.severity || '')) ? String(rec.severity).toUpperCase() : 'P1';
   const rawStatus = String(rec.status || 'OPEN').toUpperCase();
   const status = (rawStatus === 'RESOLVED' || rawStatus === 'WONTFIX') ? rawStatus : 'OPEN';
-  const waveNum = Number.isFinite(Number(rec.wave_num)) ? parseInt(rec.wave_num, 10) : null;
-  const stepNum = Number.isFinite(Number(rec.step_num ?? rec.step)) ? parseInt(rec.step_num ?? rec.step, 10) : null;
+  const waveNum = (rec.wave_num !== null && rec.wave_num !== undefined && String(rec.wave_num).trim() !== '' && Number.isFinite(Number(rec.wave_num))) ? parseInt(rec.wave_num, 10) : null;
+  const rawStepNum = rec.step_num ?? rec.step;
+  const stepNum = (rawStepNum !== null && rawStepNum !== undefined && String(rawStepNum).trim() !== '' && Number.isFinite(Number(rawStepNum))) ? parseInt(rawStepNum, 10) : null;
   const targetFile = rec.target_file || rec.file ? sanitiseAscii(rec.target_file || rec.file) : null;
   const source = sanitiseAscii(rec.source || 'planning-guard');
   const resolution = rec.resolution ? sanitiseAscii(rec.resolution) : null;
@@ -1295,8 +2069,10 @@ function syncDefectsToSqlite(workspaceRoot, defectsList = [], opts = {}) {
           ('DEF-' + crypto.createHash('sha256').update(`${wsHash.slice(0, 12)}|${summary}`).digest('hex').slice(0, 8));
         const severity = /^P[012]$/i.test(String(rawObj.severity || '')) ? String(rawObj.severity).toUpperCase() : 'P1';
         const status = String(rawObj.status || 'OPEN').toUpperCase() === 'RESOLVED' ? 'RESOLVED' : 'OPEN';
-        const waveNum = Number.isFinite(Number(rawObj.wave_num)) ? parseInt(rawObj.wave_num, 10) : null;
-        const stepNum = Number.isFinite(Number(rawObj.step ?? rawObj.step_num)) ? parseInt(rawObj.step ?? rawObj.step_num, 10) : null;
+        const rawWaveVal = rawObj.wave_num !== undefined ? rawObj.wave_num : rawObj.waveNum;
+        const waveNum = (rawWaveVal !== null && rawWaveVal !== undefined && String(rawWaveVal).trim() !== '' && Number.isFinite(Number(rawWaveVal))) ? parseInt(rawWaveVal, 10) : null;
+        const rawStepVal = rawObj.step !== undefined ? rawObj.step : rawObj.step_num;
+        const stepNum = (rawStepVal !== null && rawStepVal !== undefined && String(rawStepVal).trim() !== '' && Number.isFinite(Number(rawStepVal))) ? parseInt(rawStepVal, 10) : null;
         const targetFile = rawObj.file || rawObj.target_file || null;
         const source = rawObj.source || opts.source || 'planning-guard';
         const remOpId = rawObj.remediation_op_id || null;
@@ -1531,6 +2307,7 @@ function syncPlanToSqlite(workspaceRoot, stateOrPlan, opts = {}) {
     let companionCount = 0;
     let blobCount = 0;
     let snapshotCount = 0;
+    let cycleBlocked = null;
 
     const irOpsByStep = normaliseIrOpsInput(opts.irOps || planObj.ir_ops || input.irOps);
     const mergedDepsByStep = new Map();
@@ -1548,14 +2325,6 @@ function syncPlanToSqlite(workspaceRoot, stateOrPlan, opts = {}) {
     mergeDepsMap(normaliseStepDepsInput(planObj.step_deps));
     mergeDepsMap(normaliseStepDepsInput(input.stepDeps));
     mergeDepsMap(normaliseStepDepsInput(opts.stepDeps));
-
-    const hasReceiptRequirement = (flags) => {
-      if (!flags) return false;
-      if (typeof flags === 'object') {
-        return Boolean(flags.auto_verify === true || flags.require_verified_receipt === true);
-      }
-      return /\b(?:auto_verify|require_verified_receipt)\s*[:=]\s*true\b/i.test(String(flags));
-    };
 
     const runSync = () => {
       const { programId, wsHash, nowIso } = upsertProgramStub(db, workspaceRoot, {
@@ -1602,32 +2371,48 @@ function syncPlanToSqlite(workspaceRoot, stateOrPlan, opts = {}) {
 
       const waveEntries = new Map();
       const existingWaves = db.prepare('SELECT * FROM waves WHERE program_id = ?').all(programId);
-      for (const ew of existingWaves) {
-        const wn = Number(ew.wave_num);
-        if (!Number.isFinite(wn)) continue;
-        waveEntries.set(wn, {
-          wave_num: wn,
-          label: ew.label || `Wave ${wn}`,
-          status: ew.status || 'PENDING',
-          remediation_pass_count: Number(ew.remediation_pass_count) || 0,
-          plan_path: ew.plan_path || null,
-          plan_nonce: ew.plan_nonce || null,
-          conversation_id: ew.conversation_id || null
-        });
+      const hasExplicitWaveQueue = Boolean(waveProgram && Array.isArray(waveProgram.waves) && waveProgram.waves.length > 0);
+      const allPriorPassed = existingWaves.length > 0 &&
+        existingWaves.every(ew => String(ew.status || '').toUpperCase() === 'XPLAN_PASSED');
+      const explicitResetWaves = Boolean(
+        opts.resetWaves === true ||
+        opts.reset_waves === true ||
+        input.reset_waves === true ||
+        stateObj.reset_waves === true
+      );
+      const shouldRollover = explicitResetWaves || (hasExplicitWaveQueue && allPriorPassed);
+
+      if (!shouldRollover) {
+        for (const ew of existingWaves) {
+          const wn = Number(ew.wave_num);
+          if (!Number.isFinite(wn)) continue;
+          waveEntries.set(wn, {
+            wave_num: wn,
+            label: ew.label || `Wave ${wn}`,
+            status: ew.status || 'PENDING',
+            remediation_pass_count: Number(ew.remediation_pass_count) || 0,
+            plan_path: ew.plan_path || null,
+            plan_nonce: ew.plan_nonce || null,
+            conversation_id: ew.conversation_id || null
+          });
+        }
       }
-      if (waveProgram && Array.isArray(waveProgram.waves)) {
+      if (hasExplicitWaveQueue) {
         for (const w of waveProgram.waves) {
           if (!w || !Number.isFinite(Number(w.wave_num))) continue;
           const wn = Math.max(1, parseInt(w.wave_num, 10));
           const prev = waveEntries.get(wn) || {};
+          const passCount = shouldRollover
+            ? 0
+            : (Number.isFinite(Number(w.remediation_pass_count)) ? Number(w.remediation_pass_count) : (prev.remediation_pass_count || 0));
           waveEntries.set(wn, {
             wave_num: wn,
             label: sanitiseAscii(w.label || prev.label || `Wave ${wn}`),
             status: String(w.status || prev.status || 'PENDING').toUpperCase(),
-            remediation_pass_count: Number.isFinite(Number(w.remediation_pass_count)) ? Number(w.remediation_pass_count) : (prev.remediation_pass_count || 0),
-            plan_path: w.plan_path || prev.plan_path || null,
-            plan_nonce: w.plan_nonce || prev.plan_nonce || null,
-            conversation_id: w.conversation_id || prev.conversation_id || null
+            remediation_pass_count: passCount,
+            plan_path: shouldRollover ? (w.plan_path || null) : (w.plan_path || prev.plan_path || null),
+            plan_nonce: shouldRollover ? (w.plan_nonce || null) : (w.plan_nonce || prev.plan_nonce || null),
+            conversation_id: shouldRollover ? (w.conversation_id || null) : (w.conversation_id || prev.conversation_id || null)
           });
         }
       }
@@ -1643,11 +2428,21 @@ function syncPlanToSqlite(workspaceRoot, stateOrPlan, opts = {}) {
         wave_num: activeWaveNum,
         label: sanitiseAscii(feature || prevActive.label || `Wave ${activeWaveNum}`),
         status: derivedActiveStatus,
-        remediation_pass_count: prevActive.remediation_pass_count || 0,
+        remediation_pass_count: shouldRollover ? 0 : (prevActive.remediation_pass_count || 0),
         plan_path: planPath || prevActive.plan_path || null,
         plan_nonce: planNonce || prevActive.plan_nonce || null,
         conversation_id: stateObj.owner_conversation_id || prevActive.conversation_id || null
       });
+
+      if (shouldRollover) {
+        const keepNums = new Set(Array.from(waveEntries.keys()));
+        for (const ew of existingWaves) {
+          const wn = Number(ew.wave_num);
+          if (!keepNums.has(wn) && ew.wave_id) {
+            db.prepare('DELETE FROM waves WHERE wave_id = ?').run(ew.wave_id);
+          }
+        }
+      }
 
       const insWave = db.prepare(`
         INSERT INTO waves (wave_id, program_id, wave_num, label, status, remediation_pass_count, plan_path, plan_nonce, conversation_id, updated_at)
@@ -1686,8 +2481,8 @@ function syncPlanToSqlite(workspaceRoot, stateOrPlan, opts = {}) {
           step_id, wave_id, program_id, step_num, title, model_tier, status,
           require_receipt, tree_hash_after, verify_cmd, fast_verify_cmd, contract_text,
           assert_text, probe_text, hygiene_text, sweep_text, complete_flags_json,
-          is_stale, stale_reason, summary, completed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)
+          cmds_json, is_stale, stale_reason, summary, completed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)
       `);
       const insOp = db.prepare(`
         INSERT INTO ops (
@@ -1718,7 +2513,10 @@ function syncPlanToSqlite(workspaceRoot, stateOrPlan, opts = {}) {
         const verifyCmd = (planObj.verify_cmd_by_step && planObj.verify_cmd_by_step[sNum]) || parsed.verifyByStep.get(sNum) || null;
         const fastVerifyCmd = (planObj.step_fast_verify && planObj.step_fast_verify[sNum]) || parsed.fastVerifyByStep.get(sNum) || null;
         const contractText = (planObj.step_contracts && planObj.step_contracts[sNum]) || parsed.contractByStep.get(sNum) || null;
-        const assertText = (planObj.step_asserts && planObj.step_asserts[sNum]) || parsed.assertByStep.get(sNum) || null;
+        const rawAssertVal = (planObj.step_asserts && planObj.step_asserts[sNum]) || parsed.assertByStep.get(sNum) || null;
+        const assertText = Array.isArray(rawAssertVal)
+          ? rawAssertVal.map(v => String(v || '').trim()).filter(Boolean).join(' | ') || null
+          : rawAssertVal;
         const probeArr = (planObj.step_probes && planObj.step_probes[sNum]) || null;
         const probeText = Array.isArray(probeArr) ? probeArr.join(' | ') : (parsed.probeByStep.get(sNum) || null);
         const hygieneArr = (planObj.step_hygiene && planObj.step_hygiene[sNum]) || null;
@@ -1730,8 +2528,13 @@ function syncPlanToSqlite(workspaceRoot, stateOrPlan, opts = {}) {
           ? sweepArr.map(sw => (sw && sw.raw) || String(sw || '')).filter(Boolean).join(' | ')
           : (parsed.sweepByStep.get(sNum) || null);
         const completeFlags = (planObj.step_complete_flags && planObj.step_complete_flags[sNum]) || parsed.completeByStep.get(sNum) || null;
-        const requireReceipt = (verifyCmd && hasReceiptRequirement(completeFlags)) ? 1 : 0;
+        const requireReceipt = verifyCmd ? 1 : 0;
         const treeHashAfter = (doneRec && doneRec.working_tree_hash) || null;
+        const rawStepCmds = (planObj.step_cmds && planObj.step_cmds[sNum]) || parsed.cmdsByStep.get(sNum) || [];
+        const stepCmds = (Array.isArray(rawStepCmds) ? rawStepCmds : [rawStepCmds])
+          .map(c => (typeof c === 'string' ? c : String((c && c.cmd) || '')).trim())
+          .filter(Boolean);
+        const cmdsJson = stepCmds.length > 0 ? JSON.stringify(stepCmds.map(c => sanitiseAscii(c))) : null;
 
         insStep.run(
           stepId,
@@ -1751,6 +2554,7 @@ function syncPlanToSqlite(workspaceRoot, stateOrPlan, opts = {}) {
           hygieneText ? sanitiseAscii(hygieneText) : null,
           sweepText ? sanitiseAscii(sweepText) : null,
           completeFlags ? JSON.stringify(completeFlags) : null,
+          cmdsJson,
           doneRec && doneRec.summary ? sanitiseAscii(doneRec.summary) : null,
           doneRec && doneRec.completed_at ? doneRec.completed_at : null
         );
@@ -1794,7 +2598,6 @@ function syncPlanToSqlite(workspaceRoot, stateOrPlan, opts = {}) {
           opCount++;
         }
 
-        const stepCmds = (planObj.step_cmds && planObj.step_cmds[sNum]) || parsed.cmdsByStep.get(sNum) || [];
         const comps = collectCompanionsForStep(opsList, stepCmds);
         for (const c of comps) {
           const compId = `${stepId}:${crypto.createHash('sha1').update(c.companionFile.toLowerCase()).digest('hex').slice(0, 10)}`;
@@ -1803,6 +2606,7 @@ function syncPlanToSqlite(workspaceRoot, stateOrPlan, opts = {}) {
         }
       }
 
+      const cycleBlockedEdges = [];
       const insDep = db.prepare('INSERT OR IGNORE INTO step_deps (step_id, depends_on_step_id) VALUES (?, ?)');
       for (const [sNum, depNums] of mergedDepsByStep.entries()) {
         if (sNum < 1 || sNum > totalSteps) continue;
@@ -1810,9 +2614,33 @@ function syncPlanToSqlite(workspaceRoot, stateOrPlan, opts = {}) {
         for (const depNum of depNums) {
           if (depNum < 1 || depNum > totalSteps || depNum === sNum) continue;
           const depStepId = `${activeWaveId}:S${depNum}`;
-          const depRes = insDep.run(stepId, depStepId);
-          depCount += Number(depRes && depRes.changes) || 0;
+          try {
+            const depRes = insDep.run(stepId, depStepId);
+            depCount += Number(depRes && depRes.changes) || 0;
+          } catch (depErr) {
+            const depMsg = String((depErr && depErr.message) || depErr);
+            if (/ERR_KERNEL_DAG_CYCLE/i.test(depMsg)) {
+              cycleBlockedEdges.push({
+                stepNum: sNum,
+                dependsOnStepNum: depNum,
+                stepId,
+                dependsOnStepId: depStepId,
+                reason: depMsg
+              });
+            } else {
+              throw depErr;
+            }
+          }
         }
+      }
+
+      if (cycleBlockedEdges.length > 0) {
+        cycleBlocked = {
+          blocked: true,
+          count: cycleBlockedEdges.length,
+          code: 'ERR_KERNEL_DAG_CYCLE',
+          edges: cycleBlockedEdges
+        };
       }
 
       if (Array.isArray(opts.openDefects) && opts.openDefects.length > 0) {
@@ -1864,7 +2692,8 @@ function syncPlanToSqlite(workspaceRoot, stateOrPlan, opts = {}) {
       companionCount,
       blobCount,
       snapshotCount,
-      defectCount
+      defectCount,
+      cycleBlocked
     };
   } finally {
     if (localDb) closePlansDb(db);
@@ -1985,7 +2814,8 @@ function getStepMicroPayload(workspaceRoot, stepNum, opts = {}) {
   const sNum = Math.max(1, parseInt(stepNum, 10) || 1);
   const maxBytes = Number.isFinite(Number(opts.maxBytes)) && Number(opts.maxBytes) > 0
     ? Math.floor(Number(opts.maxBytes))
-    : 2400;
+    : 12000;
+  const includePatches = opts.includePatches === true;
   const localDb = !opts.db;
   const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
 
@@ -1993,6 +2823,20 @@ function getStepMicroPayload(workspaceRoot, stepNum, opts = {}) {
     const opsSummary = payload.ops.length > 0
       ? payload.ops.map(o => `${o.opId}:${o.verb}:${o.targetFile}${o.startLine ? `#L${o.startLine}${o.endLine ? `-${o.endLine}` : ''}` : ''}`).join('; ')
       : 'NONE';
+    const buildOpSpecsSummary = (withPatches) => {
+      if (payload.ops.length === 0) return 'NONE';
+      return payload.ops.map(o => {
+        const lineTag = o.startLine ? `#L${o.startLine}${o.endLine ? `-${o.endLine}` : ''}` : '';
+        const ancTag = o.anchor ? ` | ANCHOR:${JSON.stringify(sanitiseAscii(o.anchor))}` : '';
+        const specTag = o.spec ? ` | SPEC:${sanitiseAscii(o.spec)}` : '';
+        const patchTag = (withPatches && o.patchPayload && payload.status !== 'COMPLETED')
+          ? ` | PATCH:${sanitiseAscii(JSON.stringify(o.patchPayload))}`
+          : '';
+        return `${o.opId}:${o.verb}:${o.targetFile}${lineTag}${ancTag}${specTag}${patchTag}`;
+      }).join(' ;; ');
+    };
+    const opSpecsNoPatch = buildOpSpecsSummary(false);
+    const opSpecsSummary = buildOpSpecsSummary(includePatches);
     const shaGuardsList = payload.ops
       .filter(o => o && o.expectedSha256)
       .map(o => `${o.opId}:${o.targetFile}=${o.expectedSha256}`);
@@ -2010,35 +2854,51 @@ function getStepMicroPayload(workspaceRoot, stepNum, opts = {}) {
     const staleVal = payload.isStale
       ? `YES${payload.staleReason ? ` (${sanitiseAscii(payload.staleReason)})` : ''}`
       : 'NO';
+    const riskSummary = Array.isArray(payload.stepRisks) && payload.stepRisks.length > 0
+      ? payload.stepRisks.map(r => `${r.target_file}(rollbacks:${r.rollback_count},defects:${r.defect_count}${r.last_defect_severity ? `,last:${r.last_defect_severity}` : ''})`).join('; ')
+      : '';
 
-    const buildLines = (t, dp, stFlag, o, sg, c, a, h, cp, v, df) => [
-      `[STEP_MICRO S${sNum} | MODEL:${payload.modelTier} | STATUS:${payload.status} | SRC:${payload.source}]`,
-      `[TITLE: ${t}]`,
-      `[DEPS: ${dp}]`,
-      `[STALE: ${stFlag}]`,
-      `[OPS: ${o}]`,
-      `[SHA_GUARDS: ${sg}]`,
-      `[CONTRACT: ${c}]`,
-      `[ASSERT: ${a}]`,
-      `[HYGIENE: ${h}]`,
-      `[COMPANIONS: ${cp}]`,
-      `[VERIFY: ${v}]`,
-      `[OPEN_DEFECTS: ${df}]`
-    ].join('\n');
+    const buildLines = (t, dp, stFlag, o, os, sg, c, a, h, cp, v, df, sr) => {
+      const lines = [
+        `[STEP_MICRO S${sNum} | MODEL:${payload.modelTier} | STATUS:${payload.status} | SRC:${payload.source}]`,
+        `[TITLE: ${t}]`,
+        `[DEPS: ${dp}]`,
+        `[STALE: ${stFlag}]`,
+        `[OPS: ${o}]`,
+        `[OP_SPECS: ${os}]`,
+        `[SHA_GUARDS: ${sg}]`,
+        `[CONTRACT: ${c}]`,
+        `[ASSERT: ${a}]`,
+        `[HYGIENE: ${h}]`,
+        `[COMPANIONS: ${cp}]`,
+        `[VERIFY: ${v}]`,
+        `[OPEN_DEFECTS: ${df}]`
+      ];
+      if (sr) lines.push(`[STEP_RISK: ${sr}]`);
+      return lines.join('\n');
+    };
 
-    let text = buildLines(titleVal, depsVal, staleVal, opsSummary, shaGuardsSummary, contractVal, assertVal, hygieneVal, compSummary, vText, defSummary);
+    let activeOpSpecs = opSpecsSummary;
+    let text = buildLines(titleVal, depsVal, staleVal, opsSummary, activeOpSpecs, shaGuardsSummary, contractVal, assertVal, hygieneVal, compSummary, vText, defSummary, riskSummary);
     if (Buffer.byteLength(text, 'utf8') <= maxBytes) {
       return text;
     }
-    const fields = { t: titleVal, dp: depsVal, st: staleVal, o: opsSummary, sg: shaGuardsSummary, c: contractVal, a: assertVal, h: hygieneVal, cp: compSummary, v: vText, df: defSummary };
-    const trimOrder = ['t', 'st', 'dp', 'h', 'cp', 'c', 'a', 'o', 'sg', 'v', 'df'];
+    if (activeOpSpecs !== opSpecsNoPatch) {
+      activeOpSpecs = opSpecsNoPatch;
+      text = buildLines(titleVal, depsVal, staleVal, opsSummary, activeOpSpecs, shaGuardsSummary, contractVal, assertVal, hygieneVal, compSummary, vText, defSummary, riskSummary);
+      if (Buffer.byteLength(text, 'utf8') <= maxBytes) {
+        return text;
+      }
+    }
+    const fields = { t: titleVal, dp: depsVal, st: staleVal, o: opsSummary, os: activeOpSpecs, sg: shaGuardsSummary, c: contractVal, a: assertVal, h: hygieneVal, cp: compSummary, v: vText, df: defSummary, sr: riskSummary };
+    const trimOrder = ['os', 't', 'st', 'dp', 'sr', 'h', 'cp', 'c', 'a', 'o', 'sg', 'v', 'df'];
     for (const k of trimOrder) {
       const over = Buffer.byteLength(text, 'utf8') - maxBytes;
       if (over <= 0) break;
       if (fields[k].length > 64) {
         const targetLen = Math.max(48, fields[k].length - over - 3);
         fields[k] = `${fields[k].slice(0, targetLen)}...`;
-        text = buildLines(fields.t, fields.dp, fields.st, fields.o, fields.sg, fields.c, fields.a, fields.h, fields.cp, fields.v, fields.df);
+        text = buildLines(fields.t, fields.dp, fields.st, fields.o, fields.os, fields.sg, fields.c, fields.a, fields.h, fields.cp, fields.v, fields.df, fields.sr);
       }
     }
     if (Buffer.byteLength(text, 'utf8') > maxBytes) {
@@ -2047,22 +2907,37 @@ function getStepMicroPayload(workspaceRoot, stepNum, opts = {}) {
     return text;
   };
 
+  const expectedPlanNonce = opts.planNonce ||
+    (opts.state && (opts.state.plan_nonce || (opts.state.plan && opts.state.plan.plan_nonce))) ||
+    null;
+  let sqliteNonceMismatch = false;
+  let sqlitePlanNonce = null;
+
   try {
     if (db) {
       const programId = computeProgramId(workspaceRoot);
-      const prog = db.prepare('SELECT active_wave FROM programs WHERE program_id = ?').get(programId);
+      const prog = db.prepare('SELECT active_wave, plan_nonce FROM programs WHERE program_id = ?').get(programId);
       const activeWave = prog ? Number(prog.active_wave || 1) : 1;
-      const targetWave = Number.isFinite(Number(opts.waveNum))
+      const stateWaveRaw = opts.state && opts.state.plan && opts.state.plan.wave_num;
+      const hasOptWave = opts.waveNum !== null && opts.waveNum !== undefined && String(opts.waveNum).trim() !== '' && Number.isFinite(Number(opts.waveNum));
+      const hasStateWave = stateWaveRaw !== null && stateWaveRaw !== undefined && String(stateWaveRaw).trim() !== '' && Number.isFinite(Number(stateWaveRaw));
+      const targetWave = hasOptWave
         ? Math.max(1, parseInt(opts.waveNum, 10) || 1)
-        : activeWave;
+        : (hasStateWave ? Math.max(1, parseInt(stateWaveRaw, 10) || 1) : activeWave);
       const stepRow = db.prepare(`
-        SELECT s.* FROM steps s
+        SELECT s.*, w.plan_nonce AS wave_plan_nonce FROM steps s
         JOIN waves w ON w.wave_id = s.wave_id
         WHERE s.program_id = ? AND w.wave_num = ? AND s.step_num = ?
         LIMIT 1
       `).get(programId, targetWave, sNum);
 
-      if (stepRow) {
+      const dbPlanNonce = (stepRow && stepRow.wave_plan_nonce) || (prog && prog.plan_nonce) || null;
+      if (expectedPlanNonce && dbPlanNonce && String(dbPlanNonce) !== String(expectedPlanNonce)) {
+        sqliteNonceMismatch = true;
+        sqlitePlanNonce = String(dbPlanNonce);
+      }
+
+      if (stepRow && !sqliteNonceMismatch) {
         const opsRows = db.prepare('SELECT * FROM ops WHERE step_id = ? ORDER BY op_code ASC').all(stepRow.step_id);
         const compRows = db.prepare('SELECT companion_file, companion_kind FROM step_companions WHERE step_id = ? ORDER BY companion_file ASC').all(stepRow.step_id);
         let depRows = [];
@@ -2083,6 +2958,39 @@ function getStepMicroPayload(workspaceRoot, stepNum, opts = {}) {
           ORDER BY severity ASC, defect_id ASC
           LIMIT 5
         `).all(programId);
+        let stepRiskRows = [];
+        try {
+          const frsTbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'file_risk_stats'").get();
+          if (frsTbl) {
+            const wsHashForRisk = computeWorkspaceHash(workspaceRoot);
+            stepRiskRows = db.prepare(`
+              SELECT DISTINCT
+                frs.target_file,
+                frs.rollback_count,
+                frs.defect_count,
+                frs.retry_count,
+                frs.last_defect_severity
+              FROM ops o
+              JOIN file_risk_stats frs
+                ON frs.workspace_hash = ?
+               AND LOWER(frs.target_file) = LOWER(
+                 CASE WHEN SUBSTR(REPLACE(o.target_file, '\\', '/'), 1, 2) = './'
+                   THEN SUBSTR(REPLACE(o.target_file, '\\', '/'), 3)
+                   ELSE REPLACE(o.target_file, '\\', '/')
+                 END
+               )
+              WHERE o.step_id = ?
+                AND (
+                  frs.rollback_count > 0
+                  OR (frs.defect_count > 0 AND COALESCE(UPPER(frs.last_defect_severity), 'P1') IN ('P0', 'P1'))
+                )
+              ORDER BY frs.defect_count DESC, frs.rollback_count DESC, frs.retry_count DESC
+              LIMIT 4
+            `).all(wsHashForRisk, stepRow.step_id);
+          }
+        } catch (_) {
+          stepRiskRows = [];
+        }
 
         const payload = {
           ok: true,
@@ -2094,17 +3002,40 @@ function getStepMicroPayload(workspaceRoot, stepNum, opts = {}) {
           isStale: Number(stepRow.is_stale || 0) === 1,
           staleReason: stepRow.stale_reason || null,
           deps: depRows.map(r => `S${r.step_num}`),
-          ops: opsRows.map(o => ({
-            opId: o.op_code,
-            verb: o.verb,
-            targetFile: o.target_file,
-            startLine: o.start_line,
-            endLine: o.end_line,
-            anchor: o.anchor_text,
-            spec: o.spec_text,
-            expectedSha256: o.expected_sha256 || null,
-            patchBlobHash: o.patch_blob_hash || null
-          })),
+          ops: opsRows.map(o => {
+            let patchPayload = null;
+            if (includePatches && o.patch_blob_hash && String(stepRow.status || '').toUpperCase() !== 'COMPLETED') {
+              try {
+                const blobRow = db.prepare('SELECT encoding, payload FROM ir_blobs WHERE blob_hash = ?').get(o.patch_blob_hash);
+                if (blobRow && blobRow.payload != null) {
+                  const buf = Buffer.from(blobRow.payload);
+                  const rawBuf = blobRow.encoding === 'zlib' ? zlib.inflateSync(buf) : buf;
+                  const parsedBlob = JSON.parse(rawBuf.toString('utf8'));
+                  if (parsedBlob && typeof parsedBlob === 'object') {
+                    patchPayload = {};
+                    if (typeof parsedBlob.targetSlice === 'string') patchPayload.targetSlice = parsedBlob.targetSlice;
+                    if (typeof parsedBlob.replacement === 'string') patchPayload.replacement = parsedBlob.replacement;
+                    if (typeof parsedBlob.content === 'string') patchPayload.content = parsedBlob.content;
+                    if (Object.keys(patchPayload).length === 0) patchPayload = null;
+                  }
+                }
+              } catch (_) {
+                patchPayload = null;
+              }
+            }
+            return {
+              opId: o.op_code,
+              verb: o.verb,
+              targetFile: o.target_file,
+              startLine: o.start_line,
+              endLine: o.end_line,
+              anchor: o.anchor_text,
+              spec: o.spec_text,
+              expectedSha256: o.expected_sha256 || null,
+              patchBlobHash: o.patch_blob_hash || null,
+              ...(patchPayload ? { patchPayload } : {})
+            };
+          }),
           companions: compRows.map(c => c.companion_file),
           contractText: stepRow.contract_text || null,
           assertText: stepRow.assert_text || null,
@@ -2115,6 +3046,13 @@ function getStepMicroPayload(workspaceRoot, stepNum, opts = {}) {
             severity: d.severity,
             summary: d.summary,
             remediationOpId: d.remediation_op_id
+          })),
+          stepRisks: stepRiskRows.map(r => ({
+            target_file: r.target_file,
+            rollback_count: Number(r.rollback_count || 0),
+            defect_count: Number(r.defect_count || 0),
+            retry_count: Number(r.retry_count || 0),
+            last_defect_severity: r.last_defect_severity || null
           }))
         };
         payload.anirText = formatMicro(payload);
@@ -2154,9 +3092,16 @@ function getStepMicroPayload(workspaceRoot, stepNum, opts = {}) {
   const fallbackDeps = (plan.step_deps && Array.isArray(plan.step_deps[sNum]))
     ? plan.step_deps[sNum].map(d => `S${String(d).replace(/^S/i, '')}`)
     : [];
+  const rawFallbackAssert = (plan.step_asserts && plan.step_asserts[sNum]) || null;
+  const fallbackAssertText = Array.isArray(rawFallbackAssert)
+    ? rawFallbackAssert.map(v => String(v || '').trim()).filter(Boolean).join(' | ') || null
+    : rawFallbackAssert;
   const payload = {
     ok: true,
     source: 'state_fallback',
+    sqliteNonceMismatch,
+    sqlitePlanNonce,
+    expectedPlanNonce: expectedPlanNonce ? String(expectedPlanNonce) : null,
     stepNum: sNum,
     title: rawStep,
     modelTier: st.next_step === sNum && st.next_step_model ? st.next_step_model : (plan.executor_profile === 'neon_high' ? 'NEON_HIGH' : 'HYDROGEN_HIGH'),
@@ -2167,7 +3112,7 @@ function getStepMicroPayload(workspaceRoot, stepNum, opts = {}) {
     ops: parsedOps,
     companions: comps,
     contractText: (plan.step_contracts && plan.step_contracts[sNum]) || null,
-    assertText: (plan.step_asserts && plan.step_asserts[sNum]) || null,
+    assertText: fallbackAssertText,
     hygieneText,
     verifyCmd: (plan.verify_cmd_by_step && plan.verify_cmd_by_step[sNum]) || plan.verify_cmd || null,
     openDefects: Array.isArray(opts.openDefects) ? opts.openDefects.map(d => ({ id: d.id || d.defect_id, severity: d.severity || 'P1', summary: d.summary || '' })) : []
@@ -2188,7 +3133,8 @@ function markStepStatusInSqlite(workspaceRoot, stepNum, status, meta = {}, opts 
     const treeHashAfter = meta.tree_hash_after || meta.treeHashAfter || null;
     const prog = db.prepare('SELECT active_wave FROM programs WHERE program_id = ?').get(programId);
     const activeWave = prog ? Number(prog.active_wave || 1) : 1;
-    const targetWave = Number.isFinite(Number(opts.waveNum))
+    const hasWaveOpt = opts.waveNum !== null && opts.waveNum !== undefined && String(opts.waveNum).trim() !== '' && Number.isFinite(Number(opts.waveNum));
+    const targetWave = hasWaveOpt
       ? Math.max(1, parseInt(opts.waveNum, 10) || 1)
       : activeWave;
     const stepRow = db.prepare(`
@@ -2247,6 +3193,108 @@ function markWaveStatusInSqlite(workspaceRoot, waveNum, status, opts = {}) {
   }
 }
 
+function syncWaveProgramToSqlite(workspaceRoot, waveProgram, opts = {}) {
+  if (!waveProgram || typeof waveProgram !== 'object' || !Array.isArray(waveProgram.waves) || waveProgram.waves.length === 0) {
+    return { ok: true, available: true, synced: 0 };
+  }
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb(opts.dbPath);
+  if (!db) return { ok: false, available: false, synced: 0 };
+  const validStatuses = new Set(['PENDING', 'ACTIVE', 'REMEDIATING', 'EXECUTED_UNAUDITED', 'XPLAN_PASSED', 'FAILED', 'SKIPPED']);
+  const resetWaves = Boolean(opts.resetWaves === true || opts.reset_waves === true || waveProgram.reset_waves === true);
+  try {
+    const { programId, nowIso } = upsertProgramStub(db, workspaceRoot, { feature: opts.feature });
+    const activeWave = Math.max(1, parseInt(waveProgram.active_wave, 10) || 1);
+    let synced = 0;
+    let pruned = 0;
+    const normalizedWaves = [];
+    const keepNums = new Set();
+    for (const w of waveProgram.waves) {
+      if (!w || typeof w !== 'object') continue;
+      const wNum = Math.max(1, parseInt(w.wave_num, 10) || 1);
+      const rawStatus = String(w.status || 'PENDING').toUpperCase();
+      const status = validStatuses.has(rawStatus) ? rawStatus : 'PENDING';
+      const label = sanitiseAscii(w.label || `Wave ${wNum}`);
+      const passCount = resetWaves
+        ? 0
+        : (Number.isFinite(Number(w.remediation_pass_count)) ? Math.max(0, parseInt(w.remediation_pass_count, 10)) : 0);
+      keepNums.add(wNum);
+      normalizedWaves.push({
+        wId: `${programId}:W${wNum}`,
+        wNum,
+        label,
+        status,
+        passCount,
+        planPath: w.plan_path ? String(w.plan_path) : null,
+        planNonce: w.plan_nonce ? String(w.plan_nonce) : null,
+        conversationId: w.conversation_id ? String(w.conversation_id) : null
+      });
+    }
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      db.prepare('UPDATE programs SET active_wave = ?, updated_at = ? WHERE program_id = ?').run(activeWave, nowIso, programId);
+      if (resetWaves && normalizedWaves.length > 0) {
+        const existingWaves = db.prepare('SELECT wave_id, wave_num FROM waves WHERE program_id = ?').all(programId);
+        const delWave = db.prepare('DELETE FROM waves WHERE wave_id = ?');
+        for (const ew of existingWaves) {
+          const wn = Number(ew.wave_num);
+          if (!keepNums.has(wn) && ew.wave_id) {
+            const info = delWave.run(ew.wave_id);
+            pruned += Number(info && info.changes) || 0;
+          }
+        }
+      }
+      const insWave = resetWaves
+        ? db.prepare(`
+          INSERT INTO waves (wave_id, program_id, wave_num, label, status, remediation_pass_count, plan_path, plan_nonce, conversation_id, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(program_id, wave_num) DO UPDATE SET
+            label = excluded.label,
+            status = excluded.status,
+            remediation_pass_count = excluded.remediation_pass_count,
+            plan_path = excluded.plan_path,
+            plan_nonce = excluded.plan_nonce,
+            conversation_id = excluded.conversation_id,
+            updated_at = excluded.updated_at
+        `)
+        : db.prepare(`
+          INSERT INTO waves (wave_id, program_id, wave_num, label, status, remediation_pass_count, plan_path, plan_nonce, conversation_id, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(program_id, wave_num) DO UPDATE SET
+            label = excluded.label,
+            status = excluded.status,
+            remediation_pass_count = excluded.remediation_pass_count,
+            plan_path = COALESCE(excluded.plan_path, waves.plan_path),
+            plan_nonce = COALESCE(excluded.plan_nonce, waves.plan_nonce),
+            conversation_id = COALESCE(excluded.conversation_id, waves.conversation_id),
+            updated_at = excluded.updated_at
+        `);
+      for (const nw of normalizedWaves) {
+        insWave.run(
+          nw.wId,
+          programId,
+          nw.wNum,
+          nw.label,
+          nw.status,
+          nw.passCount,
+          nw.planPath,
+          nw.planNonce,
+          nw.conversationId,
+          nowIso
+        );
+        synced++;
+      }
+      db.exec('COMMIT;');
+    } catch (txErr) {
+      try { db.exec('ROLLBACK;'); } catch (_) {}
+      throw txErr;
+    }
+    return { ok: true, available: true, programId, activeWave, synced, pruned };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
 function captureStepSnapshotsToSqlite(workspaceRoot, stepNum, targetFiles = [], opts = {}) {
   const localDb = !opts.db;
   const db = opts.db || openPlansDb(opts.dbPath);
@@ -2257,7 +3305,8 @@ function captureStepSnapshotsToSqlite(workspaceRoot, stepNum, targetFiles = [], 
     const { programId, nowIso } = upsertProgramStub(db, workspaceRoot, { feature: opts.feature });
     const prog = db.prepare('SELECT active_wave FROM programs WHERE program_id = ?').get(programId);
     const activeWave = prog ? Number(prog.active_wave || 1) : 1;
-    const targetWave = Number.isFinite(Number(opts.waveNum))
+    const hasWaveOpt = opts.waveNum !== null && opts.waveNum !== undefined && String(opts.waveNum).trim() !== '' && Number.isFinite(Number(opts.waveNum));
+    const targetWave = hasWaveOpt
       ? Math.max(1, parseInt(opts.waveNum, 10) || 1)
       : activeWave;
     const stepRow = db.prepare(`
@@ -2355,6 +3404,124 @@ function captureStepSnapshotsToSqlite(workspaceRoot, stepNum, targetFiles = [], 
   }
 }
 
+function sleepSyncMs(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(1, ms));
+  } catch (_) {}
+}
+
+function writeFileAtomicWithRetry(fullPath, rawBuf) {
+  const dir = path.dirname(fullPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${fullPath}.pgtmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+  fs.writeFileSync(tmpPath, rawBuf);
+  try {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        fs.renameSync(tmpPath, fullPath);
+        return;
+      } catch (err) {
+        const retryable = err && (err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES');
+        if (!retryable || attempt >= 4) throw err;
+        sleepSyncMs(15 * (attempt + 1));
+      }
+    }
+  } finally {
+    if (fs.existsSync(tmpPath)) {
+      try { fs.unlinkSync(tmpPath); } catch (_) {}
+    }
+  }
+}
+
+function unlinkWithRetry(fullPath) {
+  if (!fs.existsSync(fullPath)) return false;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      fs.unlinkSync(fullPath);
+      return true;
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return false;
+      const retryable = err && (err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES');
+      if (!retryable || attempt >= 4) throw err;
+      sleepSyncMs(15 * (attempt + 1));
+    }
+  }
+  return false;
+}
+
+function stageStepSnapshotsForRestore(db, wsAbs, programId, targetWave, sNum) {
+  const rows = db.prepare(`
+    SELECT s.*, b.encoding, b.payload
+    FROM op_snapshots s
+    LEFT JOIN ir_blobs b ON b.blob_hash = s.blob_hash
+    WHERE s.program_id = ? AND s.wave_num = ? AND s.step_num = ?
+    ORDER BY s.target_file ASC
+  `).all(programId, targetWave, sNum);
+
+  if (!rows || rows.length === 0) {
+    return { ok: true, available: true, hasSnapshots: false, stagedActions: [], restored: [], removed: [], restoredCount: 0 };
+  }
+
+  // Phase 1: pre-decompress and verify SHA-256 digests in memory before touching disk
+  const stagedActions = [];
+  for (const r of rows) {
+    const fullPath = path.resolve(wsAbs, r.target_file);
+    const relCheck = path.relative(wsAbs, fullPath);
+    if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) continue;
+    if (Number(r.existed) === 1) {
+      if (r.payload == null) {
+        return {
+          ok: false,
+          available: true,
+          hasSnapshots: true,
+          code: 'ERR_ROLLBACK_BLOB_MISSING',
+          detail: `Missing ir_blobs payload for snapshot target ${r.target_file}`,
+          restored: [],
+          removed: [],
+          restoredCount: 0
+        };
+      }
+      let rawBuf;
+      try {
+        const buf = Buffer.from(r.payload);
+        rawBuf = r.encoding === 'zlib' ? zlib.inflateSync(buf) : buf;
+      } catch (decErr) {
+        return {
+          ok: false,
+          available: true,
+          hasSnapshots: true,
+          code: 'ERR_ROLLBACK_SHA256_MISMATCH',
+          detail: `Failed to decompress snapshot blob for ${r.target_file}: ${decErr.message}`,
+          restored: [],
+          removed: [],
+          restoredCount: 0
+        };
+      }
+      const actualSha = crypto.createHash('sha256').update(rawBuf).digest('hex');
+      const expectedSha = r.content_sha256 ? String(r.content_sha256).toLowerCase() : null;
+      if (expectedSha && actualSha !== expectedSha) {
+        return {
+          ok: false,
+          available: true,
+          hasSnapshots: true,
+          code: 'ERR_ROLLBACK_SHA256_MISMATCH',
+          detail: `Snapshot SHA-256 mismatch for ${r.target_file} (expected=${expectedSha}, actual=${actualSha})`,
+          expectedSha256: expectedSha,
+          actualSha256: actualSha,
+          restored: [],
+          removed: [],
+          restoredCount: 0
+        };
+      }
+      stagedActions.push({ kind: 'write', targetFile: r.target_file, fullPath, rawBuf });
+    } else if (Number(r.existed) === 0) {
+      stagedActions.push({ kind: 'unlink', targetFile: r.target_file, fullPath });
+    }
+  }
+
+  return { ok: true, available: true, hasSnapshots: true, stagedActions };
+}
+
 function restoreStepSnapshotsFromSqlite(workspaceRoot, stepNum, opts = {}) {
   const localDb = !opts.db;
   const db = opts.db || openPlansDb(opts.dbPath);
@@ -2365,37 +3532,27 @@ function restoreStepSnapshotsFromSqlite(workspaceRoot, stepNum, opts = {}) {
     const programId = computeProgramId(workspaceRoot);
     const prog = db.prepare('SELECT active_wave FROM programs WHERE program_id = ?').get(programId);
     const activeWave = prog ? Number(prog.active_wave || 1) : 1;
-    const targetWave = Number.isFinite(Number(opts.waveNum))
+    const hasWaveOpt = opts.waveNum !== undefined && opts.waveNum !== null && String(opts.waveNum).trim() !== '' && Number.isFinite(Number(opts.waveNum));
+    const targetWave = hasWaveOpt
       ? Math.max(1, parseInt(opts.waveNum, 10) || 1)
       : activeWave;
-    const rows = db.prepare(`
-      SELECT s.*, b.encoding, b.payload
-      FROM op_snapshots s
-      LEFT JOIN ir_blobs b ON b.blob_hash = s.blob_hash
-      WHERE s.program_id = ? AND s.wave_num = ? AND s.step_num = ?
-      ORDER BY s.target_file ASC
-    `).all(programId, targetWave, sNum);
 
-    if (!rows || rows.length === 0) {
+    const staged = stageStepSnapshotsForRestore(db, wsAbs, programId, targetWave, sNum);
+    if (!staged.ok) return staged;
+    if (!staged.hasSnapshots) {
       return { ok: true, available: true, hasSnapshots: false, restored: [], removed: [], restoredCount: 0 };
     }
 
+    // Phase 2: atomic temp-file + renameSync swap (with EBUSY retry)
     const restored = [];
     const removed = [];
-    for (const r of rows) {
-      const fullPath = path.resolve(wsAbs, r.target_file);
-      const relCheck = path.relative(wsAbs, fullPath);
-      if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) continue;
-      if (Number(r.existed) === 1 && r.payload != null) {
-        const buf = Buffer.from(r.payload);
-        const rawBuf = r.encoding === 'zlib' ? zlib.inflateSync(buf) : buf;
-        fs.mkdirSync(path.dirname(fullPath), { recursive: true });
-        fs.writeFileSync(fullPath, rawBuf);
-        restored.push(r.target_file);
-      } else if (Number(r.existed) === 0) {
-        if (fs.existsSync(fullPath)) {
-          fs.unlinkSync(fullPath);
-          removed.push(r.target_file);
+    for (const act of staged.stagedActions) {
+      if (act.kind === 'write') {
+        writeFileAtomicWithRetry(act.fullPath, act.rawBuf);
+        restored.push(act.targetFile);
+      } else if (act.kind === 'unlink') {
+        if (unlinkWithRetry(act.fullPath)) {
+          removed.push(act.targetFile);
         }
       }
     }
@@ -2416,6 +3573,139 @@ function restoreStepSnapshotsFromSqlite(workspaceRoot, stepNum, opts = {}) {
   }
 }
 
+function rollbackToStepInSqlite(workspaceRoot, targetStepNum, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb(opts.dbPath);
+  if (!db) {
+    return {
+      ok: false,
+      available: false,
+      hasSnapshots: false,
+      rolledBackSteps: [],
+      invalidatedSteps: [],
+      restored: [],
+      removed: [],
+      restoredCount: 0
+    };
+  }
+  try {
+    const tNum = Math.max(1, parseInt(targetStepNum, 10) || 1);
+    const wsAbs = path.resolve(workspaceRoot || '.');
+    const programId = computeProgramId(workspaceRoot);
+    const prog = db.prepare('SELECT active_wave FROM programs WHERE program_id = ?').get(programId);
+    const activeWave = prog ? Number(prog.active_wave || 1) : 1;
+    const hasWaveOpt = opts.waveNum !== undefined && opts.waveNum !== null && String(opts.waveNum).trim() !== '' && Number.isFinite(Number(opts.waveNum));
+    const targetWave = hasWaveOpt
+      ? Math.max(1, parseInt(opts.waveNum, 10) || 1)
+      : activeWave;
+    const waveId = `${programId}:W${targetWave}`;
+
+    const stepRows = db.prepare(`
+      SELECT step_id, step_num, status
+      FROM steps
+      WHERE wave_id = ? AND step_num >= ?
+      ORDER BY step_num DESC
+    `).all(waveId, tNum);
+
+    const stepNumSet = new Set();
+    if (Array.isArray(opts.stepNums) && opts.stepNums.length > 0) {
+      for (const n of opts.stepNums) {
+        const parsedN = parseInt(n, 10);
+        if (Number.isFinite(parsedN) && parsedN >= 1) stepNumSet.add(parsedN);
+      }
+    } else {
+      for (const r of stepRows) {
+        const st = String(r.status || 'PENDING').toUpperCase();
+        if (r.step_num === tNum || st !== 'PENDING') {
+          stepNumSet.add(Number(r.step_num));
+        }
+      }
+      stepNumSet.add(tNum);
+    }
+
+    const orderedStepsDesc = Array.from(stepNumSet).sort((a, b) => b - a);
+    const restored = [];
+    const removed = [];
+    let hasSnapshots = false;
+    const stepsWithoutSnapshots = [];
+    const stagedBatches = [];
+
+    // Phase 1: verify and decompress snapshots across all rollback steps in memory before any disk write
+    for (const sNum of orderedStepsDesc) {
+      const staged = stageStepSnapshotsForRestore(db, wsAbs, programId, targetWave, sNum);
+      if (!staged.ok) {
+        return staged;
+      }
+      if (staged.hasSnapshots) {
+        hasSnapshots = true;
+        stagedBatches.push(staged.stagedActions);
+      } else {
+        stepsWithoutSnapshots.push(sNum);
+      }
+    }
+
+    // Phase 2: apply verified atomic disk swaps across all staged steps in descending order
+    for (const stagedActions of stagedBatches) {
+      for (const act of stagedActions) {
+        if (act.kind === 'write') {
+          writeFileAtomicWithRetry(act.fullPath, act.rawBuf);
+          restored.push(act.targetFile);
+        } else if (act.kind === 'unlink') {
+          if (unlinkWithRetry(act.fullPath)) {
+            removed.push(act.targetFile);
+          }
+        }
+      }
+    }
+
+    const invalidatedSet = new Set();
+    const applyResetAndInvalidate = () => {
+      for (const sNum of orderedStepsDesc) {
+        markStepStatusInSqlite(workspaceRoot, sNum, 'PENDING', { summary: null }, { db, waveNum: targetWave });
+      }
+      for (const sNum of orderedStepsDesc) {
+        const invRes = invalidateDownstreamStepsInSqlite(workspaceRoot, sNum, {
+          db,
+          waveNum: targetWave,
+          reason: opts.reason || `Upstream S${sNum} rolled back`
+        });
+        if (invRes && invRes.ok && Array.isArray(invRes.invalidatedSteps)) {
+          for (const ds of invRes.invalidatedSteps) invalidatedSet.add(Number(ds));
+        }
+      }
+    };
+
+    if (localDb) {
+      db.exec('BEGIN IMMEDIATE;');
+      try {
+        applyResetAndInvalidate();
+        db.exec('COMMIT;');
+      } catch (txErr) {
+        try { db.exec('ROLLBACK;'); } catch (_) {}
+        throw txErr;
+      }
+    } else {
+      applyResetAndInvalidate();
+    }
+
+    return {
+      ok: true,
+      available: true,
+      waveNum: targetWave,
+      targetStepNum: tNum,
+      hasSnapshots,
+      rolledBackSteps: orderedStepsDesc.slice().sort((a, b) => a - b),
+      stepsWithoutSnapshots: stepsWithoutSnapshots.sort((a, b) => a - b),
+      invalidatedSteps: Array.from(invalidatedSet).sort((a, b) => a - b),
+      restored,
+      removed,
+      restoredCount: restored.length + removed.length
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
 function auditPlanCollisionsInSqlite(workspaceRoot, opts = {}) {
   const localDb = !opts.db;
   const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
@@ -2423,8 +3713,9 @@ function auditPlanCollisionsInSqlite(workspaceRoot, opts = {}) {
   try {
     const programId = computeProgramId(workspaceRoot);
     const prog = db.prepare('SELECT active_wave FROM programs WHERE program_id = ?').get(programId);
-    const targetWave = Number.isFinite(Number(opts.waveNum))
-      ? Number(opts.waveNum)
+    const hasWaveOpt = opts.waveNum !== null && opts.waveNum !== undefined && String(opts.waveNum).trim() !== '' && Number.isFinite(Number(opts.waveNum));
+    const targetWave = hasWaveOpt
+      ? Math.max(1, parseInt(opts.waveNum, 10) || 1)
       : (prog ? Number(prog.active_wave || 1) : 1);
     const waveRow = db.prepare('SELECT wave_id FROM waves WHERE program_id = ? AND wave_num = ?').get(programId, targetWave);
     if (!waveRow) {
@@ -2592,7 +3883,8 @@ function recordReceiptInSqlite(workspaceRoot, receiptObj = {}, opts = {}) {
     const prog = db.prepare('SELECT active_wave FROM programs WHERE program_id = ?').get(programId);
     const activeWave = prog ? Number(prog.active_wave || 1) : 1;
     const rawWave = opts.waveNum !== undefined && opts.waveNum !== null ? opts.waveNum : receiptObj.wave_num;
-    const targetWave = Number.isFinite(Number(rawWave))
+    const hasWaveVal = rawWave !== null && rawWave !== undefined && String(rawWave).trim() !== '' && Number.isFinite(Number(rawWave));
+    const targetWave = hasWaveVal
       ? Math.max(1, parseInt(rawWave, 10) || 1)
       : activeWave;
     const stepRow = db.prepare(`
@@ -3030,6 +4322,29 @@ function archiveActivePlanInSqlite(workspaceRoot, opts = {}) {
   }
 }
 
+function gcOrphanIrBlobsInSqlite(dbOrOpts, opts = {}) {
+  const isDbArg = Boolean(dbOrOpts && typeof dbOrOpts.prepare === 'function');
+  const cfg = isDbArg ? (opts || {}) : ((dbOrOpts && typeof dbOrOpts === 'object') ? dbOrOpts : {});
+  const localDb = !isDbArg && !cfg.db;
+  const db = isDbArg ? dbOrOpts : (cfg.db || openPlansDb(cfg.dbPath));
+  if (!db) return { ok: false, available: false, deleted: 0 };
+  try {
+    const tbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'ir_blobs'").get();
+    if (!tbl) return { ok: true, available: true, deleted: 0 };
+    const blobDel = prep(db, `
+      DELETE FROM ir_blobs
+      WHERE blob_hash NOT IN (
+        SELECT patch_blob_hash FROM ops WHERE patch_blob_hash IS NOT NULL
+        UNION
+        SELECT blob_hash FROM op_snapshots WHERE blob_hash IS NOT NULL
+      )
+    `).run();
+    return { ok: true, available: true, deleted: Number(blobDel && blobDel.changes) || 0 };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
 function cleanupCompletedJob(workspaceRoot, opts = {}) {
   const dbPath = getPlansDbPath(opts.dbPath);
   if (!dbPath || (!opts.db && !fs.existsSync(dbPath))) {
@@ -3037,7 +4352,10 @@ function cleanupCompletedJob(workspaceRoot, opts = {}) {
       ok: true,
       skipped: true,
       cleanedRows: 0,
+      gcBlobsDeleted: 0,
       archivedDefects: 0,
+      prunedHistoryRows: 0,
+      syntheticPurgedWorkspaces: 0,
       walTruncated: false,
       vacuumed: false,
       freelistCount: 0,
@@ -3053,7 +4371,10 @@ function cleanupCompletedJob(workspaceRoot, opts = {}) {
       ok: false,
       available: false,
       cleanedRows: 0,
+      gcBlobsDeleted: 0,
       archivedDefects: 0,
+      prunedHistoryRows: 0,
+      syntheticPurgedWorkspaces: 0,
       walTruncated: false,
       vacuumed: false,
       freelistCount: 0,
@@ -3066,13 +4387,19 @@ function cleanupCompletedJob(workspaceRoot, opts = {}) {
     const wsHash = computeWorkspaceHash(workspaceRoot);
     const programId = `PRG-${wsHash}`;
     let cleanedRows = 0;
+    let gcBlobsDeleted = 0;
     let archivedDefects = 0;
+    let prunedHistoryRows = 0;
+    let syntheticPurgedWorkspaces = 0;
     let metricsSaved = false;
     let archivedPlan = null;
+    let archWsRoot = normaliseWorkspaceRoot(workspaceRoot);
     db.exec('BEGIN IMMEDIATE;');
     try {
       const progRow = prep(db, 'SELECT workspace_root, feature, active_wave, executor_profile, created_at FROM programs WHERE program_id = ?').get(programId);
-      const archWsRoot = (progRow && progRow.workspace_root) || normaliseWorkspaceRoot(workspaceRoot);
+      if (progRow && progRow.workspace_root) {
+        archWsRoot = progRow.workspace_root;
+      }
       const archNow = new Date().toISOString();
       const defRows = prep(db, 'SELECT * FROM defects WHERE program_id = ?').all(programId);
       for (const d of defRows) {
@@ -3149,19 +4476,81 @@ function cleanupCompletedJob(workspaceRoot, opts = {}) {
       cleanedRows += countQuery('waves');
       cleanedRows += countQuery('programs');
       prep(db, 'DELETE FROM programs WHERE workspace_hash = ?').run(wsHash);
-      const blobDel = prep(db, `
-        DELETE FROM ir_blobs
-        WHERE blob_hash NOT IN (
-          SELECT patch_blob_hash FROM ops WHERE patch_blob_hash IS NOT NULL
-          UNION
-          SELECT blob_hash FROM op_snapshots WHERE blob_hash IS NOT NULL
-        )
-      `).run();
-      cleanedRows += Number(blobDel && blobDel.changes) || 0;
+      const gcRes = gcOrphanIrBlobsInSqlite(db);
+      gcBlobsDeleted = Number(gcRes && gcRes.deleted) || 0;
+      cleanedRows += gcBlobsDeleted;
+
+      const existingTables = new Set(
+        db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(r => String(r.name))
+      );
+      if (existingTables.has('plan_drafts')) {
+        const draftDel = prep(db, 'DELETE FROM plan_drafts WHERE workspace_hash = ?').run(wsHash);
+        cleanedRows += Number(draftDel && draftDel.changes) || 0;
+      }
+
+      const resolveRetentionCap = (val, fallback) => (
+        val != null && Number.isFinite(Number(val)) && Number(val) >= 0
+          ? Math.floor(Number(val))
+          : fallback
+      );
+      const retentionSpecs = [
+        {
+          table: 'defect_history',
+          pkCol: 'id',
+          orderBy: 'archived_at DESC, id DESC',
+          cap: resolveRetentionCap(opts.maxDefectHistory, DEFAULT_MAX_DEFECT_HISTORY_PER_WS)
+        },
+        {
+          table: 'job_metrics',
+          pkCol: 'metric_id',
+          orderBy: 'completed_at DESC, metric_id DESC',
+          cap: resolveRetentionCap(opts.maxJobMetrics, DEFAULT_MAX_JOB_METRICS_PER_WS)
+        },
+        {
+          table: 'wave_manifests',
+          pkCol: 'wave_num',
+          orderBy: 'archived_at DESC, wave_num DESC',
+          cap: resolveRetentionCap(opts.maxWaveManifests, DEFAULT_MAX_WAVE_MANIFESTS_PER_WS)
+        },
+        {
+          table: 'file_risk_stats',
+          pkCol: 'target_file',
+          orderBy: 'last_event_at DESC, target_file DESC',
+          cap: resolveRetentionCap(opts.maxFileRiskStats, DEFAULT_MAX_FILE_RISK_STATS_PER_WS)
+        }
+      ];
+      for (const spec of retentionSpecs) {
+        if (!existingTables.has(spec.table)) continue;
+        const capDel = prep(db, `
+          DELETE FROM ${spec.table}
+          WHERE workspace_hash = ?
+            AND ${spec.pkCol} IN (
+              SELECT ${spec.pkCol}
+              FROM ${spec.table}
+              WHERE workspace_hash = ?
+              ORDER BY ${spec.orderBy}
+              LIMIT -1 OFFSET ?
+            )
+        `).run(wsHash, wsHash, spec.cap);
+        const deleted = Number(capDel && capDel.changes) || 0;
+        prunedHistoryRows += deleted;
+        cleanedRows += deleted;
+      }
       db.exec('COMMIT;');
     } catch (txErr) {
       try { db.exec('ROLLBACK;'); } catch (_) {}
       throw txErr;
+    }
+    if (opts.skipSyntheticPurge !== true) {
+      const synthRes = purgeSyntheticTestWorkspacesInSqlite({
+        db,
+        keepWorkspaceRoot: archWsRoot,
+        skipVacuum: true
+      });
+      if (synthRes && synthRes.ok && !synthRes.skipped) {
+        syntheticPurgedWorkspaces = Number(synthRes.purgedWorkspaces) || 0;
+        cleanedRows += Number(synthRes.deletedRows) || 0;
+      }
     }
     db.exec('PRAGMA optimize;');
     db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
@@ -3177,7 +4566,10 @@ function cleanupCompletedJob(workspaceRoot, opts = {}) {
       ok: true,
       skipped: false,
       cleanedRows,
+      gcBlobsDeleted,
       archivedDefects,
+      prunedHistoryRows,
+      syntheticPurgedWorkspaces,
       walTruncated: true,
       vacuumed,
       freelistCount,
@@ -3202,46 +4594,300 @@ function saveWorkspaceStateToSqlite(workspaceRoot, stateOrEntry, opts = {}) {
     const wsNorm = normaliseWorkspaceRoot(wsRootRaw);
     const wsHash = computeWorkspaceHash(wsRootRaw);
     const updatedAt = rawState.updated_at || new Date().toISOString();
+    const completedStepsCount = Array.isArray(rawState.completed_steps)
+      ? rawState.completed_steps.filter(s => s && s.status !== 'FAILED').length
+      : 0;
     const stateToPersist = {
       ...rawState,
+      stage: String(rawState.stage || 'STAGE_1_DISCUSSION'),
+      workflow_phase: String(rawState.workflow_phase || 'DISCUSSION'),
       workspace_root: rawState.workspace_root || path.resolve(String(wsRootRaw || '.')),
+      completed_steps_count: completedStepsCount,
       updated_at: updatedAt
     };
     const stateJson = JSON.stringify(stateToPersist);
 
-    prep(db, `
-      INSERT INTO workspace_state (
-        workspace_hash, workspace_root, stage, workflow_phase, active_feature,
-        plan_nonce, next_step, next_step_model, execution_mode, working_tree_hash,
-        state_json, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(workspace_hash) DO UPDATE SET
-        workspace_root = excluded.workspace_root,
-        stage = excluded.stage,
-        workflow_phase = excluded.workflow_phase,
-        active_feature = excluded.active_feature,
-        plan_nonce = excluded.plan_nonce,
-        next_step = excluded.next_step,
-        next_step_model = excluded.next_step_model,
-        execution_mode = excluded.execution_mode,
-        working_tree_hash = excluded.working_tree_hash,
-        state_json = excluded.state_json,
-        updated_at = excluded.updated_at
-    `).run(
-      wsHash,
-      wsNorm,
-      String(rawState.stage || 'STAGE_1_DISCUSSION'),
-      String(rawState.workflow_phase || 'DISCUSSION'),
-      rawState.active_feature ? sanitiseAscii(rawState.active_feature) : null,
-      rawState.plan_nonce ? String(rawState.plan_nonce) : null,
-      Number.isFinite(Number(rawState.next_step)) ? parseInt(rawState.next_step, 10) : null,
-      rawState.next_step_model ? String(rawState.next_step_model) : null,
-      rawState.execution_mode ? String(rawState.execution_mode) : null,
-      rawState.working_tree_hash ? String(rawState.working_tree_hash) : null,
-      stateJson,
-      updatedAt
-    );
+    if (hasWorkspaceHudVirtualCols(db, false)) {
+      prep(db, `
+        INSERT INTO workspace_state (
+          workspace_hash, workspace_root, next_step_model, execution_mode, working_tree_hash,
+          state_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(workspace_hash) DO UPDATE SET
+          workspace_root = excluded.workspace_root,
+          next_step_model = excluded.next_step_model,
+          execution_mode = excluded.execution_mode,
+          working_tree_hash = excluded.working_tree_hash,
+          state_json = excluded.state_json,
+          updated_at = excluded.updated_at
+      `).run(
+        wsHash,
+        wsNorm,
+        rawState.next_step_model ? String(rawState.next_step_model) : null,
+        rawState.execution_mode ? String(rawState.execution_mode) : null,
+        rawState.working_tree_hash ? String(rawState.working_tree_hash) : null,
+        stateJson,
+        updatedAt
+      );
+    } else {
+      prep(db, `
+        INSERT INTO workspace_state (
+          workspace_hash, workspace_root, stage, workflow_phase, active_feature,
+          plan_nonce, next_step, next_step_model, execution_mode, working_tree_hash,
+          state_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(workspace_hash) DO UPDATE SET
+          workspace_root = excluded.workspace_root,
+          stage = excluded.stage,
+          workflow_phase = excluded.workflow_phase,
+          active_feature = excluded.active_feature,
+          plan_nonce = excluded.plan_nonce,
+          next_step = excluded.next_step,
+          next_step_model = excluded.next_step_model,
+          execution_mode = excluded.execution_mode,
+          working_tree_hash = excluded.working_tree_hash,
+          state_json = excluded.state_json,
+          updated_at = excluded.updated_at
+      `).run(
+        wsHash,
+        wsNorm,
+        String(rawState.stage || 'STAGE_1_DISCUSSION'),
+        String(rawState.workflow_phase || 'DISCUSSION'),
+        rawState.active_feature ? sanitiseAscii(rawState.active_feature) : null,
+        rawState.plan_nonce ? String(rawState.plan_nonce) : null,
+        Number.isFinite(Number(rawState.next_step)) ? parseInt(rawState.next_step, 10) : null,
+        rawState.next_step_model ? String(rawState.next_step_model) : null,
+        rawState.execution_mode ? String(rawState.execution_mode) : null,
+        rawState.working_tree_hash ? String(rawState.working_tree_hash) : null,
+        stateJson,
+        updatedAt
+      );
+    }
     return { ok: true, available: true, workspaceHash: wsHash, workspaceRoot: wsNorm, updatedAt };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function isSyntheticTestWorkspaceRow(wsRoot) {
+  const norm = String(wsRoot || '').trim().replace(/\\/g, '/');
+  if (!norm) return false;
+  return (
+    /(?:^|\/)(?:StressRepo|SimulatedProjects|ProjectAlpha)(?:\/|$)/i.test(norm) ||
+    /(?:^|\/)__mock_planning_guard_test_client_ws__(?:\/|$)/i.test(norm) ||
+    /(?:^|\/)(?:Temp|tmp)\/(?:rfc003-|test_compaction_|agy-audit)/i.test(norm) ||
+    /(?:^|\/)__(?:mock_verify_|v\d+_|svn_worktree_)[A-Za-z0-9_.-]+__(?:\/|$)/i.test(norm)
+  );
+}
+
+function purgeSyntheticTestWorkspacesInSqlite(opts = {}) {
+  const dbPath = getPlansDbPath(opts.dbPath);
+  if (!dbPath || (!opts.db && !fs.existsSync(dbPath))) {
+    return {
+      ok: true,
+      skipped: true,
+      purgedWorkspaces: 0,
+      deletedRows: 0,
+      gcBlobsDeleted: 0,
+      walTruncated: false,
+      vacuumed: false,
+      dbPath
+    };
+  }
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb(dbPath);
+  if (!db) {
+    return {
+      ok: false,
+      available: false,
+      purgedWorkspaces: 0,
+      deletedRows: 0,
+      gcBlobsDeleted: 0,
+      walTruncated: false,
+      vacuumed: false,
+      dbPath
+    };
+  }
+  try {
+    const existingTables = new Set(
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(r => String(r.name))
+    );
+    const rootBearingTables = [
+      'workspace_state',
+      'programs',
+      'plan_archives',
+      'sprint_manifests',
+      'wave_manifests',
+      'job_metrics',
+      'plan_drafts',
+      'workspace_defaults',
+      'defect_history',
+      'module_invariants',
+      'ui_baselines'
+    ];
+    const hashOnlyTables = ['file_hash_cache', 'file_risk_stats', 'verify_timings'];
+    const purgeHashTables = [
+      ...rootBearingTables.filter(t => t !== 'programs'),
+      ...hashOnlyTables,
+      'programs'
+    ];
+    const syntheticHashes = new Set();
+    const syntheticRoots = new Set();
+    const keepNorm = opts.keepWorkspaceRoot ? normaliseWorkspaceRoot(opts.keepWorkspaceRoot).toLowerCase() : '';
+
+    for (const tbl of rootBearingTables) {
+      if (!existingTables.has(tbl)) continue;
+      const rows = db.prepare(`SELECT DISTINCT workspace_hash, workspace_root FROM ${tbl}`).all();
+      for (const r of rows) {
+        const wsRoot = r && r.workspace_root ? String(r.workspace_root) : '';
+        const wsNormLower = normaliseWorkspaceRoot(wsRoot).toLowerCase();
+        if (keepNorm && wsNormLower === keepNorm) continue;
+        if (isSyntheticTestWorkspaceRow(wsRoot)) {
+          if (r.workspace_hash) syntheticHashes.add(String(r.workspace_hash));
+          if (wsRoot) syntheticRoots.add(wsRoot);
+        }
+      }
+    }
+
+    let deletedRows = 0;
+    let gcBlobsDeleted = 0;
+    if (syntheticHashes.size > 0 || syntheticRoots.size > 0) {
+      db.exec('BEGIN IMMEDIATE;');
+      try {
+        for (const wsHash of syntheticHashes) {
+          for (const tbl of purgeHashTables) {
+            if (!existingTables.has(tbl)) continue;
+            const delRes = prep(db, `DELETE FROM ${tbl} WHERE workspace_hash = ?`).run(wsHash);
+            deletedRows += Number(delRes && delRes.changes) || 0;
+          }
+        }
+        for (const wsRoot of syntheticRoots) {
+          for (const tbl of rootBearingTables) {
+            if (!existingTables.has(tbl)) continue;
+            const delRes = prep(db, `DELETE FROM ${tbl} WHERE workspace_root = ?`).run(wsRoot);
+            deletedRows += Number(delRes && delRes.changes) || 0;
+          }
+        }
+        const gcRes = gcOrphanIrBlobsInSqlite(db);
+        gcBlobsDeleted = Number(gcRes && gcRes.deleted) || 0;
+        deletedRows += gcBlobsDeleted;
+        db.exec('COMMIT;');
+        clearStmtCache(db);
+      } catch (txErr) {
+        try { db.exec('ROLLBACK;'); } catch (_) {}
+        throw txErr;
+      }
+    }
+
+    db.exec('PRAGMA optimize;');
+    const ckpt = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
+    const walTruncated = Boolean(!ckpt || Number(ckpt.busy || 0) === 0);
+    let vacuumed = false;
+    if (opts.skipVacuum !== true) {
+      db.exec('VACUUM;');
+      vacuumed = true;
+    }
+    return {
+      ok: true,
+      skipped: false,
+      purgedWorkspaces: syntheticHashes.size,
+      purgedHashes: Array.from(syntheticHashes),
+      deletedRows,
+      gcBlobsDeleted,
+      walTruncated,
+      vacuumed,
+      dbPath
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function loadWorkspaceHudFromSqlite(workspaceRoot, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
+  if (!db) return { ok: false, available: false, found: false, hud: null, source: 'none' };
+  try {
+    const tbl = prep(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'workspace_state'").get();
+    if (!tbl) return { ok: true, available: true, found: false, hud: null, source: 'none' };
+
+    const cols = db.prepare('PRAGMA table_xinfo(workspace_state)').all();
+    const colSet = new Set(cols.map(c => String(c && c.name).toLowerCase()));
+    const hasHudCols = ['stage', 'workflow_phase', 'active_feature', 'plan_nonce', 'next_step'].every(k => colSet.has(k));
+    const hasStepCountCols = colSet.has('total_steps') && colSet.has('completed_steps_count');
+
+    if (hasHudCols) {
+      const wsNormLower = normaliseWorkspaceRoot(workspaceRoot).toLowerCase();
+      const wsHash = computeWorkspaceHash(workspaceRoot);
+      const stepCountSelect = hasStepCountCols ? ', total_steps, completed_steps_count' : '';
+      const selectSql = `
+        SELECT
+          workspace_hash, workspace_root, stage, workflow_phase, active_feature,
+          plan_nonce, next_step, next_step_model, execution_mode, working_tree_hash, updated_at${stepCountSelect}
+        FROM workspace_state
+      `;
+      let row = prep(db, `${selectSql} WHERE workspace_hash = ? LIMIT 1`).get(wsHash);
+      if (!row) {
+        row = prep(db, `${selectSql} WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ? LIMIT 1`).get(wsNormLower);
+      }
+      if (!row) {
+        return { ok: true, available: true, found: false, hud: null, source: 'sqlite_hud' };
+      }
+      return {
+        ok: true,
+        available: true,
+        found: true,
+        source: 'sqlite_hud',
+        workspaceHash: row.workspace_hash,
+        workspaceRoot: row.workspace_root,
+        updatedAt: row.updated_at,
+        hud: {
+          stage: row.stage || 'STAGE_1_DISCUSSION',
+          workflow_phase: row.workflow_phase || 'DISCUSSION',
+          active_feature: row.active_feature || null,
+          plan_nonce: row.plan_nonce || null,
+          next_step: row.next_step != null ? Number(row.next_step) : null,
+          total_steps: row.total_steps != null ? Number(row.total_steps) : null,
+          completed_steps_count: row.completed_steps_count != null ? Number(row.completed_steps_count) : null,
+          next_step_model: row.next_step_model || null,
+          execution_mode: row.execution_mode || null,
+          working_tree_hash: row.working_tree_hash || null,
+          updated_at: row.updated_at
+        }
+      };
+    }
+
+    const fb = loadWorkspaceStateFromSqlite(workspaceRoot, { db });
+    if (!fb || !fb.found || !fb.state) {
+      return { ok: true, available: true, found: false, hud: null, source: 'pre_v5_fallback' };
+    }
+    const st = fb.state;
+    return {
+      ok: true,
+      available: true,
+      found: true,
+      source: 'pre_v5_fallback',
+      workspaceHash: fb.workspaceHash,
+      workspaceRoot: fb.workspaceRoot,
+      updatedAt: fb.updatedAt,
+      hud: {
+        stage: st.stage || 'STAGE_1_DISCUSSION',
+        workflow_phase: st.workflow_phase || 'DISCUSSION',
+        active_feature: st.active_feature || null,
+        plan_nonce: st.plan_nonce || null,
+        next_step: st.next_step != null ? Number(st.next_step) : null,
+        total_steps: (st.plan && Array.isArray(st.plan.steps)) ? st.plan.steps.length : 0,
+        completed_steps_count: Array.isArray(st.completed_steps)
+          ? st.completed_steps.filter(s => s && s.status !== 'FAILED').length
+          : 0,
+        next_step_model: st.next_step_model || null,
+        execution_mode: st.execution_mode || null,
+        working_tree_hash: st.working_tree_hash || null,
+        updated_at: fb.updatedAt
+      }
+    };
+  } catch (_) {
+    return { ok: true, available: false, found: false, hud: null, source: 'error' };
   } finally {
     if (localDb) closePlansDb(db);
   }
@@ -3289,8 +4935,9 @@ function detectStepCyclesInSqlite(workspaceRoot, opts = {}) {
   try {
     const programId = computeProgramId(workspaceRoot);
     const prog = db.prepare('SELECT active_wave FROM programs WHERE program_id = ?').get(programId);
-    const targetWave = Number.isFinite(Number(opts.waveNum))
-      ? Math.max(1, parseInt(opts.waveNum, 10))
+    const hasWaveOpt = opts.waveNum !== undefined && opts.waveNum !== null && String(opts.waveNum).trim() !== '' && Number.isFinite(Number(opts.waveNum));
+    const targetWave = hasWaveOpt
+      ? Math.max(1, parseInt(opts.waveNum, 10) || 1)
       : (prog ? Number(prog.active_wave || 1) : 1);
     const waveId = `${programId}:W${targetWave}`;
     const depTbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'step_deps'").get();
@@ -3363,8 +5010,9 @@ function invalidateDownstreamStepsInSqlite(workspaceRoot, originStepNum, opts = 
     const sNum = Math.max(1, parseInt(originStepNum, 10) || 1);
     const programId = computeProgramId(workspaceRoot);
     const prog = db.prepare('SELECT active_wave FROM programs WHERE program_id = ?').get(programId);
-    const targetWave = Number.isFinite(Number(opts.waveNum))
-      ? Math.max(1, parseInt(opts.waveNum, 10))
+    const hasWaveOpt = opts.waveNum !== undefined && opts.waveNum !== null && String(opts.waveNum).trim() !== '' && Number.isFinite(Number(opts.waveNum));
+    const targetWave = hasWaveOpt
+      ? Math.max(1, parseInt(opts.waveNum, 10) || 1)
       : (prog ? Number(prog.active_wave || 1) : 1);
     const waveId = `${programId}:W${targetWave}`;
     const originStepId = `${waveId}:S${sNum}`;
@@ -3452,11 +5100,37 @@ function getReadyStepsInSqlite(workspaceRoot, opts = {}) {
   try {
     const programId = computeProgramId(workspaceRoot);
     const prog = db.prepare('SELECT active_wave FROM programs WHERE program_id = ?').get(programId);
-    const targetWave = Number.isFinite(Number(opts.waveNum))
-      ? Math.max(1, parseInt(opts.waveNum, 10))
+    const hasWaveOpt = opts.waveNum !== undefined && opts.waveNum !== null && String(opts.waveNum).trim() !== '' && Number.isFinite(Number(opts.waveNum));
+    const targetWave = hasWaveOpt
+      ? Math.max(1, parseInt(opts.waveNum, 10) || 1)
       : (prog ? Number(prog.active_wave || 1) : 1);
     const waveId = `${programId}:W${targetWave}`;
 
+    const expectedPlanNonce = opts.planNonce ||
+      (opts.state && (opts.state.plan_nonce || (opts.state.plan && opts.state.plan.plan_nonce))) ||
+      null;
+    if (expectedPlanNonce) {
+      const progNonceRow = db.prepare('SELECT plan_nonce FROM programs WHERE program_id = ?').get(programId);
+      const waveNonceRow = db.prepare('SELECT plan_nonce FROM waves WHERE wave_id = ?').get(waveId);
+      const dbPlanNonce = (waveNonceRow && waveNonceRow.plan_nonce) || (progNonceRow && progNonceRow.plan_nonce) || null;
+      if (dbPlanNonce && String(dbPlanNonce) !== String(expectedPlanNonce)) {
+        return {
+          ok: false,
+          available: true,
+          staleNonce: true,
+          sqlitePlanNonce: String(dbPlanNonce),
+          expectedPlanNonce: String(expectedPlanNonce),
+          waveNum: targetWave,
+          hasDeps: false,
+          depEdgeCount: 0,
+          readySteps: [],
+          readyStepNums: [],
+          batchableGroups: [],
+          blockedSteps: [],
+          anirBanner: ''
+        };
+      }
+    }
     const allSteps = db.prepare('SELECT * FROM steps WHERE wave_id = ? ORDER BY step_num ASC').all(waveId);
     if (allSteps.length === 0) {
       return {
@@ -3590,6 +5264,118 @@ function getReadyStepsInSqlite(workspaceRoot, opts = {}) {
       batchableGroups,
       blockedSteps,
       anirBanner: `[READY_STEPS: ${readyStr} | BATCHES: ${batchStr}]`
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function getDagScheduleInSqlite(workspaceRoot, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
+  if (!db) {
+    return {
+      ok: false,
+      available: false,
+      criticalPathDepth: 0,
+      batches: [],
+      steps: [],
+      anirBanner: '[DAG_SCHEDULE: DEPTH=0 | LEVELS=NONE]'
+    };
+  }
+  try {
+    const programId = computeProgramId(workspaceRoot);
+    const prog = db.prepare('SELECT active_wave FROM programs WHERE program_id = ?').get(programId);
+    const hasWaveOpt = opts.waveNum !== undefined && opts.waveNum !== null && String(opts.waveNum).trim() !== '' && Number.isFinite(Number(opts.waveNum));
+    const targetWave = hasWaveOpt
+      ? Math.max(1, parseInt(opts.waveNum, 10) || 1)
+      : (prog ? Number(prog.active_wave || 1) : 1);
+    const waveId = `${programId}:W${targetWave}`;
+
+    const rows = db.prepare(`
+      WITH RECURSIVE wave_steps AS (
+        SELECT step_id, step_num, title, model_tier, status, is_stale
+        FROM steps
+        WHERE wave_id = ?
+      ),
+      dag_depth(step_id, depth, path) AS (
+        SELECT
+          ws.step_id,
+          1,
+          ',' || ws.step_id || ','
+        FROM wave_steps ws
+        WHERE NOT EXISTS (
+          SELECT 1 FROM step_deps d
+          JOIN wave_steps p ON p.step_id = d.depends_on_step_id
+          WHERE d.step_id = ws.step_id
+        )
+        UNION ALL
+        SELECT
+          d.step_id,
+          dd.depth + 1,
+          dd.path || d.step_id || ','
+        FROM dag_depth dd
+        JOIN step_deps d ON d.depends_on_step_id = dd.step_id
+        JOIN wave_steps ws ON ws.step_id = d.step_id
+        WHERE dd.depth < 64
+          AND INSTR(dd.path, ',' || d.step_id || ',') = 0
+      )
+      SELECT
+        ws.step_id,
+        ws.step_num,
+        ws.title,
+        ws.model_tier,
+        ws.status,
+        ws.is_stale,
+        COALESCE(MAX(dd.depth), 1) AS critical_depth
+      FROM wave_steps ws
+      LEFT JOIN dag_depth dd ON dd.step_id = ws.step_id
+      GROUP BY ws.step_id
+      ORDER BY critical_depth ASC, ws.step_num ASC
+    `).all(waveId);
+
+    const byLevel = new Map();
+    const steps = [];
+    let criticalPathDepth = 0;
+    for (const r of rows) {
+      const depth = Number(r.critical_depth || 1);
+      if (depth > criticalPathDepth) criticalPathDepth = depth;
+      const item = {
+        stepNum: Number(r.step_num),
+        stepId: r.step_id,
+        title: r.title,
+        modelTier: r.model_tier,
+        status: String(r.status || 'PENDING').toUpperCase(),
+        isStale: Number(r.is_stale || 0) === 1,
+        depth
+      };
+      steps.push(item);
+      if (!byLevel.has(depth)) byLevel.set(depth, []);
+      byLevel.get(depth).push(item);
+    }
+
+    const batches = Array.from(byLevel.keys())
+      .sort((a, b) => a - b)
+      .map(level => {
+        const grp = byLevel.get(level);
+        return {
+          level,
+          stepNums: grp.map(s => s.stepNum),
+          steps: grp
+        };
+      });
+    const levelsStr = batches.length > 0
+      ? batches.map(b => `[${b.stepNums.map(n => `S${n}`).join(',')}]`).join('->')
+      : 'NONE';
+
+    return {
+      ok: true,
+      available: true,
+      waveNum: targetWave,
+      criticalPathDepth,
+      batches,
+      steps,
+      anirBanner: `[DAG_SCHEDULE: DEPTH=${criticalPathDepth} | LEVELS=${levelsStr}]`
     };
   } finally {
     if (localDb) closePlansDb(db);
@@ -3778,33 +5564,939 @@ function queryCrossMcpEncyclopediaAttach(workspaceRoot, queryOrOpts, opts = {}) 
   }
 }
 
+function safeJsonParseOrNull(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw !== 'string') return raw;
+  try { return JSON.parse(raw); } catch (_) { return null; }
+}
+
+function computeVerifyCmdHash(verifyCmd) {
+  const norm = sanitiseAscii(String(verifyCmd || '').replace(/\s+/g, ' ').trim()).toLowerCase();
+  return crypto.createHash('sha256').update(norm, 'utf8').digest('hex').slice(0, 24);
+}
+
+function normaliseWorkspaceDefaultsPayload(rawDefaults = {}, prevDefaults = null) {
+  const src = (rawDefaults && typeof rawDefaults === 'object') ? rawDefaults : {};
+  const prev = (prevDefaults && typeof prevDefaults === 'object') ? prevDefaults : {};
+  const pick = (a, b, fallback) => {
+    if (a !== undefined) return a;
+    if (b !== undefined) return b;
+    return fallback;
+  };
+  const hygieneVal = pick(src.hygiene, src.default_hygiene, prev.hygiene !== undefined ? prev.hygiene : null);
+  const sweepVal = pick(src.sweep, src.default_sweep, prev.sweep !== undefined ? prev.sweep : null);
+  const completeVal = pick(src.complete, src.default_complete, prev.complete !== undefined ? prev.complete : null);
+  const rawTimeout = pick(src.verify_timeout_ms, src.default_verify_timeout_ms, prev.verify_timeout_ms !== undefined ? prev.verify_timeout_ms : 60000);
+  const parsedTimeout = Number(rawTimeout);
+  const verifyTimeoutMs = Number.isFinite(parsedTimeout)
+    ? Math.max(5000, Math.min(240000, Math.trunc(parsedTimeout)))
+    : 60000;
+  const rawProfile = String(pick(src.executor_profile, src.default_executor_profile, prev.executor_profile || 'hydrogen')).toLowerCase();
+  const executorProfile = rawProfile === 'neon_high' ? 'neon_high' : 'hydrogen';
+  const extras = { ...(prev.extras && typeof prev.extras === 'object' ? prev.extras : {}) };
+  for (const k of ['probe', 'fast_verify', 'assert', 'vcs', 'contract', 'no_collision', 'defer_gist_sync']) {
+    if (src[k] !== undefined) extras[k] = src[k];
+  }
+  if (src.extras && typeof src.extras === 'object') {
+    Object.assign(extras, src.extras);
+  }
+  return {
+    hygiene: hygieneVal,
+    sweep: sweepVal,
+    complete: completeVal,
+    verify_timeout_ms: verifyTimeoutMs,
+    executor_profile: executorProfile,
+    extras
+  };
+}
+
+function getWorkspaceDefaultsInSqlite(workspaceRoot, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
+  if (!db) return { ok: true, available: false, found: false, defaults: null };
+  try {
+    const tbl = prep(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'workspace_defaults'").get();
+    if (!tbl) return { ok: true, available: true, found: false, defaults: null };
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const row = prep(db, 'SELECT * FROM workspace_defaults WHERE workspace_hash = ?').get(wsHash);
+    if (!row) return { ok: true, available: true, found: false, defaults: null };
+    return {
+      ok: true,
+      available: true,
+      found: true,
+      workspaceHash: wsHash,
+      defaults: {
+        hygiene: safeJsonParseOrNull(row.default_hygiene_json),
+        sweep: safeJsonParseOrNull(row.default_sweep_json),
+        complete: safeJsonParseOrNull(row.default_complete_json),
+        verify_timeout_ms: Number(row.default_verify_timeout_ms) || 60000,
+        executor_profile: row.default_executor_profile || 'hydrogen',
+        extras: safeJsonParseOrNull(row.extras_json) || {},
+        updated_at: row.updated_at
+      }
+    };
+  } catch (_) {
+    return { ok: false, available: false, found: false, defaults: null };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function upsertWorkspaceDefaultsInSqlite(workspaceRoot, defaultsObj = {}, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb(opts.dbPath);
+  if (!db) return { ok: false, available: false, saved: false, defaults: null };
+  try {
+    ensureV5SqliteNativePlanningTables(db);
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const wsNorm = normaliseWorkspaceRoot(workspaceRoot);
+    const nowIso = opts.nowIso || new Date().toISOString();
+    const prev = (opts.merge !== false)
+      ? (getWorkspaceDefaultsInSqlite(workspaceRoot, { db }).defaults || null)
+      : null;
+    const norm = normaliseWorkspaceDefaultsPayload(defaultsObj, prev);
+    prep(db, `
+      INSERT INTO workspace_defaults (
+        workspace_hash, workspace_root, default_hygiene_json, default_sweep_json,
+        default_complete_json, default_verify_timeout_ms, default_executor_profile,
+        extras_json, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(workspace_hash) DO UPDATE SET
+        workspace_root = excluded.workspace_root,
+        default_hygiene_json = excluded.default_hygiene_json,
+        default_sweep_json = excluded.default_sweep_json,
+        default_complete_json = excluded.default_complete_json,
+        default_verify_timeout_ms = excluded.default_verify_timeout_ms,
+        default_executor_profile = excluded.default_executor_profile,
+        extras_json = excluded.extras_json,
+        updated_at = excluded.updated_at
+    `).run(
+      wsHash,
+      wsNorm,
+      norm.hygiene !== null && norm.hygiene !== undefined ? JSON.stringify(norm.hygiene) : null,
+      norm.sweep !== null && norm.sweep !== undefined ? JSON.stringify(norm.sweep) : null,
+      norm.complete !== null && norm.complete !== undefined ? JSON.stringify(norm.complete) : null,
+      norm.verify_timeout_ms,
+      norm.executor_profile,
+      Object.keys(norm.extras || {}).length > 0 ? JSON.stringify(norm.extras) : null,
+      nowIso
+    );
+    return { ok: true, available: true, saved: true, workspaceHash: wsHash, defaults: norm };
+  } catch (err) {
+    return { ok: false, available: false, saved: false, error: String((err && err.message) || err) };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function recordVerifyTimingInSqlite(workspaceRoot, verifyCmd, durationMs, opts = {}) {
+  const cmdStr = sanitiseAscii(String(verifyCmd || '').trim());
+  if (!cmdStr) return { ok: false, available: false, recorded: false };
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb(opts.dbPath);
+  if (!db) return { ok: false, available: false, recorded: false };
+  try {
+    ensureV5SqliteNativePlanningTables(db);
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const cmdHash = computeVerifyCmdHash(cmdStr);
+    const preview = cmdStr.slice(0, 200);
+    const dur = Math.max(0, Math.trunc(Number(durationMs) || 0));
+    const exitCode = Number.isFinite(Number(opts.exitCode)) ? Math.trunc(Number(opts.exitCode)) : 0;
+    const nowIso = opts.nowIso || new Date().toISOString();
+    prep(db, `
+      INSERT INTO verify_timings (workspace_hash, cmd_hash, cmd_preview, duration_ms, exit_code, recorded_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(wsHash, cmdHash, preview, dur, exitCode, nowIso);
+    // Keep last 50 samples per (workspace_hash, cmd_hash)
+    prep(db, `
+      DELETE FROM verify_timings
+      WHERE workspace_hash = ? AND cmd_hash = ?
+        AND timing_id NOT IN (
+          SELECT timing_id FROM verify_timings
+          WHERE workspace_hash = ? AND cmd_hash = ?
+          ORDER BY recorded_at DESC, timing_id DESC
+          LIMIT 50
+        )
+    `).run(wsHash, cmdHash, wsHash, cmdHash);
+    return { ok: true, available: true, recorded: true, workspaceHash: wsHash, cmdHash, durationMs: dur };
+  } catch (err) {
+    return { ok: false, available: false, recorded: false, error: String((err && err.message) || err) };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function getAdaptiveVerifyTimeoutMs(workspaceRoot, verifyCmd, opts = {}) {
+  const minFloor = Number.isFinite(Number(opts.minMs))
+    ? Math.max(5000, Math.min(240000, Math.trunc(Number(opts.minMs))))
+    : 60000;
+  const maxCeil = Number.isFinite(Number(opts.maxMs))
+    ? Math.max(minFloor, Math.min(240000, Math.trunc(Number(opts.maxMs))))
+    : 240000;
+  const reqRaw = opts.requestedTimeoutMs !== undefined ? Number(opts.requestedTimeoutMs) : NaN;
+  const hasExplicit = Number.isFinite(reqRaw);
+  const clampedReq = hasExplicit ? Math.max(5000, Math.min(240000, Math.trunc(reqRaw))) : null;
+
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
+  if (!db) {
+    return {
+      ok: true,
+      available: false,
+      timeoutMs: clampedReq !== null ? clampedReq : minFloor,
+      p95Ms: null,
+      sampleCount: 0,
+      source: clampedReq !== null ? 'explicit' : 'default'
+    };
+  }
+  try {
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const cmdStr = sanitiseAscii(String(verifyCmd || '').trim());
+    let wsDefaultMs = null;
+    try {
+      const defRes = getWorkspaceDefaultsInSqlite(workspaceRoot, { db });
+      if (defRes && defRes.found && defRes.defaults && Number.isFinite(Number(defRes.defaults.verify_timeout_ms))) {
+        wsDefaultMs = Math.max(5000, Math.min(240000, Math.trunc(Number(defRes.defaults.verify_timeout_ms))));
+      }
+    } catch (_) {}
+
+    const tbl = prep(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'verify_timings'").get();
+    let samples = [];
+    if (tbl && cmdStr) {
+      const cmdHash = computeVerifyCmdHash(cmdStr);
+      const rows = prep(db, `
+        SELECT duration_ms FROM verify_timings
+        WHERE workspace_hash = ? AND cmd_hash = ?
+        ORDER BY recorded_at DESC, timing_id DESC
+        LIMIT 30
+      `).all(wsHash, cmdHash);
+      samples = rows.map(r => Number(r.duration_ms)).filter(n => Number.isFinite(n) && n >= 0);
+    }
+
+    if (samples.length > 0) {
+      const sorted = samples.slice().sort((a, b) => a - b);
+      const p95Idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * 0.95) - 1));
+      const p95Ms = sorted[p95Idx];
+      const adaptiveMs = Math.max(minFloor, Math.min(maxCeil, Math.ceil(p95Ms * 1.5)));
+      // Respect explicit sub-60s caller overrides (e.g. fast timeout tests); otherwise scale upward via adaptive p95*1.5
+      let finalMs = adaptiveMs;
+      let source = 'adaptive_p95';
+      if (clampedReq !== null) {
+        if (clampedReq < 60000 && opts.overrideExplicit !== true) {
+          finalMs = clampedReq;
+          source = 'explicit_low';
+        } else {
+          finalMs = Math.max(clampedReq, adaptiveMs);
+          source = finalMs > clampedReq ? 'adaptive_p95' : 'explicit';
+        }
+      } else if (wsDefaultMs !== null && wsDefaultMs > finalMs) {
+        finalMs = Math.min(maxCeil, wsDefaultMs);
+        source = 'workspace_default';
+      }
+      return {
+        ok: true,
+        available: true,
+        timeoutMs: finalMs,
+        p95Ms,
+        adaptiveMs,
+        sampleCount: samples.length,
+        workspaceDefaultMs: wsDefaultMs,
+        source
+      };
+    }
+
+    if (clampedReq !== null) {
+      return {
+        ok: true,
+        available: true,
+        timeoutMs: clampedReq,
+        p95Ms: null,
+        sampleCount: 0,
+        workspaceDefaultMs: wsDefaultMs,
+        source: 'explicit'
+      };
+    }
+    if (wsDefaultMs !== null) {
+      return {
+        ok: true,
+        available: true,
+        timeoutMs: wsDefaultMs,
+        p95Ms: null,
+        sampleCount: 0,
+        workspaceDefaultMs: wsDefaultMs,
+        source: 'workspace_default'
+      };
+    }
+    return {
+      ok: true,
+      available: true,
+      timeoutMs: minFloor,
+      p95Ms: null,
+      sampleCount: 0,
+      workspaceDefaultMs: null,
+      source: 'default'
+    };
+  } catch (_) {
+    return {
+      ok: true,
+      available: false,
+      timeoutMs: clampedReq !== null ? clampedReq : minFloor,
+      p95Ms: null,
+      sampleCount: 0,
+      source: 'fallback'
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function mergeStepDepsObjects(baseDeps, incomingDeps) {
+  const out = {};
+  const addFrom = (src) => {
+    if (!src) return;
+    const m = normaliseStepDepsInput(src);
+    for (const [sNum, arr] of m.entries()) {
+      const k = String(sNum);
+      if (!out[k]) out[k] = [];
+      for (const d of arr) {
+        if (!out[k].includes(d)) out[k].push(d);
+      }
+    }
+  };
+  addFrom(baseDeps);
+  addFrom(incomingDeps);
+  return out;
+}
+
+function loadPlanDraftFromSqlite(workspaceRoot, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
+  if (!db) return { ok: true, available: false, found: false, draft: null };
+  try {
+    const tbl = prep(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'plan_drafts'").get();
+    if (!tbl) return { ok: true, available: true, found: false, draft: null };
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const row = prep(db, 'SELECT * FROM plan_drafts WHERE workspace_hash = ?').get(wsHash);
+    if (!row) return { ok: true, available: true, found: false, draft: null };
+    return {
+      ok: true,
+      available: true,
+      found: true,
+      workspaceHash: wsHash,
+      draft: {
+        draft_id: row.draft_id,
+        workspace_hash: row.workspace_hash,
+        workspace_root: row.workspace_root,
+        feature: row.feature,
+        wave_num: Number(row.wave_num) || 1,
+        executor_profile: row.executor_profile || 'hydrogen',
+        wave_program: safeJsonParseOrNull(row.wave_program_json),
+        blind_spots: safeJsonParseOrNull(row.blind_spots_json) || [],
+        workspace_defaults: safeJsonParseOrNull(row.workspace_defaults_json),
+        step_deps: safeJsonParseOrNull(row.step_deps_json) || {},
+        steps: safeJsonParseOrNull(row.steps_json) || [],
+        ir_ops: safeJsonParseOrNull(row.ir_ops_json) || [],
+        compiled_patches: safeJsonParseOrNull(row.compiled_patches_json) || [],
+        meta: safeJsonParseOrNull(row.meta_json) || {},
+        chunk_count: Number(row.chunk_count) || 1,
+        created_at: row.created_at,
+        updated_at: row.updated_at
+      }
+    };
+  } catch (err) {
+    return { ok: false, available: false, found: false, draft: null, error: String((err && err.message) || err) };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function deletePlanDraftFromSqlite(workspaceRoot, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb(opts.dbPath);
+  if (!db) return { ok: false, available: false, deleted: false };
+  try {
+    ensureV5SqliteNativePlanningTables(db);
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const info = prep(db, 'DELETE FROM plan_drafts WHERE workspace_hash = ?').run(wsHash);
+    return { ok: true, available: true, deleted: Number(info && info.changes) > 0, workspaceHash: wsHash };
+  } catch (err) {
+    return { ok: false, available: false, deleted: false, error: String((err && err.message) || err) };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function savePlanDraftInSqlite(workspaceRoot, payload = {}, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb(opts.dbPath);
+  if (!db) return { ok: false, available: false, error: 'SQLite DatabaseSync unavailable' };
+  try {
+    ensureV5SqliteNativePlanningTables(db);
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const wsNorm = normaliseWorkspaceRoot(workspaceRoot);
+    const nowIso = opts.nowIso || new Date().toISOString();
+    const mode = String(opts.mode || payload.mode || 'draft_start').toLowerCase();
+    const existingRes = loadPlanDraftFromSqlite(workspaceRoot, { db });
+    const prev = (existingRes && existingRes.found) ? existingRes.draft : null;
+
+    if ((mode === 'draft_append' || mode === 'patch_step' || mode === 'patch_op') && !prev) {
+      return {
+        ok: false,
+        available: true,
+        code: 'DRAFT_NOT_FOUND',
+        error: `No active plan draft found for workspace; invoke mode="draft_start" before "${mode}".`
+      };
+    }
+
+    const normProfile = (raw, fallback) => {
+      if (!raw) return fallback || 'hydrogen';
+      return String(raw).toLowerCase() === 'neon_high' ? 'neon_high' : 'hydrogen';
+    };
+    const stripUndefined = (obj) => {
+      const out = {};
+      if (obj && typeof obj === 'object') {
+        for (const [k, v] of Object.entries(obj)) {
+          if (v !== undefined) out[k] = v;
+        }
+      }
+      return out;
+    };
+
+    let nextDraft;
+    if (mode === 'draft_start') {
+      const stepsIn = Array.isArray(payload.steps) ? payload.steps.slice() : [];
+      const opsIn = Array.isArray(payload.ir_ops || payload.irOps) ? (payload.ir_ops || payload.irOps).slice() : [];
+      const bsIn = Array.isArray(payload.blind_spots || payload.blindSpots)
+        ? (payload.blind_spots || payload.blindSpots).slice()
+        : [];
+      const patchesIn = Array.isArray(payload.compiled_patches || payload.compiledPatches)
+        ? (payload.compiled_patches || payload.compiledPatches).slice()
+        : [];
+      nextDraft = {
+        draft_id: `DRF-${wsHash}-${Date.now().toString(36)}`,
+        workspace_hash: wsHash,
+        workspace_root: wsNorm,
+        feature: sanitiseAscii(String(payload.feature || 'Untitled SQLite Blueprint').trim()).slice(0, 240),
+        wave_num: Math.max(1, parseInt(payload.wave_num ?? payload.waveNum ?? 1, 10) || 1),
+        executor_profile: normProfile(payload.executor_profile || payload.executorProfile, 'hydrogen'),
+        wave_program: payload.wave_queue || payload.wave_program || payload.waveProgram || null,
+        blind_spots: bsIn,
+        workspace_defaults: payload.workspace_defaults || payload.workspaceDefaults || null,
+        step_deps: mergeStepDepsObjects(null, payload.step_deps || payload.stepDeps || null),
+        steps: stepsIn,
+        ir_ops: opsIn,
+        compiled_patches: patchesIn,
+        meta: stripUndefined(payload.meta),
+        chunk_count: 1,
+        created_at: nowIso,
+        updated_at: nowIso
+      };
+    } else if (mode === 'draft_append') {
+      const mergedSteps = Array.isArray(prev.steps) ? prev.steps.slice() : [];
+      const incSteps = Array.isArray(payload.steps) ? payload.steps : [];
+      for (const st of incSteps) {
+        const explicitStepNum = (st && typeof st === 'object')
+          ? parseInt(st.step ?? st.step_num ?? st.stepNum, 10)
+          : NaN;
+        if (Number.isFinite(explicitStepNum) && explicitStepNum >= 1) {
+          while (mergedSteps.length < explicitStepNum - 1) mergedSteps.push(null);
+          mergedSteps[explicitStepNum - 1] = st;
+        } else {
+          mergedSteps.push(st);
+        }
+      }
+      const mergedOps = Array.isArray(prev.ir_ops) ? prev.ir_ops.slice() : [];
+      const incOps = Array.isArray(payload.ir_ops || payload.irOps) ? (payload.ir_ops || payload.irOps) : [];
+      for (const op of incOps) {
+        if (op && typeof op === 'object') mergedOps.push(op);
+      }
+      const mergedBs = Array.isArray(prev.blind_spots) ? prev.blind_spots.slice() : [];
+      const incBs = Array.isArray(payload.blind_spots || payload.blindSpots) ? (payload.blind_spots || payload.blindSpots) : [];
+      for (const b of incBs) {
+        const s = String(b || '').trim();
+        if (s && !mergedBs.includes(s)) mergedBs.push(s);
+      }
+      const mergedPatches = Array.isArray(prev.compiled_patches) ? prev.compiled_patches.slice() : [];
+      const incPatches = Array.isArray(payload.compiled_patches || payload.compiledPatches)
+        ? (payload.compiled_patches || payload.compiledPatches)
+        : [];
+      for (const p of incPatches) {
+        if (p && typeof p === 'object') mergedPatches.push(p);
+      }
+      const incWsDef = payload.workspace_defaults || payload.workspaceDefaults || null;
+      const mergedWsDef = incWsDef
+        ? { ...(prev.workspace_defaults && typeof prev.workspace_defaults === 'object' ? prev.workspace_defaults : {}), ...incWsDef }
+        : prev.workspace_defaults;
+
+      nextDraft = {
+        ...prev,
+        feature: (payload.feature && String(payload.feature).trim())
+          ? sanitiseAscii(String(payload.feature).trim()).slice(0, 240)
+          : prev.feature,
+        wave_num: (payload.wave_num !== undefined || payload.waveNum !== undefined)
+          ? Math.max(1, parseInt(payload.wave_num ?? payload.waveNum, 10) || prev.wave_num)
+          : prev.wave_num,
+        executor_profile: (payload.executor_profile || payload.executorProfile)
+          ? normProfile(payload.executor_profile || payload.executorProfile, prev.executor_profile)
+          : prev.executor_profile,
+        wave_program: (payload.wave_queue || payload.wave_program || payload.waveProgram) || prev.wave_program,
+        blind_spots: mergedBs,
+        workspace_defaults: mergedWsDef,
+        step_deps: mergeStepDepsObjects(prev.step_deps, payload.step_deps || payload.stepDeps || null),
+        steps: mergedSteps,
+        ir_ops: mergedOps,
+        compiled_patches: mergedPatches,
+        meta: { ...stripUndefined(prev.meta), ...stripUndefined(payload.meta) },
+        chunk_count: (Number(prev.chunk_count) || 1) + 1,
+        updated_at: nowIso
+      };
+    } else if (mode === 'patch_step') {
+      const targetStepNum = parseInt(opts.stepNumber ?? payload.step_number ?? payload.step, 10);
+      if (!Number.isFinite(targetStepNum) || targetStepNum < 1) {
+        return {
+          ok: false,
+          available: true,
+          code: 'INVALID_STEP_NUMBER',
+          error: 'mode="patch_step" requires a positive integer step_number.'
+        };
+      }
+      const mergedSteps = Array.isArray(prev.steps) ? prev.steps.slice() : [];
+      const incSteps = Array.isArray(payload.steps) ? payload.steps : [];
+      if (incSteps.length > 0) {
+        const replacementStep = incSteps.find(st => st && typeof st === 'object' && parseInt(st.step ?? st.step_num ?? st.stepNum, 10) === targetStepNum)
+          || incSteps[0];
+        while (mergedSteps.length < targetStepNum - 1) mergedSteps.push(null);
+        mergedSteps[targetStepNum - 1] = replacementStep;
+      }
+      let mergedOps = Array.isArray(prev.ir_ops) ? prev.ir_ops.slice() : [];
+      const hasIncOps = Array.isArray(payload.ir_ops || payload.irOps);
+      if (hasIncOps) {
+        const incOps = (payload.ir_ops || payload.irOps).map(op => {
+          if (!op || typeof op !== 'object') return null;
+          const opStep = parseInt(String(op.step ?? op.stepNum ?? op.step_num ?? targetStepNum).replace(/^S/i, ''), 10) || targetStepNum;
+          return { ...op, step: opStep };
+        }).filter(Boolean);
+        mergedOps = mergedOps.filter(op => {
+          if (!op || typeof op !== 'object') return false;
+          const opStep = parseInt(String(op.step ?? op.stepNum ?? op.step_num ?? 1).replace(/^S/i, ''), 10) || 1;
+          return opStep !== targetStepNum;
+        }).concat(incOps);
+      }
+      const mergedDeps = { ...(prev.step_deps || {}) };
+      if (payload.step_deps || payload.stepDeps) {
+        const incDepsMap = normaliseStepDepsInput(payload.step_deps || payload.stepDeps);
+        if (incDepsMap.has(targetStepNum)) {
+          mergedDeps[String(targetStepNum)] = incDepsMap.get(targetStepNum);
+        } else {
+          for (const [sNum, arr] of incDepsMap.entries()) {
+            mergedDeps[String(sNum)] = arr;
+          }
+        }
+      }
+      const mergedBs = Array.isArray(prev.blind_spots) ? prev.blind_spots.slice() : [];
+      const incBs = Array.isArray(payload.blind_spots || payload.blindSpots) ? (payload.blind_spots || payload.blindSpots) : [];
+      for (const b of incBs) {
+        const s = String(b || '').trim();
+        if (s && !mergedBs.includes(s)) mergedBs.push(s);
+      }
+      const incWsDef = payload.workspace_defaults || payload.workspaceDefaults || null;
+      const mergedWsDef = incWsDef
+        ? { ...(prev.workspace_defaults && typeof prev.workspace_defaults === 'object' ? prev.workspace_defaults : {}), ...incWsDef }
+        : prev.workspace_defaults;
+
+      nextDraft = {
+        ...prev,
+        blind_spots: mergedBs,
+        workspace_defaults: mergedWsDef,
+        step_deps: mergedDeps,
+        steps: mergedSteps,
+        ir_ops: mergedOps,
+        meta: { ...stripUndefined(prev.meta), ...stripUndefined(payload.meta) },
+        chunk_count: (Number(prev.chunk_count) || 1) + 1,
+        updated_at: nowIso
+      };
+    } else if (mode === 'patch_op') {
+      const incOps = Array.isArray(payload.ir_ops || payload.irOps)
+        ? (payload.ir_ops || payload.irOps).filter(op => op && typeof op === 'object')
+        : [];
+      const directPatch = {};
+      for (const k of ['step', 'seq', 'verb', 'file', 'targetFile', 'target_file', 'locator', 'anchor', 'anchorText', 'anchor_text', 'lines', 'startLine', 'start_line', 'endLine', 'end_line', 'sha', 'expectedSha256', 'expected_sha256', 'spec', 'specText', 'spec_text', 'title', 'target', 'old_text', 'replacement', 'new_text', 'patch', 'content']) {
+        if (payload[k] !== undefined) directPatch[k] = payload[k];
+      }
+
+      const prevOps = Array.isArray(prev.ir_ops) ? prev.ir_ops.slice() : [];
+      const stepSeqCounter = new Map();
+      const seqToIdx = new Map();
+      const idxToCanonical = new Map();
+      for (let idx = 0; idx < prevOps.length; idx++) {
+        const cur = prevOps[idx];
+        if (!cur || typeof cur !== 'object') continue;
+        const curStep = Math.max(1, parseInt(String(cur.step ?? cur.stepNum ?? cur.step_num ?? 1).replace(/^S/i, ''), 10) || 1);
+        const nextCount = (stepSeqCounter.get(curStep) || 0) + 1;
+        stepSeqCounter.set(curStep, nextCount);
+        const rawCurSeq = cur.seq ?? cur.opId ?? cur.op_id ?? cur.opCode ?? cur.op_code;
+        let canonicalSeq = rawCurSeq !== undefined && rawCurSeq !== null && String(rawCurSeq).trim()
+          ? String(rawCurSeq).replace(/^OP_/i, '').trim()
+          : `${curStep}.${nextCount}`;
+        if (!canonicalSeq.includes('.')) canonicalSeq = `${curStep}.${canonicalSeq}`;
+        const key = canonicalSeq.toLowerCase();
+        if (!seqToIdx.has(key)) seqToIdx.set(key, idx);
+        idxToCanonical.set(idx, canonicalSeq);
+      }
+
+      const patchItems = [];
+      if (incOps.length > 1) {
+        for (const incItem of incOps) {
+          const rawTargetOpId = incItem.seq ?? incItem.opId ?? incItem.op_id ?? incItem.opCode ?? incItem.op_code ?? '';
+          const normTargetOpId = String(rawTargetOpId).replace(/^OP_/i, '').trim().toLowerCase();
+          if (!normTargetOpId) {
+            return {
+              ok: false,
+              available: true,
+              code: 'INVALID_OP_ID',
+              error: 'Batched mode="patch_op" requires every entry in ir_ops to specify seq or op_id (e.g. "1.4").'
+            };
+          }
+          patchItems.push({ rawTargetOpId, normTargetOpId, opPatch: incItem });
+        }
+      } else {
+        const singleIncOp = incOps[0] || (payload.op && typeof payload.op === 'object' ? payload.op : null);
+        const opPatch = { ...(singleIncOp || {}), ...directPatch };
+        const rawTargetOpId = opts.opId ?? opts.op_id ?? payload.op_id ?? payload.opId ?? opPatch.seq ?? opPatch.opId ?? opPatch.op_id ?? opPatch.opCode ?? opPatch.op_code ?? '';
+        const normTargetOpId = String(rawTargetOpId).replace(/^OP_/i, '').trim().toLowerCase();
+        if (!normTargetOpId) {
+          return {
+            ok: false,
+            available: true,
+            code: 'INVALID_OP_ID',
+            error: 'mode="patch_op" requires a valid op_id (e.g. "1.4" or "OP_1.4").'
+          };
+        }
+        patchItems.push({ rawTargetOpId, normTargetOpId, opPatch });
+      }
+
+      const resolvedMatches = [];
+      for (const item of patchItems) {
+        if (!seqToIdx.has(item.normTargetOpId)) {
+          return {
+            ok: false,
+            available: true,
+            code: 'OP_NOT_FOUND',
+            error: `Op "${String(item.rawTargetOpId).trim()}" not found in active plan draft.`
+          };
+        }
+        const matchIdx = seqToIdx.get(item.normTargetOpId);
+        resolvedMatches.push({ matchIdx, canonicalSeq: idxToCanonical.get(matchIdx), opPatch: item.opPatch });
+      }
+
+      for (const { matchIdx, canonicalSeq, opPatch } of resolvedMatches) {
+        const patchedOp = { ...prevOps[matchIdx] };
+        if (opPatch.locator !== undefined) {
+          delete patchedOp.anchor; delete patchedOp.anchorText; delete patchedOp.anchor_text;
+        } else if (opPatch.anchor !== undefined || opPatch.anchorText !== undefined || opPatch.anchor_text !== undefined) {
+          delete patchedOp.locator; delete patchedOp.anchor; delete patchedOp.anchorText; delete patchedOp.anchor_text;
+        }
+        if (opPatch.lines !== undefined) {
+          delete patchedOp.startLine; delete patchedOp.start_line; delete patchedOp.endLine; delete patchedOp.end_line;
+        } else if (opPatch.startLine !== undefined || opPatch.start_line !== undefined || opPatch.endLine !== undefined || opPatch.end_line !== undefined) {
+          delete patchedOp.lines;
+          if (opPatch.startLine !== undefined || opPatch.start_line !== undefined) {
+            delete patchedOp.startLine; delete patchedOp.start_line;
+          }
+          if (opPatch.endLine !== undefined || opPatch.end_line !== undefined) {
+            delete patchedOp.endLine; delete patchedOp.end_line;
+          }
+        }
+        if (opPatch.sha !== undefined || opPatch.expectedSha256 !== undefined || opPatch.expected_sha256 !== undefined) {
+          delete patchedOp.sha; delete patchedOp.expectedSha256; delete patchedOp.expected_sha256;
+        }
+        if (opPatch.spec !== undefined || opPatch.specText !== undefined || opPatch.spec_text !== undefined) {
+          delete patchedOp.spec; delete patchedOp.specText; delete patchedOp.spec_text;
+        }
+        if (opPatch.file !== undefined || opPatch.targetFile !== undefined || opPatch.target_file !== undefined) {
+          delete patchedOp.file; delete patchedOp.targetFile; delete patchedOp.target_file;
+        }
+        if (opPatch.target !== undefined || opPatch.old_text !== undefined) {
+          delete patchedOp.target; delete patchedOp.old_text; delete patchedOp.patch;
+        }
+        if (opPatch.replacement !== undefined || opPatch.new_text !== undefined) {
+          delete patchedOp.replacement; delete patchedOp.new_text; delete patchedOp.patch;
+        }
+        if (opPatch.patch !== undefined) {
+          delete patchedOp.target; delete patchedOp.old_text; delete patchedOp.replacement; delete patchedOp.new_text;
+        }
+        for (const [k, v] of Object.entries(opPatch)) {
+          if (v !== undefined) patchedOp[k] = v;
+        }
+        if (!patchedOp.seq && !patchedOp.opCode && !patchedOp.op_code) {
+          patchedOp.seq = canonicalSeq;
+        }
+        prevOps[matchIdx] = patchedOp;
+      }
+      const mergedBs = Array.isArray(prev.blind_spots) ? prev.blind_spots.slice() : [];
+      const incBs = Array.isArray(payload.blind_spots || payload.blindSpots) ? (payload.blind_spots || payload.blindSpots) : [];
+      for (const b of incBs) {
+        const s = String(b || '').trim();
+        if (s && !mergedBs.includes(s)) mergedBs.push(s);
+      }
+      const incWsDef = payload.workspace_defaults || payload.workspaceDefaults || null;
+      const mergedWsDef = incWsDef
+        ? { ...(prev.workspace_defaults && typeof prev.workspace_defaults === 'object' ? prev.workspace_defaults : {}), ...incWsDef }
+        : prev.workspace_defaults;
+      nextDraft = {
+        ...prev,
+        blind_spots: mergedBs,
+        workspace_defaults: mergedWsDef,
+        ir_ops: prevOps,
+        meta: { ...stripUndefined(prev.meta), ...stripUndefined(payload.meta) },
+        chunk_count: (Number(prev.chunk_count) || 1) + 1,
+        updated_at: nowIso
+      };
+    } else {
+      return { ok: false, available: true, code: 'INVALID_DRAFT_MODE', error: `Unsupported draft mode "${mode}".` };
+    }
+
+    prep(db, `
+      INSERT INTO plan_drafts (
+        workspace_hash, workspace_root, draft_id, feature, wave_num, executor_profile,
+        wave_program_json, blind_spots_json, workspace_defaults_json, step_deps_json,
+        steps_json, ir_ops_json, compiled_patches_json, meta_json, chunk_count,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(workspace_hash) DO UPDATE SET
+        workspace_root = excluded.workspace_root,
+        draft_id = excluded.draft_id,
+        feature = excluded.feature,
+        wave_num = excluded.wave_num,
+        executor_profile = excluded.executor_profile,
+        wave_program_json = excluded.wave_program_json,
+        blind_spots_json = excluded.blind_spots_json,
+        workspace_defaults_json = excluded.workspace_defaults_json,
+        step_deps_json = excluded.step_deps_json,
+        steps_json = excluded.steps_json,
+        ir_ops_json = excluded.ir_ops_json,
+        compiled_patches_json = excluded.compiled_patches_json,
+        meta_json = excluded.meta_json,
+        chunk_count = excluded.chunk_count,
+        updated_at = excluded.updated_at
+    `).run(
+      wsHash,
+      wsNorm,
+      nextDraft.draft_id,
+      nextDraft.feature,
+      nextDraft.wave_num,
+      nextDraft.executor_profile,
+      nextDraft.wave_program !== null && nextDraft.wave_program !== undefined ? JSON.stringify(nextDraft.wave_program) : null,
+      JSON.stringify(nextDraft.blind_spots || []),
+      nextDraft.workspace_defaults !== null && nextDraft.workspace_defaults !== undefined ? JSON.stringify(nextDraft.workspace_defaults) : null,
+      JSON.stringify(nextDraft.step_deps || {}),
+      JSON.stringify(nextDraft.steps || []),
+      JSON.stringify(nextDraft.ir_ops || []),
+      JSON.stringify(nextDraft.compiled_patches || []),
+      JSON.stringify(nextDraft.meta || {}),
+      nextDraft.chunk_count,
+      nextDraft.created_at,
+      nextDraft.updated_at
+    );
+
+    return {
+      ok: true,
+      available: true,
+      draftId: nextDraft.draft_id,
+      workspaceHash: wsHash,
+      mode,
+      chunkCount: nextDraft.chunk_count,
+      stepCount: nextDraft.steps.filter(Boolean).length,
+      opCount: nextDraft.ir_ops.length,
+      draft: nextDraft
+    };
+  } catch (err) {
+    return { ok: false, available: false, error: String((err && err.message) || err) };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function normaliseGuardList(val) {
+  if (val === null || val === undefined) return [];
+  const arr = Array.isArray(val) ? val : [val];
+  return arr
+    .map(item => {
+      if (item === null || item === undefined) return '';
+      if (typeof item === 'string') return item.trim();
+      if (typeof item === 'object' && item.raw) return String(item.raw).trim();
+      return String(item).trim();
+    })
+    .filter(Boolean);
+}
+
+function expandDefaultHygieneForStep(defaultHygiene, stepOpsList) {
+  const rawList = normaliseGuardList(defaultHygiene);
+  if (rawList.length === 0) return [];
+  const out = [];
+  const nonDeleteFiles = [];
+  const seenFiles = new Set();
+  for (const op of (Array.isArray(stepOpsList) ? stepOpsList : [])) {
+    if (!op || String(op.verb || '').toUpperCase() === 'DELETE') continue;
+    const f = String(op.targetFile || op.file || '').trim();
+    if (!f) continue;
+    const k = f.toLowerCase();
+    if (seenFiles.has(k)) continue;
+    seenFiles.add(k);
+    nonDeleteFiles.push(f);
+  }
+  for (const rule of rawList) {
+    if (/\bfile\s*=/i.test(rule)) {
+      out.push(rule);
+    } else if (nonDeleteFiles.length > 0) {
+      for (const f of nonDeleteFiles) {
+        out.push(`file="${f}" | ${rule}`);
+      }
+    }
+  }
+  return out;
+}
+
 function ingestIrOpsToSqlite(workspaceRoot, irSpecOrOps, opts = {}) {
   const isArr = Array.isArray(irSpecOrOps);
   const specObj = isArr ? {} : ((irSpecOrOps && typeof irSpecOrOps === 'object') ? irSpecOrOps : {});
   const rawOps = isArr ? irSpecOrOps : (specObj.irOps || specObj.ir_ops || specObj.ops || opts.irOps || []);
   const irOpsByStep = normaliseIrOpsInput(rawOps);
-  const stepDepsRaw = opts.stepDeps || specObj.stepDeps || specObj.step_deps || null;
-  const maxIrStep = irOpsByStep.size > 0 ? Math.max(...Array.from(irOpsByStep.keys())) : 0;
+  const storedDefaultsRes = getWorkspaceDefaultsInSqlite(workspaceRoot, { db: opts.db, dbPath: opts.dbPath });
+  const explicitDefaults = opts.workspaceDefaults || opts.workspace_defaults || specObj.workspaceDefaults || specObj.workspace_defaults || null;
+  const effectiveDefaults = (explicitDefaults || (storedDefaultsRes && storedDefaultsRes.found))
+    ? normaliseWorkspaceDefaultsPayload(explicitDefaults || {}, storedDefaultsRes && storedDefaultsRes.defaults)
+    : null;
+
+  const rawStepsInput = Array.isArray(specObj.steps) ? specObj.steps : (Array.isArray(opts.steps) ? opts.steps : []);
+  const stepCfgByNum = new Map();
+  let maxExplicitStep = 0;
+  for (let idx = 0; idx < rawStepsInput.length; idx++) {
+    const entry = rawStepsInput[idx];
+    if (!entry) continue;
+    const explicitNum = (entry && typeof entry === 'object')
+      ? parseInt(entry.step ?? entry.step_num ?? entry.stepNum, 10)
+      : NaN;
+    const sNum = (Number.isFinite(explicitNum) && explicitNum >= 1) ? explicitNum : (idx + 1);
+    if (sNum > maxExplicitStep) maxExplicitStep = sNum;
+    stepCfgByNum.set(sNum, entry);
+  }
+
+  let stepDepsRaw = opts.stepDeps || opts.step_deps || specObj.stepDeps || specObj.step_deps || null;
   const depsMap = normaliseStepDepsInput(stepDepsRaw);
+  for (const [sNum, cfg] of stepCfgByNum.entries()) {
+    if (cfg && typeof cfg === 'object' && (cfg.deps || cfg.depends_on || cfg.dependsOn)) {
+      const extra = parseStepDepsTokens(Array.isArray(cfg.deps || cfg.depends_on || cfg.dependsOn)
+        ? (cfg.deps || cfg.depends_on || cfg.dependsOn).join(',')
+        : String(cfg.deps || cfg.depends_on || cfg.dependsOn));
+      if (extra.length > 0) {
+        if (!depsMap.has(sNum)) depsMap.set(sNum, []);
+        const target = depsMap.get(sNum);
+        for (const d of extra) {
+          if (!target.includes(d)) target.push(d);
+        }
+      }
+    }
+  }
+  const mergedDepsObj = {};
+  for (const [sNum, arr] of depsMap.entries()) {
+    if (arr.length > 0) mergedDepsObj[String(sNum)] = arr;
+  }
+  if (Object.keys(mergedDepsObj).length > 0) {
+    stepDepsRaw = mergedDepsObj;
+  }
+
+  const maxIrStep = irOpsByStep.size > 0 ? Math.max(...Array.from(irOpsByStep.keys())) : 0;
   const maxDepStep = depsMap.size > 0 ? Math.max(...Array.from(depsMap.keys())) : 0;
-  const totalSteps = Math.max(
-    Array.isArray(specObj.steps) ? specObj.steps.length : 0,
-    maxIrStep,
-    maxDepStep
-  );
+  const totalSteps = Math.max(rawStepsInput.length, maxExplicitStep, maxIrStep, maxDepStep);
+
+  const verifyByStep = { ...(specObj.verifyByStep || specObj.verify_by_step || opts.verifyByStep || {}) };
+  const fastVerifyByStep = { ...(specObj.fastVerifyByStep || specObj.fast_verify_by_step || opts.fastVerifyByStep || {}) };
+  const contractByStep = { ...(specObj.contractByStep || specObj.contract_by_step || opts.contractByStep || {}) };
+  const assertByStep = { ...(specObj.assertByStep || specObj.assert_by_step || opts.assertByStep || {}) };
+  const probeByStep = { ...(specObj.probeByStep || specObj.probe_by_step || opts.probeByStep || {}) };
+  const hygieneByStep = { ...(specObj.hygieneByStep || specObj.hygiene_by_step || opts.hygieneByStep || {}) };
+  const sweepByStep = { ...(specObj.sweepByStep || specObj.sweep_by_step || opts.sweepByStep || {}) };
+  const cmdByStep = { ...(specObj.cmdByStep || specObj.cmd_by_step || opts.cmdByStep || {}) };
+  const noCollisionByStep = { ...(specObj.noCollisionByStep || specObj.no_collision_by_step || opts.noCollisionByStep || {}) };
+  const completeByStep = { ...(specObj.completeByStep || specObj.complete_by_step || opts.completeByStep || {}) };
+
+  const defaultProfile = effectiveDefaults && effectiveDefaults.executor_profile
+    ? effectiveDefaults.executor_profile
+    : 'hydrogen';
+  const resolvedProfile = opts.executorProfile || opts.executor_profile || specObj.executorProfile || specObj.executor_profile || defaultProfile;
+  const defaultModelLabel = String(resolvedProfile).toLowerCase() === 'neon_high' ? 'NEON_HIGH' : 'HYDROGEN_HIGH';
 
   const stepsArr = [];
   for (let i = 1; i <= totalSteps; i++) {
-    const customStep = Array.isArray(specObj.steps) ? specObj.steps[i - 1] : null;
+    const customStep = stepCfgByNum.get(i) || null;
+    const stepOpsList = irOpsByStep.get(i) || [];
     if (typeof customStep === 'string' && customStep.trim()) {
       stepsArr.push(customStep.trim());
     } else if (customStep && typeof customStep === 'object') {
-      const m = String(customStep.model || customStep.modelTier || 'HYDROGEN_HIGH').toUpperCase();
+      const m = String(customStep.model || customStep.modelTier || defaultModelLabel).toUpperCase();
       const t = String(customStep.title || `Step ${i}`);
       stepsArr.push(`Step ${i}: MODEL: ${m} | TITLE: ${t}`);
+      if (customStep.verify && !verifyByStep[i]) verifyByStep[i] = String(customStep.verify).trim();
+      const fv = customStep.fast_verify ?? customStep.fastVerify;
+      if (fv && !fastVerifyByStep[i]) fastVerifyByStep[i] = String(fv).trim();
+      if (customStep.contract && !contractByStep[i]) contractByStep[i] = String(customStep.contract).trim();
+      if (customStep.assert && !assertByStep[i]) {
+        assertByStep[i] = Array.isArray(customStep.assert)
+          ? customStep.assert.map(v => String(v || '').trim()).filter(Boolean).join(' | ')
+          : String(customStep.assert).trim();
+      }
+      const pr = normaliseGuardList(customStep.probe);
+      if (pr.length > 0 && !probeByStep[i]) probeByStep[i] = pr;
+      const hy = normaliseGuardList(customStep.hygiene);
+      if (hy.length > 0 && !hygieneByStep[i]) hygieneByStep[i] = hy;
+      const sw = normaliseGuardList(customStep.sweep);
+      if (sw.length > 0 && !sweepByStep[i]) sweepByStep[i] = sw;
+      const cm = normaliseGuardList(customStep.cmd ?? customStep.cmds);
+      if (cm.length > 0 && !cmdByStep[i]) cmdByStep[i] = cm;
+      const nc = normaliseGuardList(customStep.no_collision ?? customStep.noCollision);
+      if (nc.length > 0 && !noCollisionByStep[i]) noCollisionByStep[i] = nc;
+      if (customStep.complete !== undefined && customStep.complete !== null && completeByStep[i] === undefined) {
+        completeByStep[i] = customStep.complete;
+      }
     } else {
-      stepsArr.push(`Step ${i}: MODEL: HYDROGEN_HIGH | TITLE: Step ${i}`);
+      stepsArr.push(`Step ${i}: MODEL: ${defaultModelLabel} | TITLE: Step ${i}`);
     }
+
+    // Inherit workspace_defaults when omitted per step
+    if (effectiveDefaults) {
+      if (!hygieneByStep[i] && effectiveDefaults.hygiene) {
+        const expandedHy = expandDefaultHygieneForStep(effectiveDefaults.hygiene, stepOpsList);
+        if (expandedHy.length > 0) hygieneByStep[i] = expandedHy;
+      }
+      if (!sweepByStep[i] && effectiveDefaults.sweep) {
+        const defSw = normaliseGuardList(effectiveDefaults.sweep);
+        if (defSw.length > 0) sweepByStep[i] = defSw;
+      }
+      if (completeByStep[i] === undefined && effectiveDefaults.complete !== null && effectiveDefaults.complete !== undefined) {
+        completeByStep[i] = effectiveDefaults.complete;
+      }
+      if (!probeByStep[i] && effectiveDefaults.extras && effectiveDefaults.extras.probe) {
+        const defPr = normaliseGuardList(effectiveDefaults.extras.probe);
+        if (defPr.length > 0) probeByStep[i] = defPr;
+      }
+      if (!fastVerifyByStep[i] && effectiveDefaults.extras && effectiveDefaults.extras.fast_verify) {
+        fastVerifyByStep[i] = String(effectiveDefaults.extras.fast_verify).trim();
+      }
+      if (!assertByStep[i] && effectiveDefaults.extras && effectiveDefaults.extras.assert) {
+        assertByStep[i] = String(effectiveDefaults.extras.assert).trim();
+      }
+      if (!noCollisionByStep[i] && effectiveDefaults.extras && effectiveDefaults.extras.no_collision) {
+        const defNc = normaliseGuardList(effectiveDefaults.extras.no_collision);
+        if (defNc.length > 0) noCollisionByStep[i] = defNc;
+      }
+    }
+    // Normalise array-typed guard maps so syncPlanToSqlite persists them uniformly
+    if (probeByStep[i] && !Array.isArray(probeByStep[i])) probeByStep[i] = normaliseGuardList(probeByStep[i]);
+    if (hygieneByStep[i] && !Array.isArray(hygieneByStep[i])) hygieneByStep[i] = normaliseGuardList(hygieneByStep[i]);
+    if (sweepByStep[i] && !Array.isArray(sweepByStep[i])) sweepByStep[i] = normaliseGuardList(sweepByStep[i]);
+    if (cmdByStep[i] && !Array.isArray(cmdByStep[i])) cmdByStep[i] = normaliseGuardList(cmdByStep[i]);
+    if (noCollisionByStep[i] && !Array.isArray(noCollisionByStep[i])) noCollisionByStep[i] = normaliseGuardList(noCollisionByStep[i]);
   }
 
   const syntheticState = {
@@ -3814,10 +6506,10 @@ function ingestIrOpsToSqlite(workspaceRoot, irSpecOrOps, opts = {}) {
     working_tree_hash: opts.workingTreeHash || specObj.workingTreeHash || specObj.working_tree_hash || null,
     wave_program: opts.waveProgram || specObj.waveProgram || specObj.wave_program || null,
     plan: {
-      plan_path: opts.planPath || specObj.planPath || null,
+      plan_path: opts.planPath || specObj.planPath || specObj.plan_path || null,
       plan_version: '5.0',
       wave_num: opts.waveNum || specObj.waveNum || 1,
-      executor_profile: opts.executorProfile || specObj.executorProfile || 'hydrogen',
+      executor_profile: resolvedProfile,
       working_tree_hash: opts.workingTreeHash || specObj.workingTreeHash || specObj.working_tree_hash || null,
       created_at: opts.createdAt || specObj.createdAt || specObj.created_at || null,
       compiled_patches: Array.isArray(specObj.compiledPatches || specObj.compiled_patches || opts.compiledPatches)
@@ -3826,9 +6518,16 @@ function ingestIrOpsToSqlite(workspaceRoot, irSpecOrOps, opts = {}) {
       steps: stepsArr,
       ir_ops: rawOps,
       step_deps: stepDepsRaw,
-      verify_cmd_by_step: specObj.verifyByStep || opts.verifyByStep || {},
-      step_contracts: specObj.contractByStep || opts.contractByStep || {},
-      step_asserts: specObj.assertByStep || opts.assertByStep || {}
+      verify_cmd_by_step: verifyByStep,
+      step_fast_verify: fastVerifyByStep,
+      step_contracts: contractByStep,
+      step_asserts: assertByStep,
+      step_probes: probeByStep,
+      step_hygiene: hygieneByStep,
+      step_sweeps: sweepByStep,
+      step_cmds: cmdByStep,
+      step_no_collisions: noCollisionByStep,
+      step_complete_flags: completeByStep
     }
   };
 
@@ -5306,7 +8005,7 @@ function loadFileHashCacheForWorkspaceInSqlite(workspaceRoot, opts = {}) {
       SELECT file_path, workspace_hash, size_bytes, mtime_ms, sha256_16, updated_at
       FROM file_hash_cache
       WHERE workspace_hash = ?
-      ORDER BY updated_at DESC, rowid DESC
+      ORDER BY updated_at DESC, file_path DESC
       LIMIT ?
     `).all(wsHash, limit);
     const entries = rows.map(r => ({
@@ -5375,7 +8074,7 @@ function upsertCachedFileHashesInSqlite(workspaceRoot, entries = [], opts = {}) 
         AND file_path NOT IN (
           SELECT file_path FROM file_hash_cache
           WHERE workspace_hash = ?
-          ORDER BY updated_at DESC, rowid DESC
+          ORDER BY updated_at DESC, file_path DESC
           LIMIT ?
         )
     `);
@@ -5467,6 +8166,919 @@ if (pgState && typeof pgState.registerFileHashCacheBackend === 'function') {
   });
 }
 
+function verifyKernelTriggersIntact(opts = {}) {
+  const cfg = typeof opts === 'string' ? { dbPath: opts } : (opts && typeof opts === 'object' ? opts : {});
+  const localDb = !cfg.db;
+  let db = cfg.db || null;
+  if (!db) {
+    const dbPath = getPlansDbPath(cfg.dbPath);
+    if (!dbPath || !fs.existsSync(dbPath)) {
+      return { ok: true, available: false, intact: true, missing: [], altered: [] };
+    }
+    db = openPlansDb({ dbPath, readonly: true });
+  }
+  if (!db) {
+    return { ok: true, available: false, intact: true, missing: [], altered: [] };
+  }
+  try {
+    const coreTbl = db.prepare(
+      "SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'table' AND name IN ('programs', 'steps', 'receipts')"
+    ).get();
+    if (!coreTbl || Number(coreTbl.cnt) === 0) {
+      return { ok: true, available: true, intact: true, uninitialized: true, missing: [], altered: [] };
+    }
+    const trigRows = db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'").all();
+    const trigMap = new Map();
+    for (const r of trigRows) {
+      if (r && r.name) trigMap.set(String(r.name), String(r.sql || ''));
+    }
+    const manifestsReady = hasV4ManifestTables(db);
+    const verRow = db.prepare('PRAGMA user_version').get();
+    const dbVer = verRow ? Number(verRow.user_version) : 0;
+    const isV5Kernel = dbVer >= 5 || hasV5AuditChain(db);
+    const checks = [
+      {
+        name: 'trg_step_require_receipt',
+        validate: (sql) => /ERR_KERNEL_RECEIPT_REQUIRED/i.test(sql) && /r\.step_id\s*=\s*NEW\.step_id/i.test(sql) && !/\br\.step_num\s*=\s*NEW\.step_num\b/i.test(sql)
+      },
+      {
+        name: 'trg_wave_zero_nit_xplan',
+        validate: (sql) => /ERR_KERNEL_OPEN_DEFECTS/i.test(sql) && /d\.status\s*=\s*'OPEN'/i.test(sql)
+      },
+      {
+        name: 'trg_receipts_immutable',
+        validate: (sql) => /ERR_KERNEL_RECEIPTS_IMMUTABLE/i.test(sql) && /\breceipt_sig\b/i.test(sql) && /\bworking_tree_hash\b/i.test(sql) && /\bcreated_at\b/i.test(sql)
+      },
+      {
+        name: 'trg_receipts_step_immutable',
+        validate: (sql) => /ERR_KERNEL_RECEIPTS_IMMUTABLE/i.test(sql) && (
+          manifestsReady
+            ? /EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+steps\s+s\s+WHERE\s+s\.step_id\s*=\s*OLD\.step_id\s*\)/i.test(sql)
+            : /NEW\.step_id\s+IS\s+NOT\s+NULL/i.test(sql)
+        )
+      },
+      {
+        name: 'trg_receipts_no_delete',
+        validate: (sql) => /ERR_KERNEL_RECEIPTS_IMMUTABLE/i.test(sql) && /BEFORE\s+DELETE\s+ON\s+receipts/i.test(sql)
+      }
+    ];
+    if (isV5Kernel) {
+      checks.push(
+        {
+          name: 'trg_step_deps_no_cycle',
+          validate: (sql) => /ERR_KERNEL_DAG_CYCLE/i.test(sql) && /WITH\s+RECURSIVE/i.test(sql) && /BEFORE\s+INSERT\s+ON\s+step_deps/i.test(sql)
+        },
+        {
+          name: 'trg_step_deps_no_update_cycle',
+          validate: (sql) => /ERR_KERNEL_DAG_CYCLE/i.test(sql) && /WITH\s+RECURSIVE/i.test(sql) && /BEFORE\s+UPDATE\s+ON\s+step_deps/i.test(sql)
+        },
+        {
+          name: 'trg_step_deps_satisfied',
+          validate: (sql) => /ERR_KERNEL_UNSATISFIED_DEP/i.test(sql) && /is_stale\s*=\s*1/i.test(sql)
+        },
+        {
+          name: 'trg_audit_chain_no_update',
+          validate: (sql) => /ERR_KERNEL_AUDIT_IMMUTABLE/i.test(sql) && /BEFORE\s+UPDATE\s+ON\s+audit_chain/i.test(sql)
+        },
+        {
+          name: 'trg_audit_chain_no_delete',
+          validate: (sql) => /ERR_KERNEL_AUDIT_IMMUTABLE/i.test(sql) && /BEFORE\s+DELETE\s+ON\s+audit_chain/i.test(sql)
+        }
+      );
+    }
+    const missing = [];
+    const altered = [];
+    for (const chk of checks) {
+      if (!trigMap.has(chk.name)) {
+        missing.push(chk.name);
+        continue;
+      }
+      const sql = trigMap.get(chk.name);
+      if (!chk.validate(sql)) {
+        altered.push(chk.name);
+      }
+    }
+    if (missing.length > 0 || altered.length > 0) {
+      const parts = [];
+      if (missing.length > 0) parts.push(`missing=[${missing.join(', ')}]`);
+      if (altered.length > 0) parts.push(`altered=[${altered.join(', ')}]`);
+      return {
+        ok: false,
+        available: true,
+        intact: false,
+        code: 'BLOCKED_BY_KERNEL_TRIGGER_TAMPERED',
+        missing,
+        altered,
+        detail: `SQLite kernel triggers tampered (${parts.join('; ')}).`
+      };
+    }
+    return { ok: true, available: true, intact: true, missing: [], altered: [] };
+  } catch (err) {
+    return {
+      ok: false,
+      available: true,
+      intact: false,
+      code: 'BLOCKED_BY_KERNEL_TRIGGER_TAMPERED',
+      missing: [],
+      altered: [],
+      detail: String((err && err.message) || err)
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function verifySqliteReceiptHmac(wsKeyOrKeys, receiptRow, opts = {}) {
+  if (!receiptRow || typeof receiptRow !== 'object') return false;
+  if (typeof receiptRow.receipt_sig !== 'string' || !receiptRow.receipt_sig) return false;
+  const rawKeys = Array.isArray(wsKeyOrKeys) ? wsKeyOrKeys : [wsKeyOrKeys];
+  const candidates = [];
+  const addKey = (k) => {
+    if (!k || typeof k !== 'string') return;
+    const norm = k.trim().toLowerCase().replace(/\\/g, '/');
+    if (norm && !candidates.includes(norm)) candidates.push(norm);
+  };
+  for (const k of rawKeys) {
+    addKey(k);
+    if (k && typeof k === 'string') {
+      try { addKey(normaliseWorkspaceRoot(k)); } catch (_) {}
+    }
+  }
+  if (opts && opts.workspaceRoot) addKey(normaliseWorkspaceRoot(opts.workspaceRoot));
+  if (receiptRow.workspace_root) addKey(normaliseWorkspaceRoot(receiptRow.workspace_root));
+  if (opts && Array.isArray(opts.candidateKeys)) {
+    for (const ck of opts.candidateKeys) addKey(ck);
+  }
+  if (candidates.length === 0) return false;
+
+  const status = String(receiptRow.status || '').trim();
+  const exitCode = receiptRow.exit_code !== undefined && receiptRow.exit_code !== null
+    ? Number(receiptRow.exit_code)
+    : ((status === 'VERIFIED_PASS' || status === 'PASS' || status === 'SYNTAX_ONLY') ? 0 : 1);
+  let overrides = [];
+  if (Array.isArray(receiptRow.overrides_used)) {
+    overrides = receiptRow.overrides_used;
+  } else if (typeof receiptRow.overrides_used === 'string' && receiptRow.overrides_used.trim()) {
+    try {
+      const parsedOv = JSON.parse(receiptRow.overrides_used);
+      if (Array.isArray(parsedOv)) overrides = parsedOv;
+    } catch (_) {}
+  }
+  const ts = receiptRow.timestamp !== undefined && receiptRow.timestamp !== null
+    ? String(receiptRow.timestamp).trim()
+    : String(receiptRow.created_at || '').trim();
+  const normReceipt = {
+    ...receiptRow,
+    status,
+    exit_code: exitCode,
+    passed_count: Number(receiptRow.passed_count || 0),
+    failed_count: Number(receiptRow.failed_count || 0),
+    command: String(receiptRow.command || 'default').trim(),
+    working_tree_hash: String(receiptRow.working_tree_hash || ''),
+    overrides_used: overrides,
+    timestamp: ts
+  };
+  for (const key of candidates) {
+    if (pgState.verifyReceiptSignature(key, normReceipt)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function getLatestReceiptFromSqlite(workspaceRoot, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
+  if (!db) return null;
+  try {
+    const rcpTbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'receipts'").get();
+    if (!rcpTbl) return null;
+    const roots = Array.isArray(opts.candidateRoots) && opts.candidateRoots.length > 0
+      ? opts.candidateRoots
+      : [workspaceRoot];
+    const progIds = [];
+    for (const r of roots) {
+      if (!r) continue;
+      const pid = computeProgramId(r);
+      if (!progIds.includes(pid)) progIds.push(pid);
+    }
+    for (const pid of progIds) {
+      const row = prep(db, `
+        SELECT r.*, p.workspace_root
+        FROM receipts r
+        JOIN programs p ON p.program_id = r.program_id
+        WHERE r.program_id = ?
+        ORDER BY r.created_at DESC, r.rowid DESC
+        LIMIT 1
+      `).get(pid);
+      if (row) {
+        return {
+          receipt_id: row.receipt_id,
+          program_id: row.program_id,
+          step_id: row.step_id || null,
+          step_num: Number(row.step_num),
+          status: row.status,
+          exit_code: (row.status === 'VERIFIED_PASS' || row.status === 'PASS' || row.status === 'SYNTAX_ONLY') ? 0 : 1,
+          command: row.command || 'default',
+          passed_count: Number(row.passed_count || 0),
+          failed_count: Number(row.failed_count || 0),
+          working_tree_hash: row.working_tree_hash || '',
+          receipt_sig: row.receipt_sig || '',
+          timestamp: row.created_at || '',
+          created_at: row.created_at || '',
+          workspace_root: row.workspace_root || null,
+          _fromSqlite: true
+        };
+      }
+    }
+    return null;
+  } catch (_) {
+    return null;
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function listOpenDefectsFromSqlite(wsOrOpts = {}, maybeOpts = {}) {
+  const isStr = typeof wsOrOpts === 'string';
+  const opts = isStr ? { ...(maybeOpts || {}), workspaceRoot: wsOrOpts } : (wsOrOpts && typeof wsOrOpts === 'object' ? wsOrOpts : {});
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
+  if (!db) return [];
+  try {
+    const defTbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'defects'").get();
+    if (!defTbl) return [];
+    const filterWsHash = opts.workspaceHash || (opts.workspaceRoot ? computeWorkspaceHash(opts.workspaceRoot) : null);
+    const rows = filterWsHash
+      ? prep(db, `
+          SELECT d.*, p.workspace_root
+          FROM defects d
+          LEFT JOIN programs p ON p.program_id = d.program_id
+          WHERE d.status = 'OPEN' AND d.workspace_hash = ?
+          ORDER BY d.created_at ASC, d.rowid ASC
+        `).all(filterWsHash)
+      : prep(db, `
+          SELECT d.*, p.workspace_root
+          FROM defects d
+          LEFT JOIN programs p ON p.program_id = d.program_id
+          WHERE d.status = 'OPEN'
+          ORDER BY d.created_at ASC, d.rowid ASC
+        `).all();
+    return rows.map(r => ({
+      id: r.defect_id,
+      defect_id: r.defect_id,
+      status: r.status,
+      severity: r.severity,
+      step: r.step_num != null ? Number(r.step_num) : null,
+      step_num: r.step_num != null ? Number(r.step_num) : null,
+      file: r.target_file || null,
+      target_file: r.target_file || null,
+      wave_num: r.wave_num != null ? Number(r.wave_num) : null,
+      summary: r.summary,
+      source: r.source || 'planning-guard',
+      remediation_op_id: r.remediation_op_id || null,
+      resolution: r.resolution || null,
+      workspace_hash: r.workspace_hash,
+      workspace_root: r.workspace_root || null,
+      created_at: r.created_at
+    }));
+  } catch (_) {
+    return [];
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function resolveDefectInSqlite(defectId, opts = {}) {
+  const cleanId = String(defectId || '').trim();
+  if (!cleanId) return { ok: false, available: true, resolved: false, id: cleanId, reason: 'MISSING_ID' };
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb(opts.dbPath);
+  if (!db) return { ok: false, available: false, resolved: false, id: cleanId, reason: 'DB_UNAVAILABLE' };
+  try {
+    const filterWsHash = opts.workspaceHash || (opts.workspaceRoot ? computeWorkspaceHash(opts.workspaceRoot) : null);
+    const existing = filterWsHash
+      ? prep(db, 'SELECT d.*, p.workspace_root FROM defects d LEFT JOIN programs p ON p.program_id = d.program_id WHERE d.defect_id = ? AND d.workspace_hash = ? LIMIT 1').get(cleanId, filterWsHash)
+      : prep(db, 'SELECT d.*, p.workspace_root FROM defects d LEFT JOIN programs p ON p.program_id = d.program_id WHERE d.defect_id = ? LIMIT 1').get(cleanId);
+    if (!existing) {
+      return { ok: true, available: true, resolved: false, id: cleanId, reason: 'NOT_FOUND' };
+    }
+    if (existing.status === 'RESOLVED') {
+      return { ok: true, available: true, resolved: true, id: cleanId, alreadyResolved: true };
+    }
+    const nowIso = new Date().toISOString();
+    const resolution = String(opts.resolution || 'MANUAL_RESOLVE');
+    prep(db, "UPDATE defects SET status = 'RESOLVED', resolution = ?, resolved_at = ? WHERE defect_id = ? AND workspace_hash = ?")
+      .run(resolution, nowIso, cleanId, existing.workspace_hash);
+    const updated = prep(db, 'SELECT * FROM defects WHERE defect_id = ? AND workspace_hash = ?').get(cleanId, existing.workspace_hash);
+    if (updated) {
+      upsertDefectHistoryEntry(db, existing.workspace_hash, { ...updated, workspace_root: existing.workspace_root || null }, nowIso);
+    }
+    return { ok: true, available: true, resolved: true, id: cleanId, alreadyResolved: false };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function saveSprintManifestToSqlite(workspaceRoot, manifest = {}, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb(opts.dbPath);
+  if (!db) return { ok: false, available: false, path: '' };
+  try {
+    if (!hasV4ManifestTables(db)) ensureV4ManifestTables(db);
+    const wsRaw = (manifest && manifest.workspace_root) ? manifest.workspace_root : workspaceRoot;
+    const wsNorm = normaliseWorkspaceRoot(wsRaw);
+    const wsHash = computeWorkspaceHash(wsRaw);
+    const updatedAt = new Date().toISOString();
+    const payload = {
+      ...(manifest && typeof manifest === 'object' ? manifest : {}),
+      workspace_root: (manifest && manifest.workspace_root) || path.resolve(String(wsRaw || '.')),
+      updated_at: updatedAt
+    };
+    if (manifest && typeof manifest === 'object') {
+      manifest.updated_at = updatedAt;
+    }
+    prep(db, `
+      INSERT INTO sprint_manifests (
+        workspace_hash, workspace_root, feature, plan_nonce, manifest_json, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(workspace_hash) DO UPDATE SET
+        workspace_root = excluded.workspace_root,
+        feature = excluded.feature,
+        plan_nonce = excluded.plan_nonce,
+        manifest_json = excluded.manifest_json,
+        updated_at = excluded.updated_at
+    `).run(
+      wsHash,
+      wsNorm,
+      payload.feature ? sanitiseAscii(payload.feature) : null,
+      payload.plan_nonce ? String(payload.plan_nonce) : null,
+      JSON.stringify(payload),
+      updatedAt
+    );
+    return {
+      ok: true,
+      available: true,
+      workspaceHash: wsHash,
+      workspaceRoot: wsNorm,
+      updatedAt,
+      path: `sqlite://sprint_manifests/${wsHash}`
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function readSprintManifestFromSqlite(workspaceRoot, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
+  if (!db) return { ok: false, available: false, found: false, manifest: null };
+  try {
+    if (!hasV4ManifestTables(db)) {
+      return { ok: true, available: true, found: false, manifest: null };
+    }
+    const wsNormLower = normaliseWorkspaceRoot(workspaceRoot).toLowerCase();
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const row = prep(db, `
+      SELECT * FROM sprint_manifests
+      WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
+      LIMIT 1
+    `).get(wsHash, wsNormLower);
+    if (!row || !row.manifest_json) {
+      return { ok: true, available: true, found: false, manifest: null };
+    }
+    const parsed = JSON.parse(row.manifest_json);
+    return {
+      ok: true,
+      available: true,
+      found: true,
+      workspaceHash: row.workspace_hash,
+      workspaceRoot: row.workspace_root,
+      updatedAt: row.updated_at,
+      manifest: parsed
+    };
+  } catch (_) {
+    return { ok: true, available: false, found: false, manifest: null };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function saveWaveManifestToSqlite(workspaceRoot, manifest = {}, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb(opts.dbPath);
+  if (!db) return { ok: false, available: false, path: '' };
+  try {
+    if (!hasV4ManifestTables(db)) ensureV4ManifestTables(db);
+    const wsRaw = (manifest && manifest.workspace_root) ? manifest.workspace_root : workspaceRoot;
+    const wsNorm = normaliseWorkspaceRoot(wsRaw);
+    const wsHash = computeWorkspaceHash(wsRaw);
+    const rawWave = (manifest && (manifest.wave_num !== undefined ? manifest.wave_num : manifest.waveNum)) ?? opts.waveNum ?? 1;
+    const waveNum = Math.max(1, parseInt(rawWave, 10) || 1);
+    const archivedAt = (manifest && manifest.archived_at) || new Date().toISOString();
+    const payload = {
+      ...(manifest && typeof manifest === 'object' ? manifest : {}),
+      workspace_root: (manifest && manifest.workspace_root) || path.resolve(String(wsRaw || '.')),
+      wave_num: waveNum,
+      archived_at: archivedAt
+    };
+    prep(db, `
+      INSERT INTO wave_manifests (
+        workspace_hash, wave_num, workspace_root, plan_nonce, xplan_verdict, manifest_json, archived_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(workspace_hash, wave_num) DO UPDATE SET
+        workspace_root = excluded.workspace_root,
+        plan_nonce = excluded.plan_nonce,
+        xplan_verdict = excluded.xplan_verdict,
+        manifest_json = excluded.manifest_json,
+        archived_at = excluded.archived_at
+    `).run(
+      wsHash,
+      waveNum,
+      wsNorm,
+      payload.plan_nonce ? String(payload.plan_nonce) : null,
+      payload.xplan_verdict ? String(payload.xplan_verdict) : null,
+      JSON.stringify(payload),
+      archivedAt
+    );
+    return {
+      ok: true,
+      available: true,
+      workspaceHash: wsHash,
+      workspaceRoot: wsNorm,
+      waveNum,
+      archivedAt,
+      path: `sqlite://wave_manifests/${wsHash}/wave-${waveNum}`
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function listWaveManifestsFromSqlite(workspaceRoot, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
+  if (!db) return { ok: false, available: false, manifests: [] };
+  try {
+    if (!hasV4ManifestTables(db)) {
+      return { ok: true, available: true, manifests: [] };
+    }
+    const wsNormLower = normaliseWorkspaceRoot(workspaceRoot).toLowerCase();
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const rows = prep(db, `
+      SELECT workspace_hash, wave_num, manifest_json
+      FROM wave_manifests
+      WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
+      ORDER BY wave_num ASC
+    `).all(wsHash, wsNormLower);
+    const manifests = [];
+    for (const r of rows) {
+      try {
+        const parsed = JSON.parse(r.manifest_json);
+        if (parsed && typeof parsed === 'object') {
+          manifests.push({
+            ...parsed,
+            wave_num: Number(parsed.wave_num || r.wave_num),
+            path: `sqlite://wave_manifests/${r.workspace_hash}/wave-${r.wave_num}`
+          });
+        }
+      } catch (_) {}
+    }
+    return { ok: true, available: true, manifests };
+  } catch (_) {
+    return { ok: true, available: false, manifests: [] };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function computeAuditChainEventHash(fields) {
+  const canonical = [
+    String(fields.prev_hash || ''),
+    String(fields.event_id || ''),
+    String(fields.workspace_hash || ''),
+    String(fields.program_id || ''),
+    fields.wave_num != null ? String(fields.wave_num) : '',
+    fields.step_num != null ? String(fields.step_num) : '',
+    String(fields.event_type || ''),
+    String(fields.actor || ''),
+    String(fields.payload_json || ''),
+    String(fields.created_at || '')
+  ].join('|');
+  return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
+}
+
+function appendAuditChainEventInSqlite(workspaceRoot, eventObj = {}, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb(opts.dbPath);
+  if (!db) return { ok: false, available: false };
+  try {
+    if (!hasV5AuditChain(db)) ensureV5AuditChain(db);
+    const ev = (eventObj && typeof eventObj === 'object') ? eventObj : {};
+    const wsNorm = normaliseWorkspaceRoot(workspaceRoot);
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const programId = ev.programId || ev.program_id || computeProgramId(workspaceRoot);
+    const rawWave = ev.waveNum ?? ev.wave_num;
+    const parsedWave = (rawWave !== undefined && rawWave !== null && String(rawWave).trim() !== '') ? Number(rawWave) : NaN;
+    const waveNum = Number.isFinite(parsedWave) ? Math.trunc(parsedWave) : null;
+    const rawStep = ev.stepNum ?? ev.step_num;
+    const parsedStep = (rawStep !== undefined && rawStep !== null && String(rawStep).trim() !== '') ? Number(rawStep) : NaN;
+    const stepNum = Number.isFinite(parsedStep) ? Math.trunc(parsedStep) : null;
+    const eventType = sanitiseAscii(ev.eventType || ev.event_type || 'EVENT').trim() || 'EVENT';
+    const actor = ev.actor != null ? sanitiseAscii(ev.actor).trim() : null;
+    const createdAt = ev.createdAt || ev.created_at || opts.nowIso || new Date().toISOString();
+    const eventId = ev.eventId || ev.event_id || `AUD-${wsHash}-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+    const payloadObj = ev.payload_json != null
+      ? (typeof ev.payload_json === 'string' ? ev.payload_json : JSON.stringify(ev.payload_json))
+      : JSON.stringify(ev.payload !== undefined ? ev.payload : {});
+
+    let insertedSeq = 0;
+    let prevHash = AUDIT_CHAIN_GENESIS_HASH;
+    let eventHash = '';
+    const runAppend = () => {
+      const lastRow = prep(db, `
+        SELECT seq, event_hash
+        FROM audit_chain
+        WHERE workspace_hash = ?
+        ORDER BY seq DESC
+        LIMIT 1
+      `).get(wsHash);
+      prevHash = (lastRow && lastRow.event_hash) ? String(lastRow.event_hash) : AUDIT_CHAIN_GENESIS_HASH;
+      eventHash = computeAuditChainEventHash({
+        prev_hash: prevHash,
+        event_id: eventId,
+        workspace_hash: wsHash,
+        program_id: programId,
+        wave_num: waveNum,
+        step_num: stepNum,
+        event_type: eventType,
+        actor,
+        payload_json: payloadObj,
+        created_at: createdAt
+      });
+      const ins = prep(db, `
+        INSERT INTO audit_chain (
+          event_id, workspace_hash, workspace_root, program_id, wave_num, step_num,
+          event_type, actor, payload_json, prev_hash, event_hash, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        eventId, wsHash, wsNorm, programId, waveNum, stepNum,
+        eventType, actor, payloadObj, prevHash, eventHash, createdAt
+      );
+      insertedSeq = Number(ins && ins.lastInsertRowid) || 0;
+    };
+
+    if (localDb) {
+      db.exec('BEGIN IMMEDIATE;');
+      try {
+        runAppend();
+        db.exec('COMMIT;');
+      } catch (txErr) {
+        try { db.exec('ROLLBACK;'); } catch (_) {}
+        throw txErr;
+      }
+    } else {
+      runAppend();
+    }
+
+    return {
+      ok: true,
+      available: true,
+      seq: insertedSeq,
+      eventId,
+      workspaceHash: wsHash,
+      eventType,
+      prevHash,
+      eventHash,
+      createdAt
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function verifyAuditChainInSqlite(workspaceRoot, opts = {}) {
+  const cfg = (opts && typeof opts === 'object') ? opts : {};
+  const localDb = !cfg.db;
+  let db = cfg.db || null;
+  if (!db) {
+    const dbPath = getPlansDbPath(cfg.dbPath);
+    if (!dbPath || !fs.existsSync(dbPath)) {
+      return { ok: true, available: false, intact: true, checkedCount: 0, brokenEvents: [], tailHash: null };
+    }
+    db = openPlansDb({ dbPath, readonly: true });
+  }
+  if (!db) {
+    return { ok: true, available: false, intact: true, checkedCount: 0, brokenEvents: [], tailHash: null };
+  }
+  try {
+    const tbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'audit_chain'").get();
+    if (!tbl) {
+      return { ok: true, available: true, intact: true, uninitialized: true, checkedCount: 0, brokenEvents: [], tailHash: null };
+    }
+    const useAll = cfg.allWorkspaces === true || !workspaceRoot;
+    const filterWsHash = useAll ? null : computeWorkspaceHash(workspaceRoot);
+    const rows = filterWsHash
+      ? prep(db, 'SELECT * FROM audit_chain WHERE workspace_hash = ? ORDER BY seq ASC').all(filterWsHash)
+      : prep(db, 'SELECT * FROM audit_chain ORDER BY workspace_hash ASC, seq ASC').all();
+
+    const prevByWs = new Map();
+    const brokenEvents = [];
+    let tailHash = null;
+
+    for (const r of rows) {
+      const wsKey = String(r.workspace_hash || '');
+      const expectedPrev = prevByWs.has(wsKey) ? prevByWs.get(wsKey) : AUDIT_CHAIN_GENESIS_HASH;
+      if (String(r.prev_hash || '') !== expectedPrev) {
+        brokenEvents.push({
+          seq: Number(r.seq),
+          event_id: r.event_id,
+          workspace_hash: wsKey,
+          reason: 'PREV_HASH_MISMATCH',
+          expectedPrev,
+          actualPrev: r.prev_hash
+        });
+      }
+      const expectedHash = computeAuditChainEventHash(r);
+      if (String(r.event_hash || '') !== expectedHash) {
+        brokenEvents.push({
+          seq: Number(r.seq),
+          event_id: r.event_id,
+          workspace_hash: wsKey,
+          reason: 'EVENT_HASH_MISMATCH',
+          expectedHash,
+          actualHash: r.event_hash
+        });
+      }
+      prevByWs.set(wsKey, String(r.event_hash || ''));
+      tailHash = String(r.event_hash || '');
+    }
+
+    if (brokenEvents.length > 0) {
+      const first = brokenEvents[0];
+      return {
+        ok: false,
+        available: true,
+        intact: false,
+        code: 'BLOCKED_BY_AUDIT_CHAIN_TAMPERED',
+        workspaceHash: filterWsHash,
+        checkedCount: rows.length,
+        tailHash,
+        brokenEvents,
+        detail: `SQLite audit_chain integrity failure (${brokenEvents.length} broken event(s), first seq=${first.seq} ${first.reason}).`
+      };
+    }
+
+    return {
+      ok: true,
+      available: true,
+      intact: true,
+      workspaceHash: filterWsHash,
+      checkedCount: rows.length,
+      tailHash,
+      brokenEvents: []
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      available: true,
+      intact: false,
+      code: 'BLOCKED_BY_AUDIT_CHAIN_TAMPERED',
+      checkedCount: 0,
+      brokenEvents: [],
+      detail: String((err && err.message) || err)
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function buildCoreStrictRebuildSpecs() {
+  return [
+    {
+      name: 'programs',
+      colSpecs: [
+        { name: 'program_id', expr: () => 'CAST(program_id AS TEXT)' },
+        { name: 'workspace_hash', expr: () => 'CAST(workspace_hash AS TEXT)' },
+        { name: 'workspace_root', expr: () => "COALESCE(CAST(workspace_root AS TEXT), '')" },
+        { name: 'feature', expr: () => "COALESCE(CAST(feature AS TEXT), 'Untitled Blueprint')" },
+        { name: 'plan_path', expr: (c) => c.has('plan_path') ? 'CAST(plan_path AS TEXT)' : 'NULL' },
+        { name: 'plan_view_path', expr: (c) => c.has('plan_view_path') ? 'CAST(plan_view_path AS TEXT)' : 'NULL' },
+        { name: 'plan_nonce', expr: (c) => c.has('plan_nonce') ? 'CAST(plan_nonce AS TEXT)' : 'NULL' },
+        { name: 'plan_version', expr: (c) => c.has('plan_version') ? "COALESCE(CAST(plan_version AS TEXT), '4.2')" : "'4.2'" },
+        { name: 'executor_profile', expr: (c) => c.has('executor_profile') ? "CASE WHEN LOWER(COALESCE(CAST(executor_profile AS TEXT), 'hydrogen')) = 'neon_high' THEN 'neon_high' ELSE 'hydrogen' END" : "'hydrogen'" },
+        { name: 'working_tree_hash', expr: (c) => c.has('working_tree_hash') ? 'CAST(working_tree_hash AS TEXT)' : 'NULL' },
+        { name: 'workflow_phase', expr: (c) => c.has('workflow_phase') ? "CASE WHEN UPPER(CAST(workflow_phase AS TEXT)) IN ('DISCUSSION','PLAN_LOCKED','CCPLAN_PASSED','AWAITING_APPROVAL','EXECUTING','SELF_HEAL_RETRY','STEP_FAILED','ROLLED_BACK','CROSS_FAMILY_PAUSE','AWAITING_XPLAN','XPLAN_REMEDIATE','XPLAN_PASSED','FAILED') THEN UPPER(CAST(workflow_phase AS TEXT)) ELSE 'PLAN_LOCKED' END" : "'PLAN_LOCKED'" },
+        { name: 'active_wave', expr: (c) => c.has('active_wave') ? 'CAST(COALESCE(active_wave, 1) AS INTEGER)' : '1' },
+        { name: 'created_at', expr: (c) => c.has('created_at') ? "COALESCE(CAST(created_at AS TEXT), datetime('now'))" : "datetime('now')" },
+        { name: 'updated_at', expr: (c) => c.has('updated_at') ? "COALESCE(CAST(updated_at AS TEXT), datetime('now'))" : "datetime('now')" }
+      ],
+      ddl: (t) => `
+        CREATE TABLE ${t} (
+          program_id TEXT PRIMARY KEY,
+          workspace_hash TEXT NOT NULL UNIQUE,
+          workspace_root TEXT NOT NULL,
+          feature TEXT NOT NULL,
+          plan_path TEXT,
+          plan_view_path TEXT,
+          plan_nonce TEXT,
+          plan_version TEXT DEFAULT '4.2',
+          executor_profile TEXT DEFAULT 'hydrogen' CHECK (executor_profile IN ('hydrogen', 'neon_high')),
+          working_tree_hash TEXT,
+          workflow_phase TEXT DEFAULT 'PLAN_LOCKED' CHECK (workflow_phase IN ('DISCUSSION', 'PLAN_LOCKED', 'CCPLAN_PASSED', 'AWAITING_APPROVAL', 'EXECUTING', 'SELF_HEAL_RETRY', 'STEP_FAILED', 'ROLLED_BACK', 'CROSS_FAMILY_PAUSE', 'AWAITING_XPLAN', 'XPLAN_REMEDIATE', 'XPLAN_PASSED', 'FAILED')),
+          active_wave INTEGER DEFAULT 1,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT
+      `,
+      postIndexSql: ''
+    },
+    {
+      name: 'waves',
+      colSpecs: [
+        { name: 'wave_id', expr: () => 'CAST(wave_id AS TEXT)' },
+        { name: 'program_id', expr: () => 'CAST(program_id AS TEXT)' },
+        { name: 'wave_num', expr: () => 'CAST(COALESCE(wave_num, 1) AS INTEGER)' },
+        { name: 'label', expr: (c) => c.has('label') ? "COALESCE(CAST(label AS TEXT), 'Wave')" : "'Wave'" },
+        { name: 'status', expr: (c) => c.has('status') ? "CASE WHEN UPPER(CAST(status AS TEXT)) IN ('PENDING','ACTIVE','REMEDIATING','EXECUTED_UNAUDITED','XPLAN_PASSED','FAILED','SKIPPED') THEN UPPER(CAST(status AS TEXT)) ELSE 'PENDING' END" : "'PENDING'" },
+        { name: 'remediation_pass_count', expr: (c) => c.has('remediation_pass_count') ? 'CAST(COALESCE(remediation_pass_count, 0) AS INTEGER)' : '0' },
+        { name: 'plan_path', expr: (c) => c.has('plan_path') ? 'CAST(plan_path AS TEXT)' : 'NULL' },
+        { name: 'plan_nonce', expr: (c) => c.has('plan_nonce') ? 'CAST(plan_nonce AS TEXT)' : 'NULL' },
+        { name: 'conversation_id', expr: (c) => c.has('conversation_id') ? 'CAST(conversation_id AS TEXT)' : 'NULL' },
+        { name: 'updated_at', expr: (c) => c.has('updated_at') ? "COALESCE(CAST(updated_at AS TEXT), datetime('now'))" : "datetime('now')" }
+      ],
+      ddl: (t) => `
+        CREATE TABLE ${t} (
+          wave_id TEXT PRIMARY KEY,
+          program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE,
+          wave_num INTEGER NOT NULL,
+          label TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'ACTIVE', 'REMEDIATING', 'EXECUTED_UNAUDITED', 'XPLAN_PASSED', 'FAILED', 'SKIPPED')),
+          remediation_pass_count INTEGER NOT NULL DEFAULT 0,
+          plan_path TEXT,
+          plan_nonce TEXT,
+          conversation_id TEXT,
+          updated_at TEXT NOT NULL,
+          UNIQUE(program_id, wave_num)
+        ) STRICT
+      `,
+      postIndexSql: 'CREATE INDEX IF NOT EXISTS idx_waves_program ON waves(program_id, wave_num);'
+    },
+    {
+      name: 'steps',
+      colSpecs: [
+        { name: 'step_id', expr: () => 'CAST(step_id AS TEXT)' },
+        { name: 'wave_id', expr: () => 'CAST(wave_id AS TEXT)' },
+        { name: 'program_id', expr: () => 'CAST(program_id AS TEXT)' },
+        { name: 'step_num', expr: () => 'CAST(COALESCE(step_num, 1) AS INTEGER)' },
+        { name: 'title', expr: (c) => c.has('title') ? "COALESCE(CAST(title AS TEXT), 'Step')" : "'Step'" },
+        { name: 'model_tier', expr: (c) => c.has('model_tier') ? "CASE WHEN UPPER(COALESCE(CAST(model_tier AS TEXT), 'HYDROGEN_HIGH')) IN ('HYDROGEN','NEON','HYDROGEN_HIGH','HYDROGEN_XHIGH','NEON_HIGH','NEON_XHIGH') THEN UPPER(CAST(model_tier AS TEXT)) ELSE 'HYDROGEN_HIGH' END" : "'HYDROGEN_HIGH'" },
+        { name: 'status', expr: (c) => c.has('status') ? "CASE WHEN UPPER(COALESCE(CAST(status AS TEXT), 'PENDING')) IN ('PENDING','IN_PROGRESS','COMPLETED','FAILED','SKIPPED') THEN UPPER(CAST(status AS TEXT)) ELSE 'PENDING' END" : "'PENDING'" },
+        { name: 'require_receipt', expr: (c) => c.has('require_receipt') ? 'CASE WHEN CAST(COALESCE(require_receipt, 0) AS INTEGER) = 1 THEN 1 ELSE 0 END' : '0' },
+        { name: 'tree_hash_after', expr: (c) => c.has('tree_hash_after') ? 'CAST(tree_hash_after AS TEXT)' : 'NULL' },
+        { name: 'verify_cmd', expr: (c) => c.has('verify_cmd') ? 'CAST(verify_cmd AS TEXT)' : 'NULL' },
+        { name: 'fast_verify_cmd', expr: (c) => c.has('fast_verify_cmd') ? 'CAST(fast_verify_cmd AS TEXT)' : 'NULL' },
+        { name: 'contract_text', expr: (c) => c.has('contract_text') ? 'CAST(contract_text AS TEXT)' : 'NULL' },
+        { name: 'assert_text', expr: (c) => c.has('assert_text') ? 'CAST(assert_text AS TEXT)' : 'NULL' },
+        { name: 'probe_text', expr: (c) => c.has('probe_text') ? 'CAST(probe_text AS TEXT)' : 'NULL' },
+        { name: 'hygiene_text', expr: (c) => c.has('hygiene_text') ? 'CAST(hygiene_text AS TEXT)' : 'NULL' },
+        { name: 'sweep_text', expr: (c) => c.has('sweep_text') ? 'CAST(sweep_text AS TEXT)' : 'NULL' },
+        { name: 'complete_flags_json', expr: (c) => c.has('complete_flags_json') ? 'CAST(complete_flags_json AS TEXT)' : 'NULL' },
+        { name: 'cmds_json', expr: (c) => c.has('cmds_json') ? 'CAST(cmds_json AS TEXT)' : 'NULL' },
+        { name: 'is_stale', expr: (c) => c.has('is_stale') ? 'CASE WHEN CAST(COALESCE(is_stale, 0) AS INTEGER) = 1 THEN 1 ELSE 0 END' : '0' },
+        { name: 'stale_reason', expr: (c) => c.has('stale_reason') ? 'CAST(stale_reason AS TEXT)' : 'NULL' },
+        { name: 'summary', expr: (c) => c.has('summary') ? 'CAST(summary AS TEXT)' : 'NULL' },
+        { name: 'completed_at', expr: (c) => c.has('completed_at') ? 'CAST(completed_at AS TEXT)' : 'NULL' }
+      ],
+      ddl: (t) => `
+        CREATE TABLE ${t} (
+          step_id TEXT PRIMARY KEY,
+          wave_id TEXT NOT NULL REFERENCES waves(wave_id) ON DELETE CASCADE,
+          program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE,
+          step_num INTEGER NOT NULL,
+          title TEXT NOT NULL,
+          model_tier TEXT NOT NULL DEFAULT 'HYDROGEN_HIGH' CHECK (model_tier IN ('HYDROGEN', 'NEON', 'HYDROGEN_HIGH', 'HYDROGEN_XHIGH', 'NEON_HIGH', 'NEON_XHIGH')),
+          status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'IN_PROGRESS', 'COMPLETED', 'FAILED', 'SKIPPED')),
+          require_receipt INTEGER NOT NULL DEFAULT 0 CHECK (require_receipt IN (0, 1)),
+          tree_hash_after TEXT,
+          verify_cmd TEXT,
+          fast_verify_cmd TEXT,
+          contract_text TEXT,
+          assert_text TEXT,
+          probe_text TEXT,
+          hygiene_text TEXT,
+          sweep_text TEXT,
+          complete_flags_json TEXT,
+          cmds_json TEXT,
+          is_stale INTEGER NOT NULL DEFAULT 0 CHECK (is_stale IN (0, 1)),
+          stale_reason TEXT,
+          summary TEXT,
+          completed_at TEXT,
+          UNIQUE(wave_id, step_num)
+        ) STRICT
+      `,
+      postIndexSql: 'CREATE INDEX IF NOT EXISTS idx_steps_wave ON steps(wave_id, step_num);'
+    },
+    {
+      name: 'ops',
+      colSpecs: [
+        { name: 'op_id', expr: () => 'CAST(op_id AS TEXT)' },
+        { name: 'step_id', expr: () => 'CAST(step_id AS TEXT)' },
+        { name: 'program_id', expr: () => 'CAST(program_id AS TEXT)' },
+        { name: 'op_code', expr: (c) => c.has('op_code') ? "COALESCE(CAST(op_code AS TEXT), 'OP_1.1')" : "'OP_1.1'" },
+        { name: 'verb', expr: (c) => c.has('verb') ? "CASE WHEN UPPER(CAST(verb AS TEXT)) IN ('EDIT','WRITE','CREATE','DELETE') THEN UPPER(CAST(verb AS TEXT)) ELSE 'EDIT' END" : "'EDIT'" },
+        { name: 'target_file', expr: (c) => c.has('target_file') ? "COALESCE(CAST(target_file AS TEXT), '')" : "''" },
+        { name: 'start_line', expr: (c) => c.has('start_line') ? "CASE WHEN start_line IS NULL OR typeof(start_line) = 'null' THEN NULL ELSE CAST(start_line AS INTEGER) END" : 'NULL' },
+        { name: 'end_line', expr: (c) => c.has('end_line') ? "CASE WHEN end_line IS NULL OR typeof(end_line) = 'null' THEN NULL ELSE CAST(end_line AS INTEGER) END" : 'NULL' },
+        { name: 'anchor_text', expr: (c) => c.has('anchor_text') ? 'CAST(anchor_text AS TEXT)' : 'NULL' },
+        { name: 'spec_text', expr: (c) => c.has('spec_text') ? 'CAST(spec_text AS TEXT)' : 'NULL' },
+        { name: 'expected_sha256', expr: (c) => c.has('expected_sha256') ? 'CAST(expected_sha256 AS TEXT)' : 'NULL' },
+        { name: 'patch_blob_hash', expr: (c) => c.has('patch_blob_hash') ? 'CAST(patch_blob_hash AS TEXT)' : 'NULL' },
+        { name: 'status', expr: (c) => c.has('status') ? "CASE WHEN UPPER(COALESCE(CAST(status AS TEXT), 'PENDING')) IN ('PENDING','IN_PROGRESS','COMPLETED','FAILED','SKIPPED') THEN UPPER(CAST(status AS TEXT)) ELSE 'PENDING' END" : "'PENDING'" }
+      ],
+      ddl: (t) => `
+        CREATE TABLE ${t} (
+          op_id TEXT PRIMARY KEY,
+          step_id TEXT NOT NULL REFERENCES steps(step_id) ON DELETE CASCADE,
+          program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE,
+          op_code TEXT NOT NULL,
+          verb TEXT NOT NULL CHECK (verb IN ('EDIT', 'WRITE', 'CREATE', 'DELETE')),
+          target_file TEXT NOT NULL,
+          start_line INTEGER,
+          end_line INTEGER,
+          anchor_text TEXT,
+          spec_text TEXT,
+          expected_sha256 TEXT,
+          patch_blob_hash TEXT,
+          status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'IN_PROGRESS', 'COMPLETED', 'FAILED', 'SKIPPED'))
+        ) STRICT
+      `,
+      postIndexSql: 'CREATE INDEX IF NOT EXISTS idx_ops_step ON ops(step_id);'
+    },
+    {
+      name: 'step_companions',
+      colSpecs: [
+        { name: 'companion_id', expr: () => 'CAST(companion_id AS TEXT)' },
+        { name: 'step_id', expr: () => 'CAST(step_id AS TEXT)' },
+        { name: 'program_id', expr: () => 'CAST(program_id AS TEXT)' },
+        { name: 'companion_file', expr: (c) => c.has('companion_file') ? "COALESCE(CAST(companion_file AS TEXT), '')" : "''" },
+        { name: 'companion_kind', expr: (c) => c.has('companion_kind') ? "CASE WHEN UPPER(COALESCE(CAST(companion_kind AS TEXT), 'AUTO')) IN ('AUTO','MINIFIED_BUNDLE','PACKAGE_CHECKSUMS','CMD_CHECKSUMS') THEN UPPER(CAST(companion_kind AS TEXT)) ELSE 'AUTO' END" : "'AUTO'" },
+        { name: 'source_file', expr: (c) => c.has('source_file') ? 'CAST(source_file AS TEXT)' : 'NULL' }
+      ],
+      ddl: (t) => `
+        CREATE TABLE ${t} (
+          companion_id TEXT PRIMARY KEY,
+          step_id TEXT NOT NULL REFERENCES steps(step_id) ON DELETE CASCADE,
+          program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE,
+          companion_file TEXT NOT NULL,
+          companion_kind TEXT NOT NULL DEFAULT 'AUTO' CHECK (companion_kind IN ('AUTO', 'MINIFIED_BUNDLE', 'PACKAGE_CHECKSUMS', 'CMD_CHECKSUMS')),
+          source_file TEXT,
+          UNIQUE(step_id, companion_file)
+        ) STRICT
+      `,
+      postIndexSql: 'CREATE INDEX IF NOT EXISTS idx_companions_step ON step_companions(step_id);'
+    },
+    {
+      name: 'defects',
+      colSpecs: [
+        { name: 'defect_id', expr: () => 'CAST(defect_id AS TEXT)' },
+        { name: 'program_id', expr: () => 'CAST(program_id AS TEXT)' },
+        { name: 'workspace_hash', expr: () => "COALESCE(CAST(workspace_hash AS TEXT), '')" },
+        { name: 'severity', expr: (c) => c.has('severity') ? "CASE WHEN UPPER(COALESCE(CAST(severity AS TEXT), 'P1')) IN ('P0','P1','P2') THEN UPPER(CAST(severity AS TEXT)) ELSE 'P1' END" : "'P1'" },
+        { name: 'status', expr: (c) => c.has('status') ? "CASE WHEN UPPER(COALESCE(CAST(status AS TEXT), 'OPEN')) IN ('OPEN','RESOLVED','WONTFIX') THEN UPPER(CAST(status AS TEXT)) ELSE 'OPEN' END" : "'OPEN'" },
+        { name: 'wave_num', expr: (c) => c.has('wave_num') ? "CASE WHEN wave_num IS NULL OR typeof(wave_num) = 'null' THEN NULL ELSE CAST(wave_num AS INTEGER) END" : 'NULL' },
+        { name: 'step_num', expr: (c) => c.has('step_num') ? "CASE WHEN step_num IS NULL OR typeof(step_num) = 'null' THEN NULL ELSE CAST(step_num AS INTEGER) END" : 'NULL' },
+        { name: 'target_file', expr: (c) => c.has('target_file') ? 'CAST(target_file AS TEXT)' : 'NULL' },
+        { name: 'summary', expr: (c) => c.has('summary') ? "COALESCE(CAST(summary AS TEXT), '')" : "''" },
+        { name: 'source', expr: (c) => c.has('source') ? "COALESCE(CAST(source AS TEXT), 'planning-guard')" : "'planning-guard'" },
+        { name: 'remediation_op_id', expr: (c) => c.has('remediation_op_id') ? 'CAST(remediation_op_id AS TEXT)' : 'NULL' },
+        { name: 'resolution', expr: (c) => c.has('resolution') ? 'CAST(resolution AS TEXT)' : 'NULL' },
+        { name: 'created_at', expr: (c) => c.has('created_at') ? "COALESCE(CAST(created_at AS TEXT), datetime('now'))" : "datetime('now')" },
+        { name: 'resolved_at', expr: (c) => c.has('resolved_at') ? 'CAST(resolved_at AS TEXT)' : 'NULL' }
+      ],
+      ddl: (t) => `
+        CREATE TABLE ${t} (
+          defect_id TEXT PRIMARY KEY,
+          program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE,
+          workspace_hash TEXT NOT NULL,
+          severity TEXT NOT NULL DEFAULT 'P1' CHECK (severity IN ('P0', 'P1', 'P2')),
+          status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'RESOLVED', 'WONTFIX')),
+          wave_num INTEGER,
+          step_num INTEGER,
+          target_file TEXT,
+          summary TEXT NOT NULL,
+          source TEXT DEFAULT 'planning-guard',
+          remediation_op_id TEXT REFERENCES ops(op_id) ON DELETE SET NULL,
+          resolution TEXT,
+          created_at TEXT NOT NULL,
+          resolved_at TEXT
+        ) STRICT
+      `,
+      postIndexSql: 'CREATE INDEX IF NOT EXISTS idx_defects_ws_status ON defects(workspace_hash, status);'
+    }
+  ];
+}
+
 module.exports = {
   PLANS_DB_SCHEMA_VERSION,
   SHARED_ADVERSARIAL_DOM_AUDIT_VIEWPORTS,
@@ -5487,21 +9099,35 @@ module.exports = {
   countOpenDefectsInSqlite,
   markStepStatusInSqlite,
   markWaveStatusInSqlite,
+  syncWaveProgramToSqlite,
   captureStepSnapshotsToSqlite,
   restoreStepSnapshotsFromSqlite,
+  rollbackToStepInSqlite,
   auditPlanCollisionsInSqlite,
   hasSliceInCache,
   recordSliceInCache,
   clearSliceCacheInSqlite,
   recordReceiptInSqlite,
+  gcOrphanIrBlobsInSqlite,
   cleanupCompletedJob,
+  purgeSyntheticTestWorkspacesInSqlite,
   saveWorkspaceStateToSqlite,
   loadWorkspaceStateFromSqlite,
+  loadWorkspaceHudFromSqlite,
   detectStepCyclesInSqlite,
   invalidateDownstreamStepsInSqlite,
   getReadyStepsInSqlite,
+  getDagScheduleInSqlite,
   queryHistoricalDefectMemory,
   queryCrossMcpEncyclopediaAttach,
+  ensureV5SqliteNativePlanningTables,
+  upsertWorkspaceDefaultsInSqlite,
+  getWorkspaceDefaultsInSqlite,
+  recordVerifyTimingInSqlite,
+  getAdaptiveVerifyTimeoutMs,
+  savePlanDraftInSqlite,
+  loadPlanDraftFromSqlite,
+  deletePlanDraftFromSqlite,
   ingestIrOpsToSqlite,
   recordJobMetricsInSqlite,
   queryJobMetricsInSqlite,
@@ -5527,5 +9153,16 @@ module.exports = {
   buildPrecisionBrowserPlanInSqlite,
   loadFileHashCacheForWorkspaceInSqlite,
   upsertCachedFileHashesInSqlite,
-  invalidateFileHashCacheInSqlite
+  invalidateFileHashCacheInSqlite,
+  verifyKernelTriggersIntact,
+  appendAuditChainEventInSqlite,
+  verifyAuditChainInSqlite,
+  verifySqliteReceiptHmac,
+  getLatestReceiptFromSqlite,
+  listOpenDefectsFromSqlite,
+  resolveDefectInSqlite,
+  saveSprintManifestToSqlite,
+  readSprintManifestFromSqlite,
+  saveWaveManifestToSqlite,
+  listWaveManifestsFromSqlite
 };

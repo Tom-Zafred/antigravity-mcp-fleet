@@ -17,7 +17,7 @@ const http = require('node:http');
 const https = require('node:https');
 const readline = require('node:readline');
 const crypto = require('node:crypto');
-const { execSync, spawnSync } = require('node:child_process');
+const { execSync, execFileSync, spawnSync } = require('node:child_process');
 
 const SERVER_NAME = 'workbench-guard';
 const FRIENDLY_NAME = 'Workbench Guard';
@@ -128,6 +128,16 @@ function refreshMcpServers(options = {}) {
   });
 }
 
+function isTargetDaemonCmd(cmdLine, serverDir) {
+  if (!cmdLine || !serverDir) return false;
+  const normCmd = String(cmdLine).replace(/\\/g, '/').toLowerCase();
+  const normDir = path.normalize(String(serverDir)).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  if (!normDir) return false;
+  if (normCmd.includes('install.js') || normCmd.includes('uninstall.js') || normCmd.includes('verify.js')) return false;
+  if (normCmd.includes('--version') || normCmd.includes('--status')) return false;
+  return normCmd.includes(`${normDir}/server.js`);
+}
+
 function terminateTargetProcesses(serverName, serverDir) {
   const killedPids = [];
   if (process.platform === 'win32') {
@@ -159,10 +169,7 @@ function terminateTargetProcesses(serverName, serverDir) {
           const pid = parseInt(match[2], 10);
           if (pid === process.pid) continue;
 
-          const isTarget = cmdLine.includes(serverName.toLowerCase()) ||
-            (serverDir && cmdLine.includes(serverDir.toLowerCase()));
-
-          if (isTarget && !cmdLine.includes('install.js') && !cmdLine.includes('uninstall.js')) {
+          if (isTargetDaemonCmd(cmdLine, serverDir)) {
             try { process.kill(pid, 'SIGTERM'); } catch (_) {}
             try {
               execSync(`taskkill /F /PID ${pid}`, { stdio: 'ignore' });
@@ -176,10 +183,13 @@ function terminateTargetProcesses(serverName, serverDir) {
     } catch (_) {}
   } else {
     try {
-      const pgrep = execSync(`pgrep -f "${serverName}"`, { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] });
-      const pids = pgrep.split(/\s+/).map(p => parseInt(p.trim(), 10)).filter(Boolean);
-      for (const pid of pids) {
-        if (pid === process.pid) continue;
+      const psOut = execFileSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] });
+      for (const line of psOut.split(/\r?\n/)) {
+        const m = line.trim().match(/^(\d+)\s+(.+)$/);
+        if (!m) continue;
+        const pid = parseInt(m[1], 10);
+        const cmdLine = m[2];
+        if (!pid || pid === process.pid || !isTargetDaemonCmd(cmdLine, serverDir)) continue;
         try {
           process.kill(pid, 'SIGTERM');
           killedPids.push(pid);
@@ -206,6 +216,9 @@ function askConfirmation(question, defaultYes = false) {
     let cleanup = () => {};
 
     if (!process.stdin.isTTY) {
+      if (process.env.AGY_FORCE_CONIN !== '1') {
+        return resolve(false);
+      }
       try {
         const ttyPath = process.platform === 'win32' ? '\\\\.\\CONIN$' : '/dev/tty';
         const fd = fs.openSync(ttyPath, 'r');
@@ -315,7 +328,7 @@ async function main() {
   const _corpMail = 'https://biobanking.co.uk/contact';
   if (!isForceYes) {
     console.log('================================================================');
-    console.log('           ⚖️ LEGAL NOTICE & WARRANTY DISCLAIMER');
+    console.log('           \u2696\uFE0F LEGAL NOTICE & WARRANTY DISCLAIMER');
     console.log('================================================================');
     console.log('Author: Tom Zafred | Research Sponsor: Biomed Systems Limited (UK)');
     console.log('Licence: MIT Open-Source Licence (OSI-Standard)');
@@ -342,14 +355,14 @@ async function main() {
       false
     );
     if (!confirmed) {
-      console.log('\n❌ Installation cancelled by operator. Zero files modified.\n');
+      console.log('\n\u274C Installation cancelled by operator. Zero files modified.\n');
       return;
     }
   }
 
   const home = process.env.USERPROFILE || process.env.HOME || '';
   if (!home) {
-    console.error('❌ Error: Unable to resolve user home directory.');
+    console.error('\u274C Error: Unable to resolve user home directory.');
     process.exit(1);
   }
 
@@ -464,38 +477,38 @@ async function main() {
   // 4b. Live Antigravity Language Server Refresh (Loopback-Guarded + Timeout Socket Destroy)
   const refreshRes = await refreshMcpServers({ home, serverName: SERVER_NAME });
   if (refreshRes && refreshRes.refreshed) {
-    console.log(`  ✓ Notified live Antigravity Language Server (RefreshMcpServers HTTP ${refreshRes.statusCode})`);
+    console.log(`  \u2713 Notified live Antigravity Language Server (RefreshMcpServers HTTP ${refreshRes.statusCode})`);
   }
 
   console.log('\n================================================================');
-  console.log(`       🎉 ${FRIENDLY_NAME.toUpperCase()} INSTALLED & OPERATIONAL!`);
+  console.log(`       \u{1F389} ${FRIENDLY_NAME.toUpperCase()} INSTALLED & OPERATIONAL!`);
   console.log('================================================================');
-  console.log('\nOperational Features (v1.11.0 · 27 Tools):');
-  console.log('  • workbench_extract_signatures: Sub-3ms polyglot AST-lite symbol extraction (< 300 tokens).');
-  console.log('  • workbench_get_symbol_body / replace: Surgical function body extraction & safe syntax replacement.');
-  console.log('  • workbench_analyze_impact: Cross-file symbol dependency mapping and 0-100 Refactoring Risk Score.');
-  console.log('  • workbench_find_duplicates: Comment-insensitive FNV-1a duplicity detection.');
-  console.log('  • workbench_fast_search: Sub-50ms multi-threaded ripgrep (rg) with sub-0.05ms LRU caching.');
-  console.log('  • workbench_verify_compiler_gate: 30s timeout-guarded MSBuild/dotnet/tsc/cargo compiler gates.');
-  console.log('  • workbench_verify_pre_commit_gate: 1-Call diff-scoped pre-commit pipeline (syntax, compile, secrets).');
-  console.log('  • workbench_inspect_changes: High-performance Git/SVN working directory diff inspection.');
-  console.log('  • workbench_map_dependencies: Static import/require dependency graph generator with cycle detection.');
-  console.log('  • workbench_run_tests: Zero-dependency test runner with terse compact_pass receipts and timeout enforcement.');
-  console.log('  • workbench_xplan_audit: 1-Call deterministic post-sprint diff audit with cumulative all_waves multi-wave regression checking.');
-  console.log('  • workbench_encyclopedia_query / learn / gaps: Sub-0.5ms built-in node:sqlite 3-Zoom sovereign encyclopaedia.');
+  console.log('\nOperational Features (v1.12.0 \u00B7 27 Tools):');
+  console.log('  \u2022 workbench_extract_signatures: Sub-3ms polyglot AST-lite symbol extraction (< 300 tokens).');
+  console.log('  \u2022 workbench_get_symbol_body / replace: Surgical function body extraction & safe syntax replacement.');
+  console.log('  \u2022 workbench_analyze_impact: Cross-file symbol dependency mapping and 0-100 Refactoring Risk Score.');
+  console.log('  \u2022 workbench_find_duplicates: Comment-insensitive FNV-1a duplicity detection.');
+  console.log('  \u2022 workbench_fast_search: Sub-50ms multi-threaded ripgrep (rg) with sub-0.05ms LRU caching.');
+  console.log('  \u2022 workbench_verify_compiler_gate: 30s timeout-guarded MSBuild/dotnet/tsc/cargo compiler gates.');
+  console.log('  \u2022 workbench_verify_pre_commit_gate: 1-Call diff-scoped pre-commit pipeline (syntax, compile, secrets).');
+  console.log('  \u2022 workbench_inspect_changes: High-performance Git/SVN working directory diff inspection.');
+  console.log('  \u2022 workbench_map_dependencies: Static import/require dependency graph generator with cycle detection.');
+  console.log('  \u2022 workbench_run_tests: Zero-dependency test runner with terse compact_pass receipts and timeout enforcement.');
+  console.log('  \u2022 workbench_xplan_audit: 1-Call deterministic post-sprint diff audit with cumulative all_waves multi-wave regression checking.');
+  console.log('  \u2022 workbench_encyclopedia_query / learn / gaps: Sub-0.5ms built-in node:sqlite 3-Zoom sovereign encyclopaedia.');
   console.log('\nVerify Installation:');
   console.log('  node "' + serverEntryPath + '" --version');
   console.log('\nTeardown / Uninstallation:');
   console.log(`  node "${path.join(mcpServerDir, 'uninstall.js')}"`);
   console.log(`  Or: curl -fsSL ${GIST_BASE}/uninstall.js | node`);
-  console.log('\nEnterprise Advisory & Custom MCP Engineering (Biomed Systems Limited · UK):');
+  console.log('\nEnterprise Advisory & Custom MCP Engineering (Biomed Systems Limited \u00B7 UK):');
   console.log(`  Contact: ${_corpMail} | https://gist.github.com/Tom-Zafred\n`);
 }
 
 const isDirectExecution = require.main === module || (!require.main && (!module.filename || module.filename === '[stdin]')) || module.id === '[stdin]';
 if (isDirectExecution) {
   main().catch(err => {
-    console.error(`\n❌ Installation Error: ${err.message}`);
+    console.error(`\n\u274C Installation Error: ${err.message}`);
     process.exit(1);
   });
 }

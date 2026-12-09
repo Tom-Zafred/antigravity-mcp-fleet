@@ -1,5 +1,5 @@
 /**
- * planning-guard v5.1.0 - L3 Tool Handlers & Dispatcher Layer (pg_handlers.js)
+ * planning-guard v5.3.0 - L3 Tool Handlers & Dispatcher Layer (pg_handlers.js)
  * Architecture: Flat 8-File Acyclic DAG (L3: imports strictly from ./pg_state, ./pg_telemetry, ./pg_defects, ./pg_verifier, ./pg_compiler, ./pg_db)
  * Author: Tom Zafred (Biomed Systems Limited)
  */
@@ -28,6 +28,7 @@ const {
   QUICK_FIX_DESTRUCTIVE_REGEX,
   QUICK_FIX_MAX_SOURCE_FILES,
   QUICK_FIX_MINIFIED_FILE_REGEX,
+  MANIFESTS_DIR,
   PLANNING_GUARD_HOME_DIR,
   RECEIPTS_FILE,
   SERVER_VERSION,
@@ -53,6 +54,7 @@ const {
   hasStepBackup,
   initSprintManifest,
   invalidateTreeHashCache,
+  isSqliteOnlyMode,
   isSyntheticTestWorkspace,
   listWaveManifests,
   listWorkspaceRunners,
@@ -61,6 +63,9 @@ const {
   normaliseStepsArray,
   readSprintManifest,
   readVcsStatusRaw,
+  registerSqliteManifestBridge,
+  registerSqliteSnapshotBridge,
+  registerSqliteStateSaver,
   resolveActiveTranscriptPath,
   resolveCompanionBundleSiblings,
   resolvePackageCompanionFiles,
@@ -108,12 +113,14 @@ const {
   applyCompiledPatches,
   auditBlueprintPreflight,
   compileIrOpsToAnirPlan,
+  validateIrOpsDryRunInMemory,
   deduplicateStepOpsWithAutoApplied,
   detectProfileFromPlanContent,
   evaluateStepHygieneChecks,
   evaluateStepMachineAsserts,
   evaluateStepSweepChecks,
   extractStepsFromAnirContent,
+  findOffendingCharPositions,
   formatStepDirectiveBlock,
   lintStepsAgainstDelegation,
   normalisePlanBritishEnglish,
@@ -124,7 +131,8 @@ const {
   parseSweepDirective,
   preLoadDiskTargets,
   queryEncyclopediaKnownTraps,
-  queryEncyclopediaPreFlight
+  queryEncyclopediaPreFlight,
+  simulateFplanDryRun
 } = require('./pg_compiler');
 const pgDefects = require('./pg_defects');
 const pgVerifier = require('./pg_verifier');
@@ -161,34 +169,117 @@ function extractTargetFilesForStep(state, stepNum) {
   return out;
 }
 
-function saveWorkspaceState(entry) {
-  if (!entry || !entry.state) return;
-  entry.state.updated_at = new Date().toISOString();
-  entry.memoizedStatusCompact = null;
-  entry.memoizedStatusVerbose = null;
+function registerPgDbRuntimeBridges() {
+  if (typeof registerSqliteStateSaver === 'function' && pgDb && typeof pgDb.saveWorkspaceStateToSqlite === 'function') {
+    registerSqliteStateSaver((wsRoot, st) => pgDb.saveWorkspaceStateToSqlite(wsRoot, st));
+  }
+  if (typeof registerSqliteManifestBridge === 'function' && pgDb) {
+    registerSqliteManifestBridge({
+      saveSprintManifest: (wsRoot, manifest) => pgDb.saveSprintManifestToSqlite(wsRoot, manifest),
+      readSprintManifest: (wsRoot) => pgDb.readSprintManifestFromSqlite(wsRoot),
+      saveWaveManifest: (wsRoot, manifest) => pgDb.saveWaveManifestToSqlite(wsRoot, manifest),
+      listWaveManifests: (wsRoot) => pgDb.listWaveManifestsFromSqlite(wsRoot)
+    });
+  }
+  if (pgDefects && typeof pgDefects.registerSqliteDefectBridge === 'function' && pgDb) {
+    pgDefects.registerSqliteDefectBridge({
+      recordDefects: (wsRoot, list, opts = {}) => pgDb.syncDefectsToSqlite(wsRoot, list, opts),
+      listOpenDefects: (opts) => pgDb.listOpenDefectsFromSqlite(opts),
+      resolveDefect: (id, opts) => pgDb.resolveDefectInSqlite(id, opts),
+      resolveDefectsByWorkspace: (wsRoot, resolution, opts = {}) => {
+        const safeOpts = opts && typeof opts === 'object' ? opts : {};
+        const open = pgDb.listOpenDefectsFromSqlite({ ...safeOpts, workspaceRoot: wsRoot });
+        const ids = open.map(d => d.id);
+        if (ids.length > 0) {
+          pgDb.syncDefectsToSqlite(wsRoot, [], { ...safeOpts, resolveAll: true, resolution });
+        }
+        return { resolvedCount: ids.length, ids };
+      }
+    });
+  }
+  if (typeof registerSqliteSnapshotBridge === 'function' && pgDb) {
+    registerSqliteSnapshotBridge({
+      capture: (wsRoot, stepNum, targetFiles, opts = {}) => pgDb.captureStepSnapshotsToSqlite(wsRoot, stepNum, targetFiles, { preserveExisting: true, ...opts }),
+      hasBackup: (wsRoot, stepNum, opts = {}) => {
+        const db = pgDb.openPlansDb({ dbPath: opts.dbPath, readonly: true });
+        if (!db) return false;
+        try {
+          const wsNorm = path.resolve(wsRoot || '.').replace(/\\/g, '/').toLowerCase();
+          const wsHash = crypto.createHash('sha256').update(wsNorm).digest('hex').slice(0, 16);
+          const progId = `PRG-${wsHash}`;
+          const prog = db.prepare('SELECT active_wave FROM programs WHERE program_id = ?').get(progId);
+          const targetWave = Number.isFinite(Number(opts.waveNum))
+            ? Math.max(1, parseInt(opts.waveNum, 10) || 1)
+            : (prog ? Number(prog.active_wave || 1) : 1);
+          const row = db.prepare('SELECT COUNT(*) AS cnt FROM op_snapshots WHERE program_id = ? AND wave_num = ? AND step_num = ?')
+            .get(progId, targetWave, Math.max(1, parseInt(stepNum, 10) || 1));
+          return Boolean(row && Number(row.cnt) > 0);
+        } catch (_) {
+          return false;
+        } finally {
+          pgDb.closePlansDb(db);
+        }
+      },
+      restore: (wsRoot, stepNum, opts = {}) => pgDb.restoreStepSnapshotsFromSqlite(wsRoot, stepNum, opts)
+    });
+  }
+}
 
-  let sqliteOk = false;
+registerPgDbRuntimeBridges();
+
+function safeRecordAuditEvent(workspaceRoot, eventObj) {
   try {
-    if (entry.workspaceRoot && entry.state) {
-      const sqlRes = pgDb.saveWorkspaceStateToSqlite(entry.workspaceRoot, entry.state);
-      sqliteOk = Boolean(sqlRes && sqlRes.ok);
+    if (pgDb && typeof pgDb.appendAuditChainEventInSqlite === 'function') {
+      return pgDb.appendAuditChainEventInSqlite(workspaceRoot, eventObj);
     }
   } catch (_) {}
+  return null;
+}
 
-  const isSqlitePrimaryOnly = Boolean(
-    sqliteOk && (
-      process.env.PLANNING_GUARD_SQLITE_ONLY === '1' ||
-      (
-        global.__PLANNING_GUARD_STDIO_ACTIVE__ === true &&
-        !global.__PLANNING_GUARD_TEST_CLIENT__ &&
-        process.env.PLANNING_GUARD_LEGACY_JSON_MIRROR !== '1'
-      )
-    )
-  );
+function assertKernelTriggersIntact(workspaceRoot) {
+  if (pgDb && typeof pgDb.verifyAuditChainInSqlite === 'function') {
+    const auditCheck = pgDb.verifyAuditChainInSqlite(workspaceRoot);
+    if (auditCheck && auditCheck.ok === false && auditCheck.intact === false) {
+      return {
+        isError: true,
+        content: [{
+          type: 'text',
+          text: `[BLOCKED] **BLOCKED_BY_AUDIT_CHAIN_TAMPERED**: ${auditCheck.detail || 'SQLite audit_chain hash lineage verification failed.'}\n\n*Remediation*: Inspect \`audit_chain\` tampering via \`planning_get_status(verify_audit_chain: true)\` before executing further plan mutations.`
+        }]
+      };
+    }
+  }
+  if (!pgDb || typeof pgDb.verifyKernelTriggersIntact !== 'function') return null;
+  const check = pgDb.verifyKernelTriggersIntact({ workspaceRoot });
+  if (check && check.ok === false && check.intact === false) {
+    return {
+      isError: true,
+      content: [{
+        type: 'text',
+        text: `[BLOCKED] **BLOCKED_BY_KERNEL_TRIGGER_TAMPERED**: ${check.detail || 'SQLite kernel triggers are missing or altered.'}\n\n*Remediation*: Restore SQLite kernel triggers via \`planning_get_status\` / \`ensurePlansDbMigrated\` before executing further plan mutations.`
+      }]
+    };
+  }
+  return null;
+}
 
-  if (isSqlitePrimaryOnly) {
-    entry.version = (Number(entry.version) || 0) + 1;
-    return;
+function saveWorkspaceState(entry) {
+  if (!entry || !entry.state) return;
+  if (isSqliteOnlyMode()) {
+    entry.state.updated_at = new Date().toISOString();
+    entry.memoizedStatusCompact = null;
+    entry.memoizedStatusVerbose = null;
+    let sqliteOk = false;
+    try {
+      if (entry.workspaceRoot && entry.state) {
+        const sqlRes = pgDb.saveWorkspaceStateToSqlite(entry.workspaceRoot, entry.state);
+        sqliteOk = Boolean(sqlRes && sqlRes.ok);
+      }
+    } catch (_) {}
+    if (sqliteOk) {
+      entry.version = (Number(entry.version) || 0) + 1;
+      return;
+    }
   }
 
   rawSaveWorkspaceState(entry);
@@ -213,12 +304,73 @@ function createSliceCacheAdapter(workspaceRoot, state) {
   };
 }
 
+const verifiedMigratedDbCache = new Map();
+
+const onDiskToolsHashCache = new Map();
+
+function computeOnDiskServerToolsHash(serverFilePath = path.join(__dirname, 'server.js')) {
+  try {
+    const resolved = path.resolve(serverFilePath);
+    if (!fs.existsSync(resolved)) return null;
+    const st = fs.statSync(resolved);
+    const cached = onDiskToolsHashCache.get(resolved);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.hash;
+    }
+    const src = fs.readFileSync(resolved, 'utf8');
+    const startIdx = src.indexOf('// --- TOOL DEFINITIONS (tools/list) ---');
+    const endMarkerIdx = src.indexOf('// --- MODULE EXPORTS', startIdx >= 0 ? startIdx : 0);
+    if (startIdx < 0 || endMarkerIdx < 0 || endMarkerIdx <= startIdx) return null;
+    const snippet = src.slice(startIdx, endMarkerIdx);
+    const toolsArr = vm.runInNewContext(`${snippet}\nTOOLS;`, Object.create(null), { timeout: 250 });
+    if (!Array.isArray(toolsArr)) return null;
+    const hash = crypto.createHash('sha256').update(JSON.stringify(toolsArr)).digest('hex');
+    onDiskToolsHashCache.set(resolved, { mtimeMs: st.mtimeMs, size: st.size, hash });
+    return hash;
+  } catch (_) {
+    return null;
+  }
+}
+
+function detectLiveMcpSchemaDrift() {
+  if (global.__PLANNING_GUARD_SCHEMA_DRIFT__ === true) return true;
+  const onDiskHash = computeOnDiskServerToolsHash();
+  if (!onDiskHash) return false;
+  if (!global.__PLANNING_GUARD_BOOT_TOOLS_HASH__) {
+    global.__PLANNING_GUARD_BOOT_TOOLS_HASH__ = onDiskHash;
+    return false;
+  }
+  return global.__PLANNING_GUARD_BOOT_TOOLS_HASH__ !== onDiskHash;
+}
+
 function handleGetStatus(args, entry, state) {
   try {
-    if (pgDb && typeof pgDb.ensurePlansDbMigrated === 'function') {
+    if (!args.mark_xplan_verdict && args.verify_audit_chain !== true && pgDb && typeof pgDb.ensurePlansDbMigrated === 'function') {
       const dbPath = pgDb.getPlansDbPath();
-      if (dbPath && fs.existsSync(dbPath)) {
-        pgDb.ensurePlansDbMigrated(dbPath);
+      if (dbPath) {
+        const resolvedDbPath = path.resolve(dbPath);
+        let st = null;
+        try {
+          st = fs.statSync(resolvedDbPath);
+        } catch (_) {
+          verifiedMigratedDbCache.delete(resolvedDbPath);
+          st = null;
+        }
+        if (st) {
+          const cachedDb = verifiedMigratedDbCache.get(resolvedDbPath);
+          if (!cachedDb || cachedDb.size !== st.size || cachedDb.mtimeMs !== st.mtimeMs) {
+            const migRes = pgDb.ensurePlansDbMigrated(dbPath);
+            if (migRes && migRes.ok) {
+              const postStat = migRes.migrated ? fs.statSync(resolvedDbPath) : st;
+              verifiedMigratedDbCache.set(resolvedDbPath, {
+                size: postStat.size,
+                mtimeMs: postStat.mtimeMs
+              });
+            } else {
+              verifiedMigratedDbCache.delete(resolvedDbPath);
+            }
+          }
+        }
       }
     }
   } catch (_) {}
@@ -226,9 +378,13 @@ function handleGetStatus(args, entry, state) {
   let phaseMarked = false;
   let statusExtras = '';
   const staleCheck = pgDefects.checkMcpProcessStaleness();
-  const staleBanner = staleCheck.stale
-    ? `\n[WARN: MCP_PROCESS_STALE | drifted=${staleCheck.driftedFiles.join(',')}]`
+  const hasSchemaDrift = detectLiveMcpSchemaDrift();
+  const schemaDriftBanner = hasSchemaDrift
+    ? '\n[WARN: MCP_SCHEMA_DRIFT | reason=hot_reload_tools_changed_without_client_refresh | action=reconnect_mcp_or_refresh_tools_list]'
     : '';
+  const staleBanner = (staleCheck.stale
+    ? `\n[WARN: MCP_PROCESS_STALE | drifted=${staleCheck.driftedFiles.join(',')}]`
+    : '') + schemaDriftBanner;
 
   if ((args.verify_blueprint === true || args.mark_xplan_verdict) && args.bypass_model_gate !== true) {
     const turn0TPath = resolveLiveOrExplicitTranscript(args, entry.workspaceRoot, state && state.plan && state.plan.plan_path);
@@ -253,6 +409,15 @@ function handleGetStatus(args, entry, state) {
       source: 'planning_get_status'
     });
     try { pgDb.syncDefectsToSqlite(entry.workspaceRoot, recRes.entries); } catch (_) {}
+    safeRecordAuditEvent(entry.workspaceRoot, {
+      eventType: 'DEFECT_LOG',
+      actor: 'planning_get_status',
+      payload: {
+        source: 'planning_get_status',
+        recorded: recRes.recorded,
+        ids: Array.isArray(recRes.entries) ? recRes.entries.map(e => e.id || e.defect_id) : []
+      }
+    });
     const openNow = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
     return {
       content: [{
@@ -268,6 +433,11 @@ function handleGetStatus(args, entry, state) {
     });
     if (resDef.resolved) {
       try { pgDb.syncDefectsToSqlite(entry.workspaceRoot, [], { resolveId: resDef.id, resolution: 'STATUS_RESOLVE' }); } catch (_) {}
+      safeRecordAuditEvent(entry.workspaceRoot, {
+        eventType: 'DEFECT_RESOLVE',
+        actor: 'planning_get_status',
+        payload: { id: resDef.id, resolution: 'STATUS_RESOLVE' }
+      });
     }
     const openNow = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
     return {
@@ -277,77 +447,180 @@ function handleGetStatus(args, entry, state) {
       }]
     };
   }
+  const composedReadOnlyBlocks = [];
+  let composedReadOnlyError = false;
   if (args.list_defects === true) {
     const openNow = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
-    return {
-      content: [{
-        type: 'text',
-        text: `${pgDefects.formatDefectLedgerAnir(openNow) || '[DEFECT_LEDGER: 0 OPEN]'}${staleBanner}`
-      }]
-    };
+    composedReadOnlyBlocks.push(pgDefects.formatDefectLedgerAnir(openNow) || '[DEFECT_LEDGER: 0 OPEN]');
   }
-  if (args.verify_blueprint === true) {
-    const diskPath = state.plan && state.plan.plan_path
-      ? resolvePlanDiskPath(state.plan.plan_path, entry.workspaceRoot)
+  if (args.verify_audit_chain === true) {
+    const acRes = (pgDb && typeof pgDb.verifyAuditChainInSqlite === 'function')
+      ? pgDb.verifyAuditChainInSqlite(entry.workspaceRoot)
+      : { ok: true, available: false, intact: true, checkedCount: 0, brokenEvents: [] };
+    const intact = Boolean(acRes && acRes.intact !== false);
+    if (!intact) composedReadOnlyError = true;
+    const tailShort = acRes && acRes.tailHash ? String(acRes.tailHash).slice(0, 16) : 'NONE';
+    const brokenLine = (!intact && Array.isArray(acRes.brokenEvents) && acRes.brokenEvents.length > 0)
+      ? `\n- **Broken Events**: ${acRes.brokenEvents.slice(0, 5).map(b => `seq=${b.seq}(${b.reason})`).join(', ')}`
       : '';
-    if (!diskPath || !fs.existsSync(diskPath)) {
+    composedReadOnlyBlocks.push(`${intact ? '[OK] **AUDIT_CHAIN_VERIFIED**' : '[BLOCKED] **BLOCKED_BY_AUDIT_CHAIN_TAMPERED**'}: intact=${intact} | events=${acRes.checkedCount || 0} | tail=${tailShort}${acRes.detail ? `\n- **Detail**: ${acRes.detail}` : ''}${brokenLine}`);
+  }
+  const hasOtherStatusActions = Boolean(
+    args.verify_blueprint === true ||
+    args.mark_ccplan_passed === true ||
+    (args.register_waves !== undefined && args.register_waves !== null) ||
+    args.mark_xplan_verdict ||
+    args.verbose === true
+  );
+  if (composedReadOnlyBlocks.length > 0) {
+    if (!hasOtherStatusActions) {
       return {
-        isError: true,
+        isError: composedReadOnlyError,
         content: [{
           type: 'text',
-          text: `[BLOCKED] **BLOCKED_BY_MISSING_BLUEPRINT**: No blueprint file found on disk for verify_blueprint.${staleBanner}`
+          text: `${composedReadOnlyBlocks.join('\n')}${staleBanner}`
         }]
       };
     }
-    const mdText = fs.readFileSync(diskPath, 'utf8');
-    const openDefectsForVerify = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
-    const vRes = pgVerifier.verifyBlueprintDeterministic(mdText, entry.workspaceRoot, {
-      probeBaseline: args.probe_baseline === true,
-      openDefects: openDefectsForVerify
-    });
-    if (vRes.ok && state.stage === 'AWAITING_APPROVAL') {
+    statusExtras += `\n${composedReadOnlyBlocks.join('\n')}`;
+  }
+  if (args.verify_blueprint === true || (args.mark_ccplan_passed === true && state.stage === 'AWAITING_APPROVAL')) {
+    const isSqliteVirtualPlan = Boolean(
+      state.plan && typeof state.plan.plan_path === 'string' && /^sqlite:\/\//i.test(state.plan.plan_path.trim())
+    );
+    const resolveActiveBlueprintText = () => {
+      if (state.plan && state.plan.plan_path && !isSqliteVirtualPlan) {
+        const diskPath = resolvePlanDiskPath(state.plan.plan_path, entry.workspaceRoot);
+        if (diskPath && fs.existsSync(diskPath)) {
+          return { text: fs.readFileSync(diskPath, 'utf8'), source: 'disk' };
+        }
+      }
+      if (state.plan && typeof state.plan.compiled_anir_md === 'string' && state.plan.compiled_anir_md.trim()) {
+        return { text: state.plan.compiled_anir_md, source: 'sqlite_state' };
+      }
+      if (state.plan && Array.isArray(state.plan.ir_ops) && state.plan.ir_ops.length > 0 && typeof compileIrOpsToAnirPlan === 'function') {
+        const compiled = compileIrOpsToAnirPlan({
+          ir_ops: state.plan.ir_ops,
+          step_deps: state.plan.step_deps,
+          steps: state.plan.steps,
+          profile: state.plan.executor_profile,
+          workspace: entry.workspaceRoot,
+          verifyByStep: state.plan.verify_cmd_by_step,
+          fastVerifyByStep: state.plan.step_fast_verify,
+          contractByStep: state.plan.step_contracts,
+          assertByStep: state.plan.step_asserts,
+          probeByStep: state.plan.step_probes,
+          hygieneByStep: state.plan.step_hygiene,
+          sweepByStep: state.plan.step_sweeps,
+          cmdByStep: state.plan.step_cmds,
+          noCollisionByStep: state.plan.step_no_collisions,
+          completeByStep: state.plan.step_complete_flags
+        }, state.active_feature || 'SQLite Blueprint', {
+          profile: state.plan.executor_profile,
+          workspace: entry.workspaceRoot
+        });
+        if (compiled && compiled.trim()) return { text: compiled, source: 'sqlite_ir_ops' };
+      }
+      return { text: '', source: 'none' };
+    };
+    const runDryRunIrOpsCheck = () => {
+      if (!(state.plan && Array.isArray(state.plan.ir_ops) && state.plan.ir_ops.length > 0 && typeof validateIrOpsDryRunInMemory === 'function')) {
+        return { ok: true, blockers: [] };
+      }
+      const dr = validateIrOpsDryRunInMemory(state.plan.ir_ops, entry.workspaceRoot);
+      if (!dr || dr.ok) return { ok: true, blockers: [] };
+      const drBlockers = (dr.blockers || []).map(b => `[DRY_RUN | ${b.code} | S${b.step} | ${b.op}] ${b.detail}`);
+      return { ok: false, blockers: drBlockers };
+    };
+
+    if (args.verify_blueprint === true) {
+      const bpRes = resolveActiveBlueprintText();
+      if (!bpRes.text) {
+        const missingMsg = `[BLOCKED] **BLOCKED_BY_MISSING_BLUEPRINT**: No blueprint file on disk or compiled SQLite blueprint found for verify_blueprint.`;
+        const composedPrefix = composedReadOnlyBlocks.length > 0 ? `${composedReadOnlyBlocks.join('\n')}\n` : '';
+        return {
+          isError: true,
+          content: [{
+            type: 'text',
+            text: `${composedPrefix}${missingMsg}${staleBanner}`
+          }]
+        };
+      }
+      const openDefectsForVerify = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
+      const vRes = pgVerifier.verifyBlueprintDeterministic(bpRes.text, entry.workspaceRoot, {
+        probeBaseline: args.probe_baseline === true,
+        openDefects: openDefectsForVerify
+      });
+      const drRes = runDryRunIrOpsCheck();
+      const allBlockers = [...(vRes.blockers || []), ...(drRes.blockers || [])];
+      const allOk = Boolean(vRes.ok) && drRes.ok && allBlockers.length === 0;
+      if (allOk && state.stage === 'AWAITING_APPROVAL') {
+        state.workflow_phase = 'CCPLAN_PASSED';
+        state.ccplan_passed_nonce = state.plan_nonce || null;
+        saveWorkspaceState(entry);
+        phaseMarked = true;
+      }
+      const summaryLine = (vRes.ok && !drRes.ok)
+        ? `[BLUEPRINT_VERIFY: FAIL | BLOCKERS=${allBlockers.length} | SRC=${bpRes.source}]`
+        : vRes.summaryAnir;
+      const blockerLines = allBlockers.length > 0 ? `\n- ${allBlockers.join('\n- ')}` : '';
+      statusExtras += `\n${summaryLine}${blockerLines}`;
+    }
+    if (args.mark_ccplan_passed === true && state.stage === 'AWAITING_APPROVAL') {
+      const bpRes = resolveActiveBlueprintText();
+      if (!bpRes.text && isSqliteVirtualPlan) {
+        return {
+          isError: true,
+          content: [{
+            type: 'text',
+            text: `[BLOCKED] **BLOCKED_BY_MISSING_BLUEPRINT**: SQLite blueprint has no compiled ANIR content or ir_ops to verify before marking CCPLAN_PASSED.${staleBanner}`
+          }]
+        };
+      }
+      if (bpRes.text) {
+        const openDefectsForMark = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
+        const vRes = pgVerifier.verifyBlueprintDeterministic(bpRes.text, entry.workspaceRoot, {
+          openDefects: openDefectsForMark
+        });
+        const drRes = runDryRunIrOpsCheck();
+        const allBlockers = [...(vRes.blockers || []), ...(drRes.blockers || [])];
+        const allOk = Boolean(vRes.ok) && drRes.ok && allBlockers.length === 0;
+        if (!allOk) {
+          return {
+            isError: true,
+            content: [{
+              type: 'text',
+              text: `[BLOCKED] **BLOCKED_BY_BLUEPRINT_VERIFIER**: Cannot mark CCPLAN_PASSED while deterministic verifier reports ${allBlockers.length} blocker(s):\n- ${allBlockers.join('\n- ')}${staleBanner}`
+            }]
+          };
+        }
+      }
       state.workflow_phase = 'CCPLAN_PASSED';
       state.ccplan_passed_nonce = state.plan_nonce || null;
       saveWorkspaceState(entry);
       phaseMarked = true;
     }
-    const blockerLines = vRes.blockers.length > 0 ? `\n- ${vRes.blockers.join('\n- ')}` : '';
-    statusExtras += `\n${vRes.summaryAnir}${blockerLines}`;
-  }
-  if (args.mark_ccplan_passed === true && state.stage === 'AWAITING_APPROVAL') {
-    const diskPath = state.plan && state.plan.plan_path
-      ? resolvePlanDiskPath(state.plan.plan_path, entry.workspaceRoot)
-      : '';
-    if (diskPath && fs.existsSync(diskPath)) {
-      const mdText = fs.readFileSync(diskPath, 'utf8');
-      const openDefectsForMark = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
-      const vRes = pgVerifier.verifyBlueprintDeterministic(mdText, entry.workspaceRoot, {
-        openDefects: openDefectsForMark
-      });
-      if (!vRes.ok) {
-        return {
-          isError: true,
-          content: [{
-            type: 'text',
-            text: `[BLOCKED] **BLOCKED_BY_BLUEPRINT_VERIFIER**: Cannot mark CCPLAN_PASSED while deterministic verifier reports ${vRes.blockers.length} blocker(s):\n- ${vRes.blockers.join('\n- ')}${staleBanner}`
-          }]
-        };
-      }
-    }
-    state.workflow_phase = 'CCPLAN_PASSED';
-    state.ccplan_passed_nonce = state.plan_nonce || null;
-    saveWorkspaceState(entry);
-    phaseMarked = true;
   }
   if (args.register_waves !== undefined && args.register_waves !== null) {
     const rwSpec = (!Array.isArray(args.register_waves) && typeof args.register_waves === 'object' && Array.isArray(args.register_waves.waves))
       ? args.register_waves.waves
       : args.register_waves;
+    const priorWaves = (state.wave_program && Array.isArray(state.wave_program.waves)) ? state.wave_program.waves : [];
+    const allPriorWavesPassed = priorWaves.length > 0 && priorWaves.every(w => String((w && w.status) || '').toUpperCase() === 'XPLAN_PASSED');
+    const shouldResetWaves = args.reset_waves === true || allPriorWavesPassed;
+    if (shouldResetWaves) {
+      state.wave_program = null;
+    }
     syncWaveProgramState(state, {
       waveQueue: rwSpec,
       waveNum: args.wave_num,
       conversationId: resolveIncomingConversationId(args, state && state.plan && state.plan.plan_path, null) || undefined
     });
+    try {
+      if (typeof pgDb.syncWaveProgramToSqlite === 'function') {
+        pgDb.syncWaveProgramToSqlite(entry.workspaceRoot, state.wave_program, { feature: state.active_feature, resetWaves: shouldResetWaves });
+      }
+    } catch (_) {}
     saveWorkspaceState(entry);
     phaseMarked = true;
   }
@@ -358,8 +631,42 @@ function handleGetStatus(args, entry, state) {
   let xplanConsequenceHint = '';
   const xplanVerdictArg = args.mark_xplan_verdict ? String(args.mark_xplan_verdict).trim().toUpperCase() : '';
   if (xplanVerdictArg === 'PASS' || xplanVerdictArg === 'FAIL') {
+    const xplanTrigBlock = assertKernelTriggersIntact(entry.workspaceRoot);
+    if (xplanTrigBlock) return xplanTrigBlock;
+    const xplanPlannedSteps = (state.plan && Array.isArray(state.plan.steps)) ? state.plan.steps : [];
+    const xplanCompletedSet = new Set(
+      (Array.isArray(state.completed_steps) ? state.completed_steps : [])
+        .filter(s => s && s.status !== 'FAILED' && s.step != null)
+        .map(s => Number(s.step))
+    );
+    const xplanIncompleteSteps = [];
+    for (let i = 0; i < xplanPlannedSteps.length; i++) {
+      if (!xplanCompletedSet.has(i + 1)) xplanIncompleteSteps.push(i + 1);
+    }
+    const isStage2UnlockedForXplan = state.stage === 'STAGE_2_EXECUTION';
+    const hasIncompleteStepsForXplan = xplanPlannedSteps.length > 0 && xplanIncompleteSteps.length > 0;
+    if (args.force !== true && (isStage2UnlockedForXplan || hasIncompleteStepsForXplan)) {
+      const blockReasons = [];
+      if (isStage2UnlockedForXplan) blockReasons.push('stage=STAGE_2_EXECUTION (gate must be locked after sprint completion)');
+      if (hasIncompleteStepsForXplan) {
+        blockReasons.push(`incomplete_steps=[${xplanIncompleteSteps.map(n => `S${n}`).join(',')}] (${xplanCompletedSet.size}/${xplanPlannedSteps.length} completed)`);
+      }
+      return {
+        isError: true,
+        content: [{
+          type: 'text',
+          text: `[BLOCKED] **BLOCKED_BY_INCOMPLETE_SPRINT_XPLAN**: Cannot record mark_xplan_verdict="${xplanVerdictArg}" while ${blockReasons.join(' and ')}.\n\n*Remediation*: Complete all planned steps via \`planning_step_complete\` so the gate auto-locks to STAGE_1_DISCUSSION, or pass \`force: true\` to explicitly override.${staleBanner}`
+        }]
+      };
+    }
     state.xplan_verdict = xplanVerdictArg;
     state.workflow_phase = xplanVerdictArg === 'PASS' ? 'XPLAN_PASSED' : 'XPLAN_REMEDIATE';
+    if (xplanVerdictArg === 'PASS') {
+      state.stage = 'STAGE_1_DISCUSSION';
+      state.execution_mode = null;
+      state.allowed_steps = 0;
+      state.next_step_model = null;
+    }
     const activeWaveNum = (args.wave_num !== undefined && args.wave_num !== null)
       ? Math.max(1, parseInt(args.wave_num, 10) || 1)
       : ((state.wave_program && Number(state.wave_program.active_wave)) || (state.plan && Number(state.plan.wave_num)) || 1);
@@ -373,6 +680,12 @@ function handleGetStatus(args, entry, state) {
         pgDb.syncDefectsToSqlite(entry.workspaceRoot, [], { resolveAll: true, resolution: 'XPLAN_PASS' });
         pgDb.markWaveStatusInSqlite(entry.workspaceRoot, activeWaveNum, 'XPLAN_PASSED');
       } catch (_) {}
+      safeRecordAuditEvent(entry.workspaceRoot, {
+        eventType: 'XPLAN_VERDICT',
+        actor: 'planning_get_status',
+        waveNum: activeWaveNum,
+        payload: { verdict: 'PASS', feature: state.active_feature || null, plan_nonce: state.plan_nonce || null }
+      });
       const sqliteOpenCount = (() => {
         try { return pgDb.countOpenDefectsInSqlite(entry.workspaceRoot); } catch (_) { return 0; }
       })();
@@ -488,7 +801,7 @@ function handleGetStatus(args, entry, state) {
           });
           if (cleanupRes && cleanupRes.ok && !cleanupRes.skipped) {
             const cleanupTag = cleanupRes.vacuumed ? 'PURGED_AND_VACUUMED' : 'PURGED';
-            statusExtras += `\n[SQLITE_CLEANUP: ${cleanupTag} | WAL_TRUNCATED=${Boolean(cleanupRes.walTruncated)} | VACUUM=${Boolean(cleanupRes.vacuumed)} | METRICS_SAVED=${Boolean(cleanupRes.metricsSaved)} | ROWS=${cleanupRes.cleanedRows || 0}]`;
+            statusExtras += `\n[SQLITE_CLEANUP: ${cleanupTag} | WAL_TRUNCATED=${Boolean(cleanupRes.walTruncated)} | VACUUM=${Boolean(cleanupRes.vacuumed)} | METRICS_SAVED=${Boolean(cleanupRes.metricsSaved)} | GC_BLOBS=${cleanupRes.gcBlobsDeleted || 0} | ROWS=${cleanupRes.cleanedRows || 0}]`;
             if (cleanupRes.archivedPlan && cleanupRes.archivedPlan.archived) {
               const ap = cleanupRes.archivedPlan;
               const retDetail = ap.collectionName ? `COLLECTION=${ap.collectionName}` : `TTL=${ap.ttlDays || 30}d`;
@@ -535,6 +848,17 @@ function handleGetStatus(args, entry, state) {
         });
         const openAfterFail = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
         try { pgDb.syncDefectsToSqlite(entry.workspaceRoot, openAfterFail); } catch (_) {}
+        safeRecordAuditEvent(entry.workspaceRoot, {
+          eventType: 'DEFECT_LOG',
+          actor: 'xplan_fail',
+          waveNum: activeWaveNum,
+          payload: {
+            source: 'xplan_fail',
+            remediation_pass: remPassCount,
+            recorded: recRes.recorded,
+            ids: Array.isArray(recRes.entries) ? recRes.entries.map(e => e.id || e.defect_id) : []
+          }
+        });
         if (recRes.totalOpen > 0) {
           statusExtras += `\n${pgDefects.formatDefectLedgerAnir(openAfterFail)}`;
         }
@@ -544,6 +868,12 @@ function handleGetStatus(args, entry, state) {
           statusExtras += `\n${pgDefects.formatDefectLedgerAnir(openExisting)}`;
         }
       }
+      safeRecordAuditEvent(entry.workspaceRoot, {
+        eventType: 'XPLAN_VERDICT',
+        actor: 'planning_get_status',
+        waveNum: activeWaveNum,
+        payload: { verdict: 'FAIL', remediation_pass: remPassCount, feature: state.active_feature || null, plan_nonce: state.plan_nonce || null }
+      });
       if (remPassCount >= 3) {
         statusExtras += `\n[REMEDIATION_LOOP_ESCALATION: WAVE=W${activeWaveNum} | PASS=${remPassCount} | ACTION=STOP_REMEDIATING_AND_ESCALATE_TO_OPERATOR]`;
       }
@@ -559,10 +889,12 @@ function handleGetStatus(args, entry, state) {
     args.verify_blueprint ||
     args.log_defect ||
     args.list_defects ||
+    args.verify_audit_chain ||
     args.resolve_defect ||
     args.register_waves !== undefined ||
     xplanVerdictArg ||
-    staleCheck.stale
+    staleCheck.stale ||
+    hasSchemaDrift
   );
 
   if (!bypassMemo) {
@@ -699,7 +1031,7 @@ function handleGetStatus(args, entry, state) {
   }
 
   if (!isVerbose) {
-    return { content: [{ type: 'text', text: compactBase + statusExtras + telemetryAlerts + staleBanner }] };
+    return { isError: composedReadOnlyError || undefined, content: [{ type: 'text', text: compactBase + statusExtras + telemetryAlerts + staleBanner }] };
   }
 
   const verboseLines = [
@@ -719,14 +1051,33 @@ function handleGetStatus(args, entry, state) {
   if (!bypassMemo) {
     entry.memoizedStatusVerbose = verboseText;
   }
-  return { content: [{ type: 'text', text: verboseText }] };
+  return { isError: composedReadOnlyError || undefined, content: [{ type: 'text', text: verboseText }] };
 }
 
 function handleProposeTradeoffs(args, entry, state) {
-  state.stage = 'STAGE_1_DISCUSSION';
-  const feature = args.feature || args.title || args.topic || args.decision || 'Untitled Architectural Feature';
-  const rawApproaches = args.candidate_approaches || args.approaches || args.tradeoffs || args.options || [];
+  if (state.stage === 'STAGE_2_EXECUTION') {
+    return {
+      isError: true,
+      content: [{
+        type: 'text',
+        text: `[BLOCKED] **BLOCKED_BY_ACTIVE_SPRINT**: Cannot log Stage 1 trade-offs or reset stage to STAGE_1_DISCUSSION while \`STAGE_2_EXECUTION\` is active.\n\n*Remediation*: Complete the active sprint via \`planning_step_complete\` or explicitly reset via \`planning_reset_discussion\` first.`
+      }]
+    };
+  }
+  const rawFeature = args && (args.feature || args.title || args.topic || args.decision);
+  const feature = rawFeature ? String(rawFeature).trim() : '';
+  const rawApproaches = (args && (args.candidate_approaches || args.approaches || args.tradeoffs || args.options)) || [];
   const approaches = Array.isArray(rawApproaches) ? rawApproaches : [];
+  if (!feature || approaches.length === 0) {
+    return {
+      isError: true,
+      content: [{
+        type: 'text',
+        text: `[BLOCKED] **BLOCKED_BY_EMPTY_TRADEOFFS**: \`planning_propose_tradeoffs\` requires a non-empty \`feature\`/\`topic\` and at least 1 candidate approach in \`candidate_approaches\` (received ${approaches.length}).`
+      }]
+    };
+  }
+  state.stage = 'STAGE_1_DISCUSSION';
   const rationale = args.recommendation_rationale || args.rationale || 'Architectural trade-off assessment completed.';
 
   state.active_feature = feature;
@@ -759,9 +1110,27 @@ function handleProposeTradeoffs(args, entry, state) {
 
 function handleRequestApproval(args, entry, state) {
   const planSteps = normaliseStepsArray(args.action_plan || args.steps);
+  if (planSteps.length === 0) {
+    return {
+      isError: true,
+      content: [{
+        type: 'text',
+        text: `[BLOCKED] **BLOCKED_BY_EMPTY_PLAN**: \`planning_request_approval\` requires at least 1 planned step in \`action_plan\` or \`steps\` (received 0).\n\n*Remediation*: Author a structured blueprint and call \`planning_cplan\` instead.`
+      }]
+    };
+  }
 
-  // Anti-Delegation Linting
-  const delegationViolations = lintStepsAgainstDelegation(planSteps);
+  // Anti-Delegation Linting (focused on user-directed delegation, avoiding false positives on concise agent steps like "Run node test_mod.js")
+  const rawDelegationViolations = lintStepsAgainstDelegation(planSteps);
+  const filteredViolations = Array.isArray(rawDelegationViolations)
+    ? rawDelegationViolations.filter(v => {
+      const txt = String(v.text || '').trim();
+      const isConciseAgentImperative = /^(?:[-*]\s+|\d+\.\s+)?(?:Run|Execute)\s+[^`\r\n]+$/i.test(txt) &&
+        !/\b(?:please|you|your|kindly|feel\s+free|don't\s+forget|make\s+sure|manually|user|operator|powershell|terminal|cmd|pwsh|bash)\b/i.test(txt);
+      return !isConciseAgentImperative;
+    })
+    : [];
+  const delegationViolations = filteredViolations.length > 0 ? filteredViolations : null;
   if (delegationViolations) {
     let msg = `[BLOCKED] **BLOCKED_BY_ANTI_DELEGATION_MANDATE**: Action plan contains instructions delegating agent tasks to the human operator:\n\n`;
     delegationViolations.forEach(v => {
@@ -828,21 +1197,452 @@ function handleRequestApproval(args, entry, state) {
   return { content: [{ type: 'text', text }] };
 }
 
+function normaliseStructuredStepItem(item) {
+  if (typeof item === 'string') return normalisePlanBritishEnglish(item.trim());
+  if (!item || typeof item !== 'object') return null;
+  const copy = { ...item };
+  for (const field of ['title', 'summary', 'description', 'contract', 'assert']) {
+    if (typeof copy[field] === 'string') copy[field] = normalisePlanBritishEnglish(copy[field].trim());
+  }
+  return copy;
+}
+
+function formatStepItemDisplayText(item, idx = 0) {
+  if (typeof item === 'string') return normalisePlanBritishEnglish(item.trim());
+  if (!item || typeof item !== 'object') return '';
+  const title = normalisePlanBritishEnglish(String(item.title || item.summary || item.description || `Step ${idx + 1}`).trim());
+  const modelRaw = item.model || item.modelTier;
+  if (modelRaw && !/\[MODEL:/i.test(title)) {
+    return `[MODEL: ${String(modelRaw).toUpperCase()}] ${title}`;
+  }
+  return title;
+}
+
+function normaliseIrOpsBritishEnglish(irOps) {
+  if (!Array.isArray(irOps)) return [];
+  return irOps.map(op => {
+    if (!op || typeof op !== 'object') return op;
+    const copy = { ...op };
+    if (typeof copy.spec === 'string') copy.spec = normalisePlanBritishEnglish(copy.spec);
+    if (typeof copy.specText === 'string') copy.specText = normalisePlanBritishEnglish(copy.specText);
+    if (typeof copy.spec_text === 'string') copy.spec_text = normalisePlanBritishEnglish(copy.spec_text);
+    if (typeof copy.title === 'string') copy.title = normalisePlanBritishEnglish(copy.title);
+    return copy;
+  });
+}
+
+function mergeStepDepsPayload(baseDeps, extraDeps) {
+  if (!baseDeps && !extraDeps) return undefined;
+  const merged = {};
+  const ingest = (src) => {
+    if (!src) return;
+    if (Array.isArray(src)) {
+      for (const row of src) {
+        if (Array.isArray(row) && row.length >= 2) {
+          const k = String(parseInt(String(row[0]).replace(/^S/i, ''), 10));
+          if (!merged[k]) merged[k] = [];
+          for (const d of row.slice(1)) {
+            const dn = parseInt(String(d).replace(/^S/i, ''), 10);
+            if (Number.isFinite(dn) && !merged[k].includes(dn)) merged[k].push(dn);
+          }
+        } else if (row && typeof row === 'object') {
+          const k = String(parseInt(String(row.step ?? row.stepNum ?? row.step_num ?? '').replace(/^S/i, ''), 10));
+          const depsArr = Array.isArray(row.deps ?? row.depends_on ?? row.dependsOn) ? (row.deps ?? row.depends_on ?? row.dependsOn) : [];
+          if (k && k !== 'NaN') {
+            if (!merged[k]) merged[k] = [];
+            for (const d of depsArr) {
+              const dn = parseInt(String(d).replace(/^S/i, ''), 10);
+              if (Number.isFinite(dn) && !merged[k].includes(dn)) merged[k].push(dn);
+            }
+          }
+        }
+      }
+      return;
+    }
+    if (typeof src === 'object') {
+      for (const [rawK, rawV] of Object.entries(src)) {
+        const k = String(parseInt(String(rawK).replace(/^S/i, ''), 10));
+        if (!k || k === 'NaN') continue;
+        if (!merged[k]) merged[k] = [];
+        const arr = Array.isArray(rawV) ? rawV : String(rawV || '').split(/[\s,]+/);
+        for (const d of arr) {
+          const dn = parseInt(String(d).replace(/^S/i, ''), 10);
+          if (Number.isFinite(dn) && !merged[k].includes(dn)) merged[k].push(dn);
+        }
+      }
+    }
+  };
+  ingest(baseDeps);
+  ingest(extraDeps);
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+function mergeWorkspaceDefaultsPayload(baseDef, overrideDef) {
+  const hasBase = Boolean(baseDef && typeof baseDef === 'object');
+  const hasOverride = Boolean(overrideDef && typeof overrideDef === 'object');
+  if (!hasBase && !hasOverride) return null;
+  const hasExplicitProfile = Boolean(
+    (hasBase && (baseDef.executor_profile || baseDef.default_executor_profile)) ||
+    (hasOverride && (overrideDef.executor_profile || overrideDef.default_executor_profile))
+  );
+  let merged;
+  if (typeof pgDb.normaliseWorkspaceDefaultsPayload === 'function') {
+    const normBase = hasBase ? pgDb.normaliseWorkspaceDefaultsPayload(baseDef, null) : null;
+    merged = hasOverride ? pgDb.normaliseWorkspaceDefaultsPayload(overrideDef, normBase) : normBase;
+  } else {
+    const normaliseLayer = (rawObj, prevObj) => {
+      const src = (rawObj && typeof rawObj === 'object') ? rawObj : {};
+      const prev = (prevObj && typeof prevObj === 'object') ? prevObj : {};
+      const pick = (a, b, fallback) => (a !== undefined ? a : (b !== undefined ? b : fallback));
+      const hygiene = pick(src.hygiene, src.default_hygiene, prev.hygiene !== undefined ? prev.hygiene : null);
+      const sweep = pick(src.sweep, src.default_sweep, prev.sweep !== undefined ? prev.sweep : null);
+      const complete = pick(src.complete, src.default_complete, prev.complete !== undefined ? prev.complete : null);
+      const rawTimeout = pick(src.verify_timeout_ms, src.default_verify_timeout_ms, prev.verify_timeout_ms !== undefined ? prev.verify_timeout_ms : 60000);
+      const parsedTimeout = Number(rawTimeout);
+      const verify_timeout_ms = Number.isFinite(parsedTimeout)
+        ? Math.max(5000, Math.min(240000, Math.trunc(parsedTimeout)))
+        : 60000;
+      const rawProfile = String(pick(src.executor_profile, src.default_executor_profile, prev.executor_profile || 'hydrogen')).toLowerCase();
+      const executor_profile = rawProfile === 'neon_high' ? 'neon_high' : 'hydrogen';
+      const extras = { ...(prev.extras && typeof prev.extras === 'object' ? prev.extras : {}) };
+      for (const k of ['probe', 'fast_verify', 'assert', 'vcs', 'contract', 'no_collision', 'defer_gist_sync']) {
+        if (src[k] !== undefined) extras[k] = src[k];
+      }
+      if (src.extras && typeof src.extras === 'object') {
+        Object.assign(extras, src.extras);
+      }
+      return { hygiene, sweep, complete, verify_timeout_ms, executor_profile, extras };
+    };
+    const normBase = hasBase ? normaliseLayer(baseDef, null) : null;
+    merged = hasOverride ? normaliseLayer(overrideDef, normBase) : normBase;
+  }
+  if (merged && !hasExplicitProfile) {
+    return { ...merged, executor_profile: undefined };
+  }
+  return merged;
+}
+
+function mergeStepListPreservingIndices(baseSteps, incomingSteps) {
+  const out = [];
+  const getExplicitStepNum = (st) => (
+    (st && typeof st === 'object')
+      ? parseInt(st.step ?? st.step_num ?? st.stepNum, 10)
+      : NaN
+  );
+  const placeStep = (st, explicitSlotIdx = -1) => {
+    if (st === null || st === undefined) {
+      if (explicitSlotIdx >= 0) {
+        while (out.length <= explicitSlotIdx) out.push(null);
+      } else {
+        out.push(null);
+      }
+      return;
+    }
+    const explicitNum = getExplicitStepNum(st);
+    if (Number.isFinite(explicitNum) && explicitNum >= 1) {
+      const targetIdx = explicitNum - 1;
+      for (let i = 0; i < out.length; i++) {
+        if (i !== targetIdx && getExplicitStepNum(out[i]) === explicitNum) {
+          out[i] = null;
+        }
+      }
+      while (out.length < targetIdx) out.push(null);
+      out[targetIdx] = st;
+    } else if (explicitSlotIdx >= 0) {
+      while (out.length <= explicitSlotIdx) out.push(null);
+      out[explicitSlotIdx] = st;
+    } else {
+      out.push(st);
+    }
+  };
+  if (Array.isArray(baseSteps)) {
+    for (let i = 0; i < baseSteps.length; i++) {
+      placeStep(baseSteps[i], i);
+    }
+  }
+  if (Array.isArray(incomingSteps)) {
+    for (const st of incomingSteps) {
+      placeStep(st, -1);
+    }
+  }
+  return out;
+}
+
+function extractOpPatchFields(src) {
+  const out = {};
+  if (!src || typeof src !== 'object') return out;
+  const specAliasKeys = new Set(['spec', 'specText', 'spec_text', 'title']);
+  for (const k of ['step', 'seq', 'verb', 'file', 'targetFile', 'target_file', 'locator', 'anchor', 'anchorText', 'anchor_text', 'lines', 'startLine', 'start_line', 'endLine', 'end_line', 'sha', 'expectedSha256', 'expected_sha256', 'spec', 'specText', 'spec_text', 'title', 'target', 'old_text', 'replacement', 'new_text', 'patch', 'content']) {
+    if (src[k] !== undefined) {
+      out[k] = (specAliasKeys.has(k) && typeof src[k] === 'string')
+        ? normalisePlanBritishEnglish(src[k])
+        : src[k];
+    }
+  }
+  return out;
+}
+
+function mergeOpPatchFields(baseOp, opPatch) {
+  const merged = (baseOp && typeof baseOp === 'object') ? { ...baseOp } : {};
+  if (!opPatch || typeof opPatch !== 'object') return merged;
+  if (opPatch.locator !== undefined) {
+    delete merged.anchor; delete merged.anchorText; delete merged.anchor_text;
+  } else if (opPatch.anchor !== undefined || opPatch.anchorText !== undefined || opPatch.anchor_text !== undefined) {
+    delete merged.locator; delete merged.anchor; delete merged.anchorText; delete merged.anchor_text;
+  }
+  if (opPatch.lines !== undefined) {
+    delete merged.startLine; delete merged.start_line; delete merged.endLine; delete merged.end_line;
+  } else if (opPatch.startLine !== undefined || opPatch.start_line !== undefined || opPatch.endLine !== undefined || opPatch.end_line !== undefined) {
+    delete merged.lines;
+    if (opPatch.startLine !== undefined || opPatch.start_line !== undefined) {
+      delete merged.startLine; delete merged.start_line;
+    }
+    if (opPatch.endLine !== undefined || opPatch.end_line !== undefined) {
+      delete merged.endLine; delete merged.end_line;
+    }
+  }
+  if (opPatch.sha !== undefined || opPatch.expectedSha256 !== undefined || opPatch.expected_sha256 !== undefined) {
+    delete merged.sha; delete merged.expectedSha256; delete merged.expected_sha256;
+  }
+  if (opPatch.spec !== undefined || opPatch.specText !== undefined || opPatch.spec_text !== undefined) {
+    delete merged.spec; delete merged.specText; delete merged.spec_text;
+  }
+  if (opPatch.file !== undefined || opPatch.targetFile !== undefined || opPatch.target_file !== undefined) {
+    delete merged.file; delete merged.targetFile; delete merged.target_file;
+  }
+  if (opPatch.target !== undefined || opPatch.old_text !== undefined) {
+    delete merged.target; delete merged.old_text; delete merged.patch;
+  }
+  if (opPatch.replacement !== undefined || opPatch.new_text !== undefined) {
+    delete merged.replacement; delete merged.new_text; delete merged.patch;
+  }
+  if (opPatch.patch !== undefined) {
+    delete merged.target; delete merged.old_text; delete merged.replacement; delete merged.new_text;
+  }
+  for (const [k, v] of Object.entries(opPatch)) {
+    if (v !== undefined) merged[k] = v;
+  }
+  return merged;
+}
+
+function findOpIndexByIdInDraftOps(opsList, rawTargetOpId) {
+  const normTarget = String(rawTargetOpId || '').replace(/^OP_/i, '').trim().toLowerCase();
+  if (!normTarget || !Array.isArray(opsList)) return { idx: -1, canonicalSeq: '' };
+  const stepSeqCounter = new Map();
+  for (let i = 0; i < opsList.length; i++) {
+    const cur = opsList[i];
+    if (!cur || typeof cur !== 'object') continue;
+    const curStep = Math.max(1, parseInt(String(cur.step ?? cur.stepNum ?? cur.step_num ?? 1).replace(/^S/i, ''), 10) || 1);
+    const nextCount = (stepSeqCounter.get(curStep) || 0) + 1;
+    stepSeqCounter.set(curStep, nextCount);
+    const rawCurSeq = cur.seq ?? cur.opId ?? cur.op_id ?? cur.opCode ?? cur.op_code;
+    let canonicalSeq = rawCurSeq !== undefined && rawCurSeq !== null && String(rawCurSeq).trim()
+      ? String(rawCurSeq).replace(/^OP_/i, '').trim()
+      : `${curStep}.${nextCount}`;
+    if (!canonicalSeq.includes('.')) canonicalSeq = `${curStep}.${canonicalSeq}`;
+    if (canonicalSeq.toLowerCase() === normTarget) {
+      return { idx: i, canonicalSeq };
+    }
+  }
+  return { idx: -1, canonicalSeq: '' };
+}
+
+function validatePatchOpEagerly(baseIrOps, args, workspaceRoot, planMeta = {}) {
+  if (!args || args.validate === false || args.skip_preflight_audit === true || typeof validateIrOpsDryRunInMemory !== 'function') {
+    return { ok: true };
+  }
+  if (!Array.isArray(baseIrOps)) return { ok: true };
+  const mergedOpsCopy = baseIrOps.map(op => (op && typeof op === 'object' ? { ...op } : op));
+  const rawIncOps = Array.isArray(args.ir_ops) ? normaliseIrOpsBritishEnglish(args.ir_ops) : [];
+  const rawSingleOp = (args.op && typeof args.op === 'object' && !Array.isArray(args.op))
+    ? normaliseIrOpsBritishEnglish([args.op])[0]
+    : null;
+  const directFields = extractOpPatchFields(args);
+  const patchedIndices = new Set();
+
+  if (rawIncOps.length > 1) {
+    for (const incItem of rawIncOps) {
+      if (!incItem || typeof incItem !== 'object') continue;
+      const rawId = incItem.seq ?? incItem.op_id ?? incItem.opId ?? incItem.opCode ?? incItem.op_code ?? '';
+      const normId = String(rawId).replace(/^OP_/i, '').trim();
+      if (!normId) {
+        return {
+          ok: false,
+          errorResult: {
+            isError: true,
+            content: [{
+              type: 'text',
+              text: '[BLOCKED] **SQLITE_DRAFT_ERROR** (INVALID_OP_ID): Batched mode="patch_op" requires every entry in ir_ops to specify seq or op_id (e.g. "1.4").'
+            }]
+          }
+        };
+      }
+      const found = findOpIndexByIdInDraftOps(mergedOpsCopy, rawId);
+      if (found.idx === -1) {
+        return {
+          ok: false,
+          errorResult: {
+            isError: true,
+            content: [{
+              type: 'text',
+              text: `[BLOCKED] **SQLITE_DRAFT_ERROR** (OP_NOT_FOUND): Op "${String(rawId).trim()}" not found in active plan draft.`
+            }]
+          }
+        };
+      }
+      const mergedOp = mergeOpPatchFields(mergedOpsCopy[found.idx], incItem);
+      if (!mergedOp.seq && !mergedOp.opCode && !mergedOp.op_code) mergedOp.seq = found.canonicalSeq;
+      mergedOpsCopy[found.idx] = mergedOp;
+      patchedIndices.add(found.idx);
+    }
+  } else {
+    const incOpFirst = rawIncOps[0] || rawSingleOp || null;
+    const rawPatchOpId = args.op_id ?? args.opId ?? args.seq ?? (incOpFirst && (incOpFirst.seq ?? incOpFirst.op_id ?? incOpFirst.opId ?? incOpFirst.opCode ?? incOpFirst.op_code)) ?? '';
+    const foundOp = findOpIndexByIdInDraftOps(mergedOpsCopy, rawPatchOpId);
+    if (foundOp.idx === -1) {
+      return { ok: true };
+    }
+    const combinedPatch = { ...(incOpFirst || {}), ...directFields };
+    const mergedPreview = mergeOpPatchFields(mergedOpsCopy[foundOp.idx], combinedPatch);
+    if (!mergedPreview.seq && !mergedPreview.opCode && !mergedPreview.op_code) mergedPreview.seq = foundOp.canonicalSeq;
+    mergedOpsCopy[foundOp.idx] = mergedPreview;
+    patchedIndices.add(foundOp.idx);
+  }
+
+  if (patchedIndices.size === 0) return { ok: true };
+
+  const sortedPatchedIndices = Array.from(patchedIndices).sort((a, b) => a - b);
+  const patchedPreviewOps = sortedPatchedIndices.map(i => mergedOpsCopy[i]);
+  const contextOps = mergedOpsCopy.filter((_, i) => !patchedIndices.has(i));
+
+  const patchOpDryRun = validateIrOpsDryRunInMemory(
+    patchedPreviewOps,
+    workspaceRoot,
+    contextOps.length > 0 ? { contextOps } : undefined
+  );
+  if (!patchOpDryRun.ok) {
+    const errLines = patchOpDryRun.blockers
+      .slice(0, 12)
+      .map(b => `- [${b.code} | S${b.step} | ${b.op}] ${b.detail}`)
+      .join('\n');
+    const stateDesc = planMeta.isLockedPlan ? 'locked blueprint unchanged' : 'draft unchanged';
+    return {
+      ok: false,
+      errorResult: {
+        isError: true,
+        content: [{
+          type: 'text',
+          text: `[BLOCKED] **BLOCKED_BY_DRY_RUN_VALIDATOR**: Eager patch_op IR dry-run validation failed with ${patchOpDryRun.blockers.length} blocker(s) (${stateDesc}):\n${errLines}\n\n*Remediation*: Fix target path, @sym/text anchor, or inline patch syntax and re-run \`planning_cplan(mode: "patch_op")\`, or pass \`validate: false\` to defer validation until \`draft_commit\`.`
+        }]
+      }
+    };
+  }
+
+  if (typeof compileIrOpsToAnirPlan === 'function' && typeof simulateFplanDryRun === 'function') {
+    const profileLower = String(planMeta.executor_profile || '').toLowerCase() === 'neon_high' ? 'neon_high' : 'hydrogen';
+    const compiledMd = compileIrOpsToAnirPlan({
+      ir_ops: mergedOpsCopy,
+      step_deps: planMeta.step_deps,
+      steps: planMeta.steps,
+      blind_spots: planMeta.blind_spots,
+      workspace_defaults: planMeta.workspace_defaults,
+      profile: profileLower,
+      workspace: workspaceRoot,
+      waveProgram: planMeta.wave_queue,
+      deferGistSync: planMeta.xplan_remediation === true
+    }, planMeta.feature || 'Structured ANIR-ISA v5.0 Blueprint', {
+      profile: profileLower,
+      workspace: workspaceRoot,
+      waveProgram: planMeta.wave_queue,
+      workspaceDefaults: planMeta.workspace_defaults,
+      blindSpots: planMeta.blind_spots,
+      deferGistSync: planMeta.xplan_remediation === true
+    });
+    const completedSet = planMeta.completedStepNums instanceof Set ? planMeta.completedStepNums : new Set();
+    const simRes = simulateFplanDryRun(compiledMd, workspaceRoot, profileLower, completedSet, mergedOpsCopy);
+    if (simRes && !simRes.ok && Array.isArray(simRes.errors) && simRes.errors.length > 0) {
+      const patchedSteps = new Set(patchedPreviewOps.map(o => normaliseStepNumber(o && (o.step ?? o.stepNum ?? o.step_num), 1)));
+      const patchedFiles = new Set(patchedPreviewOps.map(o => String((o && (o.file || o.targetFile || o.target_file)) || '').trim().replace(/\\/g, '/').toLowerCase()).filter(Boolean));
+      const relevantErrors = planMeta.isLockedPlan
+        ? simRes.errors
+        : simRes.errors.filter(errMsg => {
+          const sMatch = String(errMsg || '').match(/^Step\s+(\d+)\b/i);
+          if (sMatch && patchedSteps.has(parseInt(sMatch[1], 10))) return true;
+          if (!sMatch) return true;
+          for (const f of patchedFiles) {
+            if (String(errMsg || '').toLowerCase().includes(f)) return true;
+          }
+          return false;
+        });
+      if (relevantErrors.length > 0) {
+        const spanLines = relevantErrors.slice(0, 12).map(e => `- ${e}`).join('\n');
+        const stateDesc = planMeta.isLockedPlan ? 'locked blueprint unchanged' : 'draft unchanged';
+        return {
+          ok: false,
+          errorResult: {
+            isError: true,
+            content: [{
+              type: 'text',
+              text: `[BLOCKED] **BLOCKED_BY_DRY_RUN_VALIDATOR**: Eager patch_op compiled patch-span dry-run failed with ${relevantErrors.length} blocker(s) (${stateDesc}):\n${spanLines}\n\n*Remediation*: Disambiguate target slice, fix syntax, or adjust op span and re-run \`planning_cplan(mode: "patch_op")\`.`
+            }]
+          }
+        };
+      }
+    }
+  }
+
+  return { ok: true };
+}
+
+function extractStructuredStepsFromLockedPlan(prevPlan) {
+  if (!prevPlan || typeof prevPlan !== 'object') return [];
+  if (Array.isArray(prevPlan.structured_steps) && prevPlan.structured_steps.length > 0) {
+    return prevPlan.structured_steps.map(st => (st && typeof st === 'object' ? { ...st } : st));
+  }
+  return (Array.isArray(prevPlan.steps) ? prevPlan.steps : []).map((stLine, idx) => {
+    const sNum = idx + 1;
+    const titleM = String(stLine || '').match(/\bTITLE:\s*(.+?)(?=\s*\||$)/i);
+    const modelM = String(stLine || '').match(/\bMODEL:\s*([A-Z_]+)/i);
+    const obj = {
+      step: sNum,
+      title: titleM ? titleM[1].trim() : String(stLine || `Step ${sNum}`).replace(/^Step\s+\d+\s*:\s*/i, '').trim()
+    };
+    if (modelM) obj.model = modelM[1].toUpperCase();
+    if (prevPlan.verify_cmd_by_step && prevPlan.verify_cmd_by_step[sNum]) obj.verify = prevPlan.verify_cmd_by_step[sNum];
+    if (prevPlan.step_fast_verify && prevPlan.step_fast_verify[sNum]) obj.fast_verify = prevPlan.step_fast_verify[sNum];
+    if (prevPlan.step_contracts && prevPlan.step_contracts[sNum]) obj.contract = prevPlan.step_contracts[sNum];
+    if (prevPlan.step_asserts && prevPlan.step_asserts[sNum]) obj.assert = prevPlan.step_asserts[sNum];
+    if (prevPlan.step_probes && prevPlan.step_probes[sNum]) obj.probe = prevPlan.step_probes[sNum];
+    if (prevPlan.step_hygiene && prevPlan.step_hygiene[sNum]) {
+      const hyArr = prevPlan.step_hygiene[sNum];
+      obj.hygiene = Array.isArray(hyArr) ? hyArr.map(h => (h && h.raw) ? h.raw : String(h || '')).filter(Boolean) : hyArr;
+    }
+    if (prevPlan.step_sweeps && prevPlan.step_sweeps[sNum]) {
+      const swArr = prevPlan.step_sweeps[sNum];
+      obj.sweep = Array.isArray(swArr) ? swArr.map(sw => (sw && sw.raw) ? sw.raw : String(sw || '')).filter(Boolean) : swArr;
+    }
+    if (prevPlan.step_no_collisions && prevPlan.step_no_collisions[sNum]) obj.no_collision = prevPlan.step_no_collisions[sNum];
+    if (prevPlan.step_cmds && prevPlan.step_cmds[sNum]) obj.cmd = prevPlan.step_cmds[sNum];
+    if (prevPlan.step_complete_flags && prevPlan.step_complete_flags[sNum] !== undefined) obj.complete = prevPlan.step_complete_flags[sNum];
+    return obj;
+  });
+}
+
 function handleCplan(args, entry, state) {
-  const featureTitle = normalisePlanBritishEnglish(args.feature || args.title || args.name || 'Untitled Blueprint');
-  const explicitPlanPath = args.plan_path || args.plan_file || args.artifact_path || args.path;
-  const hasDirectIrOps = Array.isArray(args.ir_ops) && args.ir_ops.length > 0;
-  const derivedIrPlanPath = (() => {
-    const wsNorm = path.resolve(entry.workspaceRoot || '.').replace(/\\/g, '/').toLowerCase();
-    const wsDigest = crypto.createHash('sha256').update(wsNorm).digest('hex').slice(0, 12);
-    const activeDbPath = pgDb && typeof pgDb.getPlansDbPath === 'function' ? pgDb.getPlansDbPath() : '';
-    const baseDir = activeDbPath ? path.dirname(activeDbPath) : (PLANNING_GUARD_HOME_DIR || (RECEIPTS_FILE ? path.dirname(RECEIPTS_FILE) : ''));
-    return baseDir
-      ? path.join(baseDir, 'ir_plans', `ir_plan_${wsDigest}.md`)
-      : `docs/ir_plan_${wsDigest}.md`;
-  })();
-  const planPath = explicitPlanPath || (hasDirectIrOps ? derivedIrPlanPath : 'docs/Plan.md');
-  const cplanTPath = resolveLiveOrExplicitTranscript(args, entry.workspaceRoot, planPath);
+  const cplanMode = String(args.mode || 'single').trim().toLowerCase();
+  const validModes = new Set(['single', 'draft_start', 'draft_append', 'draft_commit', 'patch_step', 'patch_op']);
+  if (!validModes.has(cplanMode)) {
+    return {
+      isError: true,
+      content: [{
+        type: 'text',
+        text: `[BLOCKED] **INVALID_CPLAN_MODE**: Unsupported planning_cplan mode "${cplanMode}". Expected one of: single, draft_start, draft_append, draft_commit, patch_step, patch_op.`
+      }]
+    };
+  }
+
+  const initialExplicitPath = args.plan_path || args.plan_file || args.artifact_path || args.path;
+  const cplanTPath = resolveLiveOrExplicitTranscript(args, entry.workspaceRoot, initialExplicitPath || 'sqlite://plans.db');
   const cplanTelemetry = detectModelTelemetryFromTranscript(cplanTPath);
 
   // Turn-0 Planner Model Sentry: Stage 1 cplan authoring belongs to Neon (High) [opt-in: Neon (XHigh)]
@@ -862,7 +1662,11 @@ function handleCplan(args, entry, state) {
     }
   }
 
-  const incomingConvId = resolveIncomingConversationId(args, planPath, cplanTPath);
+  const cplanTrigBlock = assertKernelTriggersIntact(entry.workspaceRoot);
+  if (cplanTrigBlock) return cplanTrigBlock;
+
+  // Enforce concurrent conversation ownership locks BEFORE any SQLite workspace_defaults or plan_drafts mutation
+  const incomingConvId = resolveIncomingConversationId(args, initialExplicitPath || 'sqlite://plans.db', cplanTPath);
   const activeOwnerConvId = state.owner_conversation_id || extractConversationIdFromBrainPath(state.plan && state.plan.plan_path);
   const activeSprintUpdatedMs = state.updated_at ? Date.parse(state.updated_at) : 0;
   const activeSprintIsFresh = Number.isFinite(activeSprintUpdatedMs) && (Date.now() - activeSprintUpdatedMs) < (30 * 60 * 1000);
@@ -911,55 +1715,532 @@ function handleCplan(args, entry, state) {
       : `\n[CONCURRENT_PLAN_TAKEOVER_ADVISORY: Replaced AWAITING_APPROVAL blueprint "${state.active_feature || 'Unnamed'}" previously owned by conversation ${activeOwnerConvId}.]`;
   }
 
+  // Persist workspace_defaults to SQLite whenever supplied (only after ownership locks pass)
+  if (args.workspace_defaults && typeof args.workspace_defaults === 'object' && typeof pgDb.upsertWorkspaceDefaultsInSqlite === 'function') {
+    pgDb.upsertWorkspaceDefaultsInSqlite(entry.workspaceRoot, args.workspace_defaults);
+  }
+
+  // Chunked SQLite Draft Staging Modes (draft_start / draft_append / patch_step): zero disk .md writes, remains in STAGE_1_DISCUSSION
+  // For mode="patch_step", if no active draft row exists but a locked AWAITING_APPROVAL SQLite blueprint is present, patch it directly in-place and re-lock.
+  let effectiveArgs = { ...args };
+  let committedFromDraft = false;
+  let committedDraftMeta = null;
+  let patchedLockedPlan = false;
+  if (cplanMode === 'draft_start' || cplanMode === 'draft_append' || cplanMode === 'patch_step' || cplanMode === 'patch_op') {
+    const existingDraftCheck = ((cplanMode === 'patch_step' || cplanMode === 'patch_op') && typeof pgDb.loadPlanDraftFromSqlite === 'function')
+      ? pgDb.loadPlanDraftFromSqlite(entry.workspaceRoot)
+      : null;
+    const hasActiveDraftForPatch = Boolean(existingDraftCheck && existingDraftCheck.found && existingDraftCheck.draft);
+    const hasLockedSqlitePlanForPatch = Boolean(
+      (cplanMode === 'patch_step' || cplanMode === 'patch_op') &&
+      !hasActiveDraftForPatch &&
+      state.stage === 'AWAITING_APPROVAL' &&
+      state.plan &&
+      (/^sqlite:\/\//i.test(String(state.plan.plan_path || '')) || Boolean(state.plan.compiled_anir_md) || Array.isArray(state.plan.ir_ops))
+    );
+
+    if (cplanMode === 'patch_op' && hasLockedSqlitePlanForPatch) {
+      const prevPlan = state.plan;
+      const baseSteps = extractStructuredStepsFromLockedPlan(prevPlan);
+      const lockedIrOps = Array.isArray(prevPlan.ir_ops) ? prevPlan.ir_ops.slice() : [];
+      const draftBlindSpots = Array.isArray(prevPlan.blind_spots) ? prevPlan.blind_spots.slice() : [];
+      const lockedCompletedSet = new Set((state.completed_steps || []).filter(s => s && s.status === 'COMPLETED').map(s => s.step));
+      const eagerCheck = validatePatchOpEagerly(lockedIrOps, args, entry.workspaceRoot, {
+        isLockedPlan: true,
+        feature: state.active_feature || 'Untitled Blueprint',
+        steps: baseSteps,
+        step_deps: prevPlan.step_deps,
+        blind_spots: Array.isArray(args.blind_spots) ? args.blind_spots : draftBlindSpots,
+        workspace_defaults: args.workspace_defaults !== undefined ? args.workspace_defaults : prevPlan.workspace_defaults,
+        executor_profile: args.executor_profile !== undefined ? args.executor_profile : prevPlan.executor_profile,
+        wave_queue: state.wave_program && state.wave_program.waves,
+        xplan_remediation: args.xplan_remediation === true,
+        completedStepNums: lockedCompletedSet
+      });
+      if (!eagerCheck.ok) {
+        return eagerCheck.errorResult;
+      }
+      const seedRes = pgDb.savePlanDraftInSqlite(entry.workspaceRoot, {
+        feature: state.active_feature || 'Untitled Blueprint',
+        wave_num: prevPlan.wave_num,
+        executor_profile: prevPlan.executor_profile,
+        wave_queue: state.wave_program && state.wave_program.waves,
+        blind_spots: draftBlindSpots,
+        workspace_defaults: args.workspace_defaults,
+        step_deps: prevPlan.step_deps,
+        steps: baseSteps,
+        ir_ops: lockedIrOps,
+        meta: {
+          collection: prevPlan.collection,
+          render_view: Boolean(prevPlan.plan_view_path)
+        }
+      }, { mode: 'draft_start' });
+      const normSingleOp = (args.op && typeof args.op === 'object' && !Array.isArray(args.op))
+        ? normaliseIrOpsBritishEnglish([args.op])[0]
+        : undefined;
+      const patchPayload = {
+        op_id: args.op_id ?? args.opId ?? args.seq,
+        op: normSingleOp,
+        ir_ops: Array.isArray(args.ir_ops) ? normaliseIrOpsBritishEnglish(args.ir_ops) : undefined,
+        blind_spots: Array.isArray(args.blind_spots) ? args.blind_spots.map(b => normalisePlanBritishEnglish(String(b || '').trim())).filter(Boolean) : undefined,
+        workspace_defaults: args.workspace_defaults,
+        ...extractOpPatchFields(args)
+      };
+      const patchOpRes = (seedRes && seedRes.ok)
+        ? pgDb.savePlanDraftInSqlite(entry.workspaceRoot, patchPayload, { mode: 'patch_op', opId: patchPayload.op_id })
+        : seedRes;
+      if (!patchOpRes || !patchOpRes.ok) {
+        if (typeof pgDb.deletePlanDraftFromSqlite === 'function') {
+          try { pgDb.deletePlanDraftFromSqlite(entry.workspaceRoot); } catch (delErr) { void delErr; }
+        }
+        return {
+          isError: true,
+          content: [{
+            type: 'text',
+            text: `[BLOCKED] **SQLITE_DRAFT_ERROR** (${(patchOpRes && patchOpRes.code) || 'PATCH_OP_FAILED'}): ${(patchOpRes && patchOpRes.error) || 'Failed to patch op in locked SQLite blueprint.'}`
+          }]
+        };
+      }
+      const reloaded = pgDb.loadPlanDraftFromSqlite(entry.workspaceRoot);
+      const patchedDraft = reloaded && reloaded.draft;
+      committedFromDraft = true;
+      committedDraftMeta = {
+        draftId: patchedDraft ? patchedDraft.draft_id : patchOpRes.draftId,
+        chunkCount: patchedDraft ? patchedDraft.chunk_count : patchOpRes.chunkCount,
+        neonAuthorised: prevPlan.executor_profile === 'neon_high'
+      };
+      patchedLockedPlan = true;
+      effectiveArgs = {
+        ...args,
+        feature: (args.feature && String(args.feature).trim() && String(args.feature).trim().toLowerCase() !== 'patch_op')
+          ? args.feature
+          : (state.active_feature || 'Untitled Blueprint'),
+        plan_path: args.plan_path || prevPlan.plan_path || 'sqlite://plans.db',
+        steps: patchedDraft ? patchedDraft.steps : baseSteps,
+        ir_ops: patchedDraft ? patchedDraft.ir_ops : lockedIrOps,
+        step_deps: patchedDraft ? patchedDraft.step_deps : prevPlan.step_deps,
+        blind_spots: patchedDraft ? patchedDraft.blind_spots : draftBlindSpots,
+        workspace_defaults: args.workspace_defaults !== undefined ? args.workspace_defaults : (patchedDraft && patchedDraft.workspace_defaults),
+        wave_num: args.wave_num !== undefined ? args.wave_num : prevPlan.wave_num,
+        executor_profile: args.executor_profile !== undefined ? args.executor_profile : prevPlan.executor_profile,
+        collection: args.collection !== undefined ? args.collection : prevPlan.collection,
+        render_view: args.render_view !== undefined ? args.render_view : Boolean(prevPlan.plan_view_path)
+      };
+    } else if (hasLockedSqlitePlanForPatch) {
+      const targetStepNum = parseInt(args.step_number ?? args.step, 10);
+      if (!Number.isFinite(targetStepNum) || targetStepNum < 1) {
+        return {
+          isError: true,
+          content: [{
+            type: 'text',
+            text: '[BLOCKED] **SQLITE_DRAFT_ERROR** (INVALID_STEP_NUMBER): mode="patch_step" requires a positive integer step_number.'
+          }]
+        };
+      }
+      const prevPlan = state.plan;
+      const baseSteps = extractStructuredStepsFromLockedPlan(prevPlan);
+      if (Array.isArray(args.steps) && args.steps.length > 0) {
+        const incNorm = args.steps.map(st => (st === null || st === undefined ? null : normaliseStructuredStepItem(st)));
+        const replacementStep = incNorm.find(st => st && typeof st === 'object' && parseInt(st.step ?? st.step_num ?? st.stepNum, 10) === targetStepNum)
+          || incNorm[0];
+        while (baseSteps.length < targetStepNum - 1) baseSteps.push(null);
+        baseSteps[targetStepNum - 1] = (replacementStep && typeof replacementStep === 'object')
+          ? { ...replacementStep, step: targetStepNum }
+          : replacementStep;
+      }
+      let mergedIrOps = Array.isArray(prevPlan.ir_ops) ? prevPlan.ir_ops.slice() : [];
+      if (Array.isArray(args.ir_ops)) {
+        const incOps = normaliseIrOpsBritishEnglish(args.ir_ops).map(op => {
+          if (!op || typeof op !== 'object') return null;
+          const opStep = parseInt(String(op.step ?? op.stepNum ?? op.step_num ?? targetStepNum).replace(/^S/i, ''), 10) || targetStepNum;
+          return { ...op, step: opStep };
+        }).filter(Boolean);
+        mergedIrOps = mergedIrOps.filter(op => {
+          if (!op || typeof op !== 'object') return false;
+          const opStep = parseInt(String(op.step ?? op.stepNum ?? op.step_num ?? 1).replace(/^S/i, ''), 10) || 1;
+          return opStep !== targetStepNum;
+        }).concat(incOps);
+      }
+      const patchedDeps = mergeStepDepsPayload(prevPlan.step_deps, null) || {};
+      const targetKey = String(targetStepNum);
+      if (args.step_deps !== undefined && args.step_deps !== null) {
+        const incDepsObj = mergeStepDepsPayload(null, args.step_deps) || {};
+        if (Object.prototype.hasOwnProperty.call(incDepsObj, targetKey)) {
+          if (incDepsObj[targetKey].length > 0) {
+            patchedDeps[targetKey] = incDepsObj[targetKey];
+          } else {
+            delete patchedDeps[targetKey];
+          }
+        } else {
+          for (const [sKey, arr] of Object.entries(incDepsObj)) {
+            if (arr.length > 0) patchedDeps[sKey] = arr;
+            else delete patchedDeps[sKey];
+          }
+        }
+        const targetStepObj = baseSteps[targetStepNum - 1];
+        if (targetStepObj && typeof targetStepObj === 'object') {
+          delete targetStepObj.depends_on;
+          delete targetStepObj.dependsOn;
+          if (patchedDeps[targetKey] && patchedDeps[targetKey].length > 0) {
+            targetStepObj.deps = patchedDeps[targetKey].slice();
+          } else {
+            delete targetStepObj.deps;
+          }
+        }
+      } else if (Array.isArray(args.steps) && args.steps.length > 0) {
+        const targetStepObj = baseSteps[targetStepNum - 1];
+        if (targetStepObj && typeof targetStepObj === 'object' &&
+            (Object.prototype.hasOwnProperty.call(targetStepObj, 'deps') ||
+             Object.prototype.hasOwnProperty.call(targetStepObj, 'depends_on') ||
+             Object.prototype.hasOwnProperty.call(targetStepObj, 'dependsOn'))) {
+          const rawStepDeps = targetStepObj.deps ?? targetStepObj.depends_on ?? targetStepObj.dependsOn;
+          const normArr = (mergeStepDepsPayload(null, { [targetKey]: rawStepDeps }) || {})[targetKey] || [];
+          if (normArr.length > 0) patchedDeps[targetKey] = normArr;
+          else delete patchedDeps[targetKey];
+        }
+      }
+      patchedLockedPlan = true;
+      effectiveArgs = {
+        ...args,
+        feature: (args.feature && String(args.feature).trim() && String(args.feature).trim().toLowerCase() !== 'patch_step')
+          ? args.feature
+          : (state.active_feature || 'Untitled Blueprint'),
+        plan_path: args.plan_path || prevPlan.plan_path || 'sqlite://plans.db',
+        steps: baseSteps,
+        ir_ops: mergedIrOps,
+        step_deps: Object.keys(patchedDeps).length > 0 ? patchedDeps : undefined,
+        wave_num: args.wave_num !== undefined ? args.wave_num : prevPlan.wave_num,
+        executor_profile: args.executor_profile !== undefined ? args.executor_profile : prevPlan.executor_profile,
+        collection: args.collection !== undefined ? args.collection : prevPlan.collection,
+        render_view: args.render_view !== undefined ? args.render_view : Boolean(prevPlan.plan_view_path)
+      };
+    } else {
+      const draftSteps = Array.isArray(args.steps)
+        ? args.steps.map(st => (st === null || st === undefined ? null : normaliseStructuredStepItem(st)))
+        : undefined;
+      const draftIrOps = Array.isArray(args.ir_ops)
+        ? normaliseIrOpsBritishEnglish(args.ir_ops)
+        : undefined;
+      const draftOp = (args.op && typeof args.op === 'object' && !Array.isArray(args.op))
+        ? normaliseIrOpsBritishEnglish([args.op])[0]
+        : undefined;
+      if ((cplanMode === 'draft_append' || cplanMode === 'patch_step') &&
+          Array.isArray(draftIrOps) && draftIrOps.length > 0 &&
+          args.validate !== false && args.skip_preflight_audit !== true &&
+          typeof validateIrOpsDryRunInMemory === 'function') {
+        let dryRunOpts = undefined;
+        try {
+          const existingDraftForDryRun = (typeof pgDb.loadPlanDraftFromSqlite === 'function')
+            ? pgDb.loadPlanDraftFromSqlite(entry.workspaceRoot)
+            : null;
+          if (existingDraftForDryRun && existingDraftForDryRun.found && existingDraftForDryRun.draft &&
+              Array.isArray(existingDraftForDryRun.draft.ir_ops) && existingDraftForDryRun.draft.ir_ops.length > 0) {
+            const priorOps = existingDraftForDryRun.draft.ir_ops;
+            if (cplanMode === 'patch_step') {
+              const targetStepForPatch = normaliseStepNumber(args.step_number ?? args.step, 1);
+              const keptPriorOps = priorOps.filter(op =>
+                normaliseStepNumber(op && (op.step ?? op.stepNum ?? op.step_num), 1) !== targetStepForPatch
+              );
+              if (keptPriorOps.length > 0) dryRunOpts = { contextOps: keptPriorOps };
+            } else {
+              dryRunOpts = { contextOps: priorOps };
+            }
+          }
+        } catch (draftLoadErr) { void draftLoadErr; }
+        const chunkDryRun = validateIrOpsDryRunInMemory(draftIrOps, entry.workspaceRoot, dryRunOpts);
+        if (!chunkDryRun.ok) {
+          const errLines = chunkDryRun.blockers
+            .slice(0, 12)
+            .map(b => `- [${b.code} | S${b.step} | ${b.op}] ${b.detail}`)
+            .join('\n');
+          return {
+            isError: true,
+            content: [{
+              type: 'text',
+              text: `[BLOCKED] **BLOCKED_BY_DRY_RUN_VALIDATOR**: Eager ${cplanMode} IR dry-run validation failed with ${chunkDryRun.blockers.length} blocker(s) (draft unchanged):\n${errLines}\n\n*Remediation*: Fix target paths, @sym/text anchors, or inline patch syntax and re-run \`planning_cplan(mode: "${cplanMode}")\`, or pass \`validate: false\` to defer validation until \`draft_commit\`.`
+            }]
+          };
+        }
+      }
+      if (cplanMode === 'patch_op' &&
+          args.validate !== false && args.skip_preflight_audit !== true &&
+          typeof validateIrOpsDryRunInMemory === 'function' &&
+          hasActiveDraftForPatch && Array.isArray(existingDraftCheck.draft.ir_ops)) {
+        const draftObj = existingDraftCheck.draft;
+        const eagerCheck = validatePatchOpEagerly(draftObj.ir_ops, args, entry.workspaceRoot, {
+          isLockedPlan: false,
+          feature: draftObj.feature || args.feature || 'Structured ANIR-ISA v5.0 Blueprint',
+          steps: draftObj.steps,
+          step_deps: draftObj.step_deps,
+          blind_spots: Array.isArray(args.blind_spots) ? args.blind_spots : draftObj.blind_spots,
+          workspace_defaults: args.workspace_defaults !== undefined ? args.workspace_defaults : draftObj.workspace_defaults,
+          executor_profile: args.executor_profile !== undefined ? args.executor_profile : draftObj.executor_profile,
+          wave_queue: draftObj.wave_program,
+          xplan_remediation: args.xplan_remediation === true
+        });
+        if (!eagerCheck.ok) {
+          return eagerCheck.errorResult;
+        }
+      }
+      const draftBlindSpots = Array.isArray(args.blind_spots)
+        ? args.blind_spots.map(b => normalisePlanBritishEnglish(String(b || '').trim())).filter(Boolean)
+        : undefined;
+      let draftNeonAuthorised;
+      if (cplanMode === 'draft_start' && String(args.executor_profile || '').trim().toLowerCase() === 'neon_high') {
+        const draftTPath = resolveLiveOrExplicitTranscript(args, entry.workspaceRoot, args.plan_path);
+        const draftPriorNeon = Boolean(
+          (state.plan && state.plan.executor_profile === 'neon_high') ||
+          state.last_authorised_profile === 'neon_high'
+        );
+        const draftNeonIntent = verifyExplicitNeonProfileIntent(draftTPath, {
+          allowStateCarryOver: Boolean(draftPriorNeon && (args.preserve_progress === true || args.xplan_remediation === true || state.stage === 'AWAITING_APPROVAL' || state.workflow_phase === 'XPLAN_REMEDIATE')),
+          lastAuthorisedProfile: state.last_authorised_profile,
+          isReplan: Boolean(args.preserve_progress === true || state.stage === 'AWAITING_APPROVAL'),
+          xplanRemediation: Boolean(args.xplan_remediation === true || state.workflow_phase === 'XPLAN_REMEDIATE')
+        });
+        if (draftNeonIntent && draftNeonIntent.ok) {
+          draftNeonAuthorised = true;
+        }
+      }
+      const draftMeta = Object.fromEntries(Object.entries({
+        collection: args.collection,
+        preserve_progress: args.preserve_progress,
+        xplan_remediation: args.xplan_remediation,
+        require_grounding: args.require_grounding,
+        render_view: args.render_view,
+        reset_waves: args.reset_waves,
+        neon_authorised: draftNeonAuthorised
+      }).filter(([, v]) => v !== undefined));
+      const draftPayload = {
+        feature: args.feature ? normalisePlanBritishEnglish(args.feature) : undefined,
+        wave_num: args.wave_num,
+        executor_profile: args.executor_profile,
+        wave_queue: args.wave_queue,
+        blind_spots: draftBlindSpots,
+        workspace_defaults: args.workspace_defaults,
+        step_deps: args.step_deps,
+        steps: draftSteps,
+        ir_ops: draftIrOps,
+        op: draftOp,
+        meta: draftMeta
+      };
+      if (cplanMode === 'patch_op') {
+        Object.assign(draftPayload, extractOpPatchFields(args));
+        if (args.op_id !== undefined || args.opId !== undefined || args.seq !== undefined) {
+          draftPayload.op_id = args.op_id ?? args.opId ?? args.seq;
+        }
+      }
+      const draftRes = pgDb.savePlanDraftInSqlite(entry.workspaceRoot, draftPayload, {
+        mode: cplanMode,
+        stepNumber: args.step_number ?? args.step,
+        opId: args.op_id ?? args.opId ?? args.seq
+      });
+      if (!draftRes || !draftRes.ok) {
+        return {
+          isError: true,
+          content: [{
+            type: 'text',
+            text: `[BLOCKED] **SQLITE_DRAFT_ERROR** (${(draftRes && draftRes.code) || 'DRAFT_FAILED'}): ${(draftRes && draftRes.error) || 'Failed to persist SQLite plan draft.'}`
+          }]
+        };
+      }
+      const opFirstForTag = (draftIrOps && draftIrOps[0]) || draftOp;
+      const opTag = cplanMode === 'patch_op'
+        ? ` | OP=${String(args.op_id ?? args.opId ?? args.seq ?? (opFirstForTag && (opFirstForTag.seq ?? opFirstForTag.op_id ?? opFirstForTag.opId ?? opFirstForTag.opCode ?? opFirstForTag.op_code)) ?? '').replace(/^OP_/i, '').trim()}`
+        : '';
+      const nextModeHint = cplanMode === 'patch_op'
+        ? 'call planning_cplan with mode="draft_commit", mode="patch_op", or mode="patch_step".'
+        : 'call planning_cplan with mode="draft_append", mode="patch_step", mode="patch_op", or mode="draft_commit".';
+      return {
+        content: [{
+          type: 'text',
+          text: `[SQLITE_DRAFT: ${cplanMode.toUpperCase()} | ID=${draftRes.draftId}${opTag} | CHUNKS=${draftRes.chunkCount} | STEPS=${draftRes.stepCount} | OPS=${draftRes.opCount} | DISK_MD=0]\nDraft staged in SQLite plans.db (STAGE_1_DISCUSSION remains LOCKED; zero disk .md files written). Next: ${nextModeHint}`
+        }]
+      };
+    }
+  }
+  if (cplanMode === 'draft_commit') {
+    const loadedDraftRes = (typeof pgDb.loadPlanDraftFromSqlite === 'function')
+      ? pgDb.loadPlanDraftFromSqlite(entry.workspaceRoot)
+      : { ok: false, found: false };
+    if (!loadedDraftRes || !loadedDraftRes.found || !loadedDraftRes.draft) {
+      return {
+        isError: true,
+        content: [{
+          type: 'text',
+          text: '[BLOCKED] **DRAFT_NOT_FOUND**: No active SQLite plan draft found for this workspace. Stage chunks with mode="draft_start" before calling mode="draft_commit".'
+        }]
+      };
+    }
+    const draft = loadedDraftRes.draft;
+    committedFromDraft = true;
+    const draftMeta = (draft.meta && typeof draft.meta === 'object') ? draft.meta : {};
+    committedDraftMeta = {
+      draftId: draft.draft_id,
+      chunkCount: draft.chunk_count,
+      neonAuthorised: draftMeta.neon_authorised === true
+    };
+    const mergedSteps = mergeStepListPreservingIndices(draft.steps, args.steps);
+    const mergedIrOps = Array.isArray(draft.ir_ops) ? draft.ir_ops.slice() : [];
+    if (Array.isArray(args.ir_ops) && args.ir_ops.length > 0) {
+      for (const op of args.ir_ops) mergedIrOps.push(op);
+    }
+    const mergedBlindSpots = Array.isArray(draft.blind_spots) ? draft.blind_spots.slice() : [];
+    if (Array.isArray(args.blind_spots) && args.blind_spots.length > 0) {
+      for (const b of args.blind_spots) {
+        const s = String(b || '').trim();
+        if (s && !mergedBlindSpots.includes(s)) mergedBlindSpots.push(s);
+      }
+    }
+    const mergedWsDef = mergeWorkspaceDefaultsPayload(draft.workspace_defaults, args.workspace_defaults) || undefined;
+    effectiveArgs = {
+      ...args,
+      feature: (args.feature && String(args.feature).trim() && String(args.feature).trim().toLowerCase() !== 'draft_commit')
+        ? args.feature
+        : draft.feature,
+      steps: mergedSteps,
+      ir_ops: mergedIrOps,
+      step_deps: mergeStepDepsPayload(draft.step_deps, args.step_deps),
+      blind_spots: mergedBlindSpots,
+      workspace_defaults: mergedWsDef,
+      wave_queue: args.wave_queue !== undefined ? args.wave_queue : draft.wave_program,
+      wave_num: args.wave_num !== undefined ? args.wave_num : draft.wave_num,
+      executor_profile: args.executor_profile !== undefined ? args.executor_profile : draft.executor_profile,
+      collection: args.collection !== undefined ? args.collection : draftMeta.collection,
+      preserve_progress: args.preserve_progress !== undefined ? args.preserve_progress : draftMeta.preserve_progress,
+      xplan_remediation: args.xplan_remediation !== undefined ? args.xplan_remediation : draftMeta.xplan_remediation,
+      require_grounding: args.require_grounding !== undefined ? args.require_grounding : draftMeta.require_grounding,
+      render_view: args.render_view !== undefined ? args.render_view : draftMeta.render_view,
+      reset_waves: args.reset_waves !== undefined ? args.reset_waves : draftMeta.reset_waves
+    };
+    if (mergedWsDef && typeof pgDb.upsertWorkspaceDefaultsInSqlite === 'function') {
+      pgDb.upsertWorkspaceDefaultsInSqlite(entry.workspaceRoot, mergedWsDef);
+    }
+  }
+
+  const featureTitle = normalisePlanBritishEnglish(effectiveArgs.feature || effectiveArgs.title || effectiveArgs.name || 'Untitled Blueprint');
+  const explicitPlanPath = effectiveArgs.plan_path || effectiveArgs.plan_file || effectiveArgs.artifact_path || effectiveArgs.path;
+  const hasDirectIrOps = Array.isArray(effectiveArgs.ir_ops) && effectiveArgs.ir_ops.length > 0;
+  const hasStructuredStepObjects = Array.isArray(effectiveArgs.steps) && effectiveArgs.steps.some(st => st && typeof st === 'object');
+  const hasSqliteNativeBlueprint = Boolean(hasDirectIrOps || hasStructuredStepObjects || committedFromDraft || patchedLockedPlan);
+  const planPath = explicitPlanPath || (hasSqliteNativeBlueprint ? 'sqlite://plans.db' : 'docs/Plan.md');
+
   invalidateTreeHashCache(entry.workspaceRoot);
   const initialTreeHash = getSanitisedTreeHash(entry.workspaceRoot);
   const planAlreadyExistedOnDisk = Boolean(resolvePlanDiskPath(planPath, entry.workspaceRoot));
-  const redundantPlanContentPassed = Boolean(planAlreadyExistedOnDisk && typeof args.plan_content === 'string' && args.plan_content.trim());
+  const callerProvidedPlanContent = Boolean(typeof effectiveArgs.plan_content === 'string' && effectiveArgs.plan_content.trim());
+  const redundantPlanContentPassed = Boolean(planAlreadyExistedOnDisk && callerProvidedPlanContent);
 
-  if (typeof args.plan_content === 'string' && args.plan_content.trim()) {
-    args.plan_content = normalisePlanBritishEnglish(args.plan_content);
-    const cleanTarget = planPath.trim().replace(/^file:\/\/\//i, '');
-    const resolvedPlanDisk = path.isAbsolute(cleanTarget) ? path.resolve(cleanTarget) : path.resolve(entry.workspaceRoot, cleanTarget);
-    fs.mkdirSync(path.dirname(resolvedPlanDisk), { recursive: true });
-    const stampedContent = /\[GROUNDING:\s*(?:VERIFIED|EXEMPT)/i.test(args.plan_content)
-      ? args.plan_content
-      : `[GROUNDING: VERIFIED ${initialTreeHash}]\n` + args.plan_content;
-    fs.writeFileSync(resolvedPlanDisk, stampedContent, 'utf-8');
-  } else if (hasDirectIrOps) {
-    const cleanTarget = planPath.trim().replace(/^file:\/\/\//i, '');
-    const resolvedPlanDisk = path.isAbsolute(cleanTarget) ? path.resolve(cleanTarget) : path.resolve(entry.workspaceRoot, cleanTarget);
-    fs.mkdirSync(path.dirname(resolvedPlanDisk), { recursive: true });
-    const normalisedIrOps = args.ir_ops.map(op => {
-      if (!op || typeof op !== 'object') return op;
-      const copy = { ...op };
-      if (typeof copy.spec === 'string') copy.spec = normalisePlanBritishEnglish(copy.spec);
-      if (typeof copy.title === 'string') copy.title = normalisePlanBritishEnglish(copy.title);
-      return copy;
-    });
-    const compiledIrMd = compileIrOpsToAnirPlan({
-      ir_ops: normalisedIrOps,
-      step_deps: args.step_deps,
-      steps: normaliseStepsArray(args.steps || args.action_plan).map(s => normalisePlanBritishEnglish(s)),
-      profile: args.executor_profile,
+  const storedWsDefaultsRes = (typeof pgDb.getWorkspaceDefaultsInSqlite === 'function')
+    ? pgDb.getWorkspaceDefaultsInSqlite(entry.workspaceRoot)
+    : null;
+  const effectiveWsDefaults = mergeWorkspaceDefaultsPayload(
+    storedWsDefaultsRes && storedWsDefaultsRes.found && storedWsDefaultsRes.defaults ? storedWsDefaultsRes.defaults : null,
+    effectiveArgs.workspace_defaults && typeof effectiveArgs.workspace_defaults === 'object' ? effectiveArgs.workspace_defaults : null
+  );
+
+  const structuredStepsInput = Array.isArray(effectiveArgs.steps)
+    ? effectiveArgs.steps.map(st => (st === null || st === undefined ? null : normaliseStructuredStepItem(st)))
+    : [];
+  const hasAnyStructuredStep = structuredStepsInput.some(Boolean);
+  const normalisedIrOpsInput = hasDirectIrOps ? normaliseIrOpsBritishEnglish(effectiveArgs.ir_ops) : [];
+  let inMemoryCompiledMd = '';
+
+  let aggregatedDryRunBlockers = [];
+  if (callerProvidedPlanContent) {
+    effectiveArgs.plan_content = normalisePlanBritishEnglish(effectiveArgs.plan_content);
+    const stampedContent = /\[GROUNDING:\s*(?:VERIFIED|EXEMPT)/i.test(effectiveArgs.plan_content)
+      ? effectiveArgs.plan_content
+      : `[GROUNDING: VERIFIED ${initialTreeHash}]\n` + effectiveArgs.plan_content;
+    effectiveArgs.plan_content = stampedContent;
+    if (!/^sqlite:\/\//i.test(String(planPath || '').trim())) {
+      const cleanTarget = planPath.trim().replace(/^file:\/\/\//i, '');
+      const resolvedPlanDisk = path.isAbsolute(cleanTarget) ? path.resolve(cleanTarget) : path.resolve(entry.workspaceRoot, cleanTarget);
+      fs.mkdirSync(path.dirname(resolvedPlanDisk), { recursive: true });
+      fs.writeFileSync(resolvedPlanDisk, stampedContent, 'utf-8');
+    } else {
+      inMemoryCompiledMd = stampedContent;
+    }
+  } else if (hasSqliteNativeBlueprint) {
+    // Pure in-memory dry-run anchor/target/syntax validation with zero disk writes; aggregate blockers instead of short-circuiting
+    if (normalisedIrOpsInput.length > 0 && effectiveArgs.skip_preflight_audit !== true && typeof validateIrOpsDryRunInMemory === 'function') {
+      const dryRun = validateIrOpsDryRunInMemory(normalisedIrOpsInput, entry.workspaceRoot);
+      if (dryRun && !dryRun.ok && Array.isArray(dryRun.blockers) && dryRun.blockers.length > 0) {
+        aggregatedDryRunBlockers = dryRun.blockers;
+      }
+    }
+    const compiledIrMdRaw = compileIrOpsToAnirPlan({
+      ir_ops: normalisedIrOpsInput,
+      step_deps: effectiveArgs.step_deps,
+      steps: hasAnyStructuredStep ? structuredStepsInput : normaliseStepsArray(effectiveArgs.action_plan).map(s => normalisePlanBritishEnglish(s)),
+      blind_spots: Array.isArray(effectiveArgs.blind_spots) ? effectiveArgs.blind_spots : undefined,
+      workspace_defaults: effectiveWsDefaults,
+      profile: effectiveArgs.executor_profile,
       workspace: entry.workspaceRoot,
-      waveProgram: args.wave_queue
+      waveProgram: effectiveArgs.wave_queue,
+      deferGistSync: effectiveArgs.xplan_remediation === true
     }, featureTitle, {
-      profile: args.executor_profile,
+      profile: effectiveArgs.executor_profile,
       workspace: entry.workspaceRoot,
-      waveProgram: args.wave_queue
+      waveProgram: effectiveArgs.wave_queue,
+      workspaceDefaults: effectiveWsDefaults,
+      blindSpots: Array.isArray(effectiveArgs.blind_spots) ? effectiveArgs.blind_spots : undefined,
+      deferGistSync: effectiveArgs.xplan_remediation === true
     });
-    fs.writeFileSync(resolvedPlanDisk, normalisePlanBritishEnglish(compiledIrMd), 'utf-8');
+    inMemoryCompiledMd = normalisePlanBritishEnglish(compiledIrMdRaw);
+    // Preserve explicit legacy plan_path fallback when caller explicitly specifies a disk path alongside ir_ops
+    if (explicitPlanPath && !/^sqlite:\/\//i.test(String(explicitPlanPath).trim())) {
+      const cleanTarget = planPath.trim().replace(/^file:\/\/\//i, '');
+      const resolvedPlanDisk = path.isAbsolute(cleanTarget) ? path.resolve(cleanTarget) : path.resolve(entry.workspaceRoot, cleanTarget);
+      fs.mkdirSync(path.dirname(resolvedPlanDisk), { recursive: true });
+      fs.writeFileSync(resolvedPlanDisk, inMemoryCompiledMd, 'utf8');
+    }
   }
 
   const diskPlanFile = resolvePlanDiskPath(planPath, entry.workspaceRoot);
-  const planDiskText = diskPlanFile ? (() => { try { return fs.readFileSync(diskPlanFile, 'utf-8'); } catch (_) { return ''; } })() : String(args.plan_content || '');
-  const rawSteps = normaliseStepsArray(args.steps || args.action_plan).map(s => normalisePlanBritishEnglish(s));
-  const steps = rawSteps.length > 0 ? rawSteps : extractStepsFromAnirContent(planDiskText).map(s => normalisePlanBritishEnglish(s));
-  let profile = detectProfileFromPlanContent(planDiskText, args.executor_profile);
+  const planDiskText = inMemoryCompiledMd
+    ? inMemoryCompiledMd
+    : (diskPlanFile ? (() => { try { return fs.readFileSync(diskPlanFile, 'utf-8'); } catch (_) { return ''; } })() : String(effectiveArgs.plan_content || ''));
+  const extractedAnirSteps = planDiskText
+    ? extractStepsFromAnirContent(planDiskText).map(s => normalisePlanBritishEnglish(s))
+    : [];
+  let rawSteps;
+  if (hasAnyStructuredStep) {
+    const slotMap = new Map();
+    let maxSlot = structuredStepsInput.length;
+    for (let idx = 0; idx < structuredStepsInput.length; idx++) {
+      const st = structuredStepsInput[idx];
+      if (!st) continue;
+      const explicitNum = (st && typeof st === 'object')
+        ? parseInt(st.step ?? st.step_num ?? st.stepNum, 10)
+        : NaN;
+      const sNum = (Number.isFinite(explicitNum) && explicitNum >= 1) ? explicitNum : (idx + 1);
+      if (sNum > maxSlot) maxSlot = sNum;
+      slotMap.set(sNum, st);
+    }
+    if (extractedAnirSteps.length > maxSlot) maxSlot = extractedAnirSteps.length;
+    rawSteps = [];
+    for (let s = 1; s <= maxSlot; s++) {
+      if (slotMap.has(s)) {
+        rawSteps.push(formatStepItemDisplayText(slotMap.get(s), s - 1));
+      } else if (extractedAnirSteps[s - 1]) {
+        rawSteps.push(extractedAnirSteps[s - 1]);
+      } else {
+        rawSteps.push(`Step ${s}`);
+      }
+    }
+  } else {
+    rawSteps = normaliseStepsArray(effectiveArgs.steps || effectiveArgs.action_plan).map(s => normalisePlanBritishEnglish(s));
+  }
+  const steps = rawSteps.length > 0 ? rawSteps : extractedAnirSteps;
+  let profile = detectProfileFromPlanContent(planDiskText, effectiveArgs.executor_profile || (effectiveWsDefaults && effectiveWsDefaults.executor_profile));
 
   if (!profile) {
     profile = 'hydrogen';
   }
+
+  // Alias local args reference to effectiveArgs for downstream cplan processing
+  args = effectiveArgs;
 
   if (profile === 'neon_high') {
     const priorWasNeonHigh = Boolean(
@@ -1003,7 +2284,9 @@ function handleCplan(args, entry, state) {
       }
       return remSourceSet.size <= 3;
     })();
+    const draftNeonCarryOver = Boolean(committedFromDraft && committedDraftMeta && committedDraftMeta.neonAuthorised === true);
     const allowCarryOver = Boolean(
+      draftNeonCarryOver ||
       isSmallXplanRemediation ||
       (priorWasNeonHigh && (
         args.preserve_progress === true ||
@@ -1066,10 +2349,115 @@ function handleCplan(args, entry, state) {
     };
   }
 
+  if (!Array.isArray(steps) || steps.length === 0) {
+    return {
+      isError: true,
+      content: [{
+        type: 'text',
+        text: `[BLOCKED] **BLOCKED_BY_EMPTY_PLAN** (\`BLUEPRINT_ZERO_STEPS\`): \`planning_cplan\` requires at least 1 planned step (\`[STEP_k]\`, \`steps\`, or \`action_plan\`).\n\n*Remediation*: Declare at least one \`[STEP_1 | MODEL: ... | TITLE: ...]\` with \`[OP_1.1...]\` or \`[CMD_1.1...]\` in the blueprint before calling \`planning_cplan\`.`
+      }]
+    };
+  }
+
   const planNonce = crypto.randomBytes(8).toString('hex');
+  const isSameFeatureRefinement = args.preserve_progress === true;
+
+  const irTargetFilesForHarvest = hasDirectIrOps
+    ? normalisedIrOpsInput.map(op => op && (op.file || op.targetFile || op.target_file)).filter(Boolean)
+    : [];
+  const combinedAffectedInput = [
+    ...(((args.blast_radius && Array.isArray(args.blast_radius.affected_files)) ? args.blast_radius.affected_files : (Array.isArray(args.affected_files) ? args.affected_files : []))),
+    ...irTargetFilesForHarvest
+  ];
+  const harvestedFiles = harvestBlastRadiusFiles(
+    steps,
+    resolvePlanDiskPath(planPath, entry.workspaceRoot) || (planPath.startsWith('sqlite://') ? '' : planPath.replace(/^file:\/\/\//i, '')),
+    combinedAffectedInput.length > 0 ? combinedAffectedInput : undefined,
+    entry.workspaceRoot
+  );
+
+  // PF-1: Hard Pre-Flight Plan & Blind-Spot Rejection Gate + In-Memory Deterministic Verifier (zero state mutation on reject)
+  const completedStepNums = new Set((state.completed_steps || []).filter(s => s.status === 'COMPLETED').map(s => s.step));
+  const preflightArgs = inMemoryCompiledMd ? { ...args, plan_content: inMemoryCompiledMd } : args;
+  const preflight = auditBlueprintPreflight(steps, planPath, harvestedFiles, entry.workspaceRoot, preflightArgs, completedStepNums);
+  const openDefectsForCplan = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
+  const effectivePlanVer = preflight.anir ? (preflight.anir.planVersion || '4.0') : '4.0';
+  const shouldAutoCcplan = effectiveArgs.auto_ccplan !== false && Boolean(planDiskText);
+  const autoVer = shouldAutoCcplan
+    ? pgVerifier.verifyBlueprintDeterministic(planDiskText, entry.workspaceRoot, {
+        openDefects: openDefectsForCplan,
+        stepDeps: effectiveArgs.step_deps
+      })
+    : null;
+
+  if (!hasSqliteNativeBlueprint && !preflight.ok) {
+    return {
+      isError: true,
+      content: [{ type: 'text', text: preflight.errorText }]
+    };
+  }
+  const autoVerBlockers = (hasSqliteNativeBlueprint && autoVer && !autoVer.ok && Array.isArray(autoVer.blockers))
+    ? autoVer.blockers
+    : [];
+  if (hasSqliteNativeBlueprint && (aggregatedDryRunBlockers.length > 0 || !preflight.ok)) {
+    const sections = [];
+    if (aggregatedDryRunBlockers.length > 0) {
+      const errLines = aggregatedDryRunBlockers
+        .slice(0, 12)
+        .map(b => `- [${b.code} | S${b.step} | ${b.op}] ${b.detail}`)
+        .join('\n');
+      sections.push(`**BLOCKED_BY_DRY_RUN_VALIDATOR** (${aggregatedDryRunBlockers.length} blocker(s)):\n${errLines}`);
+    }
+    if (!preflight.ok && preflight.errorText) {
+      sections.push(preflight.errorText);
+    }
+    if (autoVerBlockers.length > 0) {
+      const detLines = (Array.isArray(autoVer.blockersAnir) && autoVer.blockersAnir.length > 0)
+        ? autoVer.blockersAnir.join('\n')
+        : autoVerBlockers.slice(0, 12).map((b, idx) => `[BLOCKER_${idx + 1}: ${String(b || '').replace(/\s+/g, ' ').trim().slice(0, 220)}]`).join('\n');
+      sections.push(`**BLOCKED_BY_DETERMINISTIC_VERIFIER** (${autoVerBlockers.length} blocker(s)):\n${detLines}`);
+    }
+    let stashedDraftId = (committedFromDraft && committedDraftMeta && committedDraftMeta.draftId) ? committedDraftMeta.draftId : null;
+    if (!stashedDraftId && typeof pgDb.savePlanDraftInSqlite === 'function') {
+      try {
+        const stashRes = pgDb.savePlanDraftInSqlite(entry.workspaceRoot, {
+          feature: featureTitle,
+          wave_num: effectiveArgs.wave_num,
+          executor_profile: profile,
+          wave_queue: effectiveArgs.wave_queue,
+          blind_spots: Array.isArray(effectiveArgs.blind_spots) ? effectiveArgs.blind_spots : [],
+          workspace_defaults: effectiveArgs.workspace_defaults,
+          step_deps: effectiveArgs.step_deps,
+          steps: hasAnyStructuredStep ? structuredStepsInput : normaliseStepsArray(effectiveArgs.action_plan),
+          ir_ops: normalisedIrOpsInput,
+          meta: Object.fromEntries(Object.entries({
+            collection: effectiveArgs.collection,
+            preserve_progress: effectiveArgs.preserve_progress,
+            xplan_remediation: effectiveArgs.xplan_remediation,
+            require_grounding: effectiveArgs.require_grounding,
+            render_view: effectiveArgs.render_view,
+            reset_waves: effectiveArgs.reset_waves
+          }).filter(([, v]) => v !== undefined))
+        }, { mode: 'draft_start' });
+        if (stashRes && stashRes.ok && stashRes.draftId) {
+          stashedDraftId = stashRes.draftId;
+        }
+      } catch (stashErr) { void stashErr; }
+    }
+    const stashLine = stashedDraftId
+      ? `\n[AUTO_STASHED_DRAFT: ${stashedDraftId} | MODE=${cplanMode.toUpperCase()}]\n*Remediation*: Patch only the failing op(s) directly in the stashed SQLite draft via \`planning_cplan(mode: "patch_op", op_id: "<step>.<idx>", ...)\` or \`mode: "patch_step"\`, then call \`planning_cplan(mode: "draft_commit")\`.`
+      : `\n*Remediation*: Fix the flagged op(s) via \`planning_cplan(mode: "patch_op")\` or \`mode: "patch_step"\` and re-run \`planning_cplan\`.`;
+    const bodyText = sections.join('\n\n');
+    const finalText = bodyText.startsWith('[BLOCKED]')
+      ? `${bodyText}${stashLine}`
+      : `[BLOCKED] ${bodyText}${stashLine}`;
+    return {
+      isError: true,
+      content: [{ type: 'text', text: finalText }]
+    };
+  }
 
   // IP-2 & NEW-4: Reset stale progress from previous features unless preserve_progress is true
-  const isSameFeatureRefinement = args.preserve_progress === true;
   let supersededArchiveBanner = '';
   if (
     !isSameFeatureRefinement &&
@@ -1126,28 +2514,40 @@ function handleCplan(args, entry, state) {
     }
   }
 
-  const harvestedFiles = harvestBlastRadiusFiles(
-    steps,
-    resolvePlanDiskPath(planPath, entry.workspaceRoot) || planPath.replace(/^file:\/\/\//i, ''),
-    (args.blast_radius && args.blast_radius.affected_files) || args.affected_files,
-    entry.workspaceRoot
+  const hasExplicitBlastRadius = Boolean(
+    (args.blast_radius && Array.isArray(args.blast_radius.affected_files)) ||
+    Array.isArray(args.affected_files)
   );
-
-  // PF-1: Hard Pre-Flight Plan & Blind-Spot Rejection Gate
-  const completedStepNums = new Set((state.completed_steps || []).filter(s => s.status === 'COMPLETED').map(s => s.step));
-  const preflight = auditBlueprintPreflight(steps, planPath, harvestedFiles, entry.workspaceRoot, args, completedStepNums);
-  if (!preflight.ok) {
-    return {
-      isError: true,
-      content: [{ type: 'text', text: preflight.errorText }]
+  const effectiveAffectedFiles = [];
+  const blastTargetSeen = new Set();
+  const addBlastTarget = (rawTarget) => {
+    const clean = String(rawTarget || '').trim().replace(/^['"`]+|['"`]+$/g, '').replace(/\\/g, '/');
+    if (!clean) return;
+    const absNorm = (path.isAbsolute(clean) ? path.resolve(clean) : path.resolve(entry.workspaceRoot, clean)).replace(/\\/g, '/').toLowerCase();
+    if (blastTargetSeen.has(absNorm)) return;
+    blastTargetSeen.add(absNorm);
+    effectiveAffectedFiles.push(clean);
+  };
+  for (const hf of harvestedFiles) addBlastTarget(hf);
+  if (!hasExplicitBlastRadius) {
+    const tmpPlanForTargets = {
+      plan: {
+        anir_ops_by_step: (preflight.anir && preflight.anir.stepOps) || {},
+        compiled_patches: (preflight.anir && preflight.anir.patches) || [],
+        ir_ops: normalisedIrOpsInput
+      }
     };
+    for (let sIdx = 1; sIdx <= steps.length; sIdx++) {
+      for (const tf of extractTargetFilesForStep(tmpPlanForTargets, sIdx)) {
+        addBlastTarget(tf);
+      }
+    }
   }
-
-  if (harvestedFiles.length > 0 || (args.blast_radius && Array.isArray(args.blast_radius.affected_files))) {
+  if (effectiveAffectedFiles.length > 0 || (args.blast_radius && Array.isArray(args.blast_radius.affected_files))) {
     state.blast_radius = {
       risk_level: (args.blast_radius && args.blast_radius.risk_level) || args.risk_level || 'LOW',
       rollback_strategy: (args.blast_radius && args.blast_radius.rollback_strategy) || args.rollback_strategy || 'svn revert -R .',
-      affected_files: harvestedFiles
+      affected_files: effectiveAffectedFiles
     };
   } else {
     state.blast_radius = null;
@@ -1159,7 +2559,75 @@ function handleCplan(args, entry, state) {
       cplanBaselines[sIdx] = snapshotStepTargetFiles(entry.workspaceRoot, sOps);
     }
   }
-  const modelPhases = (preflight.phases && preflight.phases.length > 0) ? preflight.phases : buildModelPhases(steps, profile);
+  const riskEscalatedSteps = [];
+  if (profile !== 'neon_high' && typeof pgDb.queryFileHotspotsInSqlite === 'function' && Array.isArray(steps) && steps.length > 0) {
+    try {
+      const allRiskScanTargets = new Set(effectiveAffectedFiles.map(f => String(f || '').trim()).filter(Boolean));
+      for (let i = 0; i < steps.length; i++) {
+        const sNum = i + 1;
+        const stepObjTmp = {
+          plan: {
+            anir_ops_by_step: (preflight.anir && preflight.anir.stepOps) || {},
+            compiled_patches: (preflight.anir && preflight.anir.patches) || [],
+            ir_ops: Array.isArray(args.ir_ops) ? args.ir_ops : []
+          }
+        };
+        for (const tf of extractTargetFilesForStep(stepObjTmp, sNum)) {
+          allRiskScanTargets.add(tf);
+        }
+      }
+      const hotspotScan = pgDb.queryFileHotspotsInSqlite(entry.workspaceRoot, Array.from(allRiskScanTargets), { limit: 50 });
+      const scarredMap = new Map();
+      for (const h of ((hotspotScan && Array.isArray(hotspotScan.hotspots)) ? hotspotScan.hotspots : [])) {
+        const rbCnt = Number(h.rollback_count || 0);
+        const defCnt = Number(h.defect_count || 0);
+        const sev = h.last_defect_severity ? String(h.last_defect_severity).toUpperCase() : '';
+        const isHighSev = !sev || sev === 'P0' || sev === 'P1';
+        if (rbCnt > 0 || (defCnt >= 2 && isHighSev)) {
+          const normKey = String(h.target_file || '').replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+          if (normKey) scarredMap.set(normKey, h);
+        }
+      }
+      if (scarredMap.size > 0) {
+        const wsAbsNorm = path.resolve(entry.workspaceRoot || '.');
+        for (let i = 0; i < steps.length; i++) {
+          const sNum = i + 1;
+          if (classifyStepModelTier(steps[i], profile) !== 'HYDROGEN_HIGH') continue;
+          const stepObjTmp = {
+            plan: {
+              anir_ops_by_step: (preflight.anir && preflight.anir.stepOps) || {},
+              compiled_patches: (preflight.anir && preflight.anir.patches) || [],
+              ir_ops: Array.isArray(args.ir_ops) ? args.ir_ops : []
+            }
+          };
+          const stepFiles = new Set(extractTargetFilesForStep(stepObjTmp, sNum));
+          for (const hf of harvestBlastRadiusFiles([steps[i]], '', [], entry.workspaceRoot)) {
+            stepFiles.add(hf);
+          }
+          const matchedScarred = [];
+          for (const rawTf of stepFiles) {
+            const cleanTf = String(rawTf || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+            const relTf = path.isAbsolute(cleanTf)
+              ? path.relative(wsAbsNorm, path.resolve(cleanTf)).replace(/\\/g, '/').replace(/^\.\//, '')
+              : cleanTf;
+            const key = relTf.toLowerCase();
+            if (scarredMap.has(key)) matchedScarred.push(relTf);
+          }
+          if (matchedScarred.length > 0) {
+            if (/\bMODEL:\s*HYDROGEN_HIGH\b/i.test(steps[i])) {
+              steps[i] = steps[i].replace(/\bMODEL:\s*HYDROGEN_HIGH\b/i, 'MODEL: HYDROGEN_XHIGH');
+            } else {
+              steps[i] = `${steps[i]} [MODEL: HYDROGEN_XHIGH]`;
+            }
+            riskEscalatedSteps.push({ step: sNum, files: matchedScarred });
+          }
+        }
+      }
+    } catch (_) {}
+  }
+  const modelPhases = (preflight.phases && preflight.phases.length > 0 && riskEscalatedSteps.length === 0)
+    ? preflight.phases
+    : buildModelPhases(steps, profile);
   const completedCountNow = (state.completed_steps || []).filter(s => s.status !== 'FAILED').length;
   const nextStepIdx = steps.length > 0 ? Math.min(steps.length, completedCountNow + 1) : null;
   const nextStepTier = nextStepIdx ? classifyStepModelTier(steps[nextStepIdx - 1], profile) : null;
@@ -1177,14 +2645,20 @@ function handleCplan(args, entry, state) {
     const m = String(planDiskText || '').match(/\[(?:META:[^\]]*\bWAVE(?:_NUM)?\s*:=\s*|WAVE\s*:\s*W?)(\d+)/i);
     return m ? parseInt(m[1], 10) : null;
   })();
-  const cplanWaveNum = (args.wave_num !== undefined && args.wave_num !== null)
-    ? Math.max(1, parseInt(args.wave_num, 10) || 1)
+  const cplanWaveNum = (effectiveArgs.wave_num !== undefined && effectiveArgs.wave_num !== null)
+    ? Math.max(1, parseInt(effectiveArgs.wave_num, 10) || 1)
     : (Number.isFinite(parsedMetaWave) && parsedMetaWave >= 1
       ? parsedMetaWave
       : ((state.wave_program && Number(state.wave_program.active_wave)) || null));
+  const priorStateWaves = state.wave_program && Array.isArray(state.wave_program.waves) ? state.wave_program.waves : [];
+  const allPriorStatePassed = priorStateWaves.length > 0 && priorStateWaves.every(w => String(w && w.status || '').toUpperCase() === 'XPLAN_PASSED');
+  const shouldResetWaves = Boolean(effectiveArgs.reset_waves === true || (effectiveArgs.wave_queue !== undefined && allPriorStatePassed));
+  if (shouldResetWaves) {
+    state.wave_program = null;
+  }
   const hasWaveDirective = Boolean(
-    args.wave_queue !== undefined ||
-    args.wave_num !== undefined ||
+    effectiveArgs.wave_queue !== undefined ||
+    effectiveArgs.wave_num !== undefined ||
     parsedMetaWave !== null ||
     /\[WAVE_PROGRAM\s*:/i.test(String(planDiskText || '')) ||
     (state.wave_program && Array.isArray(state.wave_program.waves) && state.wave_program.waves.length > 0)
@@ -1192,7 +2666,7 @@ function handleCplan(args, entry, state) {
   if (hasWaveDirective) {
     syncWaveProgramState(state, {
       planContent: planDiskText,
-      waveQueue: args.wave_queue,
+      waveQueue: effectiveArgs.wave_queue,
       waveNum: cplanWaveNum,
       status: 'ACTIVE',
       feature: featureTitle,
@@ -1203,15 +2677,8 @@ function handleCplan(args, entry, state) {
     });
   }
   const activeWaveNumForPlan = (state.wave_program && Number(state.wave_program.active_wave)) || cplanWaveNum || 1;
-  const effectivePlanVer = preflight.anir ? (preflight.anir.planVersion || '4.0') : '4.0';
   let autoCcplanBanner = '';
-  const openDefectsForCplan = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
-  const shouldAutoCcplan = args.auto_ccplan !== false && /^(?:4\.[12]|5\.0)$/.test(String(effectivePlanVer)) && Boolean(planDiskText);
-  if (shouldAutoCcplan) {
-    const autoVer = pgVerifier.verifyBlueprintDeterministic(planDiskText, entry.workspaceRoot, {
-      openDefects: openDefectsForCplan,
-      stepDeps: args.step_deps
-    });
+  if (autoVer) {
     const autoWarnLines = (Array.isArray(autoVer.warnings) && autoVer.warnings.length > 0)
       ? '\n' + autoVer.warnings.map(w => `[VERIFY_WARNING: ${w}]`).join('\n')
       : '';
@@ -1232,9 +2699,64 @@ function handleCplan(args, entry, state) {
     const m = String(planDiskText || '').match(/\[META:[^\]]*\bCOLLECTION\s*:=\s*([^|\]]+)/i);
     return m ? String(m[1]).trim() : '';
   })();
-  const resolvedCollection = (args.collection && String(args.collection).trim())
-    ? String(args.collection).trim()
+  const resolvedCollection = (effectiveArgs.collection && String(effectiveArgs.collection).trim())
+    ? String(effectiveArgs.collection).trim()
     : (parsedMetaCollection || (isSameFeatureRefinement && state.plan && state.plan.collection ? String(state.plan.collection).trim() : null));
+
+  const compiledPatchesMerged = (preflight.anir && Array.isArray(preflight.anir.patches))
+    ? preflight.anir.patches.slice()
+    : [];
+  if (normalisedIrOpsInput.length > 0) {
+    const existingPatchKeys = new Set(compiledPatchesMerged.map(p => `${p.stepNum}:${String(p.opId || '').toUpperCase()}:${String(p.relFile || '').toLowerCase()}`));
+    const stepSeqCounters = new Map();
+    for (const op of normalisedIrOpsInput) {
+      if (!op || typeof op !== 'object') continue;
+      const sNum = Math.max(1, parseInt(String(op.step ?? op.stepNum ?? op.step_num ?? 1).replace(/^S/i, ''), 10) || 1);
+      const nextIdx = (stepSeqCounters.get(sNum) || 0) + 1;
+      stepSeqCounters.set(sNum, nextIdx);
+      const verb = String(op.verb || 'EDIT').toUpperCase();
+      if ((verb !== 'CREATE' && verb !== 'WRITE') || typeof op.content !== 'string') continue;
+      const relFile = String(op.file || op.targetFile || op.target_file || '').trim().replace(/\\/g, '/');
+      if (!relFile) continue;
+      const seqRaw = String(op.seq || op.opCode || op.op_code || `${sNum}.${nextIdx}`).replace(/^OP_/i, '').trim();
+      const opId = `OP_${seqRaw.includes('.') ? seqRaw : `${sNum}.${seqRaw}`}`;
+      const pKey = `${sNum}:${opId.toUpperCase()}:${relFile.toLowerCase()}`;
+      if (existingPatchKeys.has(pKey)) continue;
+      existingPatchKeys.add(pKey);
+      compiledPatchesMerged.push({
+        stepNum: sNum,
+        opId,
+        verb,
+        mode: verb,
+        relFile,
+        fullPath: path.resolve(entry.workspaceRoot, relFile),
+        content: op.content,
+        targetSlice: '',
+        replacement: op.content
+      });
+    }
+  }
+  if (compiledPatchesMerged.length > 1) {
+    const parseOpSeq = (opId, stepNum) => {
+      const m = String(opId || '').match(/(\d+(?:\.\d+)*)/);
+      if (!m) return [Number(stepNum) || 0, Number.MAX_SAFE_INTEGER];
+      return m[1].split('.').map(n => parseInt(n, 10) || 0);
+    };
+    const indexedPatches = compiledPatchesMerged.map((p, idx) => ({ p, idx, seq: parseOpSeq(p && p.opId, p && p.stepNum) }));
+    indexedPatches.sort((a, b) => {
+      const sDiff = (Number(a.p && a.p.stepNum) || 0) - (Number(b.p && b.p.stepNum) || 0);
+      if (sDiff !== 0) return sDiff;
+      const maxLen = Math.max(a.seq.length, b.seq.length);
+      for (let i = 0; i < maxLen; i++) {
+        const av = i < a.seq.length ? a.seq[i] : -1;
+        const bv = i < b.seq.length ? b.seq[i] : -1;
+        if (av !== bv) return av - bv;
+      }
+      return a.idx - b.idx;
+    });
+    compiledPatchesMerged.length = 0;
+    for (const item of indexedPatches) compiledPatchesMerged.push(item.p);
+  }
 
   state.last_approval_byte_offset = 0;
   state.last_approval_transcript_path = null;
@@ -1269,12 +2791,15 @@ function handleCplan(args, entry, state) {
     step_probes: preflight.anir ? (preflight.anir.stepProbes || {}) : {},
     step_hygiene: preflight.anir ? (preflight.anir.stepHygiene || {}) : {},
     step_sweeps: preflight.anir ? (preflight.anir.stepSweeps || {}) : {},
+    step_no_collisions: preflight.anir ? (preflight.anir.stepNoCollisions || {}) : {},
     step_fast_verify: preflight.anir ? (preflight.anir.stepFastVerify || {}) : {},
     step_complete_flags: preflight.anir ? (preflight.anir.stepCompleteFlags || {}) : {},
-    compiled_patches: preflight.anir ? preflight.anir.patches : [],
+    compiled_patches: compiledPatchesMerged,
+    compiled_anir_md: inMemoryCompiledMd || undefined,
     anir_ops_by_step: preflight.anir ? preflight.anir.stepOps : {},
-    step_deps: args.step_deps || (preflight.anir ? (preflight.anir.stepDeps || {}) : {}),
-    ir_ops: Array.isArray(args.ir_ops) ? args.ir_ops : undefined,
+    structured_steps: hasAnyStructuredStep ? structuredStepsInput : undefined,
+    step_deps: mergeStepDepsPayload(null, effectiveArgs.step_deps) || (preflight.anir ? (preflight.anir.stepDeps || {}) : {}),
+    ir_ops: Array.isArray(effectiveArgs.ir_ops) ? effectiveArgs.ir_ops : undefined,
     created_at: new Date().toISOString()
   };
   if (!isSameFeatureRefinement) {
@@ -1307,22 +2832,30 @@ function handleCplan(args, entry, state) {
     }
   }
   saveWorkspaceState(entry);
+  let planTextForSqlite = planDiskText;
+  if (riskEscalatedSteps.length > 0 && planTextForSqlite) {
+    for (const esc of riskEscalatedSteps) {
+      const escRx = new RegExp(`(\\[STEP_${esc.step}\\b[^\\]]*\\bMODEL:\\s*)HYDROGEN_HIGH\\b`, 'i');
+      if (escRx.test(planTextForSqlite)) {
+        planTextForSqlite = planTextForSqlite.replace(escRx, '$1HYDROGEN_XHIGH');
+      }
+    }
+    if (state.plan && state.plan.compiled_anir_md) {
+      state.plan.compiled_anir_md = planTextForSqlite;
+      saveWorkspaceState(entry);
+    }
+  }
   let sqlitePlanBanner = '';
   try {
     const useDirectIrIngest = Boolean(
-      hasDirectIrOps &&
-      !(typeof args.plan_content === 'string' && args.plan_content.trim()) &&
+      hasSqliteNativeBlueprint &&
+      !callerProvidedPlanContent &&
       typeof pgDb.ingestIrOpsToSqlite === 'function'
     );
     const normalisedIrOpsForDb = useDirectIrIngest
-      ? args.ir_ops.map(op => {
-          if (!op || typeof op !== 'object') return op;
-          const copy = { ...op };
-          if (typeof copy.spec === 'string') copy.spec = normalisePlanBritishEnglish(copy.spec);
-          if (typeof copy.title === 'string') copy.title = normalisePlanBritishEnglish(copy.title);
-          return copy;
-        })
+      ? normalisedIrOpsInput
       : undefined;
+    const stepsForDirectDb = hasAnyStructuredStep ? structuredStepsInput : steps;
     const sqlSync = useDirectIrIngest
       ? pgDb.ingestIrOpsToSqlite(entry.workspaceRoot, {
           feature: featureTitle,
@@ -1335,32 +2868,80 @@ function handleCplan(args, entry, state) {
           compiledPatches: state.plan.compiled_patches,
           createdAt: state.plan.created_at,
           executorProfile: profile,
-          steps,
+          steps: stepsForDirectDb,
           irOps: normalisedIrOpsForDb,
-          stepDeps: args.step_deps || (preflight.anir && preflight.anir.stepDeps),
+          stepDeps: effectiveArgs.step_deps || (preflight.anir && preflight.anir.stepDeps),
+          workspaceDefaults: effectiveWsDefaults,
           verifyByStep: state.plan.verify_cmd_by_step,
+          fastVerifyByStep: state.plan.step_fast_verify,
           contractByStep: state.plan.step_contracts,
-          assertByStep: state.plan.step_asserts
+          assertByStep: state.plan.step_asserts,
+          probeByStep: state.plan.step_probes,
+          hygieneByStep: state.plan.step_hygiene,
+          sweepByStep: state.plan.step_sweeps,
+          noCollisionByStep: state.plan.step_no_collisions,
+          cmdByStep: state.plan.step_cmds,
+          completeByStep: state.plan.step_complete_flags
         }, {
-          planText: planDiskText,
-          openDefects: openDefectsForCplan
+          planText: planTextForSqlite,
+          openDefects: openDefectsForCplan,
+          workspaceDefaults: effectiveWsDefaults,
+          resetWaves: shouldResetWaves
         })
       : pgDb.syncPlanToSqlite(entry.workspaceRoot, state, {
-          planText: planDiskText,
+          planText: planTextForSqlite,
           openDefects: openDefectsForCplan,
-          irOps: Array.isArray(args.ir_ops) ? args.ir_ops : undefined,
-          stepDeps: args.step_deps || (preflight.anir && preflight.anir.stepDeps)
+          irOps: Array.isArray(effectiveArgs.ir_ops) ? effectiveArgs.ir_ops : undefined,
+          stepDeps: effectiveArgs.step_deps || (preflight.anir && preflight.anir.stepDeps),
+          resetWaves: shouldResetWaves
         });
     if (sqlSync && sqlSync.ok) {
-      const viewRes = pgDb.renderPlanViewMarkdown(entry.workspaceRoot, {
-        viewPath: sqlSync.viewPath
-      });
-      const viewName = (viewRes && viewRes.viewPath) ? path.basename(viewRes.viewPath) : 'plan_view.md';
-      if (viewRes && viewRes.viewPath) {
-        state.plan.plan_view_path = viewRes.viewPath;
+      if (state.plan && state.plan.sqlite_sync_error) {
+        delete state.plan.sqlite_sync_error;
         saveWorkspaceState(entry);
       }
-      sqlitePlanBanner = `\n[SQLITE_PLAN: SYNCED | DB=${path.basename(sqlSync.dbPath || 'plans.db')} | VIEW=${viewName} | STEPS=${sqlSync.stepCount} | OPS=${sqlSync.opCount}${sqlSync.depCount ? ` | DEPS=${sqlSync.depCount}` : ''}]`;
+      if (committedFromDraft && typeof pgDb.deletePlanDraftFromSqlite === 'function') {
+        try { pgDb.deletePlanDraftFromSqlite(entry.workspaceRoot); } catch (_) {}
+      }
+      let viewName = 'none';
+      if (effectiveArgs.render_view === true) {
+        const viewRes = pgDb.renderPlanViewMarkdown(entry.workspaceRoot, {
+          viewPath: sqlSync.viewPath
+        });
+        if (viewRes && viewRes.viewPath) {
+          viewName = path.basename(viewRes.viewPath);
+          state.plan.plan_view_path = viewRes.viewPath;
+          saveWorkspaceState(entry);
+        }
+      } else if (state.plan && state.plan.plan_view_path) {
+        state.plan.plan_view_path = null;
+        saveWorkspaceState(entry);
+      }
+      const draftTag = committedFromDraft && committedDraftMeta ? ` | DRAFT_CHUNKS=${committedDraftMeta.chunkCount}` : '';
+      sqlitePlanBanner = `\n[SQLITE_PLAN: SYNCED | DB=${path.basename(sqlSync.dbPath || 'plans.db')} | VIEW=${viewName} | STEPS=${sqlSync.stepCount} | OPS=${sqlSync.opCount}${sqlSync.depCount ? ` | DEPS=${sqlSync.depCount}` : ''}${draftTag}]`;
+      if (riskEscalatedSteps.length > 0) {
+        sqlitePlanBanner += `\n[RISK_AUTO_ESCALATION: ${riskEscalatedSteps.map(e => `S${e.step}->HYDROGEN_XHIGH(${e.files.join(',')})`).join(' ; ')}]`;
+      }
+      if (sqlSync.cycleBlocked && sqlSync.cycleBlocked.blocked) {
+        const blockedEdges = Array.isArray(sqlSync.cycleBlocked.edges)
+          ? sqlSync.cycleBlocked.edges.map(e => `S${e.stepNum}->S${e.dependsOnStepNum}`).join(',')
+          : '';
+        sqlitePlanBanner += `\n[STEP_DAG_CYCLE_BLOCKED: COUNT=${sqlSync.cycleBlocked.count || 1} | EDGES=${blockedEdges}]`;
+      }
+      safeRecordAuditEvent(entry.workspaceRoot, {
+        eventType: 'CPLAN',
+        actor: 'planning_cplan',
+        waveNum: activeWaveNumForPlan,
+        payload: {
+          feature: featureTitle,
+          plan_nonce: planNonce,
+          profile,
+          steps: steps.length,
+          workflow_phase: state.workflow_phase,
+          escalated_steps: riskEscalatedSteps.map(e => e.step),
+          cycle_blocked: Boolean(sqlSync.cycleBlocked && sqlSync.cycleBlocked.blocked)
+        }
+      });
       try {
         const auditRes = pgDb.auditPlanCollisionsInSqlite(entry.workspaceRoot);
         if (auditRes && auditRes.available && !auditRes.ok) {
@@ -1407,7 +2988,7 @@ function handleCplan(args, entry, state) {
         }
       } catch (_) {}
       try {
-        const readyRes = pgDb.getReadyStepsInSqlite(entry.workspaceRoot, { waveNum: sqlSync.waveNum });
+        const readyRes = pgDb.getReadyStepsInSqlite(entry.workspaceRoot, { waveNum: sqlSync.waveNum, planNonce });
         if (readyRes && readyRes.ok && readyRes.anirBanner && (readyRes.hasDeps || effectivePlanVer === '5.0' || (Array.isArray(args.ir_ops) && args.ir_ops.length > 0))) {
           sqlitePlanBanner += `\n${readyRes.anirBanner}`;
         }
@@ -1437,16 +3018,45 @@ function handleCplan(args, entry, state) {
           sqlitePlanBanner += `\n[COLLECTION_CONTEXT: ${resolvedCollection} | PRIOR_ARCHIVES=${priorCount} | UI_BASELINES=${baseCount} | RETENTION=permanent]`;
         } catch (_) {}
       }
+    } else if (sqlSync && sqlSync.available !== false) {
+      const syncReason = String((sqlSync && (sqlSync.reason || sqlSync.error)) || 'UNKNOWN_SQLITE_SYNC_FAILURE').replace(/[\r\n]+/g, ' ').slice(0, 200);
+      if (state.plan) {
+        state.plan.sqlite_sync_error = syncReason;
+        saveWorkspaceState(entry);
+      }
+      sqlitePlanBanner = `\n[SQLITE_PLAN: SYNC_FAILED | REASON=${syncReason}]`;
     }
   } catch (sqlErr) {
-    void sqlErr;
+    const errMsg = String((sqlErr && sqlErr.message) || sqlErr || 'UNKNOWN_ERROR').replace(/[\r\n]+/g, ' ').slice(0, 240);
+    if (state.plan) {
+      state.plan.sqlite_sync_error = errMsg;
+      saveWorkspaceState(entry);
+    }
+    sqlitePlanBanner = `\n[SQLITE_PLAN: SYNC_ERROR | ERR=${errMsg}]`;
+    safeRecordAuditEvent(entry.workspaceRoot, {
+      eventType: 'CPLAN_SYNC_ERROR',
+      actor: 'planning_cplan',
+      waveNum: activeWaveNumForPlan,
+      payload: {
+        feature: featureTitle,
+        plan_nonce: planNonce,
+        error: errMsg
+      }
+    });
   }
   const phase1Range = modelPhases.length > 0
     ? `S${modelPhases[0].startStep}${modelPhases[0].endStep > modelPhases[0].startStep ? '-S' + modelPhases[0].endStep : ''}`
     : 'S1';
   let switchBanner = '';
   if (modelPhases.length > 0) {
-    if (modelPhases[0].tier === 'NEON_HIGH') {
+    if (autoVer && !autoVer.ok) {
+      const blockerCount = Array.isArray(autoVer.blockers) ? autoVer.blockers.length : 1;
+      if (modelPhases[0].tier === 'NEON_HIGH' && cplanTelemetry.isNeon && cplanTelemetry.effortTier !== 'xhigh') {
+        switchBanner = `\n[MODEL_SWITCH_DIRECTIVE: STAY on "${modelPhases[0].primaryDropdown}" -- Stage 1 auto-ccplan FAILED deterministic verification (${blockerCount} blocker(s)); fix the blueprint blocker(s) above and re-run planning_cplan before executing.]`;
+      } else {
+        switchBanner = `\n[MODEL_SWITCH_DIRECTIVE: Stage 1 auto-ccplan FAILED deterministic verification (${blockerCount} blocker(s)). Fix the blueprint blocker(s) above on "${cplanTelemetry.rawLabel || 'Gemini 4 Neon (High)'}" and re-run planning_cplan before switching or executing.]`;
+      }
+    } else if (modelPhases[0].tier === 'NEON_HIGH') {
       if (cplanTelemetry.isNeon && cplanTelemetry.effortTier !== 'xhigh') {
         switchBanner = `\n[MODEL_SWITCH_DIRECTIVE: STAY on "${modelPhases[0].primaryDropdown}" for Phase 1 (${phase1Range}), then type "go" or "go all" (zero pre-sprint switch needed).]`;
       } else {
@@ -1506,13 +3116,19 @@ function handleCplan(args, entry, state) {
     return `\n[NEON_ANTI_EOF_ADVISORY: Heavy NEON_HIGH step(s) ${heavySteps.join(', ')}. Pace edits to <=2 edit_file calls/turn or use compiled <<<REPLACE patches to stay under the 60s Neon TTFB cutoff.]`;
   })();
   const cplanBloat = scanTranscriptBloatTelemetry(cplanTPath);
+  const phaseScheduleInline = modelPhases.length > 0
+    ? modelPhases.map(p => `P${p.phaseIndex}(S${p.startStep}${p.endStep > p.startStep ? '-S' + p.endStep : ''}):${p.tier}`).join(' -> ')
+    : '';
   const hudBanner = modelPhases.length > 0
     ? '\n' + formatFlightDeckHud({
       phases: modelPhases,
       activeStepNum: nextStepIdx || 1,
       bloat: cplanBloat,
       telemetry: cplanTelemetry
-    })
+    }).split(/\r?\n/)
+      .filter(l => !/^\[HUD_(?:PHASES|CONTEXT)\]:/i.test(l))
+      .map(l => (/^\[HUD\s*\|\s*FLIGHT_DECK\b/i.test(l) && phaseScheduleInline) ? l.replace(/\]$/, ` | ${phaseScheduleInline}]`) : l)
+      .join('\n')
     : '';
   const effortMapLine = (preflight.anir && preflight.anir.effortMapBanner)
     ? `\n${preflight.anir.effortMapBanner}`
@@ -1543,9 +3159,11 @@ function handleCplan(args, entry, state) {
   const rootHygieneBanner = unversionedRoot.length > 0
     ? `\n[ROOT_HYGIENE_ADVISORY: Pre-existing unversioned root file(s) detected: ${unversionedRoot.join(', ')}. Archive scratch notes under scratch/ or ignore local dotfiles via svn:ignore.]`
     : '';
+  const isSqlitePlanPath = /^sqlite:\/\//i.test(String(planPath || '').trim());
+  const effectiveWarnBytes = isSqlitePlanPath ? (64 * 1024) : BLUEPRINT_WARN_BYTES;
   const planBytes = Buffer.byteLength(planDiskText || '', 'utf8');
-  const blueprintSizeWarn = (planBytes > BLUEPRINT_WARN_BYTES || steps.length > BLUEPRINT_WARN_STEPS)
-    ? `\n[BLUEPRINT_SIZE_WARN: Blueprint is ${(planBytes / 1024).toFixed(1)}KB / ${steps.length} steps (recommended <=${Math.round(BLUEPRINT_WARN_BYTES / 1024)}KB / <=${BLUEPRINT_WARN_STEPS} steps). Consider splitting large work into sequential waves.]`
+  const blueprintSizeWarn = (planBytes > effectiveWarnBytes || steps.length > BLUEPRINT_WARN_STEPS)
+    ? `\n[BLUEPRINT_SIZE_WARN: Blueprint is ${(planBytes / 1024).toFixed(1)}KB / ${steps.length} steps (recommended <=${Math.round(effectiveWarnBytes / 1024)}KB / <=${BLUEPRINT_WARN_STEPS} steps). Consider splitting large work into sequential waves.]`
     : '';
   const diskFirstHint = redundantPlanContentPassed
     ? `\n[DISK_FIRST_CPLAN_HINT: Plan already exists at "${planPath}"; omit redundant plan_content on future planning_cplan calls to save output tokens.]`
@@ -1569,14 +3187,43 @@ function handleCplan(args, entry, state) {
   return {
     content: [{
       type: 'text',
-      text: `### 📋 CPLAN BLUEPRINT RECORDED
+      text: `### [PLAN] CPLAN BLUEPRINT RECORDED
 
 [ANIR_STATE: AWAITING_APPROVAL | v${SERVER_VERSION} | ANIR_PLAN: v${effectivePlanVer}${profile ? ` (${profile.toUpperCase()})` : ''} | FEATURE: ${featureTitle} | NONCE: ${planNonce} | TREE: ${initialTreeHash} | AUDIT: ${preflight.scorecard} | LOCKED: Wait for human "go", "go <N>", or "go all". Never execute on cplan.]${supersededArchiveBanner}${autoCcplanBanner}${sqlitePlanBanner}${waveQueueLine}${switchBanner}${effortMapLine}${patchCoverageLine}${handoffDirectiveLine}${blueprintSizeWarn}${diskFirstHint}${v41AdvLines}${neonOrderingAdvisory}${neonRatioAdvisory}${neonAntiEofAdvisory}${hudBanner}${encBanner}${knownTrapsBanner}${cloneBanner}${rootHygieneBanner}${concurrentTakeoverBanner}${operatorFooter}`
     }]
   };
 }
 
+function validateFastPathModelGate(args, tPath, fastPathLabel) {
+  const telemetry = detectModelTelemetryFromTranscript(tPath);
+  if (args.bypass_model_gate !== true && telemetry && telemetry.modelFamily !== 'unknown') {
+    const allowFastPathModel = Boolean(
+      (telemetry.isHydrogen && (telemetry.effortTier === 'high' || telemetry.effortTier === 'xhigh' || telemetry.effortTier === 'unknown')) ||
+      (telemetry.isNeon && (telemetry.effortTier === 'high' || telemetry.effortTier === 'unknown'))
+    );
+    if (!allowFastPathModel) {
+      const errCode = (telemetry.isNeon && telemetry.effortTier === 'xhigh')
+        ? 'BLOCKED_BY_PLANNER_IN_EXECUTION_SENTRY'
+        : 'BLOCKED_BY_RETIRED_OR_WEAK_MODEL';
+      return {
+        ok: false,
+        telemetry,
+        errorResult: {
+          isError: true,
+          content: [{
+            type: 'text',
+            text: `[BLOCKED] **${errCode}**: \`${fastPathLabel}\` permits Gemini 4 Hydrogen (High/XHigh) or Gemini 4 Neon (High) only (active: "${telemetry.rawLabel}").`
+          }]
+        }
+      };
+    }
+  }
+  return { ok: true, telemetry };
+}
+
 function handleApproveExecution(args, entry, state) {
+  const approveTrigBlock = assertKernelTriggersIntact(entry.workspaceRoot);
+  if (approveTrigBlock) return approveTrigBlock;
   const fastPath = String(args.fast_path || '').trim().toLowerCase();
   const tPath = resolveLiveOrExplicitTranscript(args, entry.workspaceRoot, state && state.plan && state.plan.plan_path);
 
@@ -1590,6 +3237,10 @@ function handleApproveExecution(args, entry, state) {
           text: `[BLOCKED] **BLOCKED_BY_MISSING_DB_ERROR_SIGNATURE**: \`fast_path: "db_error_log"\` refused because no authentic database error signature was found in the latest USER_INPUT (${sigRes.reason}).\n\n*Remediation*: Author a Stage 1 \`cplan\` blueprint and wait for human "go".`
         }]
       };
+    }
+    const dbModelCheck = validateFastPathModelGate(args, tPath, 'DB_HOTFIX_FAST_PATH');
+    if (!dbModelCheck.ok) {
+      return dbModelCheck.errorResult;
     }
     const targetFiles = Array.isArray(args.target_files)
       ? args.target_files.map(f => String(f || '').trim()).filter(Boolean)
@@ -1647,6 +3298,11 @@ function handleApproveExecution(args, entry, state) {
     };
     state.stage2_unlocked_at = nowIso;
     saveWorkspaceState(entry);
+    safeRecordAuditEvent(entry.workspaceRoot, {
+      eventType: 'APPROVE',
+      actor: 'planning_approve_execution',
+      payload: { mode: 'DB_HOTFIX_FAST_PATH', files: targetFiles, signature: sigRes.matchedSignature }
+    });
 
     const uploadScope = targetFiles.some(f => /\.cs(?:proj)?$/i.test(f))
       ? 'RELEASE_BINARIES_AND_SQL'
@@ -1684,25 +3340,11 @@ function handleApproveExecution(args, entry, state) {
         }]
       };
     }
-    const qfTelemetry = detectModelTelemetryFromTranscript(tPath);
-    if (args.bypass_model_gate !== true && qfTelemetry && qfTelemetry.modelFamily !== 'unknown') {
-      const allowQfModel = Boolean(
-        (qfTelemetry.isHydrogen && (qfTelemetry.effortTier === 'high' || qfTelemetry.effortTier === 'xhigh' || qfTelemetry.effortTier === 'unknown')) ||
-        (qfTelemetry.isNeon && (qfTelemetry.effortTier === 'high' || qfTelemetry.effortTier === 'unknown'))
-      );
-      if (!allowQfModel) {
-        const qfCode = (qfTelemetry.isNeon && qfTelemetry.effortTier === 'xhigh')
-          ? 'BLOCKED_BY_PLANNER_IN_EXECUTION_SENTRY'
-          : 'BLOCKED_BY_RETIRED_OR_WEAK_MODEL';
-        return {
-          isError: true,
-          content: [{
-            type: 'text',
-            text: `[BLOCKED] **${qfCode}**: \`QUICK_FIX_FAST_PATH\` permits Gemini 4 Hydrogen (High/XHigh) or Gemini 4 Neon (High) only (active: "${qfTelemetry.rawLabel}").`
-          }]
-        };
-      }
+    const qfModelCheck = validateFastPathModelGate(args, tPath, 'QUICK_FIX_FAST_PATH');
+    if (!qfModelCheck.ok) {
+      return qfModelCheck.errorResult;
     }
+    const qfTelemetry = qfModelCheck.telemetry;
     const qfDestructCheck = auditQuickFixDestructiveGuardrails(entry.workspaceRoot, null, targetFiles, actionSummary, qfIntent);
     if (!qfDestructCheck.ok) {
       return {
@@ -1763,6 +3405,11 @@ function handleApproveExecution(args, entry, state) {
     };
     state.stage2_unlocked_at = nowIso;
     saveWorkspaceState(entry);
+    safeRecordAuditEvent(entry.workspaceRoot, {
+      eventType: 'APPROVE',
+      actor: 'planning_approve_execution',
+      payload: { mode: 'QUICK_FIX_FAST_PATH', files: targetFiles, intent: qfIntent.matchedIntent }
+    });
 
     return {
       content: [{
@@ -1801,6 +3448,33 @@ function handleApproveExecution(args, entry, state) {
   const plannedSteps = (state.plan && Array.isArray(state.plan.steps)) ? state.plan.steps : [];
   const completedList = state.completed_steps || [];
   const completedCount = completedList.filter(s => s.status !== 'FAILED').length;
+  const RESUMABLE_WORKFLOW_PHASES = new Set([
+    'PLAN_LOCKED', 'CCPLAN_PASSED', 'AWAITING_APPROVAL',
+    'EXECUTING', 'SELF_HEAL_RETRY', 'STEP_FAILED', 'ROLLED_BACK', 'CROSS_FAMILY_PAUSE'
+  ]);
+  const hasActiveLockedPlan = Boolean(state.plan && plannedSteps.length > 0);
+  const isResumablePausedPlan = Boolean(
+    state.stage === 'STAGE_1_DISCUSSION' &&
+    hasActiveLockedPlan &&
+    completedCount < plannedSteps.length &&
+    RESUMABLE_WORKFLOW_PHASES.has(String(state.workflow_phase || '').toUpperCase())
+  );
+  const canApproveStage = Boolean(
+    hasActiveLockedPlan && (
+      state.stage === 'AWAITING_APPROVAL' ||
+      state.stage === 'STAGE_2_EXECUTION' ||
+      isResumablePausedPlan
+    )
+  );
+  if (!canApproveStage) {
+    return {
+      isError: true,
+      content: [{
+        type: 'text',
+        text: `[BLOCKED] **BLOCKED_BY_MISSING_PLAN**: Cannot unlock \`STAGE_2_EXECUTION\` in stage \`${state.stage || 'STAGE_1_DISCUSSION'}\` without an active Stage-1 \`cplan\` blueprint (planned steps: ${plannedSteps.length}, phase: ${state.workflow_phase || 'DISCUSSION'}).\n\n*Remediation*: Author and lock a blueprint via \`planning_cplan\` (or use \`fast_path: "db_error_log"\` / \`fast_path: "quick_fix"\` where eligible) before unlocking execution.`
+      }]
+    };
+  }
   const nextStepNum = completedCount + 1;
   const hasNextPlannedStep = plannedSteps.length >= nextStepNum;
   const rawStepTier = hasNextPlannedStep ? classifyStepModelTier(plannedSteps[nextStepNum - 1], activeProfile) : null;
@@ -2027,6 +3701,13 @@ function handleApproveExecution(args, entry, state) {
   if (!state.step_scope_baselines) state.step_scope_baselines = {};
   state.step_scope_baselines[nextStepNum] = stepScopeBaseline;
   saveWorkspaceState(entry);
+  safeRecordAuditEvent(entry.workspaceRoot, {
+    eventType: 'APPROVE',
+    actor: 'planning_approve_execution',
+    waveNum: approveWaveNum,
+    stepNum: nextStepNum,
+    payload: { mode, allowed_steps: allowedSteps === Infinity ? 'ALL' : allowedSteps, confirmation }
+  });
 
   const modeNotice = mode === 'STEP_BY_STEP'
     ? `Mode: **STEP_BY_STEP** (Allowed: 1 step). Gate will automatically re-lock to STAGE_1_DISCUSSION once this step completes.`
@@ -2047,10 +3728,12 @@ function handleApproveExecution(args, entry, state) {
   const allOpsLine = allOpsAutoApplied ? `\n[ALL_OPS_AUTO_APPLIED | CALL_STEP_COMPLETE_DIRECTLY]` : '';
   const opsBlock = remStepOps.length > 0 ? `\n[STEP_${nextStepNum}_OPS]:\n` + remStepOps.join('\n') : '';
   if (!(entry.sentSliceHashes instanceof Set)) entry.sentSliceHashes = new Set();
+  const opLineRanges = buildDeclaredStepOpLineRanges(state.plan, nextStepNum, existingAutoMeta.appliedOpIds || []);
   const preCachedTargets = preLoadDiskTargets(remStepOps, entry.workspaceRoot, activeProfile || 'hydrogen', {
     includeNextContext: args.include_next_context !== false,
     sentSliceHashes: entry.sentSliceHashes,
-    sliceCacheAdapter: createSliceCacheAdapter(entry.workspaceRoot, state)
+    sliceCacheAdapter: createSliceCacheAdapter(entry.workspaceRoot, state),
+    opLineRanges
   });
   const stepDirectiveBlock = formatStepDirectiveBlock(state.plan, nextStepNum);
   const isNeonExecStep = (activeProfile === 'neon_high' || approveTargetTier === 'NEON_HIGH');
@@ -2058,20 +3741,573 @@ function handleApproveExecution(args, entry, state) {
     ? `\n[NEON_ANTI_EOF_CONTRACT: MAX_2_EDITS_PER_TURN | MAX_3K_OUT_TOKENS_PER_TURN | PREFER_COMPILED_PATCHES | ZERO_INTERMEDIATE_PROSE | TELEMETRY_RECEIPT_MAX_8_LINES]${eofEscapeHatchAllowed ? '\n[EOF_ESCAPE_HATCH: Hydrogen fallback permitted due to >=2 recent API EOF errors]' : ''}`
     : '\n[HYDROGEN_EXECUTION_CONTRACT: !SUBAGENT_MODEL_PRO | ZERO_INTERMEDIATE_PROSE | TELEMETRY_RECEIPT_MAX_8_LINES]';
   const encContext = queryEncyclopediaPreFlight(state.active_feature, state.plan && state.plan.steps);
-  let step1MicroBanner = '';
-  try {
-    const micro1 = pgDb.getStepMicroPayload(entry.workspaceRoot, nextStepNum, { state });
-    if (micro1 && micro1.ok && micro1.source === 'sqlite' && micro1.anirText) {
-      step1MicroBanner = `\n${micro1.anirText}`;
-    }
-  } catch (_) {}
+  let step1MicroBanner = resolveStepMicroBanner(entry.workspaceRoot, nextStepNum, state);
+  const rawApprovePlanPath = state.plan && typeof state.plan.plan_path === 'string' ? state.plan.plan_path.trim() : '';
+  const resolvedApprovePlanPath = (rawApprovePlanPath && !/^sqlite:\/\//i.test(rawApprovePlanPath))
+    ? resolvePlanDiskPath(rawApprovePlanPath, entry.workspaceRoot)
+    : '';
+  const planFileLine = (resolvedApprovePlanPath && /\.md$/i.test(resolvedApprovePlanPath) && fs.existsSync(resolvedApprovePlanPath) && fs.statSync(resolvedApprovePlanPath).isFile())
+    ? `\n[PLAN_FILE: ${resolvedApprovePlanPath}]`
+    : '';
 
   return {
     content: [{
       type: 'text',
-      text: `[OK] **EXECUTION GATE UNLOCKED** | STAGE_2_EXECUTION | ${mode} (${allowedSteps === Infinity ? 'ALL' : allowedSteps}) | CMD="${confirmation}"${patchNotice}${dedupLine}${allOpsLine}${opsBlock}${preCachedTargets}${stepDirectiveBlock}${step1MicroBanner}${encContext}${contractTag}`
+      text: `[OK] **EXECUTION GATE UNLOCKED** | STAGE_2_EXECUTION | ${mode} (${allowedSteps === Infinity ? 'ALL' : allowedSteps}) | CMD="${confirmation}"${planFileLine}${patchNotice}${dedupLine}${allOpsLine}${opsBlock}${preCachedTargets}${stepDirectiveBlock}${step1MicroBanner}${encContext}${contractTag}`
     }]
   };
+}
+
+const MAX_AUTO_VERIFY_TIMEOUT_MS = 140000;
+const VERIFIED_SUBCMD_CACHE = new Map();
+
+function formatAutoVerifyFailureDiagnostic(vErr, maxChars = 2000) {
+  const cap = Number.isInteger(maxChars) && maxChars > 0 ? maxChars : 2000;
+  const toStr = (val) => {
+    if (val === null || val === undefined) return '';
+    if (Buffer.isBuffer(val)) return val.toString('utf8');
+    return String(val);
+  };
+  const isTimeout = Boolean(vErr && typeof vErr === 'object' && (vErr.code === 'ETIMEDOUT' || vErr.killed === true));
+  const stdoutStr = vErr && typeof vErr === 'object' ? toStr(vErr.stdout) : '';
+  const stderrStr = vErr && typeof vErr === 'object' ? toStr(vErr.stderr) : '';
+  const msgStr = vErr && typeof vErr === 'object' ? toStr(vErr.message) : toStr(vErr);
+  const combined = [stdoutStr, stderrStr].filter(s => s.trim().length > 0).join('\n') || msgStr;
+  const trimmed = combined.trim();
+  const lines = trimmed ? trimmed.replace(/\r\n/g, '\n').split('\n') : [];
+
+  if (isTimeout) {
+    const tMeta = [];
+    if (Number.isFinite(Number(vErr.elapsedMs))) tMeta.push(`elapsedMs=${Math.round(Number(vErr.elapsedMs))}`);
+    if (Number.isFinite(Number(vErr.timeoutMs))) tMeta.push(`timeoutMs=${Math.round(Number(vErr.timeoutMs))}`);
+    const failedSub = vErr.failedSubCmd || vErr.cmd || '';
+    if (failedSub) tMeta.push(`failedSubCmd=${String(failedSub).trim().slice(0, 180)}`);
+    const timeoutHeader = `AUTO_VERIFY_TIMEOUT${tMeta.length > 0 ? ` (${tMeta.join(' | ')})` : ''}`;
+    const tailLines = lines.filter(l => l.trim().length > 0).slice(-5);
+    const timeoutMsg = tailLines.length > 0 ? `${timeoutHeader}\n${tailLines.join('\n')}` : timeoutHeader;
+    if (timeoutMsg.length <= cap) return timeoutMsg;
+    if (timeoutHeader.length >= cap) return timeoutHeader.slice(0, cap);
+    const tailBudget = cap - timeoutHeader.length - 5;
+    return tailBudget > 0 ? `${timeoutHeader}\n...\n${tailLines.join('\n').slice(-tailBudget)}` : timeoutHeader.slice(0, cap);
+  }
+
+  if (!trimmed) return '';
+
+  const signalRx = /\b(?:AssertionError|SyntaxError|TypeError|ReferenceError|RangeError|ERR_ASSERTION|FAIL(?:ED)?)\b|\[(?:FAIL|ERR)(?:\s|\])|(?:Error|Expected|Actual):/;
+  const hitIndices = [];
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    if (signalRx.test(ln) && !/\bFAILED:\s*0\b|\b0\s+fail/i.test(ln) && !/\bTOTAL\s+GATES\b|\bSponsored\b/i.test(ln)) {
+      hitIndices.push(i);
+    }
+  }
+
+  if (hitIndices.length === 0) {
+    if (trimmed.length <= cap) return trimmed;
+    return cap > 4 ? `...\n${trimmed.slice(-(cap - 4))}` : trimmed.slice(-cap);
+  }
+
+  const intervals = [];
+  for (const idx of hitIndices) {
+    const s = Math.max(0, idx - 1);
+    const e = Math.min(lines.length - 1, idx + 6);
+    if (intervals.length > 0 && s <= intervals[intervals.length - 1].e + 1) {
+      intervals[intervals.length - 1].e = Math.max(intervals[intervals.length - 1].e, e);
+    } else {
+      intervals.push({ s, e });
+    }
+  }
+  const hunks = intervals.map(iv => lines.slice(iv.s, iv.e + 1).join('\n'));
+  let out = hunks.join('\n...\n');
+  const lastCovered = intervals[intervals.length - 1].e;
+  if (lastCovered < lines.length - 1 && out.length + 12 < cap) {
+    const tailStart = Math.max(lastCovered + 1, lines.length - 4);
+    const tailStr = lines.slice(tailStart).join('\n').trim();
+    if (tailStr && out.length + tailStr.length + 5 <= cap) {
+      out += `\n...\n${tailStr}`;
+    }
+  }
+  if (out.length <= cap) return out;
+  return cap > 4 ? `${out.slice(0, cap - 4)}\n...` : out.slice(0, cap);
+}
+
+function splitSafeVerifyAndChain(cmdStr) {
+  const raw = String(cmdStr || '').trim();
+  if (!raw) return [];
+  const parts = [];
+  let buf = '';
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (escaped) {
+      buf += ch;
+      escaped = false;
+      continue;
+    }
+    if (quote === '"' && ch === '\\') {
+      buf += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      buf += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      buf += ch;
+      continue;
+    }
+    if (ch === '&' && raw[i + 1] === '&') {
+      const seg = buf.trim();
+      if (!seg) return [raw];
+      parts.push(seg);
+      buf = '';
+      i++;
+      continue;
+    }
+    if (ch === ';' || ch === '|' || ch === '&' || ch === '>' || ch === '<' || ch === '(' || ch === ')' || ch === '`') {
+      return [raw];
+    }
+    buf += ch;
+  }
+  if (quote) return [raw];
+  const tail = buf.trim();
+  if (!tail) return [raw];
+  parts.push(tail);
+  return parts;
+}
+
+function parseVerifyArgvTokens(cmdStr) {
+  const s = String(cmdStr || '').trim();
+  if (!s) return [];
+  const tokens = [];
+  let cur = '';
+  let inTok = false;
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      inTok = true;
+      continue;
+    }
+    if (quote === '"' && ch === '\\') {
+      escaped = true;
+      inTok = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+      inTok = true;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      inTok = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inTok) {
+        tokens.push(cur);
+        cur = '';
+        inTok = false;
+      }
+      continue;
+    }
+    cur += ch;
+    inTok = true;
+  }
+  if (quote) return null;
+  if (inTok) tokens.push(cur);
+  return tokens;
+}
+
+function normaliseCheckedTargetKey(absPath) {
+  const resolved = path.resolve(String(absPath || ''));
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isRedundantNodeCheckSubCmd(subCmd, verifyCwd, checkedJsTargets) {
+  if (!(checkedJsTargets instanceof Set) || checkedJsTargets.size === 0) return false;
+  const tokens = parseVerifyArgvTokens(subCmd);
+  if (!tokens || tokens.length < 3) return false;
+  if (!/^node(?:\.exe)?$/i.test(path.basename(tokens[0]))) return false;
+  if (tokens[1] !== '--check' && tokens[1] !== '-c') return false;
+  const fileArgs = tokens.slice(2);
+  if (fileArgs.length === 0) return false;
+  for (const arg of fileArgs) {
+    if (!arg || arg.startsWith('-') || /[*?[\]{}]/.test(arg)) return false;
+    const full = path.isAbsolute(arg) ? path.resolve(arg) : path.resolve(verifyCwd, arg);
+    if (!checkedJsTargets.has(normaliseCheckedTargetKey(full))) return false;
+  }
+  return true;
+}
+
+function extractParallelNodeScriptJob(subCmd, verifyCwd) {
+  const tokens = parseVerifyArgvTokens(subCmd);
+  if (!tokens || tokens.length < 2) return null;
+  if (!/^node(?:\.exe)?$/i.test(path.basename(tokens[0]))) return null;
+  const scriptTok = tokens[1];
+  if (!scriptTok || scriptTok.startsWith('-') || !/\.(?:js|mjs|cjs)$/i.test(scriptTok)) return null;
+  const normScript = scriptTok.replace(/\\/g, '/');
+  if (/(?:^|\/)(?:install|align_fleet_versions|build|minify|deploy|setup|init|clean|verify_release_readiness|verify_all|verify_public_fleet|test_all)[^/]*\.(?:js|mjs|cjs)$/i.test(normScript)) {
+    return null;
+  }
+  const isReadOnlySuite = /(?:^|\/)(?:verify|test|lint|check|audit|benchmark)[^/]*\.(?:js|mjs|cjs)$/i.test(normScript) ||
+    /(?:^|\/)tests\/[^/]+\.(?:js|mjs|cjs)$/i.test(normScript);
+  if (!isReadOnlySuite) return null;
+  const restArgs = tokens.slice(2);
+  for (const a of restArgs) {
+    if (/^--?(?:write|fix|install|refresh|refresh-checksums|clean|init|update|sync|deploy|reset|apply|delete|remove|prune|migrate|commit)$/i.test(a)) {
+      return null;
+    }
+  }
+  const fullScript = path.isAbsolute(scriptTok) ? path.resolve(scriptTok) : path.resolve(verifyCwd, scriptTok);
+  return {
+    rawCmd: subCmd,
+    scriptKey: normaliseCheckedTargetKey(fullScript),
+    args: tokens.slice(1)
+  };
+}
+
+const PARALLEL_NODE_WORKER_SRC = [
+  "const fs = require('node:fs');",
+  "const { spawn } = require('node:child_process');",
+  "const payload = JSON.parse(fs.readFileSync(0, 'utf8') || '{}');",
+  "const jobs = Array.isArray(payload.jobs) ? payload.jobs : [];",
+  "const timeoutMs = Math.max(100, Number(payload.timeoutMs) || 60000);",
+  "const conc = Math.max(1, Math.min(4, Number(payload.concurrency) || 4, jobs.length || 1));",
+  "const startMs = Date.now();",
+  "const active = new Map();",
+  "const outputs = new Array(jobs.length);",
+  "let nextIdx = 0, aborted = false, timedOut = false, firstFail = null, finished = false, activeAtTimeout = [];",
+  "function pushTailChunk(arr, stateObj, chunk) {",
+  "  arr.push(chunk);",
+  "  stateObj.bytes += chunk.length;",
+  "  while (stateObj.bytes > 262144 && arr.length > 1) {",
+  "    const dropped = arr.shift();",
+  "    stateObj.bytes -= dropped.length;",
+  "  }",
+  "}",
+  "function capStr(bufs) { return Buffer.concat(bufs).toString('utf8').slice(-262144); }",
+  "function killAll() {",
+  "  for (const ent of active.values()) {",
+  "    try { ent.child.kill('SIGKILL'); } catch (_) { try { ent.child.kill(); } catch (killErr) { void killErr; } }",
+  "  }",
+  "}",
+  "function finish() {",
+  "  if (finished) return;",
+  "  finished = true;",
+  "  clearTimeout(deadlineTimer);",
+  "  const elapsedMs = Date.now() - startMs;",
+  "  if (timedOut) {",
+  "    const target = activeAtTimeout[0] || firstFail || { rawCmd: jobs[0] ? jobs[0].rawCmd : '', out: [], err: [] };",
+  "    const activeCmds = activeAtTimeout.length > 0 ? activeAtTimeout.map(e => e.rawCmd).join(' && ') : target.rawCmd;",
+  "    process.stdout.write(JSON.stringify({",
+  "      ok: false, timedOut: true, elapsedMs, timeoutMs, failedSubCmd: activeCmds, exitCode: 124,",
+  "      stdout: capStr(target.out || []), stderr: capStr(target.err || [])",
+  "    }));",
+  "    process.exit(124);",
+  "  }",
+  "  if (firstFail) {",
+  "    process.stdout.write(JSON.stringify({",
+  "      ok: false, timedOut: false, elapsedMs, timeoutMs, failedSubCmd: firstFail.rawCmd, exitCode: firstFail.code || 1,",
+  "      stdout: firstFail.stdout, stderr: firstFail.stderr",
+  "    }));",
+  "    process.exit(firstFail.code || 1);",
+  "  }",
+  "  process.stdout.write(JSON.stringify({ ok: true, timedOut: false, elapsedMs, timeoutMs, results: outputs }));",
+  "  process.exit(0);",
+  "}",
+  "const deadlineTimer = setTimeout(() => {",
+  "  timedOut = true;",
+  "  activeAtTimeout = Array.from(active.values());",
+  "  killAll();",
+  "  setTimeout(finish, 400).unref();",
+  "}, timeoutMs);",
+  "function pump() {",
+  "  if (finished) return;",
+  "  if ((aborted || timedOut || nextIdx >= jobs.length) && active.size === 0) { finish(); return; }",
+  "  while (!aborted && !timedOut && active.size < conc && nextIdx < jobs.length) {",
+  "    const idx = nextIdx++;",
+  "    const job = jobs[idx];",
+  "    const out = [], err = [], outState = { bytes: 0 }, errState = { bytes: 0 };",
+  "    let child;",
+  "    try {",
+  "      child = spawn(process.execPath, job.args, { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });",
+  "    } catch (spawnErr) {",
+  "      aborted = true;",
+  "      firstFail = { idx, rawCmd: job.rawCmd, code: 1, stdout: '', stderr: String((spawnErr && spawnErr.message) || spawnErr) };",
+  "      killAll();",
+  "      if (active.size === 0) finish();",
+  "      return;",
+  "    }",
+  "    const ent = { idx, rawCmd: job.rawCmd, child, out, err };",
+  "    active.set(idx, ent);",
+  "    if (child.stdout) child.stdout.on('data', d => pushTailChunk(out, outState, d));",
+  "    if (child.stderr) child.stderr.on('data', d => pushTailChunk(err, errState, d));",
+  "    let settled = false;",
+  "    const onDone = (code, errObj) => {",
+  "      if (settled) return;",
+  "      settled = true;",
+  "      active.delete(idx);",
+  "      const sOut = capStr(out);",
+  "      const sErr = capStr(err) + (errObj ? ('\\n' + String(errObj.message || errObj)) : '');",
+  "      outputs[idx] = { rawCmd: job.rawCmd, stdout: sOut, stderr: sErr, code: code === null ? 1 : code };",
+  "      if (!timedOut && (code !== 0 || errObj)) {",
+  "        if (!aborted) {",
+  "          aborted = true;",
+  "          firstFail = { idx, rawCmd: job.rawCmd, code: (typeof code === 'number' && code !== 0) ? code : 1, stdout: sOut, stderr: sErr };",
+  "          killAll();",
+  "        }",
+  "      }",
+  "      pump();",
+  "    };",
+  "    child.on('error', e => onDone(1, e));",
+  "    child.on('close', code => onDone(code, null));",
+  "  }",
+  "}",
+  "pump();"
+].join('\n');
+
+function runParallelNodeVerifyBatch(jobs, verifyCwd, timeoutMs) {
+  const batchStartMs = Date.now();
+  const clampedTimeout = Math.max(100, Math.round(Number(timeoutMs) || 60000));
+  const payload = JSON.stringify({
+    jobs: jobs.map(j => ({ rawCmd: j.rawCmd, args: j.args })),
+    timeoutMs: clampedTimeout,
+    concurrency: Math.min(4, jobs.length)
+  });
+  let rawOut = '';
+  try {
+    rawOut = execFileSync(process.execPath, ['-e', PARALLEL_NODE_WORKER_SRC], {
+      cwd: verifyCwd,
+      input: payload,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: clampedTimeout + 3000,
+      maxBuffer: 16 * 1024 * 1024,
+      windowsHide: true
+    }).toString('utf8');
+  } catch (execErr) {
+    const errStdout = execErr && execErr.stdout ? execErr.stdout.toString('utf8').trim() : '';
+    let parsed = null;
+    if (errStdout) {
+      try { parsed = JSON.parse(errStdout); } catch (parseErr) { void parseErr; }
+    }
+    if (parsed && parsed.timedOut) {
+      const tErr = new Error(`AUTO_VERIFY_TIMEOUT: ${parsed.failedSubCmd || 'parallel verify'}`);
+      tErr.code = 'ETIMEDOUT';
+      tErr.killed = true;
+      tErr.elapsedMs = parsed.elapsedMs;
+      tErr.timeoutMs = parsed.timeoutMs || clampedTimeout;
+      tErr.failedSubCmd = parsed.failedSubCmd || jobs.map(j => j.rawCmd).join(' && ');
+      tErr.stdout = parsed.stdout || '';
+      tErr.stderr = parsed.stderr || '';
+      throw tErr;
+    }
+    if (parsed && parsed.ok === false) {
+      const fErr = new Error(`Command failed: ${parsed.failedSubCmd || 'parallel verify'}`);
+      fErr.status = Number.isFinite(Number(parsed.exitCode)) ? Number(parsed.exitCode) : 1;
+      fErr.failedSubCmd = parsed.failedSubCmd || '';
+      fErr.stdout = parsed.stdout || '';
+      fErr.stderr = parsed.stderr || '';
+      throw fErr;
+    }
+    if (execErr && (execErr.code === 'ETIMEDOUT' || execErr.killed === true)) {
+      execErr.code = 'ETIMEDOUT';
+      execErr.elapsedMs = Date.now() - batchStartMs;
+      execErr.timeoutMs = clampedTimeout;
+      execErr.failedSubCmd = jobs.map(j => j.rawCmd).join(' && ');
+    }
+    throw execErr;
+  }
+  const parsedOk = rawOut.trim() ? JSON.parse(rawOut.trim()) : { results: [] };
+  return Array.isArray(parsedOk.results) ? parsedOk.results : [];
+}
+
+function truncateUtf8ToBytes(str, maxBytes) {
+  const s = String(str || '');
+  if (maxBytes <= 0) return '';
+  if (Buffer.byteLength(s, 'utf8') <= maxBytes) return s;
+  let lo = 0, hi = s.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    let candidate = s.slice(0, mid);
+    const lastCode = candidate.charCodeAt(candidate.length - 1);
+    if (lastCode >= 0xD800 && lastCode <= 0xDBFF) candidate = candidate.slice(0, -1);
+    if (Buffer.byteLength(candidate, 'utf8') <= maxBytes) lo = mid;
+    else hi = mid - 1;
+  }
+  let out = s.slice(0, lo);
+  if (out.length > 0) {
+    const lc = out.charCodeAt(out.length - 1);
+    if (lc >= 0xD800 && lc <= 0xDBFF) out = out.slice(0, -1);
+  }
+  return out;
+}
+
+function capStepCompleteOutput(outputText, maxBytes = 10240) {
+  let text = String(outputText || '');
+  const limit = Number.isInteger(maxBytes) && maxBytes > 256 ? maxBytes : 10240;
+  if (Buffer.byteLength(text, 'utf8') <= limit) return text;
+
+  const ctxStart = text.indexOf('[NEXT_STEP_CONTEXT');
+  const sliceFallbackStart = ctxStart === -1 ? text.indexOf('[TARGET_SLICE:') : -1;
+  const blockStart = ctxStart !== -1 ? ctxStart : sliceFallbackStart;
+  if (blockStart !== -1) {
+    const afterStart = text.slice(blockStart);
+    const endMatch = afterStart.match(/\n(?=\[(?:STEP_MICRO\s|CONTRACT:|ASSERT:|HYGIENE:|SWEEP:|NO_COLLISION:|PROBE:|FAST_VERIFY:|VERIFY:|COMPLETE:|CONTEXT_RADAR:|API_EOF_STORM:|OPERATOR_OPTIONS|NEXT_STEP_GUIDE|LOOP\]|LOCKED\]|GOAL ACHIEVED\]|XPLAN_GATE:))/);
+    const blockEnd = endMatch ? blockStart + endMatch.index : text.length;
+    const blockBody = text.slice(blockStart, blockEnd);
+    const sliceHeaders = (blockBody.match(/\[TARGET_SLICE:[^\n\]]+\]/g) || []);
+    if (sliceHeaders.length > 2) {
+      const firstSliceIdx = blockBody.indexOf('[TARGET_SLICE:');
+      const secondSliceIdx = blockBody.indexOf('[TARGET_SLICE:', firstSliceIdx + 14);
+      const lastSliceIdx = blockBody.lastIndexOf('[TARGET_SLICE:');
+      const lastSliceEndMatch = blockBody.slice(lastSliceIdx + 14).indexOf('\n[TARGET_SLICE:');
+      const prefixPart = secondSliceIdx !== -1 ? blockBody.slice(0, secondSliceIdx) : blockBody.slice(0, firstSliceIdx);
+      const tailSlice = lastSliceEndMatch === -1 ? blockBody.slice(lastSliceIdx) : '';
+      const omittedCount = secondSliceIdx !== -1
+        ? sliceHeaders.length - (tailSlice ? 2 : 1)
+        : sliceHeaders.length - (tailSlice ? 1 : 0);
+      const midPointer = `[TARGET_SLICES_TRIMMED: ${omittedCount} middle slice(s) omitted for 10KB cap; use planning_get_step(include_slices=true) or read_file]\n`;
+      const trimmedSlicesBlock = prefixPart + midPointer + tailSlice;
+      const candidate = text.slice(0, blockStart) + trimmedSlicesBlock + text.slice(blockEnd);
+      if (Buffer.byteLength(candidate, 'utf8') <= limit) return candidate;
+      text = candidate;
+    }
+    const curCtxStart = text.indexOf('[NEXT_STEP_CONTEXT');
+    const curFallbackStart = curCtxStart === -1 ? text.indexOf('[TARGET_SLICE:') : -1;
+    const curStart = curCtxStart !== -1 ? curCtxStart : curFallbackStart;
+    if (curStart !== -1 && Buffer.byteLength(text, 'utf8') > limit) {
+      const curAfter = text.slice(curStart);
+      const curEndM = curAfter.match(/\n(?=\[(?:STEP_MICRO\s|CONTRACT:|ASSERT:|HYGIENE:|SWEEP:|NO_COLLISION:|PROBE:|FAST_VERIFY:|VERIFY:|COMPLETE:|CONTEXT_RADAR:|API_EOF_STORM:|OPERATOR_OPTIONS|NEXT_STEP_GUIDE|LOOP\]|LOCKED\]|GOAL ACHIEVED\]|XPLAN_GATE:))/);
+      const curEnd = curEndM ? curStart + curEndM.index : text.length;
+      const headersSummary = sliceHeaders.length > 0 ? ` (${sliceHeaders.slice(0, 6).join('; ')})` : '';
+      const compactMarker = `[NEXT_STEP_CONTEXT_TRIMMED: omitted for 10KB cap${headersSummary}; use planning_get_step(include_slices=true) or read_file]`;
+      text = text.slice(0, curStart) + compactMarker + text.slice(curEnd);
+      if (Buffer.byteLength(text, 'utf8') <= limit) return text;
+    }
+  }
+
+  const lines = text.split('\n');
+  let headEnd = 0;
+  for (let i = 0; i < Math.min(lines.length, 6); i++) {
+    const ln = lines[i];
+    if (i === 0 || /^\[(?:TRUTH_ATTESTATION:|VERIFY:|DB_HOTFIX)/.test(ln) || ln.trim() === '') {
+      headEnd = i + 1;
+    } else {
+      break;
+    }
+  }
+  if (headEnd === 0 && lines.length > 0) headEnd = 1;
+
+  const isProtectedControlLine = (ln) => /^(?:\[(?:LOOP\]|LOCKED\]|GOAL ACHIEVED\]|XPLAN_GATE:|CONTEXT_RADAR:|API_EOF_STORM:|OPERATOR_OPTIONS|NEXT_STEP_GUIDE|POST_SPRINT_|WAVE_ARCHIVED:|ENCYCLOPEDIA_COMPOUND_CHECK:|PHASE_MODEL_SWITCH_DIRECTIVE:|NEXT_STEP_MODEL:)|-\s+(?:RECOMMENDED|ALTERNATIVES|DO_NOT_RUN):|To execute the next step|To continue, developer|Switch Model Selection)/.test(ln);
+
+  const headLines = lines.slice(0, headEnd);
+  const middleLines = [];
+  const footerLines = [];
+  for (let i = headEnd; i < lines.length; i++) {
+    if (isProtectedControlLine(lines[i])) footerLines.push(lines[i]);
+    else middleLines.push(lines[i]);
+  }
+
+  const headStr = headLines.join('\n');
+  const footerStr = footerLines.length > 0 ? '\n' + footerLines.join('\n') : '';
+  const marker = '\n[OUTPUT_TRIMMED_TO_10KB_CAP: middle body omitted; see plan.md or planning_get_step]';
+  const fixedBytes = Buffer.byteLength(headStr, 'utf8') + Buffer.byteLength(footerStr, 'utf8') + Buffer.byteLength(marker, 'utf8');
+  if (fixedBytes < limit) {
+    const midBudget = limit - fixedBytes - 1;
+    const keptMid = [];
+    let used = 0;
+    for (const ml of middleLines) {
+      const b = Buffer.byteLength(ml, 'utf8') + 1;
+      if (used + b > midBudget) break;
+      keptMid.push(ml);
+      used += b;
+    }
+    const midPart = keptMid.length > 0 ? '\n' + keptMid.join('\n') : '';
+    const finalOut = `${headStr}${midPart}${marker}${footerStr}`;
+    if (Buffer.byteLength(finalOut, 'utf8') <= limit) return finalOut;
+  }
+
+  const headBudget = Math.max(0, limit - Buffer.byteLength(footerStr, 'utf8') - Buffer.byteLength(marker, 'utf8'));
+  const compactHead = truncateUtf8ToBytes(headStr, headBudget);
+  const fallbackOut = `${compactHead}${marker}${footerStr}`;
+  if (Buffer.byteLength(fallbackOut, 'utf8') <= limit) return fallbackOut;
+  return truncateUtf8ToBytes(fallbackOut, limit);
+}
+
+function buildDeclaredStepOpLineRanges(plan, stepNum, appliedOpIds = []) {
+  if (!plan || !stepNum) return [];
+  const appliedSet = new Set((Array.isArray(appliedOpIds) ? appliedOpIds : []).map(x => String(x || '').toUpperCase()));
+  const out = [];
+  const irOps = Array.isArray(plan.ir_ops) ? plan.ir_ops : [];
+  const stepSeqCounter = new Map();
+  for (let i = 0; i < irOps.length; i++) {
+    const op = irOps[i];
+    if (!op || typeof op !== 'object') continue;
+    const sNum = Math.max(1, parseInt(String(op.step ?? op.stepNum ?? op.step_num ?? 1).replace(/^S/i, ''), 10) || 1);
+    const nextIdx = (stepSeqCounter.get(sNum) || 0) + 1;
+    stepSeqCounter.set(sNum, nextIdx);
+    if (sNum !== stepNum) continue;
+    const verb = String(op.verb || 'EDIT').toUpperCase();
+    if (verb === 'DELETE') continue;
+    const rawSeq = op.seq ?? op.opId ?? op.op_id ?? op.opCode ?? op.op_code;
+    const normSeq = (rawSeq !== undefined && rawSeq !== null && String(rawSeq).trim())
+      ? String(rawSeq).replace(/^OP_/i, '').trim()
+      : `${sNum}.${nextIdx}`;
+    const normId = `OP_${normSeq.includes('.') ? normSeq : `${sNum}.${normSeq}`}`.toUpperCase();
+    if (appliedSet.has(normId)) continue;
+    const relFile = String(op.file || op.targetFile || op.target_file || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+    let startLine = Number.isFinite(Number(op.startLine ?? op.start_line)) ? parseInt(op.startLine ?? op.start_line, 10) : null;
+    let endLine = Number.isFinite(Number(op.endLine ?? op.end_line)) ? parseInt(op.endLine ?? op.end_line, 10) : startLine;
+    if (!startLine && op.lines) {
+      const lm = String(op.lines).trim().match(/^L?(\d+)(?:-L?(\d+))?$/i);
+      if (lm) {
+        startLine = parseInt(lm[1], 10);
+        endLine = lm[2] ? parseInt(lm[2], 10) : startLine;
+      }
+    }
+    if (relFile && Number.isInteger(startLine) && startLine >= 1) {
+      out.push({ opId: normId || null, relFile, startLine, endLine: Number.isInteger(endLine) && endLine >= startLine ? endLine : startLine });
+    }
+  }
+  const stepOps = (plan.anir_ops_by_step && Array.isArray(plan.anir_ops_by_step[stepNum])) ? plan.anir_ops_by_step[stepNum] : [];
+  for (const rawOp of stepOps) {
+    const s = String(rawOp || '');
+    const idM = s.match(/^\[(OP_[0-9.]+):/i);
+    if (idM && appliedSet.has(idM[1].toUpperCase())) continue;
+    if (s.startsWith('[OP_')) out.push(s);
+  }
+  return out;
+}
+
+function resolveStepMicroBanner(workspaceRoot, targetStepNum, state) {
+  try {
+    const activePlanNonce = (state && (state.plan_nonce || (state.plan && state.plan.plan_nonce))) || undefined;
+    const activeWaveNum = (state && ((state.plan && state.plan.wave_num) || (state.wave_program && state.wave_program.active_wave))) || undefined;
+    const micro = pgDb.getStepMicroPayload(workspaceRoot, targetStepNum, {
+      state,
+      planNonce: activePlanNonce,
+      waveNum: activeWaveNum
+    });
+    if (micro && micro.ok && micro.source === 'sqlite' && micro.anirText) {
+      return `\n${micro.anirText}`;
+    }
+    if (micro && micro.sqliteNonceMismatch) {
+      return `\n[SQLITE_SYNC_STALE: FALLBACK=state | EXPECTED_NONCE=${activePlanNonce || 'NONE'} | SQLITE_NONCE=${micro.sqlitePlanNonce || 'NONE'}]`;
+    }
+  } catch (microErr) {
+    void microErr;
+  }
+  return '';
 }
 
 function handleStepComplete(args, entry, state) {
@@ -2085,10 +4321,39 @@ function handleStepComplete(args, entry, state) {
     };
   }
 
+  const stepTrigBlock = assertKernelTriggersIntact(entry.workspaceRoot);
+  if (stepTrigBlock) return stepTrigBlock;
+
   const completedList = state.completed_steps || [];
+  const plannedStepsForBounds = (state.plan && Array.isArray(state.plan.steps)) ? state.plan.steps : [];
+  const rawStepInputs = (Array.isArray(args.steps_completed) && args.steps_completed.length > 0)
+    ? args.steps_completed
+    : ((args.step_number !== undefined || args.step !== undefined)
+      ? [args.step_number !== undefined ? args.step_number : args.step]
+      : [completedList.length + 1]);
+  if (plannedStepsForBounds.length > 0) {
+    const outOfRangeSteps = [];
+    for (const rawStepVal of rawStepInputs) {
+      const parsedStep = (typeof rawStepVal === 'number')
+        ? rawStepVal
+        : Number(String(rawStepVal == null ? '' : rawStepVal).trim().replace(/^S/i, ''));
+      if (!Number.isInteger(parsedStep) || parsedStep < 1 || parsedStep > plannedStepsForBounds.length) {
+        outOfRangeSteps.push(String(rawStepVal));
+      }
+    }
+    if (outOfRangeSteps.length > 0) {
+      return {
+        isError: true,
+        content: [{
+          type: 'text',
+          text: `[BLOCKED] **BLOCKED_BY_STEP_OUT_OF_RANGE**: Requested step(s) [${outOfRangeSteps.join(', ')}] outside active plan bounds (1..${plannedStepsForBounds.length}).\n\n*Remediation*: Pass a valid 1-indexed step number between 1 and ${plannedStepsForBounds.length}.`
+        }]
+      };
+    }
+  }
   const batchSteps = (Array.isArray(args.steps_completed) && args.steps_completed.length > 0)
     ? args.steps_completed.map(n => normaliseStepNumber(n, 1))
-    : [normaliseStepNumber(args.step_number || args.step, completedList.length + 1)];
+    : [normaliseStepNumber(args.step_number !== undefined ? args.step_number : args.step, completedList.length + 1)];
   const stepNum = batchSteps[batchSteps.length - 1];
   const summary = String(args.step_summary || args.summary || args.description || 'Step executed successfully').trim();
   const verificationProof = args.verification_proof ? String(args.verification_proof).trim() : null;
@@ -2313,7 +4578,8 @@ function handleStepComplete(args, entry, state) {
       state.plan.compiled_patches,
       state.step_file_baselines && state.step_file_baselines[stepNum],
       sharedVcsStatus,
-      currentStepCmds
+      currentStepCmds,
+      state.plan.anir_ops_by_step
     );
     if (!scopeRes.ok) {
       const fenceCode = state.execution_mode === 'QUICK_FIX_FAST_PATH' ? 'BLOCKED_BY_QUICK_FIX_SCOPE' : 'BLOCKED_BY_UNDECLARED_FILE_MUTATION';
@@ -2383,27 +4649,13 @@ function handleStepComplete(args, entry, state) {
     ...((Array.isArray(args.modified_files) ? args.modified_files : []).map(f => String(f || '').trim()).filter(Boolean))
   ]));
   const shiftLeftQualityViolations = [];
-  const isShiftLeftCodeFile = (rel) => /\.(?:js|mjs|cjs|ts|tsx|jsx|cs|sql|py|css|aspx|ascx|cshtml|html)$/i.test(String(rel || '')) && !QUICK_FIX_MINIFIED_FILE_REGEX.test(String(rel || ''));
-  const isUiJqueryCheckFile = (rel) => {
-    const n = String(rel || '').replace(/\\/g, '/');
-    if (!/\.(?:js|mjs|cjs|ts|tsx|jsx|aspx|ascx|cshtml|html)$/i.test(n) || QUICK_FIX_MINIFIED_FILE_REGEX.test(n)) return false;
-    if (/(?:^|\/)(?:tests?|__tests__|spec)\/|(?:^|\/)(?:verify|install|uninstall|test_[^/]*|[^/]*[._-](?:test|spec))\.(?:js|ts|py|cs)$/i.test(n)) return false;
-    if (/(?:^|\/)mcps\//i.test(n)) return false;
-    return true;
-  };
-  const jQueryBanRx = /(?:\bjQuery\s*(?:\(|\.)|\$\.\s*(?:ajax|get|post|getJSON|each|extend|fn)\b|\$\(\s*(?:['"`]|document\b|window\b|this\b|function\s*\())/;
   for (const rel of shiftLeftTargets) {
     if (!isShiftLeftCodeFile(rel)) continue;
     const fullTarget = path.isAbsolute(rel) ? path.resolve(rel) : path.resolve(entry.workspaceRoot, rel);
     if (!fs.existsSync(fullTarget) || !fs.statSync(fullTarget).isFile()) continue;
     try {
       const content = fs.readFileSync(fullTarget, 'utf8');
-      if (content.includes('\u2014')) {
-        shiftLeftQualityViolations.push(`${rel}: contains forbidden U+2014 em-dash character`);
-      }
-      if (isUiJqueryCheckFile(rel) && jQueryBanRx.test(content)) {
-        shiftLeftQualityViolations.push(`${rel}: contains banned jQuery / $(...) usage (Pure Vanilla JS required)`);
-      }
+      shiftLeftQualityViolations.push(...findShiftLeftQualityViolations(rel, content));
     } catch (_) {}
   }
   if (shiftLeftQualityViolations.length > 0) {
@@ -2464,7 +4716,7 @@ function handleStepComplete(args, entry, state) {
   const shiftLeftCleanPass = true;
 
   // In-Process Auto-Verify & HMAC v2 Receipt Signing (auto_verify: true)
-  let autoVerifyExecuted = false, autoVerifiedReceipt = null, autoVerifiedKey = null, verifyReceiptLine = '';
+  let autoVerifyExecuted = false, autoVerifiedReceipt = null, autoVerifiedKey = null, verifyReceiptLine = '', receiptPersistedToSqlite = false;
   const hasStepVerifyEntry = Boolean(state.plan && state.plan.verify_cmd_by_step && Object.prototype.hasOwnProperty.call(state.plan.verify_cmd_by_step, stepNum));
   const stepVerifyOverride = hasStepVerifyEntry ? normalizeVerifyCmd(state.plan.verify_cmd_by_step[stepNum]) : undefined;
   const cmdToVerify = args.verify_cmd !== undefined
@@ -2476,13 +4728,15 @@ function handleStepComplete(args, entry, state) {
     try {
       const stepRelTargets = extractStepTargetRelPaths(currentStepOps, state.plan && state.plan.compiled_patches, stepNum);
       const verifyCwd = fs.existsSync(entry.workspaceRoot) ? entry.workspaceRoot : process.cwd();
+      const checkedJsTargets = new Set();
       for (const relTarget of stepRelTargets) {
         if (!/\.(?:js|mjs|cjs)$/i.test(relTarget)) continue;
         const fullTarget = path.isAbsolute(relTarget) ? path.resolve(relTarget) : path.resolve(verifyCwd, relTarget);
         if (!fs.existsSync(fullTarget) || !fs.statSync(fullTarget).isFile()) continue;
+        const jsSrc = fs.readFileSync(fullTarget, 'utf8').replace(/^\uFEFF/, '').replace(/^#![^\r\n]*/, '');
         try {
-          const jsSrc = fs.readFileSync(fullTarget, 'utf8').replace(/^\uFEFF/, '').replace(/^#![^\r\n]*/, '');
           new vm.Script(jsSrc, { filename: fullTarget });
+          checkedJsTargets.add(normaliseCheckedTargetKey(fullTarget));
         } catch (vmErr) {
           if (/Cannot use (?:import|export) statement outside a module|Unexpected token 'export'/.test(String((vmErr && vmErr.message) || ''))) {
             execFileSync(process.execPath, ['--check', fullTarget], {
@@ -2491,11 +4745,46 @@ function handleStepComplete(args, entry, state) {
               timeout: 10000,
               windowsHide: true
             });
+            checkedJsTargets.add(normaliseCheckedTargetKey(fullTarget));
           } else {
-            const syntaxErr = new Error(`${(vmErr && vmErr.name) || 'SyntaxError'}: ${(vmErr && vmErr.message) || String(vmErr)}`);
-            syntaxErr.stderr = (vmErr && vmErr.stack) || syntaxErr.message;
+            const stackLines = String((vmErr && vmErr.stack) || '').replace(/\r\n/g, '\n').split('\n');
+            let errLine = null;
+            for (const sl of stackLines) {
+              if (/^\s*at\s+/.test(sl)) break;
+              if (sl.includes(fullTarget) || sl.includes(path.basename(fullTarget)) || sl.includes('evalmachine')) {
+                const lm = sl.match(/:(\d+)(?::\d+)?\s*$/);
+                if (lm) { errLine = parseInt(lm[1], 10); break; }
+              }
+            }
+            if (!errLine && stackLines[0] && !/^\s*at\s+/.test(stackLines[0])) {
+              const lm0 = stackLines[0].match(/:(\d+)(?::\d+)?\s*$/);
+              if (lm0) errLine = parseInt(lm0[1], 10);
+            }
+            const errName = (vmErr && vmErr.name) || 'SyntaxError';
+            const errMsg = (vmErr && vmErr.message) || String(vmErr);
+            const loc = errLine ? `${relTarget}:${errLine}` : relTarget;
+            const srcLines = jsSrc.replace(/\r\n/g, '\n').split('\n');
+            const snippet = (errLine && errLine >= 1 && errLine <= srcLines.length)
+              ? srcLines[errLine - 1].slice(0, 200)
+              : '';
+            const formattedSyntax = `${loc}: ${errName}: ${errMsg}${snippet ? `\n  ${snippet}` : ''}`;
+            const syntaxErr = new Error(formattedSyntax);
+            syntaxErr.stderr = formattedSyntax;
             throw syntaxErr;
           }
+        }
+      }
+      for (const relTarget of stepRelTargets) {
+        if (!/\.json$/i.test(relTarget) || QUICK_FIX_MINIFIED_FILE_REGEX.test(String(relTarget || ''))) continue;
+        const fullTarget = path.isAbsolute(relTarget) ? path.resolve(relTarget) : path.resolve(verifyCwd, relTarget);
+        if (!fs.existsSync(fullTarget) || !fs.statSync(fullTarget).isFile()) continue;
+        try {
+          const jsonSrc = fs.readFileSync(fullTarget, 'utf8').replace(/^\uFEFF/, '');
+          JSON.parse(jsonSrc);
+        } catch (jsonErr) {
+          const syntaxErr = new Error(`${relTarget}: JSON SyntaxError: ${(jsonErr && jsonErr.message) || String(jsonErr)}`);
+          syntaxErr.stderr = syntaxErr.message;
+          throw syntaxErr;
         }
       }
 
@@ -2550,20 +4839,214 @@ function handleStepComplete(args, entry, state) {
       }
 
       const wsKey = vcsRoot.toLowerCase().replace(/\\/g, '/');
-      // Suppress duplicate shell exec when CMD_k equals VERIFY_k and a valid current-tree receipt already exists
+      const exactWsKey = entry.workspaceRoot.toLowerCase().replace(/\\/g, '/');
+      const candKeys = exactWsKey === wsKey ? [wsKey] : [exactWsKey, wsKey];
+      const normVerifyCmd = cmdToVerify ? (normalizeVerifyCmdForShell(cmdToVerify) || cmdToVerify.trim()) : '';
+      const planCreatedTsEarly = state.plan && state.plan.created_at ? Date.parse(state.plan.created_at) : 0;
+      const isReusableValidReceipt = (rec) => {
+        if (!rec || rec.status !== 'VERIFIED_PASS') return false;
+        if (rec.working_tree_hash !== currHash) return false;
+        if (Array.isArray(rec.overrides_used) && rec.overrides_used.some(o => o === 'allow_test_edits' || o === 'allow_empty_tests' || o === 'reset_baseline')) return false;
+        if (typeof rec.overrides_used === 'string' && /allow_test_edits|allow_empty_tests|reset_baseline/.test(rec.overrides_used)) return false;
+        const rTs = rec.timestamp ? Date.parse(rec.timestamp) : (rec.created_at ? Date.parse(rec.created_at) : 0);
+        if (!isMockWs && planCreatedTsEarly > 0 && rTs > 0 && rTs + 2000 < planCreatedTsEarly) return false;
+        return true;
+      };
+      const verifiedSubCmdReceipts = new Map();
+      const registerVerifiedReceiptSubs = (rec) => {
+        const recCmd = String((rec && rec.command) || '').trim();
+        if (!recCmd) return;
+        for (const sub of splitSafeVerifyAndChain(recCmd)) {
+          const sTrim = sub.trim();
+          const sNorm = normalizeVerifyCmdForShell(sTrim) || sTrim;
+          if (sNorm && !verifiedSubCmdReceipts.has(sNorm)) verifiedSubCmdReceipts.set(sNorm, rec);
+          if (sTrim && !verifiedSubCmdReceipts.has(sTrim)) verifiedSubCmdReceipts.set(sTrim, rec);
+        }
+      };
+      // Reuse any cryptographically verified VERIFIED_PASS receipt in RECEIPTS_FILE or SQLite matching current working tree and normalised command
       let reusedDuplicateReceipt = null;
       if (cmdToVerify && RECEIPTS_FILE && fs.existsSync(RECEIPTS_FILE)) {
-        const stepCmdList = (state.plan && state.plan.step_cmds && state.plan.step_cmds[stepNum]) || [];
-        const cmdDuplicatesVerify = Array.isArray(stepCmdList) && stepCmdList.some(c => String((c && c.cmd) || c || '').trim() === cmdToVerify.trim());
-        if (cmdDuplicatesVerify) {
-          try {
-            const rStore = JSON.parse(fs.readFileSync(RECEIPTS_FILE, 'utf8')) || {};
-            const candRec = rStore[wsKey] || rStore[entry.workspaceRoot.toLowerCase().replace(/\\/g, '/')];
-            const candKey = rStore[wsKey] ? wsKey : entry.workspaceRoot.toLowerCase().replace(/\\/g, '/');
-            if (candRec && candRec.status === 'VERIFIED_PASS' && String(candRec.command || '').trim() === cmdToVerify.trim() && candRec.working_tree_hash === currHash && verifyReceiptSignature(candKey, candRec)) {
+        try {
+          const rStore = JSON.parse(fs.readFileSync(RECEIPTS_FILE, 'utf8')) || {};
+          for (const candKey of candKeys) {
+            const candRec = rStore[candKey];
+            if (!isReusableValidReceipt(candRec)) continue;
+            if (!verifyReceiptSignature(candKey, candRec)) continue;
+            registerVerifiedReceiptSubs(candRec);
+            const recRaw = String(candRec.command || '').trim();
+            const recNorm = normalizeVerifyCmdForShell(recRaw) || recRaw;
+            if (!reusedDuplicateReceipt && (recRaw === cmdToVerify.trim() || recNorm === normVerifyCmd)) {
               reusedDuplicateReceipt = { rec: candRec, key: candKey };
             }
-          } catch (_) {}
+          }
+        } catch (recErr) { void recErr; }
+      }
+      if (cmdToVerify && pgDb && typeof pgDb.getLatestReceiptFromSqlite === 'function') {
+        try {
+          const verifySqlRecSig = (rec) => {
+            if (!isReusableValidReceipt(rec)) return null;
+            const sqlRootKey = rec.workspace_root ? String(rec.workspace_root).toLowerCase().replace(/\\/g, '/') : null;
+            const sqlKeys = [];
+            for (const k of [sqlRootKey, ...candKeys]) {
+              if (k && !sqlKeys.includes(k)) sqlKeys.push(k);
+            }
+            if (typeof pgDb.verifySqliteReceiptHmac === 'function' && pgDb.verifySqliteReceiptHmac(sqlKeys, rec, { workspaceRoot: entry.workspaceRoot })) {
+              return sqlKeys[0];
+            }
+            for (const sqlKey of sqlKeys) {
+              if (verifyReceiptSignature(sqlKey, rec)) return sqlKey;
+            }
+            return null;
+          };
+          const sqlRec = pgDb.getLatestReceiptFromSqlite(entry.workspaceRoot, {
+            candidateRoots: [entry.workspaceRoot, vcsRoot]
+          });
+          if (sqlRec) {
+            const verifiedKey = verifySqlRecSig(sqlRec);
+            if (verifiedKey) {
+              registerVerifiedReceiptSubs(sqlRec);
+              const recRaw = String(sqlRec.command || '').trim();
+              const recNorm = normalizeVerifyCmdForShell(recRaw) || recRaw;
+              if (!reusedDuplicateReceipt && (recRaw === cmdToVerify.trim() || recNorm === normVerifyCmd)) {
+                reusedDuplicateReceipt = { rec: sqlRec, key: verifiedKey };
+              }
+            }
+          }
+          if (!reusedDuplicateReceipt && currHash && currHash !== 'untracked' && typeof pgDb.openPlansDb === 'function') {
+            const dbR = pgDb.openPlansDb({ readonly: true });
+            if (dbR) {
+              try {
+                const progIds = [];
+                for (const rRoot of [entry.workspaceRoot, vcsRoot]) {
+                  if (!rRoot) continue;
+                  const wsNormR = path.resolve(rRoot).replace(/\\/g, '/').toLowerCase();
+                  const pid = `PRG-${crypto.createHash('sha256').update(wsNormR).digest('hex').slice(0, 16)}`;
+                  if (!progIds.includes(pid)) progIds.push(pid);
+                }
+                const placeholders = progIds.map(() => '?').join(', ');
+                if (placeholders) {
+                  const rows = dbR.prepare(
+                    `SELECT r.*, p.workspace_root FROM receipts r JOIN programs p ON p.program_id = r.program_id WHERE r.program_id IN (${placeholders}) AND r.working_tree_hash = ? AND r.status = 'VERIFIED_PASS' ORDER BY r.created_at DESC, r.rowid DESC LIMIT 25`
+                  ).all(...progIds, currHash);
+                  for (const rRow of rows) {
+                    const rowObj = {
+                      ...rRow,
+                      exit_code: 0,
+                      passed_count: Number(rRow.passed_count || 0),
+                      failed_count: Number(rRow.failed_count || 0),
+                      command: rRow.command || 'default',
+                      working_tree_hash: rRow.working_tree_hash || '',
+                      receipt_sig: rRow.receipt_sig || '',
+                      timestamp: rRow.created_at || '',
+                      created_at: rRow.created_at || ''
+                    };
+                    const rowKey = verifySqlRecSig(rowObj);
+                    if (rowKey) {
+                      registerVerifiedReceiptSubs(rowObj);
+                      const recRaw = String(rowObj.command || '').trim();
+                      const recNorm = normalizeVerifyCmdForShell(recRaw) || recRaw;
+                      if (!reusedDuplicateReceipt && (recRaw === cmdToVerify.trim() || recNorm === normVerifyCmd)) {
+                        reusedDuplicateReceipt = { rec: rowObj, key: rowKey };
+                      }
+                    }
+                  }
+                }
+              } catch (sqlQueryErr) { void sqlQueryErr; }
+              finally { pgDb.closePlansDb(dbR); }
+            }
+          }
+        } catch (sqlRecErr) { void sqlRecErr; }
+      }
+
+      // In-process hygiene (BOM unless BOM=1/BOM=keep, U+2014 em-dash, opt-in !NONASCII) & workspace-default regex SWEEP checks (<2ms)
+      const wsDefForAutoVerify = (pgDb && typeof pgDb.getWorkspaceDefaultsInSqlite === 'function')
+        ? (pgDb.getWorkspaceDefaultsInSqlite(entry.workspaceRoot).defaults || null)
+        : null;
+      const wsDefHygieneStr = wsDefForAutoVerify && wsDefForAutoVerify.hygiene
+        ? (Array.isArray(wsDefForAutoVerify.hygiene) ? wsDefForAutoVerify.hygiene.join(' | ') : String(wsDefForAutoVerify.hygiene))
+        : '';
+      const collectHygieneRawForTarget = (relTarget, includeAllStepsForBom = false, includeWsDefaults = true) => {
+        const normRel = String(relTarget || '').replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+        const matches = [];
+        if (includeWsDefaults && wsDefHygieneStr) matches.push(wsDefHygieneStr);
+        const stepMap = (state.plan && state.plan.step_hygiene) || {};
+        const stepKeys = includeAllStepsForBom ? Object.keys(stepMap) : batchSteps;
+        for (const sN of stepKeys) {
+          const rules = stepMap[sN] || [];
+          if (!Array.isArray(rules)) continue;
+          for (const r of rules) {
+            const rawStr = String((r && r.raw) || r || '');
+            if (!rawStr) continue;
+            const fMatch = rawStr.match(/\bfile\s*=\s*["']?([^"'\s|]+)/i);
+            if (!fMatch) {
+              matches.push(rawStr);
+            } else {
+              const ruleRel = fMatch[1].replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+              if (ruleRel === normRel || path.basename(ruleRel) === path.basename(normRel)) {
+                matches.push(rawStr);
+              }
+            }
+          }
+        }
+        return matches.join(' | ');
+      };
+      const inProcHygieneFailures = [];
+      const isTextHygieneFile = (rel) => /\.(?:js|mjs|cjs|ts|tsx|jsx|json|md|css|html|sql|py|cs|xml|yml|yaml)$/i.test(String(rel || '')) && !QUICK_FIX_MINIFIED_FILE_REGEX.test(String(rel || ''));
+      const isMarkdownDocFile = (rel) => /\.(?:md|markdown)$/i.test(String(rel || '').trim());
+      for (const relTarget of stepRelTargets) {
+        if (!isTextHygieneFile(relTarget)) continue;
+        const fullTarget = path.isAbsolute(relTarget) ? path.resolve(relTarget) : path.resolve(verifyCwd, relTarget);
+        if (!fs.existsSync(fullTarget) || !fs.statSync(fullTarget).isFile()) continue;
+        const isMdDoc = isMarkdownDocFile(relTarget);
+        const bomRuleStr = collectHygieneRawForTarget(relTarget, true, true);
+        const stepRuleStr = collectHygieneRawForTarget(relTarget, false, !isMdDoc);
+        const allowBom = /\bBOM\s*=\s*(?:1|keep|required|true)\b/i.test(bomRuleStr);
+        const parsedStepHygiene = stepRuleStr ? parseHygieneDirective(stepRuleStr, stepNum) : null;
+        const hasSpaceTokenNonAscii = Boolean(stepRuleStr)
+          && /(?:^|[\s|])(?:!NONASCII|NO_NONASCII|ASCII_ONLY|ASCII(?:_ONLY)?\s*[:=]\s*(?:1|true)|NO_NONASCII\s*[:=]\s*(?:1|true)|NONASCII\s*[:=]\s*(?:0|false))(?=$|[\s|])/i.test(stepRuleStr)
+          && !/(?:^|[\s|])(?:ASCII(?:_ONLY)?\s*[:=]\s*(?:0|false)|NONASCII\s*[:=]\s*(?:1|true)|NO_NONASCII\s*[:=]\s*(?:0|false))(?=$|[\s|])/i.test(stepRuleStr);
+        const requireNonAsciiAuto = Boolean(parsedStepHygiene && (parsedStepHygiene.noNonAscii || hasSpaceTokenNonAscii));
+        const rawBuf = fs.readFileSync(fullTarget);
+        if (!allowBom && rawBuf.length >= 3 && rawBuf[0] === 0xEF && rawBuf[1] === 0xBB && rawBuf[2] === 0xBF) {
+          inProcHygieneFailures.push(`UTF-8 BOM detected in "${relTarget}"`);
+        }
+        const utf8Text = rawBuf.toString('utf8');
+        if (utf8Text.indexOf('\u2014') !== -1) {
+          const pos = findOffendingCharPositions(utf8Text, ch => ch === '\u2014', 5);
+          const coords = pos.hits.map(h => `${relTarget}:${h.line}:${h.col} (U+${h.hex})`).join(', ');
+          const rem = pos.total > pos.hits.length ? ` (+${pos.total - pos.hits.length} more)` : '';
+          inProcHygieneFailures.push(`U+2014 em-dash detected in "${relTarget}"${coords ? ` at ${coords}${rem}` : ''}`);
+        }
+        if (requireNonAsciiAuto && /[^\x00-\x7F]/.test(utf8Text)) {
+          const pos = findOffendingCharPositions(utf8Text, ch => ch.codePointAt(0) > 0x7F, 5);
+          const coords = pos.hits.map(h => `${relTarget}:${h.line}:${h.col} (U+${h.hex})`).join(', ');
+          const rem = pos.total > pos.hits.length ? ` (+${pos.total - pos.hits.length} more)` : '';
+          inProcHygieneFailures.push(`Non-ASCII byte(s) detected in "${relTarget}"${coords ? ` at ${coords}${rem}` : ''}`);
+        }
+      }
+      if (inProcHygieneFailures.length > 0) {
+        return {
+          isError: true,
+          content: [{
+            type: 'text',
+            text: `[BLOCKED] **BLOCKED_BY_AUTO_VERIFY_HYGIENE**: Step ${stepNum} in-process hygiene gate failed:\n- ${inProcHygieneFailures.join('\n- ')}\n\n*Remediation*: Remove UTF-8 BOM, U+2014 em-dash, or disallowed non-ASCII characters before completing Step ${stepNum}.`
+          }]
+        };
+      }
+      if (wsDefForAutoVerify && wsDefForAutoVerify.sweep && (!Array.isArray(stepSweepRules) || stepSweepRules.length === 0)) {
+        const wsSweepRawList = Array.isArray(wsDefForAutoVerify.sweep) ? wsDefForAutoVerify.sweep : [wsDefForAutoVerify.sweep];
+        const parsedWsSweeps = wsSweepRawList.map(r => parseSweepDirective(String(r || ''))).filter(Boolean);
+        if (parsedWsSweeps.length > 0) {
+          const wsSwpRes = evaluateStepSweepChecks(parsedWsSweeps, entry.workspaceRoot);
+          if (!wsSwpRes.ok) {
+            return {
+              isError: true,
+              content: [{
+                type: 'text',
+                text: `[BLOCKED] **BLOCKED_BY_AUTO_VERIFY_SWEEP**: Step ${stepNum} workspace-default regex sweep failed:\n- ${wsSwpRes.failures.join('\n- ')}`
+              }]
+            };
+          }
         }
       }
 
@@ -2571,18 +5054,186 @@ function handleStepComplete(args, entry, state) {
         autoVerifyExecuted = true;
         autoVerifiedReceipt = reusedDuplicateReceipt.rec;
         autoVerifiedKey = reusedDuplicateReceipt.key;
+        if (isSqliteOnlyMode()) {
+          const activeWaveNumEarly = (state.plan && Number(state.plan.wave_num)) || (state.wave_program && Number(state.wave_program.active_wave)) || 1;
+          try {
+            for (const sNum of batchSteps) {
+              const sqlRecSave = pgDb.recordReceiptInSqlite(entry.workspaceRoot, { ...autoVerifiedReceipt, receipt_id: undefined, step_num: sNum }, { waveNum: activeWaveNumEarly });
+              if (sqlRecSave && sqlRecSave.ok) receiptPersistedToSqlite = true;
+            }
+          } catch (saveRecErr) { void saveRecErr; }
+        }
         verifyReceiptLine = `\n[VERIFY:PASS | DEDUP_REUSED | cmd=${cmdToVerify.slice(0, 64)} | sig=${autoVerifiedReceipt.receipt_sig}]`;
       } else if (cmdToVerify) {
-        const rawTimeoutMs = args.verify_timeout_ms !== undefined ? Number(args.verify_timeout_ms) : 60000;
-        const effectiveTimeoutMs = Number.isFinite(rawTimeoutMs) ? Math.max(5000, Math.min(120000, Math.round(rawTimeoutMs))) : 60000;
-        const shellVerifyCmd = normalizeVerifyCmdForShell(cmdToVerify) || cmdToVerify;
-        const out = execSync(shellVerifyCmd, {
-          cwd: verifyCwd,
-          stdio: ['ignore', 'pipe', 'pipe'],
-          timeout: effectiveTimeoutMs
-        }).toString();
-        const passM = out.match(/PASSED:\s*(\d+)/i) || out.match(/(\d+)\s+pass(?:ed|ing)/i);
-        const passedCount = passM ? Math.max(1, parseInt(passM[1], 10)) : 1;
+        const requestedTimeoutMs = args.verify_timeout_ms !== undefined ? Number(args.verify_timeout_ms) : undefined;
+        const adaptiveTimeoutRes = (pgDb && typeof pgDb.getAdaptiveVerifyTimeoutMs === 'function')
+          ? pgDb.getAdaptiveVerifyTimeoutMs(entry.workspaceRoot, cmdToVerify, { requestedTimeoutMs, maxMs: MAX_AUTO_VERIFY_TIMEOUT_MS })
+          : null;
+        const rawTimeoutMs = (adaptiveTimeoutRes && Number.isFinite(adaptiveTimeoutRes.timeoutMs))
+          ? adaptiveTimeoutRes.timeoutMs
+          : (requestedTimeoutMs !== undefined ? requestedTimeoutMs : 60000);
+        const effectiveTimeoutMs = Number.isFinite(rawTimeoutMs) ? Math.max(5000, Math.min(MAX_AUTO_VERIFY_TIMEOUT_MS, Math.round(rawTimeoutMs))) : 60000;
+
+        const splitSubs = splitSafeVerifyAndChain(cmdToVerify);
+        const pendingSubs = [];
+        let strippedNodeCheckCount = 0;
+        let reusedSubCount = 0;
+        let subReusedPassSum = 0;
+        const cacheableHash = currHash && currHash !== 'untracked' ? currHash : null;
+
+        for (const subRaw of splitSubs) {
+          if (isRedundantNodeCheckSubCmd(subRaw, verifyCwd, checkedJsTargets)) {
+            strippedNodeCheckCount++;
+            continue;
+          }
+          const subNorm = normalizeVerifyCmdForShell(subRaw) || subRaw.trim();
+          let hitSub = false;
+          if (cacheableHash) {
+            for (const cKey of candKeys) {
+              const cachedVal = VERIFIED_SUBCMD_CACHE.get(`${cKey}::${cacheableHash}::${subNorm}`);
+              if (cachedVal) {
+                hitSub = true;
+                subReusedPassSum += Number(cachedVal.passedCount || 1);
+                break;
+              }
+            }
+            if (!hitSub) {
+              const recHit = verifiedSubCmdReceipts.get(subNorm) || verifiedSubCmdReceipts.get(subRaw.trim());
+              if (recHit) {
+                hitSub = true;
+                subReusedPassSum += Math.max(1, Number(recHit.passed_count || 1));
+              }
+            }
+          }
+          if (hitSub) {
+            reusedSubCount++;
+          } else {
+            pendingSubs.push({ rawCmd: subRaw, normCmd: subNorm });
+          }
+        }
+
+        const verifyStartMs = Date.now();
+        let out = '';
+        let passedCountTotal = 0;
+        let executedCount = 0;
+        const setSubCache = (normSub, pCount) => {
+          if (!cacheableHash || !normSub) return;
+          if (VERIFIED_SUBCMD_CACHE.size > 500) {
+            const firstK = VERIFIED_SUBCMD_CACHE.keys().next().value;
+            if (firstK !== undefined) VERIFIED_SUBCMD_CACHE.delete(firstK);
+          }
+          for (const cKey of candKeys) {
+            VERIFIED_SUBCMD_CACHE.set(`${cKey}::${cacheableHash}::${normSub}`, { passedCount: pCount, ts: Date.now() });
+          }
+        };
+        const parseOutPassCount = (txt) => {
+          const m = String(txt || '').match(/PASSED:\s*(\d+)/i) || String(txt || '').match(/(\d+)\s+pass(?:ed|ing)/i);
+          return m ? Math.max(1, parseInt(m[1], 10)) : 1;
+        };
+
+        if (pendingSubs.length > 0) {
+          const execGroups = [];
+          let idx = 0;
+          while (idx < pendingSubs.length) {
+            const job0 = extractParallelNodeScriptJob(pendingSubs[idx].rawCmd, verifyCwd);
+            if (!job0) {
+              execGroups.push({ type: 'seq', sub: pendingSubs[idx] });
+              idx++;
+              continue;
+            }
+            const batch = [{ ...job0, sub: pendingSubs[idx] }];
+            const seenScripts = new Set([job0.scriptKey]);
+            let j = idx + 1;
+            while (j < pendingSubs.length) {
+              const jobNext = extractParallelNodeScriptJob(pendingSubs[j].rawCmd, verifyCwd);
+              if (!jobNext || seenScripts.has(jobNext.scriptKey)) break;
+              seenScripts.add(jobNext.scriptKey);
+              batch.push({ ...jobNext, sub: pendingSubs[j] });
+              j++;
+            }
+            if (batch.length >= 2) {
+              execGroups.push({ type: 'par', items: batch });
+              idx = j;
+            } else {
+              execGroups.push({ type: 'seq', sub: pendingSubs[idx] });
+              idx++;
+            }
+          }
+
+          try {
+            for (const grp of execGroups) {
+              const elapsedSoFar = Date.now() - verifyStartMs;
+              const remainingMs = effectiveTimeoutMs - elapsedSoFar;
+              if (remainingMs <= 0) {
+                const dlErr = new Error(`AUTO_VERIFY_TIMEOUT: deadline exceeded (${effectiveTimeoutMs}ms)`);
+                dlErr.code = 'ETIMEDOUT';
+                dlErr.killed = true;
+                dlErr.elapsedMs = elapsedSoFar;
+                dlErr.timeoutMs = effectiveTimeoutMs;
+                dlErr.failedSubCmd = grp.type === 'par' ? grp.items.map(it => it.rawCmd).join(' && ') : grp.sub.rawCmd;
+                throw dlErr;
+              }
+              if (grp.type === 'par') {
+                const parRes = runParallelNodeVerifyBatch(grp.items, verifyCwd, remainingMs);
+                for (let k = 0; k < grp.items.length; k++) {
+                  const rItem = parRes[k] || {};
+                  const subTxt = `${rItem.stdout || ''}\n${rItem.stderr || ''}`;
+                  const subPass = parseOutPassCount(subTxt);
+                  passedCountTotal += subPass;
+                  executedCount++;
+                  setSubCache(grp.items[k].sub.normCmd, subPass);
+                  out += (out ? '\n' : '') + (rItem.stdout || '');
+                }
+              } else {
+                const subItem = grp.sub;
+                const shellVerifyCmd = normalizeVerifyCmdForShell(subItem.rawCmd) || subItem.rawCmd;
+                const subStartMs = Date.now();
+                let subOut = '';
+                try {
+                  subOut = execSync(shellVerifyCmd, {
+                    cwd: verifyCwd,
+                    stdio: ['ignore', 'pipe', 'pipe'],
+                    timeout: remainingMs,
+                    windowsHide: true
+                  }).toString();
+                } catch (subExecErr) {
+                  if (subExecErr && (subExecErr.code === 'ETIMEDOUT' || subExecErr.killed === true || subExecErr.signal === 'SIGTERM')) {
+                    subExecErr.code = 'ETIMEDOUT';
+                    subExecErr.killed = true;
+                    subExecErr.elapsedMs = Date.now() - subStartMs;
+                    subExecErr.timeoutMs = remainingMs;
+                    subExecErr.failedSubCmd = subItem.rawCmd;
+                  }
+                  throw subExecErr;
+                }
+                const subPass = parseOutPassCount(subOut);
+                passedCountTotal += subPass;
+                executedCount++;
+                setSubCache(subItem.normCmd, subPass);
+                out += (out ? '\n' : '') + subOut;
+              }
+            }
+          } catch (execErr) {
+            if (pgDb && typeof pgDb.recordVerifyTimingInSqlite === 'function') {
+              try {
+                pgDb.recordVerifyTimingInSqlite(entry.workspaceRoot, cmdToVerify, Date.now() - verifyStartMs, {
+                  exitCode: Number.isFinite(Number(execErr && execErr.status)) ? Number(execErr.status) : 1
+                });
+              } catch (timingErr) { void timingErr; }
+            }
+            throw execErr;
+          }
+          const verifyElapsedMs = Date.now() - verifyStartMs;
+          if (pgDb && typeof pgDb.recordVerifyTimingInSqlite === 'function') {
+            try {
+              pgDb.recordVerifyTimingInSqlite(entry.workspaceRoot, cmdToVerify, verifyElapsedMs, { exitCode: 0 });
+            } catch (timingOkErr) { void timingOkErr; }
+          }
+        }
+
+        const passedCount = executedCount > 0
+          ? (executedCount === 1 && splitSubs.length === 1 ? parseOutPassCount(out) : Math.max(1, passedCountTotal + subReusedPassSum))
+          : Math.max(1, subReusedPassSum);
         const signedAt = new Date().toISOString();
         const sig = computeReceiptSignature(wsKey, currHash, 'VERIFIED_PASS', 0, passedCount, 0, cmdToVerify.trim(), [], signedAt);
         const signedRec = {
@@ -2595,7 +5246,17 @@ function handleStepComplete(args, entry, state) {
           receipt_sig: sig,
           timestamp: signedAt
         };
-        if (RECEIPTS_FILE) {
+        const activeWaveNumEarly = (state.plan && Number(state.plan.wave_num)) || (state.wave_program && Number(state.wave_program.active_wave)) || 1;
+        const sqliteOnlyAutoVerify = isSqliteOnlyMode();
+        if (sqliteOnlyAutoVerify) {
+          try {
+            for (const sNum of batchSteps) {
+              const sqlRecSave = pgDb.recordReceiptInSqlite(entry.workspaceRoot, { ...signedRec, step_num: sNum }, { waveNum: activeWaveNumEarly });
+              if (sqlRecSave && sqlRecSave.ok) receiptPersistedToSqlite = true;
+            }
+          } catch (_) {}
+        }
+        if ((!sqliteOnlyAutoVerify || !receiptPersistedToSqlite) && RECEIPTS_FILE) {
           fs.mkdirSync(path.dirname(RECEIPTS_FILE), { recursive: true });
           let store = {};
           if (fs.existsSync(RECEIPTS_FILE)) {
@@ -2611,17 +5272,24 @@ function handleStepComplete(args, entry, state) {
         autoVerifyExecuted = true;
         autoVerifiedReceipt = signedRec;
         autoVerifiedKey = wsKey;
-        verifyReceiptLine = `\n[VERIFY:PASS | passed=${passedCount} | cmd=${cmdToVerify.slice(0, 64)} | sig=${sig}]`;
+        const adaptiveTag = (adaptiveTimeoutRes && adaptiveTimeoutRes.source === 'adaptive_p95')
+          ? ` | adaptive_timeout=${effectiveTimeoutMs}ms`
+          : '';
+        const reuseTag = executedCount === 0
+          ? (reusedSubCount > 0 ? ' | SUBCMD_CACHE_REUSED' : (strippedNodeCheckCount > 0 ? ' | IN_PROCESS_SYNTAX_REUSED' : ''))
+          : (reusedSubCount > 0 || strippedNodeCheckCount > 0 ? ` | subcmds_skipped=${reusedSubCount + strippedNodeCheckCount}` : '');
+        verifyReceiptLine = `\n[VERIFY:PASS | passed=${passedCount} | cmd=${cmdToVerify.slice(0, 64)} | sig=${sig}${adaptiveTag}${reuseTag}]`;
       } else {
         autoVerifyExecuted = true;
         verifyReceiptLine = `\n[VERIFY:PASS | IN_PROCESS_ONLY | syntax+firewall+diff=OK]`;
       }
     } catch (vErr) {
+      const diag = formatAutoVerifyFailureDiagnostic(vErr, 2000);
       return {
         isError: true,
         content: [{
           type: 'text',
-          text: `[BLOCKED] **BLOCKED_BY_AUTO_VERIFY_FAILURE**: auto_verify command ("${cmdToVerify || 'in-process'}") failed:\n${String(vErr.stderr || vErr.stdout || vErr.message || '').slice(0, 600)}`
+          text: `[BLOCKED] **BLOCKED_BY_AUTO_VERIFY_FAILURE**: auto_verify command ("${cmdToVerify || 'in-process'}") failed:\n${diag}`
         }]
       };
     }
@@ -2629,18 +5297,48 @@ function handleStepComplete(args, entry, state) {
 
   // Anti-Falsification Execution Receipt Gate
   let activeReceipt = autoVerifiedReceipt;
-  let receiptKey = autoVerifiedKey || entry.workspaceRoot.toLowerCase().replace(/\\/g, '/');
-  if (!activeReceipt && RECEIPTS_FILE && fs.existsSync(RECEIPTS_FILE)) {
+  const exactKeyForReceipt = entry.workspaceRoot.toLowerCase().replace(/\\/g, '/');
+  const vcsRootForReceipt = (isMockWs || isSyntheticTestWorkspace(entry.workspaceRoot))
+    ? entry.workspaceRoot
+    : (findVcsRootUpwards(entry.workspaceRoot) || entry.workspaceRoot);
+  const vcsKeyForReceipt = vcsRootForReceipt.toLowerCase().replace(/\\/g, '/');
+  let receiptKey = autoVerifiedKey || exactKeyForReceipt;
+
+  if (!activeReceipt && !isSqliteOnlyMode() && RECEIPTS_FILE && fs.existsSync(RECEIPTS_FILE)) {
     try {
       const store = JSON.parse(fs.readFileSync(RECEIPTS_FILE, 'utf8')) || {};
-      const exactKey = entry.workspaceRoot.toLowerCase().replace(/\\/g, '/');
       if (isMockWs || isSyntheticTestWorkspace(entry.workspaceRoot)) {
-        receiptKey = exactKey;
-        activeReceipt = store[exactKey] || null;
+        receiptKey = exactKeyForReceipt;
+        activeReceipt = store[exactKeyForReceipt] || null;
       } else {
-        const vcsRoot = findVcsRootUpwards(entry.workspaceRoot) || entry.workspaceRoot;
-        const wsKey = vcsRoot.toLowerCase().replace(/\\/g, '/');
-                    receiptKey = store[exactKey] ? exactKey : wsKey;
+        receiptKey = store[exactKeyForReceipt] ? exactKeyForReceipt : vcsKeyForReceipt;
+        activeReceipt = store[receiptKey] || null;
+      }
+    } catch (activeReceiptErr) {
+      void activeReceiptErr;
+    }
+  }
+  if (!activeReceipt && pgDb && typeof pgDb.getLatestReceiptFromSqlite === 'function') {
+    try {
+      const sqlRec = pgDb.getLatestReceiptFromSqlite(entry.workspaceRoot, {
+        candidateRoots: [entry.workspaceRoot, vcsRootForReceipt]
+      });
+      if (sqlRec) {
+        activeReceipt = sqlRec;
+        receiptKey = sqlRec.workspace_root
+          ? String(sqlRec.workspace_root).toLowerCase().replace(/\\/g, '/')
+          : exactKeyForReceipt;
+      }
+    } catch (_) {}
+  }
+  if (!activeReceipt && isSqliteOnlyMode() && RECEIPTS_FILE && fs.existsSync(RECEIPTS_FILE)) {
+    try {
+      const store = JSON.parse(fs.readFileSync(RECEIPTS_FILE, 'utf8')) || {};
+      if (isMockWs || isSyntheticTestWorkspace(entry.workspaceRoot)) {
+        receiptKey = exactKeyForReceipt;
+        activeReceipt = store[exactKeyForReceipt] || null;
+      } else {
+        receiptKey = store[exactKeyForReceipt] ? exactKeyForReceipt : vcsKeyForReceipt;
         activeReceipt = store[receiptKey] || null;
       }
     } catch (activeReceiptErr) {
@@ -2663,7 +5361,10 @@ function handleStepComplete(args, entry, state) {
     }
     const mustCheckFreshness = args.ignore_stale_receipt !== true || (completedList.length + batchSteps.length >= (state.plan ? (state.plan.total_steps || state.plan.steps.length) : 1));
     if (mustCheckFreshness && (args.require_verified_receipt === true || claimsTestSuccess)) {
-      if (activeReceipt.status === 'VERIFIED_PASS' && !verifyReceiptSignature(receiptKey, activeReceipt)) {
+      const receiptSigValid = activeReceipt._fromSqlite
+        ? pgDb.verifySqliteReceiptHmac([receiptKey, exactKeyForReceipt, vcsKeyForReceipt], activeReceipt, { workspaceRoot: entry.workspaceRoot })
+        : verifyReceiptSignature(receiptKey, activeReceipt);
+      if (activeReceipt.status === 'VERIFIED_PASS' && !receiptSigValid) {
         return {
           isError: true,
           content: [{
@@ -2680,6 +5381,40 @@ function handleStepComplete(args, entry, state) {
             text: `[BLOCKED] **BLOCKED_BY_STALE_RECEIPT_GATE**: Step ${stepNum} cites test verification, but workspace receipt hash (${activeReceipt.working_tree_hash}) is stale vs current tree (${currHash}). Code was modified after the last test run.\n\n*Remediation*: Re-run \`workbench_run_tests\` on the current working tree before completing this step.`
           }]
         };
+      }
+      const untrackedRecTs = activeReceipt.timestamp ? Date.parse(activeReceipt.timestamp) : 0;
+      if (activeReceipt.working_tree_hash === 'untracked' && untrackedRecTs > 0 && !isMockWs) {
+        const currentStepObj = (state.plan && Array.isArray(state.plan.steps)) ? state.plan.steps[stepNum - 1] : null;
+        const stepBaselineKeys = (state.step_file_baselines && state.step_file_baselines[stepNum])
+          ? Object.keys(state.step_file_baselines[stepNum])
+          : [];
+        const declaredTargets = Array.from(new Set([
+          ...stepRelTargetsEarly,
+          ...((currentStepObj && Array.isArray(currentStepObj.target_files)) ? currentStepObj.target_files : []),
+          ...((state.plan && Array.isArray(state.plan.target_files)) ? state.plan.target_files : []),
+          ...stepBaselineKeys
+        ].map(f => String(f || '').trim()).filter(Boolean)));
+        const staleUntrackedTargets = [];
+        for (const relTarget of declaredTargets) {
+          const fullTarget = path.isAbsolute(relTarget) ? path.resolve(relTarget) : path.resolve(entry.workspaceRoot, relTarget);
+          try {
+            const targetStat = fs.statSync(fullTarget);
+            if (targetStat.isFile() && targetStat.mtimeMs > untrackedRecTs + 250) {
+              staleUntrackedTargets.push(relTarget);
+            }
+          } catch (statErr) {
+            void statErr;
+          }
+        }
+        if (staleUntrackedTargets.length > 0) {
+          return {
+            isError: true,
+            content: [{
+              type: 'text',
+              text: `[BLOCKED] **BLOCKED_BY_STALE_EXECUTION_RECEIPT**: Step ${stepNum} cites a non-VCS (\`untracked\`) receipt (${activeReceipt.timestamp}), but declared target file(s) were modified after the receipt (${staleUntrackedTargets.join(', ')}).\n\n*Remediation*: Re-run \`workbench_run_tests\` after final target edits before completing Step ${stepNum}.`
+            }]
+          };
+        }
       }
       const planCreatedTs = state.plan && state.plan.created_at ? Date.parse(state.plan.created_at) : 0;
       const recTs = activeReceipt.timestamp ? Date.parse(activeReceipt.timestamp) : 0;
@@ -2954,6 +5689,11 @@ function handleStepComplete(args, entry, state) {
       conversationId: compConvId || undefined,
       mutatedFiles: Array.isArray(activeManifest.mutated_files) ? activeManifest.mutated_files : undefined
     });
+    try {
+      if (typeof pgDb.markWaveStatusInSqlite === 'function') {
+        pgDb.markWaveStatusInSqlite(entry.workspaceRoot, activeWaveNum, 'EXECUTED_UNAUDITED');
+      }
+    } catch (_) {}
     const archivedWavePath = archiveWaveManifest(entry.workspaceRoot, {
       wave_num: activeWaveNum,
       conversation_id: compConvId,
@@ -3019,7 +5759,7 @@ function handleStepComplete(args, entry, state) {
     }
   } catch (_) {}
   try {
-    if (activeReceipt) {
+    if (activeReceipt && !receiptPersistedToSqlite) {
       for (const sNum of batchSteps) {
         pgDb.recordReceiptInSqlite(entry.workspaceRoot, { ...activeReceipt, step_num: sNum }, { waveNum: activeWaveNum });
       }
@@ -3035,6 +5775,18 @@ function handleStepComplete(args, entry, state) {
       pgDb.syncDefectsToSqlite(entry.workspaceRoot, pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot }));
     }
   } catch (_) {}
+  safeRecordAuditEvent(entry.workspaceRoot, {
+    eventType: 'STEP_COMPLETE',
+    actor: 'planning_step_complete',
+    waveNum: activeWaveNum,
+    stepNum,
+    payload: {
+      steps: batchSteps,
+      summary: summary.slice(0, 200),
+      tree_hash: currHash,
+      receipt_sig: (activeReceipt && activeReceipt.receipt_sig) || null
+    }
+  });
   const openDefectsFinal = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
   const openDefectsCount = openDefectsFinal.length;
   const defectFinalLine = openDefectsCount > 0 ? `\n${pgDefects.formatDefectLedgerAnir(openDefectsFinal)}` : '';
@@ -3166,13 +5918,16 @@ function handleStepComplete(args, entry, state) {
       const nextAllOpsLine = allNextOpsAutoApplied ? `\n[ALL_OPS_AUTO_APPLIED | CALL_STEP_COMPLETE_DIRECTLY]` : '';
       const nextOpsBlock = remNextOps.length > 0 ? `\n[NEXT_STEP_${nextStepNum}_OPS]:\n` + remNextOps.join('\n') : '';
       if (!(entry.sentSliceHashes instanceof Set)) entry.sentSliceHashes = new Set();
+      const nextOpLineRanges = buildDeclaredStepOpLineRanges(state.plan, nextStepNum, nextAutoMeta.appliedOpIds || []);
       const nextPreCached = preLoadDiskTargets(remNextOps, entry.workspaceRoot, activeProfile || 'hydrogen', {
         includeNextContext: args.include_next_context !== false,
         sentSliceHashes: entry.sentSliceHashes,
-        sliceCacheAdapter: createSliceCacheAdapter(entry.workspaceRoot, state)
+        sliceCacheAdapter: createSliceCacheAdapter(entry.workspaceRoot, state),
+        opLineRanges: nextOpLineRanges
       });
       const nextDirectiveBlock = formatStepDirectiveBlock(state.plan, nextStepNum);
-      outputText += `\n[LOOP] Continuing BATCH_EXECUTION mode.${advisoryPhaseNote}${nextPatchNotice}${nextDedupLine}${nextAllOpsLine}${nextOpsBlock}${nextPreCached}${nextDirectiveBlock}`;
+      const nextStepMicroBanner = resolveStepMicroBanner(entry.workspaceRoot, nextStepNum, state);
+      outputText += `\n[LOOP] Continuing BATCH_EXECUTION mode.${advisoryPhaseNote}${nextPatchNotice}${nextDedupLine}${nextAllOpsLine}${nextOpsBlock}${nextPreCached}${nextDirectiveBlock}${nextStepMicroBanner}`;
     }
   }
 
@@ -3191,7 +5946,7 @@ function handleStepComplete(args, entry, state) {
   return {
     content: [{
       type: 'text',
-      text: outputText
+      text: capStepCompleteOutput(outputText, 10240)
     }]
   };
 }
@@ -3206,6 +5961,9 @@ function handleStepFail(args, entry, state) {
       }]
     };
   }
+
+  const stepTrigBlock = assertKernelTriggersIntact(entry.workspaceRoot);
+  if (stepTrigBlock) return stepTrigBlock;
 
   const completedList = state.completed_steps || [];
   const doneNonFailCount = completedList.filter(s => s && s.status !== 'FAILED').length;
@@ -3298,6 +6056,18 @@ function handleStepFail(args, entry, state) {
       });
     }
   } catch (_) {}
+  safeRecordAuditEvent(entry.workspaceRoot, {
+    eventType: 'STEP_FAIL',
+    actor: 'planning_step_fail',
+    waveNum: (state.plan && Number(state.plan.wave_num)) || (state.wave_program && Number(state.wave_program.active_wave)) || 1,
+    stepNum,
+    payload: {
+      strike: strikeCount,
+      failed_tier: failedModelTier,
+      escalated_tier: escalatedTier,
+      reason: String(failureReason || '').slice(0, 200)
+    }
+  });
 
   const amendCount = (state.sprint_amendments && Number(state.sprint_amendments.count)) || 0;
   const allowSelfHealRetry = Boolean(args.recoverable === true && strikeCount === 1 && amendCount < MAX_AMENDMENTS_PER_SPRINT);
@@ -3363,6 +6133,9 @@ function handleStepFail(args, entry, state) {
 }
 
 function handleStepRollback(args, entry, state) {
+  const rollbackTrigBlock = assertKernelTriggersIntact(entry.workspaceRoot);
+  if (rollbackTrigBlock) return rollbackTrigBlock;
+
   const completedList = state.completed_steps || [];
   const targetStep = args.step_number !== undefined ? args.step_number : args.step;
   const targetNum = (targetStep !== undefined && targetStep !== null) ? normaliseStepNumber(targetStep, -1) : null;
@@ -3381,6 +6154,7 @@ function handleStepRollback(args, entry, state) {
   }
 
   let rolledBackSteps = [];
+  let nextCompletedList = completedList;
   if (targetNum !== null) {
     const idx = completedList.findIndex(s => s.step === targetNum);
     if (idx !== -1) {
@@ -3392,7 +6166,7 @@ function handleStepRollback(args, entry, state) {
           remaining.push(s);
         }
       }
-      state.completed_steps = remaining;
+      nextCompletedList = remaining;
     } else if (hasInProgressBackup) {
       rolledBackSteps.push({ step: targetNum, summary: 'In-progress step rollback' });
     } else {
@@ -3402,49 +6176,93 @@ function handleStepRollback(args, entry, state) {
       };
     }
   } else {
-    const lastStep = completedList.pop();
+    const lastStep = completedList[completedList.length - 1];
     rolledBackSteps.push(lastStep);
+    nextCompletedList = completedList.slice(0, -1);
   }
 
   const restoredFiles = [];
   const removedFiles = [];
   const rbWaveNum = (state.plan && Number(state.plan.wave_num)) || (state.wave_program && Number(state.wave_program.active_wave)) || 1;
   const orderedRollback = [...rolledBackSteps].sort((a, b) => b.step - a.step);
-  for (const rb of orderedRollback) {
-    let rRes = null;
-    try {
-      const sqlRb = pgDb.restoreStepSnapshotsFromSqlite(entry.workspaceRoot, rb.step, { waveNum: rbWaveNum });
-      if (sqlRb && sqlRb.ok && sqlRb.hasSnapshots) {
-        rRes = sqlRb;
-      }
-    } catch (_) {}
-    if (!rRes) {
-      rRes = restoreStepTargetFiles(entry.workspaceRoot, rb.step);
-      try { pgDb.markStepStatusInSqlite(entry.workspaceRoot, rb.step, 'PENDING', { summary: null }, { waveNum: rbWaveNum }); } catch (_) {}
+  const firstRbStep = Math.min(...rolledBackSteps.map(r => r.step));
+  const dagInvalidatedSet = new Set();
+  const buildRollbackIntegrityError = (rbErr) => ({
+    isError: true,
+    content: [{
+      type: 'text',
+      text: `[BLOCKED] **BLOCKED_BY_ROLLBACK_INTEGRITY_FAILED** (${(rbErr && rbErr.code) || 'ERR_ROLLBACK'}): ${(rbErr && (rbErr.detail || rbErr.error)) || 'Snapshot integrity verification failed; disk and state left untouched.'}`
+    }]
+  });
+
+  let usedAtomicRollback = false;
+  if (typeof pgDb.rollbackToStepInSqlite === 'function') {
+    const sqlRbAll = pgDb.rollbackToStepInSqlite(entry.workspaceRoot, firstRbStep, {
+      waveNum: rbWaveNum,
+      stepNums: orderedRollback.map(r => r.step),
+      reason: `Upstream S${firstRbStep} rolled back`
+    });
+    if (sqlRbAll && sqlRbAll.ok === false && sqlRbAll.available !== false) {
+      return buildRollbackIntegrityError(sqlRbAll);
     }
-    if (rRes && Array.isArray(rRes.restored)) restoredFiles.push(...rRes.restored);
-    if (rRes && Array.isArray(rRes.removed)) removedFiles.push(...rRes.removed);
+    if (sqlRbAll && sqlRbAll.ok && sqlRbAll.available) {
+      usedAtomicRollback = true;
+      if (Array.isArray(sqlRbAll.restored)) restoredFiles.push(...sqlRbAll.restored);
+      if (Array.isArray(sqlRbAll.removed)) removedFiles.push(...sqlRbAll.removed);
+      if (Array.isArray(sqlRbAll.invalidatedSteps)) {
+        for (const ds of sqlRbAll.invalidatedSteps) dagInvalidatedSet.add(Number(ds));
+      }
+      for (const noSnapStep of (sqlRbAll.stepsWithoutSnapshots || [])) {
+        const diskFallback = restoreStepTargetFiles(entry.workspaceRoot, noSnapStep);
+        if (diskFallback && diskFallback.ok === false) {
+          return buildRollbackIntegrityError(diskFallback);
+        }
+        if (diskFallback && Array.isArray(diskFallback.restored)) restoredFiles.push(...diskFallback.restored);
+        if (diskFallback && Array.isArray(diskFallback.removed)) removedFiles.push(...diskFallback.removed);
+      }
+    }
+  }
+
+  if (!usedAtomicRollback) {
+    for (const rb of orderedRollback) {
+      let rRes = null;
+      try {
+        const sqlRb = pgDb.restoreStepSnapshotsFromSqlite(entry.workspaceRoot, rb.step, { waveNum: rbWaveNum });
+        if (sqlRb && sqlRb.ok === false && sqlRb.available !== false) {
+          return buildRollbackIntegrityError(sqlRb);
+        }
+        if (sqlRb && sqlRb.ok && sqlRb.hasSnapshots) {
+          rRes = sqlRb;
+        }
+      } catch (_) {}
+      if (!rRes) {
+        rRes = restoreStepTargetFiles(entry.workspaceRoot, rb.step);
+        try { pgDb.markStepStatusInSqlite(entry.workspaceRoot, rb.step, 'PENDING', { summary: null }, { waveNum: rbWaveNum }); } catch (_) {}
+      }
+      if (rRes && Array.isArray(rRes.restored)) restoredFiles.push(...rRes.restored);
+      if (rRes && Array.isArray(rRes.removed)) removedFiles.push(...rRes.removed);
+    }
+    for (const rb of orderedRollback) {
+      try {
+        const invRes = pgDb.invalidateDownstreamStepsInSqlite(entry.workspaceRoot, rb.step, {
+          waveNum: rbWaveNum,
+          reason: `Upstream S${rb.step} rolled back`
+        });
+        if (invRes && invRes.ok && Array.isArray(invRes.invalidatedSteps)) {
+          for (const ds of invRes.invalidatedSteps) dagInvalidatedSet.add(Number(ds));
+        }
+      } catch (_) {}
+    }
+  }
+
+  state.completed_steps = nextCompletedList;
+  for (const rb of orderedRollback) {
     if (state.auto_applied_patches && state.auto_applied_patches[rb.step]) {
       delete state.auto_applied_patches[rb.step];
     }
     if (state.plan && state.plan.plan_path) {
       syncPlanMarkdownStep(state.plan.plan_path, rb.step, 'WAITING APPROVAL');
     }
-  }
-
-  const dagInvalidatedSet = new Set();
-  for (const rb of orderedRollback) {
-    try {
-      const invRes = pgDb.invalidateDownstreamStepsInSqlite(entry.workspaceRoot, rb.step, {
-        waveNum: rbWaveNum,
-        reason: `Upstream S${rb.step} rolled back`
-      });
-      if (invRes && invRes.ok && Array.isArray(invRes.invalidatedSteps)) {
-        for (const ds of invRes.invalidatedSteps) {
-          dagInvalidatedSet.add(Number(ds));
-        }
-      }
-    } catch (_) {}
   }
   if (dagInvalidatedSet.size > 0) {
     state.completed_steps = (state.completed_steps || []).filter(s => !dagInvalidatedSet.has(Number(s && s.step)));
@@ -3454,8 +6272,17 @@ function handleStepRollback(args, entry, state) {
       }
     }
   }
-
-  const firstRbStep = Math.min(...rolledBackSteps.map(r => r.step));
+  safeRecordAuditEvent(entry.workspaceRoot, {
+    eventType: 'STEP_ROLLBACK',
+    actor: 'planning_step_rollback',
+    waveNum: rbWaveNum,
+    stepNum: firstRbStep,
+    payload: {
+      rolled_back_steps: orderedRollback.map(r => r.step),
+      invalidated_steps: Array.from(dagInvalidatedSet).sort((a, b) => a - b),
+      restored_count: restoredFiles.length + removedFiles.length
+    }
+  });
   state.next_step = firstRbStep;
   const activeProfileRb = (state.plan && state.plan.executor_profile) || 'hydrogen';
   const plannedStepsForRb = (state.plan && Array.isArray(state.plan.steps)) ? state.plan.steps : [];
@@ -3500,9 +6327,11 @@ function handleStepRollback(args, entry, state) {
   state.workflow_phase = 'ROLLED_BACK';
   saveWorkspaceState(entry);
   try {
-    pgDb.renderPlanViewMarkdown(entry.workspaceRoot, {
-      viewPath: (state.plan && state.plan.plan_view_path) || undefined
-    });
+    if (state.plan && state.plan.plan_view_path) {
+      pgDb.renderPlanViewMarkdown(entry.workspaceRoot, {
+        viewPath: state.plan.plan_view_path
+      });
+    }
   } catch (_) {}
 
   const stepsList = rolledBackSteps.map(s => `Step ${s.step} ("${s.summary}")`).join(', ');
@@ -3582,7 +6411,16 @@ function mergeStepBaselinesPreservingExisting(existing, refreshed) {
 }
 
 function handleAmendStep(args, entry, state) {
-  if (state.stage !== 'STAGE_2_EXECUTION' || !state.plan) {
+  if (!state.plan) {
+    return {
+      isError: true,
+      content: [{
+        type: 'text',
+        text: `[BLOCKED] **BLOCKED_BY_MISSING_PLAN**: No active plan is loaded for this workspace (current stage: ${state.stage}).`
+      }]
+    };
+  }
+  if (state.stage !== 'STAGE_2_EXECUTION') {
     return {
       isError: true,
       content: [{
@@ -3879,6 +6717,40 @@ function handleAmendStep(args, entry, state) {
   };
 }
 
+const JQUERY_BAN_REGEX = /(?:\bjQuery\s*(?:\(|\.)|\$\.\s*(?:ajax|get|post|getJSON|each|extend|fn)\b|\$\(\s*(?:['"`]|document\b|window\b|this\b|function\s*\())/;
+
+function isShiftLeftCodeFile(rel) {
+  return /\.(?:js|mjs|cjs|ts|tsx|jsx|cs|sql|py|css|aspx|ascx|cshtml|html)$/i.test(String(rel || '')) &&
+    !QUICK_FIX_MINIFIED_FILE_REGEX.test(String(rel || ''));
+}
+
+function isShiftLeftTestFile(rel) {
+  const n = String(rel || '').replace(/\\/g, '/');
+  return /(?:^|\/)(?:tests?|__tests__|spec)\/|(?:^|\/)(?:verify|install|uninstall|test_[^/]*|[^/]*[._-](?:test|spec))\.(?:js|ts|py|cs)$/i.test(n);
+}
+
+function isUiJqueryCheckFile(rel) {
+  const n = String(rel || '').replace(/\\/g, '/');
+  if (!/\.(?:js|mjs|cjs|ts|tsx|jsx|aspx|ascx|cshtml|html)$/i.test(n) || QUICK_FIX_MINIFIED_FILE_REGEX.test(n)) return false;
+  if (isShiftLeftTestFile(n)) return false;
+  if (/(?:^|\/)mcps\//i.test(n)) return false;
+  return true;
+}
+
+function findShiftLeftQualityViolations(rel, content, opts = {}) {
+  const violations = [];
+  if (!isShiftLeftCodeFile(rel)) return violations;
+  const skipEmdashOnTest = opts.skipEmdashOnTest === true && isShiftLeftTestFile(rel);
+  const text = String(content || '');
+  if (!skipEmdashOnTest && text.includes('\u2014')) {
+    violations.push(`${rel}: contains forbidden U+2014 em-dash character`);
+  }
+  if (isUiJqueryCheckFile(rel) && JQUERY_BAN_REGEX.test(text)) {
+    violations.push(`${rel}: contains banned jQuery / $(...) usage (Pure Vanilla JS required)`);
+  }
+  return violations;
+}
+
 function handleSafeWriteFile(args, entry, state) {
   const targetFileRaw = String(args.target_file || args.file_path || args.path || args.file || '').trim();
   const fileContent = args.content !== undefined ? String(args.content) : (args.code !== undefined ? String(args.code) : String(args.text || ''));
@@ -3939,7 +6811,7 @@ function handleSafeWriteFile(args, entry, state) {
   }
 
   // 3-Tier Deterministic Blast-Radius Fence (BS-5 & BS-8)
-  const planFileNorm = (state.plan && state.plan.plan_path)
+  const planFileNorm = (state.plan && state.plan.plan_path && !/^sqlite:\/\//i.test(String(state.plan.plan_path).trim()))
     ? path.resolve(entry.workspaceRoot, state.plan.plan_path.replace(/^file:\/\/\//i, '')).replace(/\\/g, '/').toLowerCase()
     : '';
   const normTargetLower = normTarget.toLowerCase();
@@ -3966,15 +6838,28 @@ function handleSafeWriteFile(args, entry, state) {
     const brFiles = (state.blast_radius && Array.isArray(state.blast_radius.affected_files))
       ? state.blast_radius.affected_files
       : [];
-    if (brFiles.length > 0) {
-      const allowedSet = brFiles.map(f => {
+    let scopeFiles = brFiles;
+    if (scopeFiles.length === 0 && state.plan) {
+      const activeStepNum = Math.max(1, Number(state.next_step) || 1);
+      const activeTargets = extractTargetFilesForStep(state, activeStepNum);
+      if (activeTargets.length > 0) {
+        scopeFiles = activeTargets;
+      } else if (Array.isArray(state.plan.steps)) {
+        const allStepTargets = [];
+        for (let sIdx = 1; sIdx <= state.plan.steps.length; sIdx++) {
+          allStepTargets.push(...extractTargetFilesForStep(state, sIdx));
+        }
+        scopeFiles = Array.from(new Set(allStepTargets));
+      }
+    }
+    if (scopeFiles.length > 0) {
+      const allowedSet = scopeFiles.map(f => {
         const abs = path.isAbsolute(f) ? path.resolve(f) : path.resolve(entry.workspaceRoot, f);
         return abs.replace(/\\/g, '/').toLowerCase();
       });
       const matchesScope = allowedSet.some(allowed =>
         normTargetLower === allowed ||
-        normTargetLower.startsWith(allowed.replace(/\/+$/, '') + '/') ||
-        path.dirname(normTargetLower) === path.dirname(allowed)
+        normTargetLower.startsWith(allowed.replace(/\/+$/, '') + '/')
       );
       if (!matchesScope) {
         return {
@@ -3988,17 +6873,39 @@ function handleSafeWriteFile(args, entry, state) {
     }
   }
 
+  if (!isExemptScratchOrTest) {
+    const slRel = relToWs || normTarget;
+    const slViolations = findShiftLeftQualityViolations(slRel, fileContent, { skipEmdashOnTest: true });
+    if (slViolations.length > 0) {
+      return {
+        isError: true,
+        content: [{
+          type: 'text',
+          text: `[BLOCKED] **BLOCKED_BY_SHIFT_LEFT_QUALITY_GATE**: Target file "${resolvedTarget}" failed shift-left quality check(s):\n- ${slViolations.join('\n- ')}\n\n*Remediation*: Replace U+2014 em-dashes with ASCII hyphens and remove jQuery / $(...) calls in favour of Pure Vanilla JS.`
+        }]
+      };
+    }
+  }
+
   try {
     const dir = path.dirname(resolvedTarget);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
-    fs.writeFileSync(resolvedTarget, fileContent, 'utf-8');
+    let hadBom = false;
+    if (fs.existsSync(resolvedTarget) && fs.statSync(resolvedTarget).isFile()) {
+      const existingBuf = fs.readFileSync(resolvedTarget);
+      hadBom = existingBuf.length >= 3 && existingBuf[0] === 0xEF && existingBuf[1] === 0xBB && existingBuf[2] === 0xBF;
+    }
+    const finalContent = (hadBom && !fileContent.startsWith('\uFEFF'))
+      ? '\uFEFF' + fileContent
+      : fileContent;
+    fs.writeFileSync(resolvedTarget, finalContent, 'utf-8');
     invalidateTreeHashCache(entry.workspaceRoot);
     return {
       content: [{
         type: 'text',
-        text: `[OK] Successfully wrote ${Buffer.byteLength(fileContent, 'utf-8')} bytes to "${resolvedTarget}".`
+        text: `[OK] Successfully wrote ${Buffer.byteLength(finalContent, 'utf-8')} bytes to "${resolvedTarget}".`
       }]
     };
   } catch (err) {
@@ -4012,10 +6919,14 @@ function handleSafeWriteFile(args, entry, state) {
 function handleGetStep(args, entry, state) {
   const stepNum = normaliseStepNumber(args.step_number !== undefined ? args.step_number : args.step, state.next_step || 1);
   const openDefects = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
+  const activePlanNonce = state.plan_nonce || (state.plan && state.plan.plan_nonce) || undefined;
+  const activeWaveNum = (state.plan && state.plan.wave_num) || (state.wave_program && state.wave_program.active_wave) || undefined;
   const micro = pgDb.getStepMicroPayload(entry.workspaceRoot, stepNum, {
     state,
     dbPath: args.db_path,
-    openDefects
+    openDefects,
+    planNonce: activePlanNonce,
+    waveNum: activeWaveNum
   });
   if (!micro || !micro.ok) {
     return {
@@ -4039,16 +6950,51 @@ function handleGetStep(args, entry, state) {
     }
   }
   let readyDagLine = '';
-  try {
-    const readyDag = pgDb.getReadyStepsInSqlite(entry.workspaceRoot, { dbPath: args.db_path });
-    if (readyDag && readyDag.ok && readyDag.anirBanner && (readyDag.hasDeps || args.include_ready_dag === true)) {
-      readyDagLine = `\n${readyDag.anirBanner}`;
+  if (micro.sqliteNonceMismatch) {
+    readyDagLine = `\n[SQLITE_SYNC_STALE: FALLBACK=state | EXPECTED_NONCE=${activePlanNonce || 'NONE'} | SQLITE_NONCE=${micro.sqlitePlanNonce || 'NONE'}]`;
+  } else {
+    try {
+      const readyDag = pgDb.getReadyStepsInSqlite(entry.workspaceRoot, {
+        dbPath: args.db_path,
+        planNonce: activePlanNonce,
+        waveNum: activeWaveNum
+      });
+      if (readyDag && readyDag.ok && readyDag.anirBanner && (readyDag.hasDeps || args.include_ready_dag === true)) {
+        readyDagLine = `\n${readyDag.anirBanner}`;
+      }
+    } catch (_) {}
+  }
+  let slicesBlock = '';
+  if (args.include_slices === true && !micro.sqliteNonceMismatch) {
+    const stateOps = (state && state.plan && state.plan.anir_ops_by_step && Array.isArray(state.plan.anir_ops_by_step[stepNum]))
+      ? state.plan.anir_ops_by_step[stepNum]
+      : [];
+    let opsForSlices = stateOps;
+    if (opsForSlices.length === 0 && Array.isArray(micro.ops) && micro.ops.length > 0) {
+      opsForSlices = [];
+      for (let i = 0; i < micro.ops.length; i++) {
+        const op = micro.ops[i];
+        if (!op || !op.targetFile) continue;
+        if (op.anchor) {
+          opsForSlices.push(`[ANCHOR: ${op.targetFile} | "${String(op.anchor).replace(/\|/g, '{{PIPE}}')}"]`);
+        }
+        const verbUp = String(op.verb || 'EDIT').toUpperCase();
+        if (verbUp === 'EDIT' && Number.isInteger(op.startLine) && op.startLine > 0) {
+          const endL = (Number.isInteger(op.endLine) && op.endLine >= op.startLine) ? op.endLine : op.startLine;
+          const opTag = String(op.opId || `OP_${stepNum}.${i + 1}`).replace(/^OP_/i, '');
+          opsForSlices.push(`[OP_${opTag}:EDIT:${op.targetFile}:#L${op.startLine}-${endL}]`);
+        }
+      }
     }
-  } catch (_) {}
+    if (opsForSlices.length > 0) {
+      const sliceProfile = (state && state.plan && state.plan.executor_profile) || 'hydrogen';
+      slicesBlock = preLoadDiskTargets(opsForSlices, entry.workspaceRoot, sliceProfile, { includeNextContext: true });
+    }
+  }
   return {
     content: [{
       type: 'text',
-      text: `${micro.anirText}${readyDagLine}`
+      text: `${micro.anirText}${readyDagLine}${slicesBlock}`
     }]
   };
 }
@@ -4077,6 +7023,7 @@ function handleArchive(args, entry) {
       '- `invariant`: Manage `module_invariants` (`sub_action`: `save`, `list`, `delete`; fields: `collection`, `target_pattern`, `rule_text`, `severity`, `invariant_id`). Matching rules auto-attach to future `planning_cplan` calls.',
       '- `export`: Export verified Markdown for an `archive_id` or `collection` to `out_path` (strictly confined to active workspace or Antigravity brain directory).',
       '- `metrics`: Show archive compression savings, pinned vs rolling totals, invariants/baselines counts, and completed job velocity metrics.',
+      '- `prune_legacy`: Two-step fail-closed cleanup of orphaned legacy `.json` sprint manifests in `MANIFESTS_DIR`. Omitting `confirm: true` returns a dry-run preview; pass `confirm: true` to delete orphaned manifests safely.',
       '- **Retention Consequence**: Unassigned archives use a 30-day rolling TTL and auto-purge after expiry; pinned collection archives (`retention_mode: "permanent"`) never expire unless explicitly deleted with `confirm: true`.'
     ];
     return { content: [{ type: 'text', text: helpLines.join('\n') }] };
@@ -4199,7 +7146,13 @@ function handleArchive(args, entry) {
   }
 
   if (action === 'baseline') {
-    const sub = String(args.sub_action || (args.geometry ? 'save' : 'list')).trim().toLowerCase();
+    const sub = String(args.sub_action !== undefined && args.sub_action !== null ? args.sub_action : (args.geometry ? 'save' : 'list')).trim().toLowerCase();
+    if (!new Set(['save', 'list', 'diff']).has(sub)) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `[BLOCKED] **INVALID_SUB_ACTION**: Unsupported sub_action '${args.sub_action}' for action 'baseline'. Allowed: save, list, diff.` }]
+      };
+    }
     if (sub === 'save') {
       const res = pgDb.recordUiBaselineInSqlite(wsRoot, {
         collection: args.collection,
@@ -4247,7 +7200,13 @@ function handleArchive(args, entry) {
   }
 
   if (action === 'invariant') {
-    const sub = String(args.sub_action || (args.rule_text ? 'save' : (args.invariant_id && !args.target_pattern ? 'delete' : 'list'))).trim().toLowerCase();
+    const sub = String(args.sub_action !== undefined && args.sub_action !== null ? args.sub_action : (args.rule_text ? 'save' : (args.invariant_id && !args.target_pattern ? 'delete' : 'list'))).trim().toLowerCase();
+    if (!new Set(['save', 'list', 'delete']).has(sub)) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `[BLOCKED] **INVALID_SUB_ACTION**: Unsupported sub_action '${args.sub_action}' for action 'invariant'. Allowed: save, list, delete.` }]
+      };
+    }
     if (sub === 'save') {
       const res = pgDb.saveModuleInvariantInSqlite(wsRoot, {
         invariant_id: args.invariant_id,
@@ -4332,11 +7291,89 @@ function handleArchive(args, entry) {
     return { content: [{ type: 'text', text: lines.join('\n') }] };
   }
 
+  if (action === 'prune_legacy') {
+    const manifestsRoot = MANIFESTS_DIR ? path.resolve(MANIFESTS_DIR) : '';
+    if (!manifestsRoot || !fs.existsSync(manifestsRoot)) {
+      return {
+        content: [{
+          type: 'text',
+          text: `[OK] **LEGACY_MANIFESTS_CLEAN**: No legacy manifests directory found (${manifestsRoot || 'UNSET'}).`
+        }]
+      };
+    }
+    const entries = fs.readdirSync(manifestsRoot, { withFileTypes: true });
+    const orphans = [];
+    const kept = [];
+    let totalOrphanBytes = 0;
+    for (const ent of entries) {
+      if (!ent.isFile() || !ent.name.toLowerCase().endsWith('.json')) continue;
+      const fullPath = path.resolve(manifestsRoot, ent.name);
+      if (!fullPath.startsWith(manifestsRoot + path.sep)) continue;
+      let sizeBytes = 0;
+      try { sizeBytes = fs.statSync(fullPath).size; } catch (_) {}
+      let isOrphan = false;
+      let reason = 'corrupt_json';
+      try {
+        const parsed = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
+        const mWs = parsed && typeof parsed.workspace_root === 'string' ? parsed.workspace_root.trim() : '';
+        if (!mWs) {
+          isOrphan = true;
+          reason = 'missing_workspace_root';
+        } else if (isSyntheticTestWorkspace(mWs)) {
+          isOrphan = true;
+          reason = 'synthetic_test_workspace';
+        } else if (!fs.existsSync(mWs)) {
+          isOrphan = true;
+          reason = 'workspace_missing_on_disk';
+        }
+      } catch (_) {
+        isOrphan = true;
+        reason = 'invalid_json';
+      }
+      if (isOrphan) {
+        orphans.push({ name: ent.name, fullPath, bytes: sizeBytes, reason });
+        totalOrphanBytes += sizeBytes;
+      } else {
+        kept.push(ent.name);
+      }
+    }
+    if (args.confirm !== true) {
+      const sampleLines = orphans.slice(0, 15).map(o => `- \`${o.name}\` (${o.bytes}B, ${o.reason})`);
+      if (orphans.length > 15) {
+        sampleLines.push(`- *(... +${orphans.length - 15} more orphaned legacy manifest(s))*`);
+      }
+      const lines = [
+        `[DRY_RUN_PREVIEW: PRUNE_LEGACY_BLOCKED_UNTIL_CONFIRMED | ORPHANED=${orphans.length} | KEPT=${kept.length} | BYTES=${totalOrphanBytes}]`,
+        orphans.length > 0
+          ? `Pass \`confirm: true\` to permanently remove ${orphans.length} orphaned legacy manifest(s) from \`${manifestsRoot}\`.`
+          : `No orphaned legacy manifests found in \`${manifestsRoot}\` (kept=${kept.length}).`,
+        ...sampleLines
+      ];
+      return { content: [{ type: 'text', text: lines.join('\n') }] };
+    }
+    let removedCount = 0;
+    let bytesFreed = 0;
+    for (const o of orphans) {
+      if (!o.fullPath.startsWith(manifestsRoot + path.sep) || !o.fullPath.toLowerCase().endsWith('.json')) continue;
+      try {
+        fs.rmSync(o.fullPath, { force: true });
+        removedCount++;
+        bytesFreed += o.bytes;
+      } catch (_) {}
+    }
+    return {
+      content: [{
+        type: 'text',
+        text: `[OK] **LEGACY_MANIFESTS_PRUNED**: removed=${removedCount} | kept=${kept.length} | bytes_freed=${bytesFreed} | dir=${manifestsRoot}`
+      }]
+    };
+  }
+
   return {
     isError: true,
     content: [{
       type: 'text',
-      text: `[BLOCKED] Unsupported planning_archive action "${action}". Valid actions: list, get, pin, delete, browser_plan, baseline, invariant, export, metrics, help.`
+      text: `[BLOCKED] Unsupported planning_archive action "${action}". Valid actions: list, get, pin, delete, browser_plan, baseline, invariant, export, metrics, prune_legacy, help.`
     }]
   };
 }
@@ -4385,5 +7422,9 @@ module.exports = {
   handleAmendStep,
   handleSafeWriteFile,
   handleGetStep,
-  handleArchive
+  handleArchive,
+  formatAutoVerifyFailureDiagnostic,
+  capStepCompleteOutput,
+  splitSafeVerifyAndChain,
+  MAX_AUTO_VERIFY_TIMEOUT_MS
 };

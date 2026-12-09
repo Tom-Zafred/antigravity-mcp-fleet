@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Standalone Zero-Dependency Verification Harness for RFC-003 (planning-guard v5.1.0)
+ * Standalone Zero-Dependency Verification Harness for RFC-003 (planning-guard v5.3.0)
  * Author: Tom Zafred (Biomed Systems Limited)
  * Standard: British English (en-GB) | Pure 7-Bit ASCII Output
  */
@@ -11,6 +11,26 @@ const path = require('node:path');
 const assert = require('node:assert');
 const http = require('node:http');
 const cp = require('node:child_process');
+
+const ISOLATED_PG_HOME = !process.env.PLANNING_GUARD_HOME_DIR
+  ? path.join(os.tmpdir(), `pg_verify_home_${process.pid}_${Date.now()}`)
+  : null;
+if (ISOLATED_PG_HOME) {
+  process.env.PLANNING_GUARD_HOME_DIR = ISOLATED_PG_HOME;
+  process.on('exit', () => {
+    try {
+      if (fs.existsSync(ISOLATED_PG_HOME)) fs.rmSync(ISOLATED_PG_HOME, { recursive: true, force: true });
+    } catch (cleanupErr) { void cleanupErr; }
+  });
+}
+
+function getIsolatedPgHome(fallbackHome = '') {
+  if (process.env.PLANNING_GUARD_HOME_DIR && String(process.env.PLANNING_GUARD_HOME_DIR).trim()) {
+    return path.resolve(String(process.env.PLANNING_GUARD_HOME_DIR).trim());
+  }
+  const h = fallbackHome || process.env.USERPROFILE || process.env.HOME || '';
+  return path.join(h, '.gemini', 'antigravity', 'planning-guard');
+}
 
 const ISOLATED_PLANS_DB = !process.env.PLANNING_GUARD_PLANS_DB
   ? path.join(os.tmpdir(), `pg_verify_plans_${process.pid}_${Date.now()}.db`)
@@ -27,7 +47,7 @@ if (ISOLATED_PLANS_DB) {
 }
 
 console.log('================================================================================');
-console.log('        STANDALONE VERIFICATION HARNESS: RFC-003 planning-guard v5.1.0          ');
+console.log('        STANDALONE VERIFICATION HARNESS: RFC-003 planning-guard v5.3.0          ');
 console.log('================================================================================\n');
 
 const SERVER_PATH = path.join(__dirname, 'server.js');
@@ -35,11 +55,53 @@ const RUNTIME_FILES = ['pg_state.js', 'pg_telemetry.js', 'pg_defects.js', 'pg_ve
 function readAllRuntimeSources() {
   return RUNTIME_FILES.map(f => fs.readFileSync(path.join(__dirname, f), 'utf8')).join('\n');
 }
+const gateFilterSet = (() => {
+  const out = new Set();
+  const argv = process.argv.slice(2);
+  for (let i = 0; i < argv.length; i++) {
+    const arg = String(argv[i] || '');
+    let rawVal = null;
+    if (arg === '--gate' && i + 1 < argv.length) {
+      rawVal = String(argv[++i] || '');
+    } else if (arg.startsWith('--gate=')) {
+      rawVal = arg.slice(7);
+    }
+    if (!rawVal) continue;
+    for (const tok of rawVal.split(',')) {
+      const clean = tok.trim();
+      if (!clean) continue;
+      const m = clean.match(/^(?:1\.)?(\d+)$/);
+      if (m) out.add(parseInt(m[1], 10));
+      out.add(clean.toLowerCase());
+    }
+  }
+  return out.size > 0 ? out : null;
+})();
+let gateIndexCounter = 0;
+let _mockTxAgeSeq = 0;
+const _mockTxAgeBaseMs = Date.now() - 120000;
+function writeAgedTxSync(txPath, content, enc = 'utf8') {
+  fs.writeFileSync(txPath, content, enc);
+  const t = new Date(_mockTxAgeBaseMs + (++_mockTxAgeSeq) * 10);
+  fs.utimesSync(txPath, t, t);
+}
+
+function shouldRunGate(gateName) {
+  gateIndexCounter++;
+  if (!gateFilterSet) return true;
+  if (gateFilterSet.has(gateIndexCounter)) return true;
+  const numM = String(gateName || '').match(/^1\.(\d+)\b/);
+  if (numM && gateFilterSet.has(parseInt(numM[1], 10))) return true;
+  if (gateFilterSet.has(String(gateName || '').toLowerCase())) return true;
+  return false;
+}
+
 let passed = 0;
 let total = 0;
 const results = [];
 
 function runGate(name, fn) {
+  if (!shouldRunGate(name)) return;
   total++;
   const start = Date.now();
   try {
@@ -57,16 +119,19 @@ function runGate(name, fn) {
 
 // Gate 1: Syntax Validation (All 8 Flat Runtime Modules)
 runGate('1.1 Zero-Syntax-Error Node.js Compilation', () => {
+  const vmMod = require('node:vm');
   for (const relFile of RUNTIME_FILES) {
-    cp.execFileSync(process.execPath, ['-c', path.join(__dirname, relFile)], { stdio: 'pipe' });
+    const fullPath = path.join(__dirname, relFile);
+    const src = fs.readFileSync(fullPath, 'utf8').replace(/^#![^\r\n]*/, '');
+    new vmMod.Script(src, { filename: fullPath });
   }
 });
 
 // Gate 2: Server Version & Tool Manifest Count
-runGate('1.2 Server Metadata (v5.1.0) & 13-Tool Manifest Parity', () => {
+runGate('1.2 Server Metadata (v5.3.0) & 13-Tool Manifest Parity', () => {
   const serverContent = fs.readFileSync(SERVER_PATH, 'utf8');
   const allContent = readAllRuntimeSources();
-  assert.ok(serverContent.includes("SERVER_VERSION = '5.1.0'"), 'Expected SERVER_VERSION = 5.1.0 in server.js');
+  assert.ok(serverContent.includes("SERVER_VERSION = '5.3.0'"), 'Expected SERVER_VERSION = 5.3.0 in server.js');
   assert.ok(!allContent.includes('PROMO_CUTOFF_MS'), 'Obsolete PROMO_CUTOFF_MS must be removed from runtime modules');
   assert.ok(allContent.includes('BLOAT_THRESHOLD_BYTES = 350 * 1024'), 'Flat BLOAT_THRESHOLD_BYTES = 350 KB must exist in runtime modules');
   assert.ok(allContent.includes('STAGE_1_DISCUSSION'), 'Expected STAGE_1_DISCUSSION state logic in runtime modules');
@@ -145,7 +210,7 @@ runGate('1.5 In-Memory Write-Through Cache & Active Lease Safety', () => {
   const leaseWs = fs.mkdtempSync(path.join(osMod.tmpdir(), 'pg_gate15_'));
   const wsHash = cryptoMod.createHash('sha256').update(leaseWs.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
   const home = process.env.USERPROFILE || process.env.HOME || '';
-  const stateFile = path.join(home, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash}.json`);
+  const stateFile = path.join(getIsolatedPgHome(home), 'workspaces', `workspace-${wsHash}.json`);
   try {
     fs.mkdirSync(path.dirname(stateFile), { recursive: true });
     const expiredIso = new Date(Date.now() - (2 * 60 * 60 * 1000 + 60000)).toISOString();
@@ -184,7 +249,7 @@ runGate('1.6 Physical Safe-Write-File Blocking Invariant', () => {
   const s1Ws = fs.mkdtempSync(path.join(osMod.tmpdir(), 'pg_gate16_'));
   const wsHash = cryptoMod.createHash('sha256').update(s1Ws.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
   const home = process.env.USERPROFILE || process.env.HOME || '';
-  const stateFile = path.join(home, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash}.json`);
+  const stateFile = path.join(getIsolatedPgHome(home), 'workspaces', `workspace-${wsHash}.json`);
   const blockedTarget = path.join(s1Ws, 'blocked_stage1.js');
   try {
     const res = srv.handleToolCall('planning_safe_write_file', {
@@ -207,7 +272,7 @@ runGate('1.7 CLI Flag Engine (--version Exit 0)', () => {
   assert.strictEqual(verRes.status, 0, `Expected --version exit 0, got ${verRes.status}`);
   assert.ok(!String(verRes.stderr || '').includes('ExperimentalWarning'), `--version must emit zero ExperimentalWarning on stderr (got: ${verRes.stderr})`);
   const out = String(verRes.stdout || '').trim();
-  assert.strictEqual(out, 'planning-guard v5.1.0', `Expected 'planning-guard v5.1.0', got '${out}'`);
+  assert.strictEqual(out, 'planning-guard v5.3.0', `Expected 'planning-guard v5.3.0', got '${out}'`);
 });
 
 // Gate 8: Bounded Sprint Engine & Idiot-Proof Command Coercion
@@ -227,7 +292,7 @@ runGate('1.9 3-Tier Blast-Radius Fence & System/VCS Path Guard', () => {
   const fenceWs = fs.mkdtempSync(path.join(osMod.tmpdir(), 'pg_gate19_'));
   const wsHash = cryptoMod.createHash('sha256').update(fenceWs.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
   const home = process.env.USERPROFILE || process.env.HOME || '';
-  const stateFile = path.join(home, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash}.json`);
+  const stateFile = path.join(getIsolatedPgHome(home), 'workspaces', `workspace-${wsHash}.json`);
   const planPath = path.join(fenceWs, 'plan.md');
   const transcriptPath = path.join(fenceWs, 'tr.jsonl');
   const outsideFile = path.join(osMod.tmpdir(), `pg_gate19_outside_${Date.now()}.js`);
@@ -303,7 +368,7 @@ runGate('1.10 Anti-Placebo Gate, RFC-002 Decoupling & 0ms Nonce Fast-Path', () =
   const placeboWs = fs.mkdtempSync(path.join(osMod.tmpdir(), 'pg_gate110_'));
   const wsHash = cryptoMod.createHash('sha256').update(placeboWs.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
   const home = process.env.USERPROFILE || process.env.HOME || '';
-  const stateFile = path.join(home, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash}.json`);
+  const stateFile = path.join(getIsolatedPgHome(home), 'workspaces', `workspace-${wsHash}.json`);
   const planPath = path.join(placeboWs, 'plan.md');
   const transcriptPath = path.join(placeboWs, 'tr.jsonl');
   try {
@@ -384,12 +449,35 @@ runGate('1.11 Live Workstation 15-File Parity, GEMINI.md Invariants & Zero Orpha
       assert.ok(!fs.existsSync(path.join(wsDir, orphan)), `Legacy orphan ${orphan} still present in ${wsDir}`);
     }
   }
+  const instSrc11 = fs.readFileSync(path.join(__dirname, 'install.js'), 'utf8');
+  const invStartMark11 = instSrc11.indexOf('const startTag =');
+  const invJoinMark11 = invStartMark11 >= 0 ? instSrc11.indexOf('].join(', invStartMark11) : -1;
+  assert.ok(invStartMark11 >= 0 && invJoinMark11 > invStartMark11, 'install.js must define marker-wrapped invariantSection');
+  const invSlice11 = instSrc11.slice(invStartMark11, invJoinMark11);
+  const invBracket11 = invSlice11.indexOf('const invariantSection = [');
+  assert.ok(invBracket11 >= 0, 'install.js must define invariantSection array');
+  const rawInvArr = invSlice11.slice(invBracket11 + 'const invariantSection = ['.length)
+    .replace(/\bstartTag\b/g, "'<!-- BEGIN_PLANNING_GUARD_INVARIANTS -->'")
+    .replace(/\bendTag\b/g, "'<!-- END_PLANNING_GUARD_INVARIANTS -->'");
+  const invLines11 = [];
+  for (const lm of rawInvArr.matchAll(/^\s*\x27((?:\\\x27|[^\x27])*)\x27\s*,?\s*$/gm)) {
+    invLines11.push(lm[1].replace(/\\\x27/g, "'"));
+  }
+  const invWrappedText11 = invLines11.join('\n').trim();
+  assert.ok(
+    invWrappedText11.startsWith('<!-- BEGIN_PLANNING_GUARD_INVARIANTS -->') &&
+    invWrappedText11.endsWith('<!-- END_PLANNING_GUARD_INVARIANTS -->') &&
+    invWrappedText11.length < 2100,
+    `Full marker-wrapped GEMINI.md invariants block must stay <2100 chars (got ${invWrappedText11.length})`
+  );
   const geminiMdPath = path.join(home, '.gemini', 'GEMINI.md');
   if (fs.existsSync(geminiMdPath)) {
     const gContent = fs.readFileSync(geminiMdPath, 'utf8');
-    assert.ok((gContent.includes('Blind-Spot / Edge-Case Countermeasures') || gContent.includes('Blind-Spot Countermeasures')) && gContent.includes('"go <N>"'), 'GEMINI.md must contain PF-1 & Bounded Sprint invariants');
+    assert.ok((gContent.includes('Blind-Spot / Edge-Case Countermeasures') || gContent.includes('Blind-Spot Countermeasures') || gContent.includes('Blind-Spot+<=3 code files/step')) && gContent.includes('"go <N>"'), 'GEMINI.md must contain PF-1 & Bounded Sprint invariants');
     if (shouldVerifyLiveHost) {
-      assert.ok(gContent.includes('RFC-003 v5.1.0') && gContent.includes('Neon') && (gContent.includes('HYDROGEN_XHIGH') || gContent.includes('Hydrogen')), 'GEMINI.md must reflect RFC-003 v5.1.0 Neon/Hydrogen invariants');
+      assert.ok(gContent.includes('RFC-003 v5.3.0') && gContent.includes('Neon') && (gContent.includes('HYDROGEN_XHIGH') || gContent.includes('Hydrogen')), 'GEMINI.md must reflect RFC-003 v5.3.0 Neon/Hydrogen invariants');
+      const liveWrapM = gContent.match(/<!-- BEGIN_PLANNING_GUARD_INVARIANTS -->[\s\S]*?<!-- END_PLANNING_GUARD_INVARIANTS -->/);
+      assert.ok(liveWrapM && liveWrapM[0].length < 2100, `Live GEMINI.md marker-wrapped invariants must stay <2100 chars (got ${liveWrapM ? liveWrapM[0].length : 0})`);
     }
   }
 });
@@ -405,7 +493,7 @@ runGate('1.12 Live Workstation Daemon Freshness Audit', () => {
   const wsServer = path.join(wsDir, 'server.js');
   if (fs.existsSync(wsServer)) {
     const wsContent = fs.readFileSync(wsServer, 'utf8');
-    assert.ok(wsContent.includes("SERVER_VERSION = '5.1.0'"), 'Installed workstation server.js must be v5.1.0');
+    assert.ok(wsContent.includes("SERVER_VERSION = '5.3.0'"), 'Installed workstation server.js must be v5.3.0');
   }
 });
 
@@ -422,7 +510,7 @@ runGate('1.13 Cold-Start IDE Binary Directory Escape (LB-4)', () => {
   const realTargetWs = path.join(tmpBase, 'real_ws');
   const wsHash = cryptoMod.createHash('sha256').update(realTargetWs.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
   const home = process.env.USERPROFILE || process.env.HOME || '';
-  const stateFile = path.join(home, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash}.json`);
+  const stateFile = path.join(getIsolatedPgHome(home), 'workspaces', `workspace-${wsHash}.json`);
   try {
     fs.mkdirSync(fakeIdeDir, { recursive: true });
     fs.mkdirSync(realTargetWs, { recursive: true });
@@ -461,7 +549,7 @@ runGate('1.14 Autonomous Pre-Flight Plan Audit (PF-1) & Multi-Step Batching (OPT
   const pfWs = fs.mkdtempSync(path.join(osMod.tmpdir(), 'pg_gate114_'));
   const wsHash = cryptoMod.createHash('sha256').update(pfWs.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
   const home = process.env.USERPROFILE || process.env.HOME || '';
-  const stateFile = path.join(home, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash}.json`);
+  const stateFile = path.join(getIsolatedPgHome(home), 'workspaces', `workspace-${wsHash}.json`);
   const planNoBs = path.join(pfWs, 'plan_no_bs.md');
   const plan4Files = path.join(pfWs, 'plan_4files.md');
   const transcriptPath = path.join(pfWs, 'tr.jsonl');
@@ -539,11 +627,11 @@ runGate('1.15 ANIR Plan Compiler, Tree-Hash Parity & Anti-Falsification Gate', (
   }
 
   // 4. End-to-End Runtime Verification of planning_cplan, [STEP_1_OPS], [NEXT_STEP_2_OPS] & BLOCKED_BY_ANTI_FALSIFICATION_GATE
-  const mockWs = path.join(__dirname, '__mock_verify_ws__');
+  const mockWs = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'pg_g15_mock_'));
   const mockPlan = path.join(mockWs, '__mock_plan__.md');
   const wsHash = require('node:crypto').createHash('sha256').update(mockWs.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
   const home = process.env.USERPROFILE || process.env.HOME || '';
-  const mockStateFile = path.join(home, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash}.json`);
+  const mockStateFile = path.join(getIsolatedPgHome(home), 'workspaces', `workspace-${wsHash}.json`);
   try {
     fs.mkdirSync(mockWs, { recursive: true });
     fs.writeFileSync(mockPlan, [
@@ -679,14 +767,14 @@ runGate('1.15 ANIR Plan Compiler, Tree-Hash Parity & Anti-Falsification Gate', (
     }
 
     // Verify Epistemic Truth Invariants: Final code receipt, override taint & causal ordering (Behavioural)
-    const behavWs = path.join(__dirname, '__wave2_behav_ws__');
+    const behavWs = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'pg_g15_behav_'));
     const behavSvnRepo = path.join(require('node:os').tmpdir(), `__pg_gate15_svn_${process.pid}__`);
     const behavPlan = path.join(behavWs, 'plan.md');
     const behavTarget = path.join(behavWs, 'app.js');
     const behavTranscript = path.join(behavWs, 'transcript.jsonl');
     const behavWsKey = behavWs.toLowerCase().replace(/\\/g, '/');
     const behavHash = require('node:crypto').createHash('sha256').update(behavWsKey).digest('hex').substring(0, 16);
-    const behavStateFile = path.join(home, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${behavHash}.json`);
+    const behavStateFile = path.join(getIsolatedPgHome(home), 'workspaces', `workspace-${behavHash}.json`);
     try {
       fs.mkdirSync(behavWs, { recursive: true });
       if (srv.getSanitisedTreeHash(behavWs) === 'untracked') {
@@ -834,13 +922,13 @@ runGate('1.16 ANIR-Plan v4.1 Single-Call Compiler, <25ms Dry-Run & Neon/Hydrogen
   assert.strictEqual(srv.ANIR_PLAN_VERSION, '4.1', 'Must export ANIR_PLAN_VERSION 4.1');
   assert.strictEqual(srv.PROMO_CUTOFF_MS, undefined, 'Obsolete PROMO_CUTOFF_MS must be removed from exports');
   assert.strictEqual(srv.BLOAT_THRESHOLD_BYTES, 350 * 1024, 'Must export flat BLOAT_THRESHOLD_BYTES = 350 KB');
-  const mockWs = path.join(__dirname, '__mock_verify_v30_ws__');
+  const mockWs = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'pg_g16_v30_'));
   const mockPlan = path.join(mockWs, '__mock_plan_v30__.md');
   const mockTarget = path.join(mockWs, '__mock_fplan_target__.js');
   const mockTranscript = path.join(mockWs, '__mock_transcript__.jsonl');
   const wsHash = require('node:crypto').createHash('sha256').update(mockWs.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
   const home = process.env.USERPROFILE || process.env.HOME || '';
-  const mockStateFile = path.join(home, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash}.json`);
+  const mockStateFile = path.join(getIsolatedPgHome(home), 'workspaces', `workspace-${wsHash}.json`);
   try {
     fs.mkdirSync(mockWs, { recursive: true });
     fs.writeFileSync(mockTarget, '\uFEFFconst a = 1;\r\nconst b = 2;\r\n', 'utf8');
@@ -862,7 +950,7 @@ runGate('1.16 ANIR-Plan v4.1 Single-Call Compiler, <25ms Dry-Run & Neon/Hydrogen
     assert.ok(dryRun.ok && dryRun.patches.length === 1, 'Dry-run must succeed and compile 1 patch');
     assert.ok(elapsedMs < 25, `Dry-run must execute in sub-25ms (took ${elapsedMs.toFixed(2)}ms)`);
 
-    fs.writeFileSync(mockTranscript, JSON.stringify({ source: 'USER_EXPLICIT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).' }) + '\n', 'utf8');
+    writeAgedTxSync(mockTranscript, JSON.stringify({ source: 'USER_EXPLICIT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).' }) + '\n', 'utf8');
     const cplanSingle = srv.handleToolCall('planning_cplan', {
       feature: 'Single-Call ANIR v3.0 Test',
       plan_path: mockPlan,
@@ -948,7 +1036,7 @@ runGate('1.16 ANIR-Plan v4.1 Single-Call Compiler, <25ms Dry-Run & Neon/Hydrogen
 runGate('1.17 RFC-003 v3.3.0 3-Tier Step-Model Governor, ANIR Bytecode Linker & Zero-Bloat Shield', () => {
   const srv = require(SERVER_PATH);
   assert.strictEqual(srv.HEAVY_HYDROGEN_UPSHIFT_BYTES, 160 * 1024, 'Must export HEAVY_HYDROGEN_UPSHIFT_BYTES = 160 KB');
-  const mockWs = path.join(__dirname, '__mock_verify_v30_governor_ws__');
+  const mockWs = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'pg_g17_gov_'));
   const mockPlan = path.join(mockWs, '__mock_plan_v30__.md');
   const sharedTarget = path.join(mockWs, 'shared_module.js');
   const docsTarget = path.join(mockWs, 'README.md');
@@ -956,7 +1044,7 @@ runGate('1.17 RFC-003 v3.3.0 3-Tier Step-Model Governor, ANIR Bytecode Linker & 
   const mockFullTranscript = path.join(mockWs, 'transcript_full.jsonl');
   const wsHash = require('node:crypto').createHash('sha256').update(mockWs.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
   const home = process.env.USERPROFILE || process.env.HOME || '';
-  const mockStateFile = path.join(home, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash}.json`);
+  const mockStateFile = path.join(getIsolatedPgHome(home), 'workspaces', `workspace-${wsHash}.json`);
 
   try {
     fs.mkdirSync(mockWs, { recursive: true });
@@ -1006,7 +1094,7 @@ runGate('1.17 RFC-003 v3.3.0 3-Tier Step-Model Governor, ANIR Bytecode Linker & 
     assert.ok(retiredPlannerRes.isError && (retiredPlannerRes.content[0].text.includes('BLOCKED_BY_PLANNER_MODEL_SENTRY') || retiredPlannerRes.content[0].text.includes('BLOCKED_BY_WEAK_PLANNER_MODEL')), 'Must block retired Argon from authoring code plan');
 
     // 6a. BLOCKED_BY_PROSE_CODE_DUPLICATION on >60-line uncompiled fence in Neon-authored HYDROGEN plan
-    fs.writeFileSync(mockTranscript, JSON.stringify({ source: 'USER_EXPLICIT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).' }) + '\n', 'utf8');
+    writeAgedTxSync(mockTranscript, JSON.stringify({ source: 'USER_EXPLICIT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).' }) + '\n', 'utf8');
     const bloatedFencePlan = [
       '[ANIR_PLAN v3.0 | PROFILE: HYDROGEN]',
       '[STEP_1 | FILE: shared_module.js | OP: EDIT | MODEL: HYDROGEN_XHIGH | ANCHOR: "const stepOne = 0;"]',
@@ -1041,7 +1129,7 @@ runGate('1.17 RFC-003 v3.3.0 3-Tier Step-Model Governor, ANIR Bytecode Linker & 
       transcript_path: mockTranscript,
       workspace_path: mockWs
     });
-    assert.ok(!cplanOk.isError && cplanOk.content[0].text.includes('[HUD | FLIGHT_DECK v5.1.0'), 'planning_cplan must emit Flight-Deck v5.1.0 HUD');
+    assert.ok(!cplanOk.isError && cplanOk.content[0].text.includes('[HUD | FLIGHT_DECK v5.3.0'), 'planning_cplan must emit Flight-Deck v5.3.0 HUD');
 
     // BS-14 + Neutral Enterprise Heavy Classifier
     assert.strictEqual(
@@ -1085,7 +1173,7 @@ runGate('1.17 RFC-003 v3.3.0 3-Tier Step-Model Governor, ANIR Bytecode Linker & 
     assert.ok(shrunkTel.isHydrogen && shrunkTel.effortTier === 'xhigh', 'BS-01: Truncated transcript must reset cursor and detect Hydrogen (XHigh)');
 
     // Step 1 (HYDROGEN_HIGH): Verify Neon (High)/(XHigh) blocked, Carbon/Claude/Argon/Flash/Medium blocked, Hydrogen High/XHigh allowed; NEON_HIGH allows Neon (High) only
-    fs.writeFileSync(mockTranscript, JSON.stringify({ source: 'USER_EXPLICIT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).' }) + '\n', 'utf8');
+    writeAgedTxSync(mockTranscript, JSON.stringify({ source: 'USER_EXPLICIT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).' }) + '\n', 'utf8');
     const blockNeonOnHydrogenExec = srv.handleToolCall('planning_approve_execution', {
       developer_confirmation: 'go all',
       transcript_path: mockTranscript,
@@ -1128,7 +1216,7 @@ runGate('1.17 RFC-003 v3.3.0 3-Tier Step-Model Governor, ANIR Bytecode Linker & 
     }).ok, true, 'Must permit Hydrogen (High) uninterruptedly on HYDROGEN_XHIGH steps');
 
     // 5. Decoupled Bloat Immunity: Unlock Step 1 on Hydrogen (High) even with >1.6 MB transcript_full.jsonl
-    fs.writeFileSync(mockTranscript, JSON.stringify({ source: 'USER_EXPLICIT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (High).' }) + '\n', 'utf8');
+    writeAgedTxSync(mockTranscript, JSON.stringify({ source: 'USER_EXPLICIT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (High).' }) + '\n', 'utf8');
     fs.writeFileSync(mockFullTranscript, 'B'.repeat(1650 * 1024), 'utf8');
     const unlockS1 = srv.handleToolCall('planning_approve_execution', {
       developer_confirmation: 'go all',
@@ -1226,20 +1314,20 @@ runGate('1.17 RFC-003 v3.3.0 3-Tier Step-Model Governor, ANIR Bytecode Linker & 
 // Gate 18: DB_HOTFIX_FAST_PATH, transcript_full.jsonl Truncation Shield & Destructive DDL Guard
 runGate('1.18 DB_HOTFIX_FAST_PATH, transcript_full.jsonl Shield & Destructive DDL Guard', () => {
   const srv = require(SERVER_PATH);
-  const mockWs = path.join(__dirname, '__mock_verify_db_hotfix_ws__');
+  const mockWs = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'pg_g18_hotfix_'));
   const fixSql = path.join(mockWs, 'fix.sql');
   const mockTranscript = path.join(mockWs, 'transcript.jsonl');
   const mockFullTranscript = path.join(mockWs, 'transcript_full.jsonl');
   const wsHash = require('node:crypto').createHash('sha256').update(mockWs.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
   const home = process.env.USERPROFILE || process.env.HOME || '';
-  const mockStateFile = path.join(home, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash}.json`);
+  const mockStateFile = path.join(getIsolatedPgHome(home), 'workspaces', `workspace-${wsHash}.json`);
 
   try {
     fs.mkdirSync(mockWs, { recursive: true });
     fs.writeFileSync(fixSql, '-- initial\n', 'utf8');
 
     // 1. Refuse fast_path when latest USER_INPUT lacks DB error signature
-    fs.writeFileSync(mockTranscript, JSON.stringify({
+    writeAgedTxSync(mockTranscript, JSON.stringify({
       type: 'USER_INPUT',
       source: 'USER_EXPLICIT',
       content: 'Please refactor the dashboard alignment.'
@@ -1253,7 +1341,7 @@ runGate('1.18 DB_HOTFIX_FAST_PATH, transcript_full.jsonl Shield & Destructive DD
     assert.ok(noSigRes.isError && noSigRes.content[0].text.includes('BLOCKED_BY_MISSING_DB_ERROR_SIGNATURE'), 'Must block fast_path when no DB error signature is present');
 
     // 2. Recover real DB error from transcript_full.jsonl when compact transcript.jsonl has truncated_fields
-    fs.writeFileSync(mockTranscript, JSON.stringify({
+    writeAgedTxSync(mockTranscript, JSON.stringify({
       step_index: 9,
       type: 'USER_INPUT',
       source: 'USER_EXPLICIT',
@@ -1310,12 +1398,12 @@ runGate('1.18 DB_HOTFIX_FAST_PATH, transcript_full.jsonl Shield & Destructive DD
 // Gate 19: PF-1 Conditional Final-Step Deployment & RFC Lege Artis Gate
 runGate('1.19 PF-1 Conditional Final-Step Deployment & RFC Lege Artis Gate', () => {
   const srv = require(SERVER_PATH);
-  const mockWs = path.join(__dirname, '__pf1_deploy_gate_ws__');
+  const mockWs = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'pg_g19_pf1_'));
   const mockPlan = path.join(mockWs, 'plan_pf1.md');
   const mockTranscript = path.join(mockWs, 'transcript.jsonl');
   const wsHash = require('node:crypto').createHash('sha256').update(mockWs.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
   const home = process.env.USERPROFILE || process.env.HOME || '';
-  const mockStateFile = path.join(home, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash}.json`);
+  const mockStateFile = path.join(getIsolatedPgHome(home), 'workspaces', `workspace-${wsHash}.json`);
 
   try {
     fs.mkdirSync(path.join(mockWs, 'rfcs'), { recursive: true });
@@ -1324,7 +1412,7 @@ runGate('1.19 PF-1 Conditional Final-Step Deployment & RFC Lege Artis Gate', () 
     fs.writeFileSync(path.join(mockWs, 'rfcs', 'Antigravity_RFC_Sample.md'), '# RFC\n', 'utf8');
     fs.writeFileSync(path.join(mockWs, 'tests', 'sync_all_gists.js'), '// sync\n', 'utf8');
     fs.writeFileSync(path.join(mockWs, 'mcps', 'planning-guard', 'server.js'), '// srv\n', 'utf8');
-    fs.writeFileSync(mockTranscript, JSON.stringify({ source: 'USER_EXPLICIT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).' }) + '\n', 'utf8');
+    writeAgedTxSync(mockTranscript, JSON.stringify({ source: 'USER_EXPLICIT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).' }) + '\n', 'utf8');
 
     const noDeploySteps = [
       '[STEP_1 | FILE: mcps/planning-guard/server.js | OP: EDIT | MODEL: HYDROGEN_XHIGH | SUMMARY: Update server]',
@@ -1385,18 +1473,18 @@ runGate('1.19 PF-1 Conditional Final-Step Deployment & RFC Lege Artis Gate', () 
 // Gate 20: Windows SVN Anti-Swarm / Worktree Sentry (RFC-003 v3.2.0)
 runGate('1.20 Windows SVN Anti-Swarm & Worktree Sentry (BLOCKED_BY_SVN_WORKTREE_INCOMPATIBILITY)', () => {
   const srv = require(SERVER_PATH);
-  const mockWs = path.join(__dirname, '__svn_worktree_sentry_ws__');
+  const mockWs = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'pg_g20_svn_'));
   const mockPlan = path.join(mockWs, 'plan_svn.md');
   const mockTranscript = path.join(mockWs, 'transcript.jsonl');
   const targetJs = path.join(mockWs, 'target.js');
   const wsHash = require('node:crypto').createHash('sha256').update(mockWs.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
   const home = process.env.USERPROFILE || process.env.HOME || '';
-  const mockStateFile = path.join(home, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash}.json`);
+  const mockStateFile = path.join(getIsolatedPgHome(home), 'workspaces', `workspace-${wsHash}.json`);
 
   try {
     fs.mkdirSync(path.join(mockWs, '.svn'), { recursive: true });
     fs.writeFileSync(targetJs, 'const x = 1;\n', 'utf8');
-    fs.writeFileSync(mockTranscript, JSON.stringify({
+    writeAgedTxSync(mockTranscript, JSON.stringify({
       source: 'USER_EXPLICIT',
       content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).'
     }) + '\n', 'utf8');
@@ -1414,7 +1502,7 @@ runGate('1.20 Windows SVN Anti-Swarm & Worktree Sentry (BLOCKED_BY_SVN_WORKTREE_
     });
     assert.ok(!planRes.isError, 'cplan on SVN repo must succeed on Neon High');
 
-    fs.writeFileSync(mockTranscript, JSON.stringify({
+    writeAgedTxSync(mockTranscript, JSON.stringify({
       source: 'USER_EXPLICIT',
       content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (High).'
     }) + '\n', 'utf8');
@@ -1495,20 +1583,20 @@ runGate('1.20 Windows SVN Anti-Swarm & Worktree Sentry (BLOCKED_BY_SVN_WORKTREE_
 // Gate 22: RFC-003 v3.2.1 PLANNER_RESPONSE.model Fallback, (Medium) Stage-2 Rejection & Memoised TreeHash
 runGate('1.22 RFC-003 v3.2.1 PLANNER_RESPONSE.model Fallback, (Medium) Stage-2 Rejection & Memoised TreeHash', () => {
   const srv = require(SERVER_PATH);
-  const mockWs = path.join(__dirname, '__v321_model_memo_ws__');
+  const mockWs = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'pg_g22_v321_'));
   const mockPlan = path.join(mockWs, 'plan_v321.md');
   const mockTranscript = path.join(mockWs, 'transcript.jsonl');
   const targetFile = path.join(mockWs, 'module.js');
   const wsHash = require('node:crypto').createHash('sha256').update(mockWs.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
   const home = process.env.USERPROFILE || process.env.HOME || '';
-  const mockStateFile = path.join(home, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash}.json`);
+  const mockStateFile = path.join(getIsolatedPgHome(home), 'workspaces', `workspace-${wsHash}.json`);
 
   try {
     fs.mkdirSync(mockWs, { recursive: true });
     fs.writeFileSync(targetFile, 'const x = 1;\n', 'utf8');
 
     // 1. NO_MODEL_SELECTION_TAG fallback via PLANNER_RESPONSE.model
-    fs.writeFileSync(mockTranscript, JSON.stringify({
+    writeAgedTxSync(mockTranscript, JSON.stringify({
       step_index: 0,
       source: 'USER_EXPLICIT',
       type: 'USER_INPUT',
@@ -1530,7 +1618,7 @@ runGate('1.22 RFC-003 v3.2.1 PLANNER_RESPONSE.model Fallback, (Medium) Stage-2 R
     assert.ok(!cplanNeonFallback.isError, 'PLANNER_RESPONSE.model gemini-4-neon-high must satisfy Stage 1 cplan sentry without settings tag');
 
     // 2. Reject (Medium) via PLANNER_RESPONSE.model on both planning_approve_execution and mid-sprint planning_step_complete
-    fs.writeFileSync(mockTranscript, JSON.stringify({
+    writeAgedTxSync(mockTranscript, JSON.stringify({
       step_index: 0,
       source: 'USER_EXPLICIT',
       type: 'USER_INPUT',
@@ -1549,7 +1637,7 @@ runGate('1.22 RFC-003 v3.2.1 PLANNER_RESPONSE.model Fallback, (Medium) Stage-2 R
     });
     assert.ok(medUnlockBlock.isError && medUnlockBlock.content[0].text.includes('BLOCKED_BY_RETIRED_OR_WEAK_MODEL'), 'Must reject gemini-4-hydrogen-medium in planning_approve_execution');
 
-    fs.writeFileSync(mockTranscript, JSON.stringify({
+    writeAgedTxSync(mockTranscript, JSON.stringify({
       step_index: 1,
       source: 'MODEL',
       type: 'PLANNER_RESPONSE',
@@ -1613,12 +1701,12 @@ runGate('1.23 Stage 1 Synchronous MCP Reconnaissance & Anti-Neon-Clone Advisory'
 
   const srv = require(SERVER_PATH);
   assert.strictEqual(srv.detectStage1CarbonResearchClone, srv.detectStage1PlannerResearchClone, 'BS-06: detectStage1CarbonResearchClone compatibility alias must point to detectStage1PlannerResearchClone');
-  const mockWs = path.join(__dirname, '__v330_bs6_ws__');
+  const mockWs = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'pg_g23_bs6_'));
   const mockPlan = path.join(mockWs, 'plan_v330.md');
   const mockTranscript = path.join(mockWs, 'transcript.jsonl');
   const wsHash = require('node:crypto').createHash('sha256').update(mockWs.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
   const home = process.env.USERPROFILE || process.env.HOME || '';
-  const mockStateFile = path.join(home, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash}.json`);
+  const mockStateFile = path.join(getIsolatedPgHome(home), 'workspaces', `workspace-${wsHash}.json`);
 
   try {
     fs.mkdirSync(mockWs, { recursive: true });
@@ -1671,20 +1759,20 @@ runGate('1.23 Stage 1 Synchronous MCP Reconnaissance & Anti-Neon-Clone Advisory'
 // Gate 24: RFC-003 v3.3.0 NEON_HIGH-First Advisories, Cross-Family Switch Pause & 2-Strike Escalation Ladder
 runGate('1.24 RFC-003 v3.3.0 NEON_HIGH Ordering/Ratio Advisories, Cross-Family Pause & 2-Strike Escalation', () => {
   const srv = require(SERVER_PATH);
-  const mockWs = path.join(__dirname, '__v330_3tier_ladder_ws__');
+  const mockWs = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'pg_g24_ladder_'));
   const mockPlan = path.join(mockWs, 'plan_v330_ladder.md');
   const mockTranscript = path.join(mockWs, 'transcript.jsonl');
   const f1 = path.join(mockWs, 'step1_neon.js');
   const f2 = path.join(mockWs, 'step2_hard.js');
   const wsHash = require('node:crypto').createHash('sha256').update(mockWs.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
   const home = process.env.USERPROFILE || process.env.HOME || '';
-  const mockStateFile = path.join(home, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash}.json`);
+  const mockStateFile = path.join(getIsolatedPgHome(home), 'workspaces', `workspace-${wsHash}.json`);
 
   try {
     fs.mkdirSync(mockWs, { recursive: true });
     fs.writeFileSync(f1, 'const n = 1;\n', 'utf8');
     fs.writeFileSync(f2, 'const h = 1;\n', 'utf8');
-    fs.writeFileSync(mockTranscript, JSON.stringify({
+    writeAgedTxSync(mockTranscript, JSON.stringify({
       source: 'USER_EXPLICIT',
       content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).'
     }) + '\n', 'utf8');
@@ -1746,7 +1834,7 @@ runGate('1.24 RFC-003 v3.3.0 NEON_HIGH Ordering/Ratio Advisories, Cross-Family P
 
     // 3. Persisted 2-Strike Escalation Ladder on Step 2:
     // Strike on HYDROGEN_HIGH -> advise HYDROGEN_XHIGH
-    fs.writeFileSync(mockTranscript, JSON.stringify({ source: 'USER_EXPLICIT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (High).' }) + '\n', 'utf8');
+    writeAgedTxSync(mockTranscript, JSON.stringify({ source: 'USER_EXPLICIT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (High).' }) + '\n', 'utf8');
     assert.ok(!srv.handleToolCall('planning_approve_execution', { developer_confirmation: 'sprint', transcript_path: mockTranscript, workspace_path: mockWs }).isError);
     const failH4H = srv.handleToolCall('planning_step_fail', {
       step_number: 2,
@@ -1757,7 +1845,7 @@ runGate('1.24 RFC-003 v3.3.0 NEON_HIGH Ordering/Ratio Advisories, Cross-Family P
     assert.ok(failH4H.isError && failH4H.content[0].text.includes('Gemini 4 Hydrogen (XHigh)') && failH4H.content[0].text.includes('HYDROGEN_HIGH'), 'Strike on HYDROGEN_HIGH must advise Gemini 4 Hydrogen (XHigh)');
 
     // Strike 1 on HYDROGEN_XHIGH -> advise retry on HYDROGEN_XHIGH
-    fs.writeFileSync(mockTranscript, JSON.stringify({ source: 'USER_EXPLICIT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh).' }) + '\n', 'utf8');
+    writeAgedTxSync(mockTranscript, JSON.stringify({ source: 'USER_EXPLICIT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh).' }) + '\n', 'utf8');
     assert.ok(!srv.handleToolCall('planning_approve_execution', { developer_confirmation: 'go', transcript_path: mockTranscript, workspace_path: mockWs }).isError);
     const failXHigh1 = srv.handleToolCall('planning_step_fail', {
       step_number: 2,
@@ -1781,7 +1869,7 @@ runGate('1.24 RFC-003 v3.3.0 NEON_HIGH Ordering/Ratio Advisories, Cross-Family P
     assert.strictEqual(persistedState.step_fail_counts['2'].escalated_tier, 'NEON_HIGH', 'Must persist escalated_tier === NEON_HIGH for Step 2');
     assert.strictEqual(persistedState.step_fail_counts['2'].by_tier.HYDROGEN_XHIGH, 2, 'Must persist exact per-tier strike count');
 
-    fs.writeFileSync(mockTranscript, JSON.stringify({ source: 'USER_EXPLICIT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).' }) + '\n', 'utf8');
+    writeAgedTxSync(mockTranscript, JSON.stringify({ source: 'USER_EXPLICIT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).' }) + '\n', 'utf8');
     const unlockEscalatedNeon = srv.handleToolCall('planning_approve_execution', {
       developer_confirmation: 'go',
       transcript_path: mockTranscript,
@@ -1797,13 +1885,13 @@ runGate('1.24 RFC-003 v3.3.0 NEON_HIGH Ordering/Ratio Advisories, Cross-Family P
 // Gate 25 (1.25): RFC-003 v3.4.0 ANIR-Plan v4.0 Zero-Prose Linter, Hydrogen <<<REPLACE, Test Diff & Root Pollution Guards
 runGate('1.25 RFC-003 v3.4.0 ANIR-Plan v4.0 Compiler, ccplan 4-Gate Linter & Integrity Guards', () => {
   const srv = require(SERVER_PATH);
-  const mockWs = path.join(__dirname, '__v340_anir_v4_ws__');
+  const mockWs = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'pg_g25_v340_'));
   const mockPlan = path.join(mockWs, 'plan_v4.md');
   const mockTranscript = path.join(mockWs, 'transcript.jsonl');
   const targetJs = path.join(mockWs, 'target.js');
   const wsHash = require('node:crypto').createHash('sha256').update(mockWs.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
   const home = process.env.USERPROFILE || process.env.HOME || '';
-  const mockStateFile = path.join(home, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash}.json`);
+  const mockStateFile = path.join(getIsolatedPgHome(home), 'workspaces', `workspace-${wsHash}.json`);
 
   try {
     fs.mkdirSync(path.join(mockWs, 'mcps', 'sample-guard'), { recursive: true });
@@ -1817,7 +1905,7 @@ runGate('1.25 RFC-003 v3.4.0 ANIR-Plan v4.0 Compiler, ccplan 4-Gate Linter & Int
     fs.writeFileSync(path.join(mockWs, 'mcps', 'sample-guard', 'install.js'), '// i\n', 'utf8');
     fs.writeFileSync(path.join(mockWs, 'mcps', 'planning-guard', 'install.js'), '// pgi\n', 'utf8');
     fs.writeFileSync(path.join(mockWs, 'bundle', 'install.js'), '// bi\n', 'utf8');
-    fs.writeFileSync(mockTranscript, JSON.stringify({
+    writeAgedTxSync(mockTranscript, JSON.stringify({
       source: 'USER_EXPLICIT',
       content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).'
     }) + '\n', 'utf8');
@@ -2023,7 +2111,7 @@ runGate('1.25 RFC-003 v3.4.0 ANIR-Plan v4.0 Compiler, ccplan 4-Gate Linter & Int
     });
     assert.ok(!cplanV4.isError, `Valid ANIR v4 plan must pass cplan (got: ${cplanV4.content[0].text})`);
 
-    fs.writeFileSync(mockTranscript, JSON.stringify({
+    writeAgedTxSync(mockTranscript, JSON.stringify({
       source: 'USER_EXPLICIT',
       content: 'The user changed setting `Model Selection` from Gemini 4 Neon (High) to Gemini 4 Hydrogen (XHigh).'
     }) + '\n', 'utf8');
@@ -2047,10 +2135,8 @@ runGate('1.25 RFC-003 v3.4.0 ANIR-Plan v4.0 Compiler, ccplan 4-Gate Linter & Int
     const sampleTestPath = path.join(gitWs, 'tests', 'sample.test.js');
     fs.writeFileSync(sampleTestPath, "const assert = require('node:assert');\nassert.strictEqual(1 + 1, 2);\n", 'utf8');
     cp.execFileSync('git', ['init'], { cwd: gitWs, stdio: 'pipe', windowsHide: true });
-    cp.execFileSync('git', ['config', 'user.name', 'Runner'], { cwd: gitWs, stdio: 'pipe', windowsHide: true });
-    cp.execFileSync('git', ['config', 'user.email', 'runner.local'], { cwd: gitWs, stdio: 'pipe', windowsHide: true });
     cp.execFileSync('git', ['add', '.'], { cwd: gitWs, stdio: 'pipe', windowsHide: true });
-    cp.execFileSync('git', ['commit', '-m', 'init'], { cwd: gitWs, stdio: 'pipe', windowsHide: true });
+    cp.execFileSync('git', ['-c', 'user.name=Runner', '-c', 'user.email=runner.local', 'commit', '-m', 'init'], { cwd: gitWs, stdio: 'pipe', windowsHide: true });
 
     const silentCatchSnippet = 'try { JSON.parse("x"); } ' + 'catch (e) ' + '{}';
     fs.writeFileSync(sampleTestPath, `const assert = require('node:assert');\nassert.strictEqual(1 + 1, 2);\n${silentCatchSnippet}\n`, 'utf8');
@@ -2080,7 +2166,7 @@ runGate('1.25 RFC-003 v3.4.0 ANIR-Plan v4.0 Compiler, ccplan 4-Gate Linter & Int
     const childTranscript = path.join(childSynthWs, 'transcript.jsonl');
     const childNotes = path.join(childSynthWs, 'notes.md');
     const childWsHash = require('node:crypto').createHash('sha256').update(childSynthWs.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
-    const childStateFile = path.join(home, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${childWsHash}.json`);
+    const childStateFile = path.join(getIsolatedPgHome(home), 'workspaces', `workspace-${childWsHash}.json`);
     const parentKey = parentGitWs.toLowerCase().replace(/\\/g, '/');
     const hadReceiptsFile = srv.RECEIPTS_FILE && fs.existsSync(srv.RECEIPTS_FILE);
     let prevParentReceipt;
@@ -2195,7 +2281,7 @@ runGate('1.25 RFC-003 v3.4.0 ANIR-Plan v4.0 Compiler, ccplan 4-Gate Linter & Int
 runGate('1.26 RFC-003 v3.5.0 Deterministic Compiler, Auto-Patch, Machine Assertions, Scope Fence & Step Rollback', () => {
   const os = require('node:os');
   const srv = require(SERVER_PATH);
-  const mockWs = path.join(__dirname, '__v350_deterministic_ws__');
+  const mockWs = fs.mkdtempSync(path.join(os.tmpdir(), 'pg_g26_v350_'));
   const mockPlan = path.join(mockWs, 'plan_v350.md');
   const mockTranscript = path.join(mockWs, 'transcript.jsonl');
   const targetJs = path.join(mockWs, 'target.js');
@@ -2205,7 +2291,7 @@ runGate('1.26 RFC-003 v3.5.0 Deterministic Compiler, Auto-Patch, Machine Asserti
   const liveMirroredPosix = liveMirrored.replace(/\\/g, '/');
   const wsHash = require('node:crypto').createHash('sha256').update(mockWs.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
   const home = process.env.USERPROFILE || process.env.HOME || '';
-  const mockStateFile = path.join(home, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash}.json`);
+  const mockStateFile = path.join(getIsolatedPgHome(home), 'workspaces', `workspace-${wsHash}.json`);
 
   try {
     fs.mkdirSync(path.join(mockWs, 'mcps', 'sample-guard'), { recursive: true });
@@ -2229,7 +2315,7 @@ runGate('1.26 RFC-003 v3.5.0 Deterministic Compiler, Auto-Patch, Machine Asserti
       "function scanPayload(files) {\n  const hits = [];\n  for (const [f, c] of Object.entries(files || {})) {\n    if (typeof c === 'string' && c.includes('FORBIDDEN_INTERNAL_ASSET')) hits.push({ file: f, label: 'Test marker', match: 'FORBIDDEN_INTERNAL_ASSET' });\n  }\n  return hits;\n}\nmodule.exports = { scanPayload };\n",
       'utf8'
     );
-    fs.writeFileSync(mockTranscript, JSON.stringify({
+    writeAgedTxSync(mockTranscript, JSON.stringify({
       source: 'USER_EXPLICIT',
       type: 'USER_INPUT',
       content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).'
@@ -2413,7 +2499,7 @@ runGate('1.26 RFC-003 v3.5.0 Deterministic Compiler, Auto-Patch, Machine Asserti
     });
     assert.ok(!cplanMulti.isError, `Multi-step @sym plan must pass cplan (got: ${cplanMulti.content[0].text})`);
 
-    fs.writeFileSync(mockTranscript, JSON.stringify({
+    writeAgedTxSync(mockTranscript, JSON.stringify({
       source: 'USER_EXPLICIT',
       type: 'USER_INPUT',
       content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh).'
@@ -2471,7 +2557,7 @@ runGate('1.26 RFC-003 v3.5.0 Deterministic Compiler, Auto-Patch, Machine Asserti
       '[VERIFY_1: node -c mcps/sample-guard/server.js]',
       '[BLINDSPOT_COUNTERMEASURES]'
     ].join('\n');
-    fs.writeFileSync(mockTranscript, JSON.stringify({
+    writeAgedTxSync(mockTranscript, JSON.stringify({
       source: 'USER_EXPLICIT',
       type: 'USER_INPUT',
       content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).'
@@ -2483,7 +2569,7 @@ runGate('1.26 RFC-003 v3.5.0 Deterministic Compiler, Auto-Patch, Machine Asserti
       transcript_path: mockTranscript,
       workspace_path: mockWs
     }).isError);
-    fs.writeFileSync(mockTranscript, JSON.stringify({
+    writeAgedTxSync(mockTranscript, JSON.stringify({
       source: 'USER_EXPLICIT',
       type: 'USER_INPUT',
       content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh).'
@@ -2530,7 +2616,7 @@ runGate('1.26 RFC-003 v3.5.0 Deterministic Compiler, Auto-Patch, Machine Asserti
       'REPLACE' + '>>>',
       '[BLINDSPOT_COUNTERMEASURES]'
     ].join('\n');
-    fs.writeFileSync(mockTranscript, JSON.stringify({
+    writeAgedTxSync(mockTranscript, JSON.stringify({
       source: 'USER_EXPLICIT',
       type: 'USER_INPUT',
       content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).'
@@ -2542,7 +2628,7 @@ runGate('1.26 RFC-003 v3.5.0 Deterministic Compiler, Auto-Patch, Machine Asserti
       transcript_path: mockTranscript,
       workspace_path: mockWs
     }).isError);
-    fs.writeFileSync(mockTranscript, JSON.stringify({
+    writeAgedTxSync(mockTranscript, JSON.stringify({
       source: 'USER_EXPLICIT',
       type: 'USER_INPUT',
       content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh).'
@@ -2564,10 +2650,8 @@ runGate('1.26 RFC-003 v3.5.0 Deterministic Compiler, Auto-Patch, Machine Asserti
     const diffTestFile = path.join(gitDiffWs, 'tests', 'string_aware.test.js');
     fs.writeFileSync(diffTestFile, `const ${aKw} = require('node:assert');\n${aKw}.strictEqual(1 + 0, 2 - 1);\n`, 'utf8');
     cp.execFileSync('git', ['init'], { cwd: gitDiffWs, stdio: 'pipe', windowsHide: true });
-    cp.execFileSync('git', ['config', 'user.name', 'Runner'], { cwd: gitDiffWs, stdio: 'pipe', windowsHide: true });
-    cp.execFileSync('git', ['config', 'user.email', 'runner.local'], { cwd: gitDiffWs, stdio: 'pipe', windowsHide: true });
     cp.execFileSync('git', ['add', '.'], { cwd: gitDiffWs, stdio: 'pipe', windowsHide: true });
-    cp.execFileSync('git', ['commit', '-m', 'init'], { cwd: gitDiffWs, stdio: 'pipe', windowsHide: true });
+    cp.execFileSync('git', ['-c', 'user.name=Runner', '-c', 'user.email=runner.local', 'commit', '-m', 'init'], { cwd: gitDiffWs, stdio: 'pipe', windowsHide: true });
 
     const benignFixture = [
       `const ${aKw} = require('node:assert');`,
@@ -2603,7 +2687,7 @@ runGate('1.26 RFC-003 v3.5.0 Deterministic Compiler, Auto-Patch, Machine Asserti
       'REPLACE>>>',
       '[BLINDSPOT_COUNTERMEASURES]'
     ].join('\n');
-    fs.writeFileSync(mockTranscript, JSON.stringify({
+    writeAgedTxSync(mockTranscript, JSON.stringify({
       source: 'USER_EXPLICIT',
       type: 'USER_INPUT',
       content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).'
@@ -2615,7 +2699,7 @@ runGate('1.26 RFC-003 v3.5.0 Deterministic Compiler, Auto-Patch, Machine Asserti
       transcript_path: mockTranscript,
       workspace_path: mockWs
     }).isError);
-    fs.writeFileSync(mockTranscript, JSON.stringify({
+    writeAgedTxSync(mockTranscript, JSON.stringify({
       source: 'USER_EXPLICIT',
       type: 'USER_INPUT',
       content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh).'
@@ -2692,13 +2776,13 @@ runGate('1.26 RFC-003 v3.5.0 Deterministic Compiler, Auto-Patch, Machine Asserti
 runGate('1.27 RFC-003 v3.6.0 Exclusive NEON_HIGH Profile, nplan Opt-In Sentry, Mixed-Tag Guard & Auto-Patch Sprint', () => {
   const srv = require(SERVER_PATH);
   const crypto = require('node:crypto');
-  const mockWs = path.join(__dirname, '__mock_verify_v360_ws__');
+  const mockWs = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'pg_g27_v360_'));
   const mockPlan = path.join(mockWs, 'implementation_plan.md');
   const mockTranscript = path.join(mockWs, 'transcript.jsonl');
   const neonJs = path.join(mockWs, 'neon_step.js');
   const wsHash = crypto.createHash('sha256').update(path.resolve(mockWs).toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
   const userHome = process.env.USERPROFILE || process.env.HOME || '';
-  const mockStateFile = userHome ? path.join(userHome, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash}.json`) : '';
+  const mockStateFile = userHome ? path.join(getIsolatedPgHome(userHome), 'workspaces', `workspace-${wsHash}.json`) : '';
 
   try {
     fs.mkdirSync(mockWs, { recursive: true });
@@ -2721,7 +2805,7 @@ runGate('1.27 RFC-003 v3.6.0 Exclusive NEON_HIGH Profile, nplan Opt-In Sentry, M
       JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'cplan build feature quietly' }),
       JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from Gemini 4 Hydrogen (XHigh) to Gemini 4 Neon (High).' })
     ].join('\n') + '\n';
-    fs.writeFileSync(mockTranscript, plainCplanTranscript, 'utf8');
+    writeAgedTxSync(mockTranscript, plainCplanTranscript, 'utf8');
 
     const neonSprintPlan = [
       '[ANIR_PLAN | VER: 4.0 | PROFILE: NEON_HIGH]',
@@ -2771,7 +2855,7 @@ runGate('1.27 RFC-003 v3.6.0 Exclusive NEON_HIGH Profile, nplan Opt-In Sentry, M
         content: 'The user changed setting `Model Selection` from Gemini 4 Hydrogen (High) to Gemini 4 Neon (High).'
       })
     ].join('\n') + '\n';
-    fs.writeFileSync(mockTranscript, nplanTranscript, 'utf8');
+    writeAgedTxSync(mockTranscript, nplanTranscript, 'utf8');
 
     const cplanNeonOptIn = srv.handleToolCall('planning_cplan', {
       feature: 'Cplan Neon Command Check',
@@ -2786,7 +2870,7 @@ runGate('1.27 RFC-003 v3.6.0 Exclusive NEON_HIGH Profile, nplan Opt-In Sentry, M
     assert.ok(cplanNeonOptIn.content[0].text.includes('P1(S1-S2):NEON_HIGH'), 'HUD phases must show single P1(S1-S2):NEON_HIGH phase');
 
     // Also verify `cplan neon` command passes opt-in check
-    fs.writeFileSync(mockTranscript, JSON.stringify({
+    writeAgedTxSync(mockTranscript, JSON.stringify({
       source: 'USER_EXPLICIT',
       type: 'USER_INPUT',
       content: 'cplan neon refactor core\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 4 Neon (High).\n</USER_SETTINGS_CHANGE>'
@@ -2812,7 +2896,7 @@ runGate('1.27 RFC-003 v3.6.0 Exclusive NEON_HIGH Profile, nplan Opt-In Sentry, M
     assert.ok(mixedRes.isError && mixedRes.content[0].text.includes('BLOCKED_BY_MIXED_NEON_PROFILE'), `Mixed HYDROGEN_* tag in PROFILE: NEON_HIGH must fail (got: ${mixedRes.content[0].text})`);
 
     // Re-record clean 2-step nplan blueprint
-    fs.writeFileSync(mockTranscript, nplanTranscript, 'utf8');
+    writeAgedTxSync(mockTranscript, nplanTranscript, 'utf8');
     const cleanNeonCplan = srv.handleToolCall('planning_cplan', {
       feature: 'Exclusive Neon Auto-Patch Sprint',
       plan_path: mockPlan,
@@ -2938,10 +3022,10 @@ runGate('1.27 RFC-003 v3.6.0 Exclusive NEON_HIGH Profile, nplan Opt-In Sentry, M
 runGate('1.28 RFC-003 v3.7.0 ANIR-Plan v4.1, Quick-Fix Fast-Path, Hygiene/Sweep & XPLAN_GATE', () => {
   const srv = require(SERVER_PATH);
   const cryptoMod = require('node:crypto');
-  const mockWs = path.join(__dirname, '__v370_precision_ws__');
+  const mockWs = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'pg_g28_v370_'));
   const wsHash = cryptoMod.createHash('sha256').update(mockWs.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
   const home = process.env.USERPROFILE || process.env.HOME || '';
-  const mockStateFile = path.join(home, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash}.json`);
+  const mockStateFile = path.join(getIsolatedPgHome(home), 'workspaces', `workspace-${wsHash}.json`);
   const mockManifestFile = srv.getSprintManifestPath(mockWs);
 
   try {
@@ -2976,7 +3060,7 @@ runGate('1.28 RFC-003 v3.7.0 ANIR-Plan v4.1, Quick-Fix Fast-Path, Hygiene/Sweep 
 
     // (4) Balanced default cplan guard (BLOCKED_BY_UNBALANCED_CPLAN_PROFILE) + [EFFORT_MAP] + ANIR v4.1 precision gates
     const neonPlannerTranscript = path.join(mockWs, 't_neon_planner.jsonl');
-    fs.writeFileSync(neonPlannerTranscript, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).\ncplan' }) + '\n' + JSON.stringify({ type: 'GENERIC', content: 'H'.repeat(100 * 1024) }) + '\n', 'utf8');
+    writeAgedTxSync(neonPlannerTranscript, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).\ncplan' }) + '\n' + JSON.stringify({ type: 'GENERIC', content: 'H'.repeat(100 * 1024) }) + '\n', 'utf8');
 
     const unbalancedPlan = [
       '[ANIR_PLAN | VER: 4.1 | PROFILE: HYDROGEN]',
@@ -3133,7 +3217,7 @@ runGate('1.28 RFC-003 v3.7.0 ANIR-Plan v4.1, Quick-Fix Fast-Path, Hygiene/Sweep 
 
     // (8) Stage 2 unlock emits [ALL_OPS_AUTO_APPLIED | CALL_STEP_COMPLETE_DIRECTLY], enforces BLOCKED_BY_HYGIENE_GATE & BLOCKED_BY_SWEEP_GATE, then completes with sprint_manifest + [XPLAN_GATE: SKIP_SAFE]
     const hydroTranscript = path.join(mockWs, 't_hydro.jsonl');
-    fs.writeFileSync(hydroTranscript, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh).\ngo all' }) + '\n', 'utf8');
+    writeAgedTxSync(hydroTranscript, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh).\ngo all' }) + '\n', 'utf8');
     const unlockV41 = srv.handleToolCall('planning_approve_execution', {
       developer_confirmation: 'go all',
       transcript_path: hydroTranscript,
@@ -3856,9 +3940,9 @@ runGate('1.28 RFC-003 v3.7.0 ANIR-Plan v4.1, Quick-Fix Fast-Path, Hygiene/Sweep 
 
     // (10) Compressed GEMINI.md invariant template budget in install.js
     const instSrc = fs.readFileSync(path.join(__dirname, 'install.js'), 'utf8');
-    const invM = instSrc.match(/# PLANNING GUARD INVARIANTS \(RFC-003 v5\.1\.0[\s\S]*?endTag/);
+    const invM = instSrc.match(/# PLANNING GUARD INVARIANTS \(RFC-003 v5\.3\.0[\s\S]*?endTag/);
     assert.ok(invM && invM[0].length < 2100, `Compressed GEMINI.md invariants template must stay compact (<2100 chars, got ${invM ? invM[0].length : 0})`);
-    assert.ok(instSrc.includes('RFC-003 v5.1.0') && instSrc.includes('quick_fix') && instSrc.includes('OPERATOR_OPTIONS'), 'install.js must include v5.1.0, quick_fix, and OPERATOR_OPTIONS invariants');
+    assert.ok(instSrc.includes('RFC-003 v5.3.0') && instSrc.includes('quick_fix') && instSrc.includes('OPERATOR_OPTIONS'), 'install.js must include v5.3.0, quick_fix, and OPERATOR_OPTIONS invariants');
   } finally {
     try { if (fs.existsSync(mockWs)) fs.rmSync(mockWs, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
     try { if (fs.existsSync(mockStateFile)) fs.unlinkSync(mockStateFile); } catch (cleanupErr) { void cleanupErr; }
@@ -3871,10 +3955,10 @@ runGate('1.28 RFC-003 v3.7.0 ANIR-Plan v4.1, Quick-Fix Fast-Path, Hygiene/Sweep 
 runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Disk-First, Amend & Context Radar', () => {
   const srv = require(SERVER_PATH);
   const cryptoMod = require('node:crypto');
-  const mockWs = path.join(__dirname, '__v380_comprehensive_ws__');
+  const mockWs = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'pg_g29_v380_'));
   const wsHash = cryptoMod.createHash('sha256').update(mockWs.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
   const home = process.env.USERPROFILE || process.env.HOME || '';
-  const mockStateFile = path.join(home, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash}.json`);
+  const mockStateFile = path.join(getIsolatedPgHome(home), 'workspaces', `workspace-${wsHash}.json`);
   const mockManifestFile = srv.getSprintManifestPath(mockWs);
   const prevSgDir = process.env.SESSION_GUARD_CONFIG_DIR;
 
@@ -3987,9 +4071,9 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     const tA = path.join(brainDirA, 'transcript.jsonl');
     const tB = path.join(brainDirB, 'transcript.jsonl');
     const tC = path.join(brainDirC, 'transcript.jsonl');
-    fs.writeFileSync(tA, JSON.stringify({ type: 'USER_SETTINGS_CHANGE', content: 'Model Selection to Gemini 4 Neon (High)' }) + '\n', 'utf8');
-    fs.writeFileSync(tB, JSON.stringify({ type: 'USER_SETTINGS_CHANGE', content: 'Model Selection to Gemini 4 Hydrogen (High)' }) + '\n' + JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'sprint' }) + '\n', 'utf8');
-    fs.writeFileSync(tC, JSON.stringify({ type: 'USER_SETTINGS_CHANGE', content: 'Model Selection to Gemini 4 Neon (High)' }) + '\n', 'utf8');
+    writeAgedTxSync(tA, JSON.stringify({ type: 'USER_SETTINGS_CHANGE', content: 'Model Selection to Gemini 4 Neon (High)' }) + '\n', 'utf8');
+    writeAgedTxSync(tB, JSON.stringify({ type: 'USER_SETTINGS_CHANGE', content: 'Model Selection to Gemini 4 Hydrogen (High)' }) + '\n' + JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'sprint' }) + '\n', 'utf8');
+    writeAgedTxSync(tC, JSON.stringify({ type: 'USER_SETTINGS_CHANGE', content: 'Model Selection to Gemini 4 Neon (High)' }) + '\n', 'utf8');
     const planInA = path.join(mockWs, '.gemini', 'antigravity', 'brain', convA, 'implementation_plan.md');
     const twoStepPlan = [
       '[ANIR_PLAN | VER: 4.1 | PROFILE: HYDROGEN]',
@@ -4073,7 +4157,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     // Test redundant plan_content + >8 steps warning in a fresh isolated sub-workspace so we don't clobber Stage 2 amend test
     const mockWs2 = path.join(mockWs, '_ws_diskfirst');
     const wsHash2 = cryptoMod.createHash('sha256').update(mockWs2.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
-    const mockStateFile2 = path.join(home, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash2}.json`);
+    const mockStateFile2 = path.join(getIsolatedPgHome(home), 'workspaces', `workspace-${wsHash2}.json`);
     const mockManifestFile2 = srv.getSprintManifestPath(mockWs2);
     try {
       fs.mkdirSync(mockWs2, { recursive: true });
@@ -4223,7 +4307,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     // (14) Mixed hydrogen-profile cplan with Phase 1 NEON_HIGH: 70KB same-model does NOT prematurely trigger /migrate; >=150KB emits "Gemini 4 Neon (High)", never "/migrate -> Hydrogen ->"
     const mockWsHandoff = path.join(mockWs, '_ws_handoff_neon');
     const wsHashHandoff = cryptoMod.createHash('sha256').update(mockWsHandoff.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
-    const mockStateFileHandoff = path.join(home, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHashHandoff}.json`);
+    const mockStateFileHandoff = path.join(getIsolatedPgHome(home), 'workspaces', `workspace-${wsHashHandoff}.json`);
     const mockManifestFileHandoff = srv.getSprintManifestPath(mockWsHandoff);
     try {
       fs.mkdirSync(mockWsHandoff, { recursive: true });
@@ -4295,6 +4379,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
 
 // Gate 21 (Async): Loopback-Guarded RefreshMcpServers & Timeout Socket-Destroy Audit
 (async () => {
+  if (shouldRunGate('1.21')) {
   total++;
   const start = Date.now();
   try {
@@ -4372,11 +4457,13 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     results.push({ name: '1.21 Loopback-Guarded RefreshMcpServers & Timeout Fallback', status: 'FAILED', elapsed, error: err.message });
     console.error(`  [Gate ${total}] 1.21 Loopback-Guarded RefreshMcpServers & Timeout Fallback... FAILED [ERR] (${elapsed}ms): ${err.message}`);
   }
+  }
 
-  // Gate 30 (Async): RFC-003 v5.1.0 Flat 8-File Modularisation, Acyclic DAG, 112-Export Parity & 8-File Hot-Reload Eviction
+  // Gate 30 (Async): RFC-003 v5.3.0 Flat 8-File Modularisation, Acyclic DAG, 112-Export Parity & 8-File Hot-Reload Eviction
+  if (shouldRunGate('1.30')) {
   total++;
   const g30Start = Date.now();
-  const g30Name = '1.30 RFC-003 v5.1.0 Flat 8-File Modularisation, Acyclic DAG, 112-Export Parity and 8-File Hot-Reload Eviction';
+  const g30Name = '1.30 RFC-003 v5.3.0 Flat 8-File Modularisation, Acyclic DAG, 112-Export Parity and 8-File Hot-Reload Eviction';
   try {
     const osMod = require('node:os');
     const srv = require(SERVER_PATH);
@@ -4464,8 +4551,8 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
       assert.ok(Object.prototype.hasOwnProperty.call(srv, key) && srv[key] !== undefined, `Missing or undefined server.js export: ${key}`);
     }
     assert.strictEqual(srv.fileSha256Cache, pgState.fileSha256Cache, 'server.js fileSha256Cache must be identical Map reference to pg_state.js');
-    assert.strictEqual(srv.SERVER_VERSION, '5.1.0', 'server.js SERVER_VERSION must be 5.1.0');
-    assert.strictEqual(pgState.SERVER_VERSION, '5.1.0', 'pg_state.js SERVER_VERSION must be 5.1.0');
+    assert.strictEqual(srv.SERVER_VERSION, '5.3.0', 'server.js SERVER_VERSION must be 5.3.0');
+    assert.strictEqual(pgState.SERVER_VERSION, '5.3.0', 'pg_state.js SERVER_VERSION must be 5.3.0');
     assert.deepStrictEqual([...srv.RUNTIME_MODULE_FILES], RUNTIME_FILES, 'RUNTIME_MODULE_FILES must match 8-file runtime topology');
 
     // 3. install.js Fail-Fast 7-Module-Before-server.js Atomic Deployment Audit
@@ -4516,7 +4603,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
       });
 
       const initRes = await sendRpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientInfo: { name: 'verify-hotreload-test' } } });
-      assert.strictEqual(initRes.result.serverInfo.version, '5.1.0', 'Live stdio initialize must report v5.1.0');
+      assert.strictEqual(initRes.result.serverInfo.version, '5.3.0', 'Live stdio initialize must report v5.3.0');
 
       const probeBefore = await sendRpc({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: '__hot_reload_probe__', arguments: {} } });
       assert.strictEqual(probeBefore.result.content[0].text, 'Unknown tool: __hot_reload_probe__', 'Pre-reload probe must match baseline handler');
@@ -4548,8 +4635,10 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     results.push({ name: g30Name, status: 'FAILED', elapsed: g30Elapsed, error: err.message });
     console.error(`  [Gate ${total}] ${g30Name}... FAILED [ERR] (${g30Elapsed}ms): ${err.message}`);
   }
+  }
 
   // Gate 31 (Async): RFC-003 v3.10.0 Zero-Babysit Verifier, Col-0 Indent Snap, Auto-CCPLAN, Defect Loop, Stale Sentinel & ANIR v4.2
+  if (shouldRunGate('1.31')) {
   total++;
   const g31Start = Date.now();
   const g31Name = '1.31 RFC-003 v3.10.0 Col-0 Snap, Syntax/DSL/Preflight Verifier, Zero-Roundtrip Auto-CCPLAN, Defect Loop, Stale Sentinel & ANIR v4.2';
@@ -4561,7 +4650,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
   process.env.PLANNING_GUARD_DEFECT_LEDGER = mockDefectLedger;
   const home31 = process.env.USERPROFILE || process.env.HOME || '';
   const wsHash31 = crypto31.createHash('sha256').update(tmpWs31.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
-  const stateFile31 = path.join(home31, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash31}.json`);
+  const stateFile31 = path.join(getIsolatedPgHome(home31), 'workspaces', `workspace-${wsHash31}.json`);
   const srv31 = require(SERVER_PATH);
   const pgVerifier31 = require(path.join(__dirname, 'pg_verifier.js'));
   const manifestFile31 = srv31.getSprintManifestPath(tmpWs31);
@@ -4664,7 +4753,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
       '[COMPLETE_1: step_number=1 | auto_verify=true]'
     ].join('\n'), 'utf8');
     const neonTx = path.join(tmpWs31, 'neon_tx.jsonl');
-    fs.writeFileSync(neonTx, [
+    writeAgedTxSync(neonTx, [
       JSON.stringify({ type: 'USER_SETTINGS_CHANGE', content: 'Model Selection to Gemini 4 Neon (High)' }),
       JSON.stringify({ type: 'USER_INPUT', content: 'Please rebuild this plan for neon high' })
     ].join('\n') + '\n', 'utf8');
@@ -4681,7 +4770,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
 
     // Carry-over check: ccplan rebuild on a transcript WITHOUT explicit "neon" phrase must still inherit prior NEON_HIGH
     const plainTx = path.join(tmpWs31, 'plain_tx.jsonl');
-    fs.writeFileSync(plainTx, [
+    writeAgedTxSync(plainTx, [
       JSON.stringify({ type: 'USER_SETTINGS_CHANGE', content: 'Model Selection to Gemini 4 Neon (High)' }),
       JSON.stringify({ type: 'USER_INPUT', content: '/ccplan' })
     ].join('\n') + '\n', 'utf8');
@@ -4756,6 +4845,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
 
     const xpPass = srv31.handleToolCall('planning_get_status', {
       mark_xplan_verdict: 'PASS',
+      force: true,
       workspace_path: tmpWs31
     });
     assert.ok(!xpPass.isError && xpPass.content[0].text.includes('AUTO_RESOLVED'), `xplan PASS must auto-resolve defects: ${xpPass.content[0].text}`);
@@ -4771,6 +4861,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     fs.writeFileSync(probeMod, '// modified v2 on disk\n', 'utf8');
     const futureT = Date.now() / 1000 + 2;
     fs.utimesSync(probeMod, futureT, futureT);
+    require(path.join(__dirname, 'pg_defects.js')).resetStalenessCache();
     const stDrift = srv31.checkMcpProcessStaleness(['server.js'], staleDir);
     assert.strictEqual(stDrift.stale, true, 'Modified file must report stale=true');
     assert.ok(stDrift.driftedFiles.includes('server.js'), 'driftedFiles must include server.js');
@@ -4804,8 +4895,10 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     try { if (manifestFile31 && fs.existsSync(manifestFile31)) fs.unlinkSync(manifestFile31); } catch (cleanupErr) { void cleanupErr; }
     try { srv31.clearWorkspaceBackups(tmpWs31); } catch (cleanupErr) { void cleanupErr; }
   }
+  }
 
   // Gate 32: Anti-EOF Stream Resilience (NEON_ANTI_EOF_CONTRACT, 120KB Radar, API_EOF_STORM, Hydrogen Escape Hatch, >250L Advisory, 112-Export Parity)
+  if (shouldRunGate('1.32')) {
   total++;
   const g32Name = '1.32 Anti-EOF Hardening (Neon Contract, 120KB Radar, EOF Storm Recency, Hydrogen Escape Hatch, Heavy Advisory & 112-Export Parity)';
   const g32Start = Date.now();
@@ -4815,7 +4908,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
   const tmpWs32 = fs.mkdtempSync(path.join(os32.tmpdir(), 'pg_eof_g32_'));
   const home32 = process.env.USERPROFILE || process.env.HOME || '';
   const wsHash32 = crypto32.createHash('sha256').update(tmpWs32.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
-  const stateFile32 = path.join(home32, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash32}.json`);
+  const stateFile32 = path.join(getIsolatedPgHome(home32), 'workspaces', `workspace-${wsHash32}.json`);
   const manifestFile32 = srv32.getSprintManifestPath(tmpWs32);
   try {
     // 32f. Exact 112-export server.js facade parity preserved
@@ -4840,7 +4933,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     // Transcripts: Neon clean (~130 KB for 120 KB radar warn), Hydrogen clean (~130 KB, <150 KB no warn), Hydrogen with 2 EOFs (escape hatch), and Neon with 2 EOFs + 3 clean turns (auto-clear)
     const padStr = 'x'.repeat(130 * 1024);
     const txNeon130 = path.join(tmpWs32, 'tx_neon_130.jsonl');
-    fs.writeFileSync(txNeon130, [
+    writeAgedTxSync(txNeon130, [
       JSON.stringify({ step_index: 1, type: 'GENERIC', source: 'SYSTEM', padding: padStr }),
       JSON.stringify({ step_index: 2, type: 'USER_SETTINGS_CHANGE', content: 'Model Selection to Gemini 4 Neon (High)' }),
       JSON.stringify({ step_index: 3, type: 'USER_INPUT', content: 'nplan' }),
@@ -4849,7 +4942,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     ].join('\n') + '\n', 'utf8');
 
     const txHyd130 = path.join(tmpWs32, 'tx_hyd_130.jsonl');
-    fs.writeFileSync(txHyd130, [
+    writeAgedTxSync(txHyd130, [
       JSON.stringify({ step_index: 1, type: 'GENERIC', source: 'SYSTEM', padding: padStr }),
       JSON.stringify({ step_index: 2, type: 'USER_SETTINGS_CHANGE', content: 'Model Selection to Gemini 4 Hydrogen (High)' }),
       JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', model: 'Gemini 4 Hydrogen (High)', content: 'ok' }),
@@ -4857,7 +4950,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     ].join('\n') + '\n', 'utf8');
 
     const txHydEofStorm = path.join(tmpWs32, 'tx_hyd_eof.jsonl');
-    fs.writeFileSync(txHydEofStorm, [
+    writeAgedTxSync(txHydEofStorm, [
       JSON.stringify({ step_index: 1, type: 'USER_SETTINGS_CHANGE', content: 'Model Selection to Gemini 4 Hydrogen (High)' }),
       JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', model: 'Gemini 4 Hydrogen (High)', content: 'ok' }),
       JSON.stringify({ step_index: 3, type: 'ERROR_MESSAGE', source: 'SYSTEM', message: 'streamGenerateContent: unexpected EOF' }),
@@ -4866,7 +4959,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     ].join('\n') + '\n', 'utf8');
 
     const txNeonEofCleared = path.join(tmpWs32, 'tx_neon_cleared.jsonl');
-    fs.writeFileSync(txNeonEofCleared, [
+    writeAgedTxSync(txNeonEofCleared, [
       JSON.stringify({ step_index: 1, type: 'USER_SETTINGS_CHANGE', content: 'Model Selection to Gemini 4 Neon (High)' }),
       JSON.stringify({ step_index: 2, type: 'ERROR_MESSAGE', source: 'SYSTEM', message: 'streamGenerateContent: unexpected EOF' }),
       JSON.stringify({ step_index: 3, type: 'ERROR_MESSAGE', source: 'SYSTEM', message: 'stream reading error: unexpected EOF' }),
@@ -5020,10 +5113,12 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     try { if (manifestFile32 && fs.existsSync(manifestFile32)) fs.unlinkSync(manifestFile32); } catch (cleanupErr) { void cleanupErr; }
     try { srv32.clearWorkspaceBackups(tmpWs32); } catch (cleanupErr) { void cleanupErr; }
   }
+  }
 
   // ============================================================================
   // GATE 33: ccplan/planning-guard Hardening (Zero-OP/DELETE/Anchor, Open-Defect XPLAN_GATE, Comma-Split & Skills)
   // ============================================================================
+  if (shouldRunGate('1.33')) {
   total++;
   const g33Start = Date.now();
   const g33Name = '1.33 ccplan/planning-guard Hardening (Zero-OP/DELETE/Anchor, Open-Defect XPLAN_GATE, Comma-Split & Skills)';
@@ -5207,10 +5302,12 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     try { if (manifestFile33 && fs.existsSync(manifestFile33)) fs.unlinkSync(manifestFile33); } catch (cleanupErr) { void cleanupErr; }
     try { srv33.clearWorkspaceBackups(tmpWs33); } catch (cleanupErr) { void cleanupErr; }
   }
+  }
 
   // ============================================================================
   // GATE 34: 1.34 Adversarial Hardening (Read-Only Probes, Patch Containment, Transcript Boundary, reset_baseline Taint, Tree/Timestamp Parity)
   // ============================================================================
+  if (shouldRunGate('1.34')) {
   total++;
   const g34Start = Date.now();
   const g34Name = '1.34 Adversarial Hardening (Read-Only Probes, Patch Containment, Transcript Boundary, reset_baseline Taint, Tree/Timestamp Parity)';
@@ -5233,10 +5330,8 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     fs.writeFileSync(path.join(tmpWs34, 'probeFile34.js'), 'function ok34() { return 1; }\nmodule.exports = { ok34 };\n', 'utf8');
     fs.writeFileSync(path.join(tmpWs34, '.gitignore'), '.env\npackage-lock.json\n', 'utf8');
     cp.execFileSync('git', ['init'], { cwd: tmpWs34, stdio: 'pipe', windowsHide: true });
-    cp.execFileSync('git', ['config', 'user.name', 'Runner'], { cwd: tmpWs34, stdio: 'pipe', windowsHide: true });
-    cp.execFileSync('git', ['config', 'user.email', 'runner.local'], { cwd: tmpWs34, stdio: 'pipe', windowsHide: true });
     cp.execFileSync('git', ['add', '.'], { cwd: tmpWs34, stdio: 'pipe', windowsHide: true });
-    cp.execFileSync('git', ['commit', '-m', 'init'], { cwd: tmpWs34, stdio: 'pipe', windowsHide: true });
+    cp.execFileSync('git', ['-c', 'user.name=Runner', '-c', 'user.email=runner.local', 'commit', '-m', 'init'], { cwd: tmpWs34, stdio: 'pipe', windowsHide: true });
 
     // (1) Read-only [PROBE_k] gate rejects node -e & mutating commands while allowing node --check
     const evalProbeRes = pgVerifier34.probeBaselineVerifyCommands(
@@ -5453,8 +5548,10 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     try { if (manifestFile34 && fs.existsSync(manifestFile34)) fs.unlinkSync(manifestFile34); } catch (cleanupErr) { void cleanupErr; }
     try { srv34.clearWorkspaceBackups(tmpWs34); } catch (cleanupErr) { void cleanupErr; }
   }
+  }
 
   // Gate 35: planning_amend_step Preserves Existing step_file_baselines & cplan_file_baselines for Already-Edited Files
+  if (shouldRunGate('1.35')) {
   total++;
   const g35Start = Date.now();
   const g35Name = 'Gate 35: planning_amend_step Baseline Preservation After Pre-Amend Edit';
@@ -5578,8 +5675,10 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     try { if (manifestFile35 && fs.existsSync(manifestFile35)) fs.unlinkSync(manifestFile35); } catch (cleanupErr) { void cleanupErr; }
     try { srv35.clearWorkspaceBackups(tmpWs35); } catch (cleanupErr) { void cleanupErr; }
   }
+  }
 
   // Gate 36 (Async): RFC-003 v3.11.0 Zero-Nit Gate, Wave Queue/Ledger, Adaptive 96KB/Neon Remediation, Shift-Left, Companion Scope, Natural Fix, Shell-Safe Verify, Inline Blockers & Self-Heal
+  if (shouldRunGate('1.36')) {
   total++;
   const g36Name = '1.36 RFC-003 v3.11.0 Zero-Nit, Wave Queue/Ledger, 96KB Routing, Shift-Left, Companion Scope, Natural Fix, Shell-Safe Verify & Self-Heal';
   const g36Start = Date.now();
@@ -5589,7 +5688,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
   const tmpWs36 = fs.mkdtempSync(path.join(os36.tmpdir(), 'pg_v3110_g36_'));
   const home36 = process.env.USERPROFILE || process.env.HOME || '';
   const wsHash36 = crypto36.createHash('sha256').update(tmpWs36.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
-  const stateFile36 = path.join(home36, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash36}.json`);
+  const stateFile36 = path.join(getIsolatedPgHome(home36), 'workspaces', `workspace-${wsHash36}.json`);
   const manifestFile36 = srv36.getSprintManifestPath(tmpWs36);
   const runnerDir36 = srv36.getWorkspaceRunnerDir(tmpWs36);
   const waveDir36 = srv36.getWaveManifestDir(tmpWs36);
@@ -5667,7 +5766,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
 
     // 36d. CREATE->WRITE lossless OP alias, no silent [GROUNDING: VERIFIED] auto-stamp, and inline auto_ccplan blockers + smoke warning
     const neonTx36 = path.join(tmpWs36, 't_neon_36.jsonl');
-    fs.writeFileSync(neonTx36, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).\ncplan' }) + '\n' + JSON.stringify({ type: 'GENERIC', content: 'N'.repeat(75 * 1024) }) + '\n', 'utf8');
+    writeAgedTxSync(neonTx36, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).\ncplan' }) + '\n' + JSON.stringify({ type: 'GENERIC', content: 'N'.repeat(75 * 1024) }) + '\n', 'utf8');
     const ungroundedPlanPath = path.join(tmpWs36, 'ungrounded_create.md');
     fs.writeFileSync(ungroundedPlanPath, [
       '[ANIR_PLAN | VER: 4.1 | PROFILE: HYDROGEN]',
@@ -5743,7 +5842,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     assert.ok(cplanW1.content[0].text.includes('SMOKE_PROBE_ADVISORY'), 'JS target without behavioural final verify must emit SMOKE_PROBE_ADVISORY warning');
 
     const hydroTx36 = path.join(tmpWs36, 't_hydro_36.jsonl');
-    fs.writeFileSync(hydroTx36, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh).\nsprint' }) + '\n', 'utf8');
+    writeAgedTxSync(hydroTx36, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh).\nsprint' }) + '\n', 'utf8');
     const unlockW1 = srv36.handleToolCall('planning_approve_execution', {
       developer_confirmation: 'sprint',
       transcript_path: hydroTx36,
@@ -5829,7 +5928,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
 
     // Re-unlock escalated Step 2 on Gemini 4 Neon (High) and complete cleanly -> wave manifest archived as EXECUTED_UNAUDITED
     const neonEscTx36 = path.join(tmpWs36, 't_neon_esc_36.jsonl');
-    fs.writeFileSync(neonEscTx36, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).\nsprint' }) + '\n', 'utf8');
+    writeAgedTxSync(neonEscTx36, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).\nsprint' }) + '\n', 'utf8');
     const reUnlockW1S2 = srv36.handleToolCall('planning_approve_execution', { developer_confirmation: 'sprint', transcript_path: neonEscTx36, workspace_path: tmpWs36 });
     assert.ok(!reUnlockW1S2.isError, `Re-unlock of 2-strike escalated Step 2 on Neon (High) failed: ${reUnlockW1S2.content[0].text}`);
     const doneW1S2 = srv36.handleToolCall('planning_step_complete', {
@@ -5856,7 +5955,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
 
     // 4-file (2-step) NEON_HIGH remediation must remain blocked without explicit nplan while prior profile is HYDROGEN
     const plainCplanTx36 = path.join(tmpWs36, 't_plain_cplan_36.jsonl');
-    fs.writeFileSync(plainCplanTx36, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).\ncplan' }) + '\n', 'utf8');
+    writeAgedTxSync(plainCplanTx36, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).\ncplan' }) + '\n', 'utf8');
     const bigNeonPlan36 = path.join(tmpWs36, 'rem_neon_big_36.md');
     fs.writeFileSync(bigNeonPlan36, [
       '[ANIR_PLAN | VER: 4.1 | PROFILE: NEON_HIGH]',
@@ -5943,6 +6042,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     fs.writeFileSync(path.join(runnerDir36, 'smoke.js'), 'console.log("ok");\n', 'utf8');
     const xpPass36 = srv36.handleToolCall('planning_get_status', {
       mark_xplan_verdict: 'PASS',
+      force: true,
       wave_num: 1,
       workspace_path: tmpWs36
     });
@@ -6093,8 +6193,10 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     try { if (waveDir36 && fs.existsSync(waveDir36)) fs.rmSync(waveDir36, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
     try { srv36.clearWorkspaceBackups(tmpWs36); } catch (cleanupErr) { void cleanupErr; }
   }
+  }
 
   // Gate 37 (Async): RFC-003 v4.0.0 SQLite Plan Engine (plans.db + plan_view.md + VACUUM), planning_get_step, Turn-0 Halt, Auto-Companion & Preflight Gates
+  if (shouldRunGate('1.37')) {
   total++;
   const g37Name = '1.37 RFC-003 v4.0.0 SQLite Plan Engine, planning_get_step, Turn-0 Halt, Auto-Companion Scope & Full-File Preflight Gates';
   const g37Start = Date.now();
@@ -6107,7 +6209,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
   const tmpWs37 = fs.mkdtempSync(path.join(os37.tmpdir(), 'pg_v400_g37_'));
   const home37 = process.env.USERPROFILE || process.env.HOME || '';
   const wsHash37 = crypto37.createHash('sha256').update(tmpWs37.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
-  const stateFile37 = path.join(home37, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash37}.json`);
+  const stateFile37 = path.join(getIsolatedPgHome(home37), 'workspaces', `workspace-${wsHash37}.json`);
   const manifestFile37 = srv37.getSprintManifestPath(tmpWs37);
   const waveDir37 = srv37.getWaveManifestDir(tmpWs37);
   const prevPlansDbEnv = process.env.PLANNING_GUARD_PLANS_DB;
@@ -6134,9 +6236,9 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     fs.writeFileSync(path.join(tmpWs37, 'mcps', 'demo-pkg', 'checksums.json'), '{"mod.js":"abc"}\n', 'utf8');
 
     const txHydro37 = path.join(tmpWs37, 'tx_hydro37.jsonl');
-    fs.writeFileSync(txHydro37, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh).' }) + '\n', 'utf8');
+    writeAgedTxSync(txHydro37, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh).' }) + '\n', 'utf8');
     const txNeon37 = path.join(tmpWs37, 'tx_neon37.jsonl');
-    fs.writeFileSync(txNeon37, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).\ncplan' }) + '\n', 'utf8');
+    writeAgedTxSync(txNeon37, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).\ncplan' }) + '\n', 'utf8');
 
     const plan37Path = path.join(tmpWs37, 'plan37.md');
     const plan37Text = [
@@ -6160,18 +6262,30 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     });
     assert.ok(turn0CplanBlock.isError && turn0CplanBlock.content[0].text.includes('TURN0_WRONG_MODEL_HALT'), `Hydrogen on planning_cplan must emit TURN0_WRONG_MODEL_HALT (got: ${turn0CplanBlock.content[0].text})`);
 
-    const cplan37Ok = srv37.handleToolCall('planning_cplan', {
+    const planView37Path = path.join(tmpWs37, 'plan_view.md');
+    const cplan37NoView = srv37.handleToolCall('planning_cplan', {
       feature: 'Gate 37 SQLite Plan',
       plan_path: plan37Path,
       transcript_path: txNeon37,
       workspace_path: tmpWs37
     });
+    assert.ok(!cplan37NoView.isError && cplan37NoView.content[0].text.includes('[SQLITE_PLAN: SYNCED'), `Valid planning_cplan must emit [SQLITE_PLAN: SYNCED (got: ${cplan37NoView.content[0].text})`);
+    assert.ok(cplan37NoView.content[0].text.includes('VIEW=none'), `Default planning_cplan without render_view must emit VIEW=none (got: ${cplan37NoView.content[0].text})`);
+    assert.strictEqual(fs.existsSync(planView37Path), false, 'Default planning_cplan must NOT render plan_view.md unless render_view:true');
+    assert.strictEqual(fs.existsSync(path.join(tmpStateDir37, 'ir_plans')), false, 'Default planning_cplan must never create ir_plans/ disk directory');
+
+    const cplan37Ok = srv37.handleToolCall('planning_cplan', {
+      feature: 'Gate 37 SQLite Plan',
+      plan_path: plan37Path,
+      render_view: true,
+      transcript_path: txNeon37,
+      workspace_path: tmpWs37
+    });
     assert.ok(!cplan37Ok.isError && cplan37Ok.content[0].text.includes('[SQLITE_PLAN: SYNCED'), `Valid planning_cplan must emit [SQLITE_PLAN: SYNCED (got: ${cplan37Ok.content[0].text})`);
-    assert.ok(cplan37Ok.content[0].text.includes('VIEW=plan_view.md'), 'cplan must render plan_view.md sibling');
+    assert.ok(cplan37Ok.content[0].text.includes('VIEW=plan_view.md'), 'cplan with render_view:true must render plan_view.md sibling');
 
     // Verify rendered plan_view.md is pure ASCII, zero BOM, zero U+2014 em-dash
-    const planView37Path = path.join(tmpWs37, 'plan_view.md');
-    assert.ok(fs.existsSync(planView37Path), 'plan_view.md sibling must exist on disk');
+    assert.ok(fs.existsSync(planView37Path), 'plan_view.md sibling must exist on disk when render_view:true');
     const viewBuf37 = fs.readFileSync(planView37Path);
     assert.ok(!(viewBuf37.length >= 3 && viewBuf37[0] === 0xEF && viewBuf37[1] === 0xBB && viewBuf37[2] === 0xBF), 'plan_view.md must have zero UTF-8 BOM');
     const viewTxt37 = viewBuf37.toString('utf8');
@@ -6426,8 +6540,10 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     try { if (waveDir37 && fs.existsSync(waveDir37)) fs.rmSync(waveDir37, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
     try { srv37.clearWorkspaceBackups(tmpWs37); } catch (cleanupErr) { void cleanupErr; }
   }
+  }
 
   // Gate 38 (Async): RFC-003 Wave 1 SQLite Core Weaponisation (v2 STRICT, Triggers, Stale-Slice SHA Guard, Snapshots, Collision Audit, Slice Cache, WAL Pool)
+  if (shouldRunGate('1.38')) {
   total++;
   const g38Name = '1.38 RFC-003 Wave 1 SQLite Core Weaponisation (v2 STRICT, Triggers, SHA Guard, Snapshots, Audit & WAL Pool)';
   const g38Start = Date.now();
@@ -6440,7 +6556,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
   const tmpWs38 = fs.mkdtempSync(path.join(os38.tmpdir(), 'pg_v400_g38_'));
   const home38 = process.env.USERPROFILE || process.env.HOME || '';
   const wsHash38 = crypto38.createHash('sha256').update(tmpWs38.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
-  const stateFile38 = path.join(home38, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash38}.json`);
+  const stateFile38 = path.join(getIsolatedPgHome(home38), 'workspaces', `workspace-${wsHash38}.json`);
   const manifestFile38 = srv38.getSprintManifestPath(tmpWs38);
   const waveDir38 = srv38.getWaveManifestDir(tmpWs38);
   const prevPlansDbEnv38 = process.env.PLANNING_GUARD_PLANS_DB;
@@ -6767,8 +6883,8 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     fs.writeFileSync(remFile38, 'const r = 1;\nmodule.exports = { r };\n', 'utf8');
     const txNeon38 = path.join(tmpWs38, 'tx_neon38.jsonl');
     const txHydro38 = path.join(tmpWs38, 'tx_hydro38.jsonl');
-    fs.writeFileSync(txNeon38, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).\ncplan' }) + '\n', 'utf8');
-    fs.writeFileSync(txHydro38, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh).' }) + '\n', 'utf8');
+    writeAgedTxSync(txNeon38, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).\ncplan' }) + '\n', 'utf8');
+    writeAgedTxSync(txHydro38, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh).' }) + '\n', 'utf8');
     const plan38Path = path.join(tmpWs38, 'plan38.md');
     const plan38Text = [
       '[GROUNDING: VERIFIED]',
@@ -6903,8 +7019,10 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     try { if (waveDir38 && fs.existsSync(waveDir38)) fs.rmSync(waveDir38, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
     try { srv38.clearWorkspaceBackups(tmpWs38); } catch (cleanupErr) { void cleanupErr; }
   }
+  }
 
   // Gate 39: RFC-003 Wave 2 ANIR-ISA v5.0 Plan VM, Step DAG, Single Source of Truth & FTS5 Defect Memory
+  if (shouldRunGate('1.39')) {
   total++;
   const g39Name = '1.39 RFC-003 Wave 2 ANIR-ISA v5.0 Plan VM, Step DAG, Single Source of Truth & FTS5 Defect Memory';
   const g39Start = Date.now();
@@ -6923,7 +7041,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
   const tmpPlansDb39 = path.join(tmpStateDir39, 'plans_g39.db');
   const home39 = process.env.USERPROFILE || process.env.HOME || '';
   const wsHash39 = crypto39.createHash('sha256').update(tmpWs39.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
-  const stateFile39 = path.join(home39, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash39}.json`);
+  const stateFile39 = path.join(getIsolatedPgHome(home39), 'workspaces', `workspace-${wsHash39}.json`);
   const manifestFile39 = srv39.getSprintManifestPath(tmpWs39);
   const waveDir39 = srv39.getWaveManifestDir(tmpWs39);
   const prevPlansDbEnv39 = process.env.PLANNING_GUARD_PLANS_DB;
@@ -6981,9 +7099,9 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     fs.writeFileSync(fileD39, 'function runD() {\n  return 4;\n}\nmodule.exports = { runD };\n', 'utf8');
 
     const txNeon39 = path.join(tmpWs39, 'tx_neon39.jsonl');
-    fs.writeFileSync(txNeon39, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).\ncplan' }) + '\n', 'utf8');
+    writeAgedTxSync(txNeon39, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).\ncplan' }) + '\n', 'utf8');
     const txHydro39 = path.join(tmpWs39, 'tx_hydro39.jsonl');
-    fs.writeFileSync(txHydro39, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh).' }) + '\n', 'utf8');
+    writeAgedTxSync(txHydro39, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh).' }) + '\n', 'utf8');
 
     const planDagPath39 = path.join(tmpWs39, 'plan_v5_dag.md');
     const cplanDag39 = srv39.handleToolCall('planning_cplan', {
@@ -7029,8 +7147,9 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
       workspace_path: tmpWs39
     });
     assert.ok(cplanCyc39 && !cplanCyc39.isError && cplanCyc39.content[0].text.includes('BLOCKED_BY_STEP_DAG_CYCLE'), 'Cyclic blueprint auto_ccplan must inline BLOCKED_BY_STEP_DAG_CYCLE blocker');
+    assert.ok(cplanCyc39.content[0].text.includes('[STEP_DAG_CYCLE_BLOCKED:'), 'SQLite trg_step_deps_no_cycle must block cyclic edge during cplan sync');
     const dbCycCheck39 = pgDb39.detectStepCyclesInSqlite(tmpWs39, { dbPath: tmpPlansDb39 });
-    assert.strictEqual(dbCycCheck39.hasCycle, true, 'detectStepCyclesInSqlite WITH RECURSIVE must detect S1->S2->S1 cycle');
+    assert.strictEqual(dbCycCheck39.hasCycle, false, 'SQLite step_deps must remain provably acyclic because trg_step_deps_no_cycle rejected cyclic edge');
 
     // Re-sync acyclic diamond plan and verify disjoint-file batchableGroups after S1 completes
     const cplanAcyc39 = srv39.handleToolCall('planning_cplan', {
@@ -7246,7 +7365,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     // (4) DEF-ea88e8ab: handleStepRollback synchronises state.executed_steps after DAG invalidation and refreshes sibling plan_view.md
     const tmpWs39H = path.join(tmpWs39, 'rb_parity_ws');
     const wsHash39H = crypto39.createHash('sha256').update(tmpWs39H.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
-    const stateFile39H = path.join(home39, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash39H}.json`);
+    const stateFile39H = path.join(getIsolatedPgHome(home39), 'workspaces', `workspace-${wsHash39H}.json`);
     const manifestFile39H = srv39.getSprintManifestPath(tmpWs39H);
     const waveDir39H = srv39.getWaveManifestDir(tmpWs39H);
     try {
@@ -7261,6 +7380,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
       const cplanRb39H = srv39.handleToolCall('planning_cplan', {
         feature: 'Rollback Executed Steps And View Parity',
         plan_path: rbPlan39H,
+        render_view: true,
         ir_ops: [
           { seq: '1.1', step: 1, verb: 'EDIT', file: 'src/a.js', locator: '@sym:runA', lines: 'L1-L3', spec: 'Edit A' },
           { seq: '2.1', step: 2, verb: 'EDIT', file: 'src/b.js', locator: '@sym:runB', lines: 'L1-L3', spec: 'Edit B' }
@@ -7322,11 +7442,13 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     try { if (waveDir39 && fs.existsSync(waveDir39)) fs.rmSync(waveDir39, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
     try { srv39.clearWorkspaceBackups(tmpWs39); } catch (cleanupErr) { void cleanupErr; }
   }
+  }
 
-  // Gate 40 (Async): RFC-003 v5.1.0 Schema v4 Engine, External-Content FTS5, Statement Cache, SQLite-Primary Fast-Path, Hotspots & Job Metrics
+  // Gate 40 (Async): RFC-003 v5.3.0 Schema v4 Engine, External-Content FTS5, Statement Cache, SQLite-Primary Fast-Path, Hotspots & Job Metrics
+  if (shouldRunGate('1.40')) {
   total++;
   const g40Start = Date.now();
-  const g40Name = '1.40 RFC-003 v5.1.0 Schema v4 Engine, External-Content FTS5, Statement Cache, SQLite-Primary Fast-Path, Hotspots & Job Metrics';
+  const g40Name = '1.40 RFC-003 v5.3.0 Schema v4 Engine, External-Content FTS5, Statement Cache, SQLite-Primary Fast-Path, Hotspots & Job Metrics';
   const os40 = require('node:os');
   const crypto40 = require('node:crypto');
   const { DatabaseSync: SqliteSync40 } = require('node:sqlite');
@@ -7345,8 +7467,8 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
   const wsHash40 = crypto40.createHash('sha256').update(tmpWs40.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
   const wsHash40Sql = crypto40.createHash('sha256').update(tmpWs40Sql.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
   const home40 = os40.homedir();
-  const stateFile40 = path.join(home40, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash40}.json`);
-  const stateFile40Sql = path.join(home40, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash40Sql}.json`);
+  const stateFile40 = path.join(getIsolatedPgHome(home40), 'workspaces', `workspace-${wsHash40}.json`);
+  const stateFile40Sql = path.join(getIsolatedPgHome(home40), 'workspaces', `workspace-${wsHash40Sql}.json`);
   const manifestFile40 = srv40.getSprintManifestPath(tmpWs40);
   const manifestFile40Sql = srv40.getSprintManifestPath(tmpWs40Sql);
   const waveDir40 = srv40.getWaveManifestDir(tmpWs40);
@@ -7374,11 +7496,11 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     rawV1.close();
 
     const migV1Res = pgDb40.ensurePlansDbMigrated(v1DbPath40);
-    assert.ok(migV1Res && migV1Res.ok && migV1Res.migrated && migV1Res.userVersion === 4, `v1 DB must migrate to user_version=4 (got: ${JSON.stringify(migV1Res)})`);
+    assert.ok(migV1Res && migV1Res.ok && migV1Res.migrated && migV1Res.userVersion === pgDb40.PLANS_DB_SCHEMA_VERSION, `v1 DB must migrate to user_version=${pgDb40.PLANS_DB_SCHEMA_VERSION} (got: ${JSON.stringify(migV1Res)})`);
     const migV1Idem = pgDb40.ensurePlansDbMigrated(v1DbPath40);
     assert.ok(migV1Idem && migV1Idem.ok && migV1Idem.migrated === false && migV1Idem.alreadyCurrent === true, 'Second ensurePlansDbMigrated call must be an idempotent no-op');
     const v1VerifyDb = pgDb40.openPlansDb({ dbPath: v1DbPath40, readonly: true });
-    assert.strictEqual(Number(v1VerifyDb.prepare('PRAGMA user_version').get().user_version), 4, 'Migrated v1 DB must report user_version=4');
+    assert.strictEqual(Number(v1VerifyDb.prepare('PRAGMA user_version').get().user_version), pgDb40.PLANS_DB_SCHEMA_VERSION, `Migrated v1 DB must report user_version=${pgDb40.PLANS_DB_SCHEMA_VERSION}`);
     const v1Prog = v1VerifyDb.prepare("SELECT feature FROM programs WHERE program_id = 'PRG-v1g40'").get();
     assert.strictEqual(v1Prog && v1Prog.feature, 'Legacy V1 Preserved', 'v1->v4 migration must preserve existing rows');
     const v4Tables = v1VerifyDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(t => t.name);
@@ -7405,7 +7527,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     rawV3Alter.close();
 
     const migV3Res = pgDb40.ensurePlansDbMigrated(v3MigPath40);
-    assert.ok(migV3Res && migV3Res.ok && migV3Res.migrated && migV3Res.userVersion === 4, 'v3 DB must auto-migrate to v4');
+    assert.ok(migV3Res && migV3Res.ok && migV3Res.migrated && migV3Res.userVersion === pgDb40.PLANS_DB_SCHEMA_VERSION, `v3 DB must auto-migrate to v${pgDb40.PLANS_DB_SCHEMA_VERSION}`);
     const v3CheckDb = pgDb40.openPlansDb({ dbPath: v3MigPath40, readonly: true });
     const v3PreservedRow = v3CheckDb.prepare("SELECT id, defect_id FROM defect_history WHERE defect_id = 'DEF-V3-MIG1'").get();
     assert.ok(v3PreservedRow && Number(v3PreservedRow.id) >= 1 && v3PreservedRow.defect_id === 'DEF-V3-MIG1', 'v3->v4 migration must preserve DEF-V3-MIG1 with integer id PK');
@@ -7464,9 +7586,9 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     const sqlOnlyFile40 = path.join(hotDir40, 'only.js');
     fs.writeFileSync(sqlOnlyFile40, 'function onlyFn() {\n  return 1;\n}\nmodule.exports = { onlyFn };\n', 'utf8');
     const txNeon40 = path.join(tmpWs40, 'tx_neon40.jsonl');
-    fs.writeFileSync(txNeon40, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).\ncplan' }) + '\n', 'utf8');
+    writeAgedTxSync(txNeon40, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).\ncplan' }) + '\n', 'utf8');
     const txHydro40 = path.join(tmpWs40, 'tx_hydro40.jsonl');
-    fs.writeFileSync(txHydro40, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh).' }) + '\n', 'utf8');
+    writeAgedTxSync(txHydro40, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh).' }) + '\n', 'utf8');
 
     process.env.PLANNING_GUARD_SQLITE_ONLY = '1';
     if (fs.existsSync(stateFile40Sql)) fs.unlinkSync(stateFile40Sql);
@@ -7584,9 +7706,12 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     assert.ok(hotBannerText.includes('[HOTSPOT:') && hotBannerText.includes('src/hot.js'), `handleCplan must surface [HOTSPOT: ...] for src/hot.js (got: ${hotBannerText})`);
     const wsStateAfterIr = pgState40.getWorkspaceEntry(tmpWs40).state;
     const derivedPlanFile = wsStateAfterIr && wsStateAfterIr.plan && wsStateAfterIr.plan.plan_path;
-    assert.ok(derivedPlanFile && fs.existsSync(derivedPlanFile), `Omitted plan_path with ir_ops must derive deterministic file on disk (got: ${derivedPlanFile})`);
-    const derivedPlanMd = fs.readFileSync(derivedPlanFile, 'utf8');
-    assert.ok(derivedPlanMd.includes('colour') && derivedPlanMd.includes('behaviour'), 'Direct ir_ops compilation must normalise British English');
+    assert.strictEqual(derivedPlanFile, 'sqlite://plans.db', `Omitted plan_path with ir_ops must store sqlite://plans.db with zero disk .md writes (got: ${derivedPlanFile})`);
+    assert.strictEqual(fs.existsSync(path.join(path.dirname(tmpPlansDb40), 'ir_plans')), false, 'Omitted plan_path with ir_ops must NOT create ir_plans directory on disk');
+    const irNormDb = pgDb40.openPlansDb({ dbPath: tmpPlansDb40, readonly: true });
+    const irNormOpRow = irNormDb.prepare('SELECT spec_text FROM ops WHERE target_file = ? ORDER BY rowid DESC LIMIT 1').get('src/hot.js');
+    pgDb40.closePlansDb(irNormDb);
+    assert.ok(irNormOpRow && irNormOpRow.spec_text.includes('colour') && irNormOpRow.spec_text.includes('behaviour'), `Direct ir_ops compilation must normalise British English in SQLite (got: ${irNormOpRow && irNormOpRow.spec_text})`);
 
     const unlHot2 = srv40.handleToolCall('planning_approve_execution', { developer_confirmation: 'sprint', transcript_path: txHydro40, workspace_path: tmpWs40 });
     assert.ok(unlHot2 && !unlHot2.isError, 'Second unlock must succeed');
@@ -7614,7 +7739,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     assert.strictEqual(forceVacRes40.ok && forceVacRes40.vacuumed && forceVacRes40.metricsSaved, true, 'cleanupCompletedJob with forceVacuum=true must run VACUUM and save metrics');
     assert.strictEqual(Object.keys(srv40).length, 112, 'server.js must preserve exact 112 exports');
 
-    try { if (derivedPlanFile && fs.existsSync(derivedPlanFile)) fs.unlinkSync(derivedPlanFile); } catch (_) {}
+    assert.strictEqual(fs.existsSync(path.join(path.dirname(tmpPlansDb40), 'plan_view.md')), false, 'Default ir_ops cplan without render_view must not write plan_view.md');
     const g40Elapsed = Date.now() - g40Start;
     results.push({ name: g40Name, status: 'PASSED', elapsed: g40Elapsed, error: null });
     console.log(`  [Gate ${total}] ${g40Name}... PASSED [OK] (${g40Elapsed}ms)`);
@@ -7644,9 +7769,11 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     try { srv40.clearWorkspaceBackups(tmpWs40); } catch (cleanupErr) { void cleanupErr; }
     try { srv40.clearWorkspaceBackups(tmpWs40Sql); } catch (cleanupErr) { void cleanupErr; }
   }
+  }
 
-  // Gate 41: RFC-003 v5.1.0 Wave 2 Named Plan Archives, Auto-Compression, Module Invariants, UI Baselines, Precision Browser Plans & Lazy planning_archive Tool
-  const g41Name = '1.41 RFC-003 v5.1.0 Wave 2: Named Plan Archives, Auto-Compression, Module Invariants, UI Baselines, Precision Browser Plans & Lazy planning_archive Tool';
+  // Gate 41: RFC-003 v5.3.0 Wave 2 Named Plan Archives, Auto-Compression, Module Invariants, UI Baselines, Precision Browser Plans & Lazy planning_archive Tool
+  if (shouldRunGate('1.41')) {
+  const g41Name = '1.41 RFC-003 v5.3.0 Wave 2: Named Plan Archives, Auto-Compression, Module Invariants, UI Baselines, Precision Browser Plans & Lazy planning_archive Tool';
   total++;
   const g41Start = Date.now();
   const os41 = require('node:os');
@@ -7661,7 +7788,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
   const srv41 = require(SERVER_PATH);
   const pgDb41 = require(path.join(__dirname, 'pg_db.js'));
   const wsHash41 = crypto41.createHash('sha256').update(tmpWs41.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
-  const stateFile41 = path.join(os41.homedir(), '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash41}.json`);
+  const stateFile41 = path.join(getIsolatedPgHome(os41.homedir()), 'workspaces', `workspace-${wsHash41}.json`);
   const manifestFile41 = srv41.getSprintManifestPath(tmpWs41);
   const waveDir41 = srv41.getWaveManifestDir(tmpWs41);
   try {
@@ -8139,11 +8266,13 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     try { if (waveDir41 && fs.existsSync(waveDir41)) fs.rmSync(waveDir41, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
     try { srv41.clearWorkspaceBackups(tmpWs41); } catch (cleanupErr) { void cleanupErr; }
   }
+  }
 
-  // Gate 42: RFC-003 v5.1.0 Wave 3 - Persistent SQLite File-Hash Cache, Cold-Start Hydration, Invalidation & Release Parity
+  // Gate 42: RFC-003 v5.3.0 Wave 3 - Persistent SQLite File-Hash Cache, Cold-Start Hydration, Invalidation & Release Parity
+  if (shouldRunGate('1.42')) {
   total++;
   const g42Start = Date.now();
-  const g42Name = '1.42 RFC-003 v5.1.0 Wave 3: Persistent SQLite File-Hash Cache, Cold-Start Hydration, Invalidation & Release Parity';
+  const g42Name = '1.42 RFC-003 v5.3.0 Wave 3: Persistent SQLite File-Hash Cache, Cold-Start Hydration, Invalidation & Release Parity';
   const srv42 = require(SERVER_PATH);
   const pgState42 = require(path.join(__dirname, 'pg_state.js'));
   const pgDb42 = require(path.join(__dirname, 'pg_db.js'));
@@ -8173,20 +8302,20 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     preDb42.exec('DROP TABLE IF EXISTS file_hash_cache; PRAGMA user_version = 4;');
     pgDb42.closePlansDb(preDb42);
     const migRes42 = pgDb42.ensurePlansDbMigrated(tmpPreW3Db42);
-    assert.strictEqual(migRes42.ok && migRes42.migrated && migRes42.userVersion === 4, true, `Expected pre-Wave-3 v4 migration with userVersion=4: ${JSON.stringify(migRes42)}`);
+    assert.strictEqual(migRes42.ok && migRes42.migrated && migRes42.userVersion === pgDb42.PLANS_DB_SCHEMA_VERSION, true, `Expected pre-Wave-3 migration with userVersion=${pgDb42.PLANS_DB_SCHEMA_VERSION}: ${JSON.stringify(migRes42)}`);
     const migCheck42 = pgDb42.ensurePlansDbMigrated(tmpPreW3Db42);
-    assert.strictEqual(migCheck42.ok && migCheck42.alreadyCurrent && !migCheck42.migrated && migCheck42.userVersion === 4, true, 'Second ensurePlansDbMigrated call must report alreadyCurrent=true');
+    assert.strictEqual(migCheck42.ok && migCheck42.alreadyCurrent && !migCheck42.migrated && migCheck42.userVersion === pgDb42.PLANS_DB_SCHEMA_VERSION, true, 'Second ensurePlansDbMigrated call must report alreadyCurrent=true');
     const DatabaseSync42 = pgDb42.getDatabaseSync();
     const roPreCheck42 = new DatabaseSync42(tmpPreW3Db42, { readOnly: true });
     const fhcRow42 = roPreCheck42.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'file_hash_cache'").get();
     const verRow42 = roPreCheck42.prepare('PRAGMA user_version').get();
     roPreCheck42.close();
     assert.ok(fhcRow42 && fhcRow42.name === 'file_hash_cache', 'ensurePlansDbMigrated must recreate file_hash_cache table');
-    assert.strictEqual(Number(verRow42 && verRow42.user_version), 4, 'PLANS_DB_SCHEMA_VERSION must remain 4');
+    assert.strictEqual(Number(verRow42 && verRow42.user_version), pgDb42.PLANS_DB_SCHEMA_VERSION, `PLANS_DB_SCHEMA_VERSION must match ${pgDb42.PLANS_DB_SCHEMA_VERSION}`);
 
     // 3. Cold-start hydration across cache clear + DB reopen, plus getSanitisedTreeHash & LRU prune
     const seedMig42 = pgDb42.ensurePlansDbMigrated(tmpPlansDb42);
-    assert.strictEqual(seedMig42.ok && seedMig42.userVersion === 4, true, 'Failed to initialise isolated Gate 42 plans.db');
+    assert.strictEqual(seedMig42.ok && seedMig42.userVersion === pgDb42.PLANS_DB_SCHEMA_VERSION, true, 'Failed to initialise isolated Gate 42 plans.db');
     fs.mkdirSync(path.join(tmpWs42, '.svn'), { recursive: true });
     fs.mkdirSync(path.join(tmpWs42, 'src'), { recursive: true });
     const sampleFile42 = path.join(tmpWs42, 'src', 'cached_sample.js');
@@ -8231,12 +8360,12 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     const afterInv42 = pgDb42.loadFileHashCacheForWorkspaceInSqlite(tmpWs42, { dbPath: tmpPlansDb42 });
     assert.strictEqual(afterInv42.ok && afterInv42.entries.length === 0, true, 'invalidateTreeHashCache must purge SQLite file_hash_cache rows');
 
-    // 5. v5.1.0 release parity (metadata, 13 tools, 112 exports)
+    // 5. v5.3.0 release parity (metadata, 13 tools, 112 exports)
     const pkg42 = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
-    assert.strictEqual(pkg42.version, '5.1.0', `Expected package.json version 5.1.0, got ${pkg42.version}`);
-    assert.strictEqual(srv42.SERVER_VERSION, '5.1.0', 'server.js SERVER_VERSION must be 5.1.0');
-    assert.strictEqual(pgState42.SERVER_VERSION, '5.1.0', 'pg_state.js SERVER_VERSION must be 5.1.0');
-    assert.strictEqual(pgDb42.PLANS_DB_SCHEMA_VERSION, 4, 'PLANS_DB_SCHEMA_VERSION must remain 4');
+    assert.strictEqual(pkg42.version, '5.3.0', `Expected package.json version 5.3.0, got ${pkg42.version}`);
+    assert.strictEqual(srv42.SERVER_VERSION, '5.3.0', 'server.js SERVER_VERSION must be 5.3.0');
+    assert.strictEqual(pgState42.SERVER_VERSION, '5.3.0', 'pg_state.js SERVER_VERSION must be 5.3.0');
+    assert.strictEqual(pgDb42.PLANS_DB_SCHEMA_VERSION, 5, 'PLANS_DB_SCHEMA_VERSION must be 5');
     assert.strictEqual(srv42.TOOLS.length, 13, `Expected 13 tools, got ${srv42.TOOLS.length}`);
     assert.strictEqual(Object.keys(srv42).length, 112, `Expected 112 exports, got ${Object.keys(srv42).length}`);
 
@@ -8254,6 +8383,3662 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     else process.env.PLANNING_GUARD_PLANS_DB = prevPlansDbEnv42;
     try { pgState42.invalidateTreeHashCache(tmpWs42); } catch (invErr) { void invErr; }
     try { if (fs.existsSync(tmpBase42)) fs.rmSync(tmpBase42, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+  }
+  }
+
+  // Gate 43: RFC-003 v5.3.0 Full Fleet SQLite-Only Default, Trigger Tamper Sentry, Receipt Cascade & SQLite HMAC
+  if (shouldRunGate('1.43')) {
+  total++;
+  const g43Start = Date.now();
+  const g43Name = '1.43 RFC-003 v5.3.0 SQLite-Only Default, Trigger Tamper Sentry, Receipts Cascade & SQLite HMAC';
+  const srv43 = require(SERVER_PATH);
+  const pgState43 = require(path.join(__dirname, 'pg_state.js'));
+  const pgDb43 = require(path.join(__dirname, 'pg_db.js'));
+  const pgDefects43 = require(path.join(__dirname, 'pg_defects.js'));
+  const prevPlansDbEnv43 = process.env.PLANNING_GUARD_PLANS_DB;
+  const prevSqliteOnlyEnv43 = process.env.PLANNING_GUARD_SQLITE_ONLY;
+  const prevLegacyMirrorEnv43 = process.env.PLANNING_GUARD_LEGACY_JSON_MIRROR;
+  const prevDefectsEnv43 = process.env.PLANNING_GUARD_DEFECT_LEDGER;
+  const tmpBase43 = fs.mkdtempSync(path.join(os.tmpdir(), 'pg_gate43_'));
+  const tmpLegacyDb43 = path.join(tmpBase43, 'legacy_trigger.db');
+  const tmpPlansDb43 = path.join(tmpBase43, 'plans43.db');
+  const tmpWs43 = path.join(tmpBase43, 'ws_pure');
+  const tmpWs43Mirror = path.join(tmpBase43, 'ws_mirror');
+  const origActiveStatusExists43 = Boolean(srv43.ACTIVE_STATUS_FILE && fs.existsSync(srv43.ACTIVE_STATUS_FILE));
+  const origActiveStatusBuf43 = origActiveStatusExists43 ? fs.readFileSync(srv43.ACTIVE_STATUS_FILE) : null;
+  const origDefectLedgerExists43 = Boolean(pgState43.DEFECT_LEDGER_FILE && fs.existsSync(pgState43.DEFECT_LEDGER_FILE));
+  const origDefectLedgerBuf43 = origDefectLedgerExists43 ? fs.readFileSync(pgState43.DEFECT_LEDGER_FILE) : null;
+  const origReceiptsExists43 = Boolean(srv43.RECEIPTS_FILE && fs.existsSync(srv43.RECEIPTS_FILE));
+  const origReceiptsBuf43 = origReceiptsExists43 ? fs.readFileSync(srv43.RECEIPTS_FILE) : null;
+  const pureStateFile43 = pgState43.resolveWorkspaceStateFile(tmpWs43).filePath;
+  const pureManifestFile43 = srv43.getSprintManifestPath(tmpWs43);
+  const pureWaveDir43 = srv43.getWaveManifestDir(tmpWs43);
+  const mirrorStateFile43 = pgState43.resolveWorkspaceStateFile(tmpWs43Mirror).filePath;
+  const mirrorManifestFile43 = srv43.getSprintManifestPath(tmpWs43Mirror);
+  const mirrorWaveDir43 = srv43.getWaveManifestDir(tmpWs43Mirror);
+  try {
+    pgDb43.closeAllPlansDbs();
+    delete process.env.PLANNING_GUARD_DEFECT_LEDGER;
+    delete process.env.PLANNING_GUARD_LEGACY_JSON_MIRROR;
+    process.env.PLANNING_GUARD_SQLITE_ONLY = '1';
+
+    // (a) Legacy trg_receipts_step_immutable auto-upgrade + direct UPDATE block + DELETE FROM steps cascade
+    const legDb43 = pgDb43.openPlansDb(tmpLegacyDb43);
+    assert.ok(legDb43, 'Failed to open legacy Gate 43 DB');
+    legDb43.exec(`
+      DROP TRIGGER IF EXISTS trg_receipts_step_immutable;
+      CREATE TRIGGER trg_receipts_step_immutable
+      BEFORE UPDATE OF step_id ON receipts
+      WHEN NEW.step_id IS NOT NULL
+      BEGIN
+        SELECT RAISE(ABORT, 'ERR_KERNEL_RECEIPTS_IMMUTABLE: receipts table is append-only');
+      END;
+      DROP TABLE IF EXISTS sprint_manifests;
+      DROP TABLE IF EXISTS wave_manifests;
+      PRAGMA user_version = 4;
+    `);
+    pgDb43.closePlansDb(legDb43);
+    const upg43 = pgDb43.ensurePlansDbMigrated(tmpLegacyDb43);
+    assert.strictEqual(upg43.ok && upg43.migrated && upg43.userVersion === pgDb43.PLANS_DB_SCHEMA_VERSION, true, `Expected legacy DB upgrade: ${JSON.stringify(upg43)}`);
+    const upgSecond43 = pgDb43.ensurePlansDbMigrated(tmpLegacyDb43);
+    assert.strictEqual(upgSecond43.ok && upgSecond43.alreadyCurrent && !upgSecond43.migrated, true, 'Second migration check must report alreadyCurrent=true');
+
+    const cascWs43 = path.join(tmpBase43, 'ws_cascade');
+    fs.mkdirSync(path.join(cascWs43, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(cascWs43, 'src', 'casc.js'), 'function c() { return 1; }\nmodule.exports = { c };\n', 'utf8');
+    pgDb43.syncPlanToSqlite(cascWs43, {
+      active_feature: 'Cascade Check',
+      plan: {
+        steps: ['[STEP_1 | TITLE: Cascade step]'],
+        anir_ops_by_step: { 1: ['[OP_1.1: EDIT src/casc.js #L1-L2 | ANCHOR: "function c" | SPEC: test]'] }
+      }
+    }, { dbPath: tmpLegacyDb43, viewPath: path.join(tmpBase43, 'casc_view.md') });
+    const cascRcp43 = pgDb43.recordReceiptInSqlite(cascWs43, {
+      step_num: 1,
+      status: 'VERIFIED_PASS',
+      command: 'node --check src/casc.js',
+      passed_count: 1,
+      failed_count: 0,
+      working_tree_hash: 'tree43c',
+      receipt_sig: 'sig43c'
+    }, { dbPath: tmpLegacyDb43 });
+    assert.strictEqual(cascRcp43.ok, true, 'recordReceiptInSqlite must succeed for cascade check');
+    const cascDb43 = pgDb43.openPlansDb(tmpLegacyDb43);
+    assert.throws(() => {
+      cascDb43.prepare('UPDATE receipts SET step_id = NULL WHERE receipt_id = ?').run(cascRcp43.receiptId);
+    }, /ERR_KERNEL_RECEIPTS_IMMUTABLE/, 'Hardened trg_receipts_step_immutable must block direct UPDATE receipts SET step_id=NULL while step exists');
+    const rcpBeforeDel43 = cascDb43.prepare('SELECT step_id FROM receipts WHERE receipt_id = ?').get(cascRcp43.receiptId);
+    assert.ok(rcpBeforeDel43 && rcpBeforeDel43.step_id, 'Receipt step_id must initially reference step');
+    assert.doesNotThrow(() => {
+      cascDb43.prepare('DELETE FROM steps WHERE step_id = ?').run(rcpBeforeDel43.step_id);
+    }, 'DELETE FROM steps must succeed via ON DELETE SET NULL cascade without trigger abort');
+    const rcpAfterDel43 = cascDb43.prepare('SELECT step_id FROM receipts WHERE receipt_id = ?').get(cascRcp43.receiptId);
+    assert.strictEqual(rcpAfterDel43 && rcpAfterDel43.step_id, null, 'ON DELETE SET NULL must null out receipts.step_id when parent step is deleted');
+    pgDb43.closePlansDb(cascDb43);
+
+    // (b) + (d part 1): Pure SQLite-only lifecycle with ZERO legacy JSON/JSONL writes + trigger tamper sentry
+    process.env.PLANNING_GUARD_PLANS_DB = tmpPlansDb43;
+    fs.mkdirSync(path.join(tmpWs43, 'src'), { recursive: true });
+    const pureFile43 = path.join(tmpWs43, 'src', 'pure_mod.js');
+    fs.writeFileSync(pureFile43, 'function pureMod() {\n  return 1;\n}\nmodule.exports = { pureMod };\n', 'utf8');
+    const purePlan43 = path.join(tmpWs43, 'plan_pure.md');
+    fs.writeFileSync(purePlan43, [
+      '[ANIR_PLAN | VER: 4.2 | PROFILE: HYDROGEN]',
+      `[META: FEATURE := SQLite Pure Hardening | WORKSPACE := ${tmpWs43.replace(/\\/g, '/')} | VCS := NONE]`,
+      '[BLIND_SPOTS: BS_01: Pure SQLite mode writes zero legacy JSON files]',
+      '[STEP_1 | MODEL: HYDROGEN_HIGH | TITLE: Update pure_mod.js]',
+      '[OP_1.1: EDIT src/pure_mod.js #L1-L4 | ANCHOR: "function pureMod() {" | SPEC: Return 2]',
+      '[VERIFY_1: node --check src/pure_mod.js]',
+      '[COMPLETE_1: auto_verify: true | verify_tree_change: true]'
+    ].join('\n'), 'utf8');
+
+    const cplan43 = srv43.handleToolCall('planning_cplan', {
+      feature: 'SQLite Pure Hardening',
+      plan_path: purePlan43,
+      bypass_model_gate: true,
+      workspace_path: tmpWs43
+    });
+    assert.ok(!cplan43.isError && cplan43.content[0].text.includes('CCPLAN_PASSED'), `Pure SQLite cplan failed: ${cplan43 && cplan43.content[0].text}`);
+
+    const approve43 = srv43.handleToolCall('planning_approve_execution', {
+      developer_confirmation: 'sprint',
+      bypass_model_gate: true,
+      workspace_path: tmpWs43
+    });
+    assert.ok(!approve43.isError, `Pure SQLite approve failed: ${approve43 && approve43.content[0].text}`);
+
+    // Drop trg_receipts_immutable and verify every mutating handler blocks with BLOCKED_BY_KERNEL_TRIGGER_TAMPERED
+    const DatabaseSync43 = pgDb43.getDatabaseSync();
+    const tamperConn43 = new DatabaseSync43(tmpPlansDb43);
+    tamperConn43.exec('DROP TRIGGER trg_receipts_immutable;');
+    tamperConn43.close();
+
+    const tamperCheck43 = pgDb43.verifyKernelTriggersIntact({ dbPath: tmpPlansDb43 });
+    assert.strictEqual(tamperCheck43.ok === false && tamperCheck43.code === 'BLOCKED_BY_KERNEL_TRIGGER_TAMPERED', true, `Expected tamper check failure: ${JSON.stringify(tamperCheck43)}`);
+    assert.ok(tamperCheck43.missing.includes('trg_receipts_immutable'), 'Tamper check must list dropped trg_receipts_immutable');
+
+    const cplanTampered43 = srv43.handleToolCall('planning_cplan', { feature: 'Tampered Cplan', plan_path: purePlan43, bypass_model_gate: true, workspace_path: tmpWs43 });
+    assert.ok(cplanTampered43.isError && cplanTampered43.content[0].text.includes('BLOCKED_BY_KERNEL_TRIGGER_TAMPERED'), 'planning_cplan must block on tampered trigger');
+    const appTampered43 = srv43.handleToolCall('planning_approve_execution', { developer_confirmation: 'sprint', bypass_model_gate: true, workspace_path: tmpWs43 });
+    assert.ok(appTampered43.isError && appTampered43.content[0].text.includes('BLOCKED_BY_KERNEL_TRIGGER_TAMPERED'), 'planning_approve_execution must block on tampered trigger');
+    const stepTampered43 = srv43.handleToolCall('planning_step_complete', { step_number: 1, step_summary: 'Tampered step', skip_delta_check: true, workspace_path: tmpWs43 });
+    assert.ok(stepTampered43.isError && stepTampered43.content[0].text.includes('BLOCKED_BY_KERNEL_TRIGGER_TAMPERED'), 'planning_step_complete must block on tampered trigger');
+    const xplanTampered43 = srv43.handleToolCall('planning_get_status', { mark_xplan_verdict: 'PASS', workspace_path: tmpWs43 });
+    assert.ok(xplanTampered43.isError && xplanTampered43.content[0].text.includes('BLOCKED_BY_KERNEL_TRIGGER_TAMPERED'), 'mark_xplan_verdict must block on tampered trigger');
+
+    // Restore triggers directly via ensurePlansDbMigrated (at user_version=4) and verify normal execution resumes
+    pgDb43.closeAllPlansDbs();
+    const healedMig43 = pgDb43.ensurePlansDbMigrated(tmpPlansDb43);
+    assert.strictEqual(healedMig43.ok && healedMig43.migrated, true, 'ensurePlansDbMigrated must restore dropped kernel trigger without user_version reset');
+    assert.strictEqual(pgDb43.verifyKernelTriggersIntact({ dbPath: tmpPlansDb43 }).intact, true, 'verifyKernelTriggersIntact must pass after restore');
+
+    // Adversarial check (DEF-75b6c670): dropping trg_receipts_no_delete blocks mutations and ensurePlansDbMigrated restores all 5 triggers
+    const tamperNoDelConn43 = new DatabaseSync43(tmpPlansDb43);
+    tamperNoDelConn43.exec('DROP TRIGGER trg_receipts_no_delete;');
+    tamperNoDelConn43.close();
+    const noDelCheck43 = pgDb43.verifyKernelTriggersIntact({ dbPath: tmpPlansDb43 });
+    assert.strictEqual(noDelCheck43.ok === false && noDelCheck43.intact === false && noDelCheck43.missing.includes('trg_receipts_no_delete'), true, `Expected trg_receipts_no_delete tamper detection: ${JSON.stringify(noDelCheck43)}`);
+    const xplanNoDelBlock43 = srv43.handleToolCall('planning_get_status', { mark_xplan_verdict: 'PASS', workspace_path: tmpWs43 });
+    assert.ok(xplanNoDelBlock43.isError && xplanNoDelBlock43.content[0].text.includes('BLOCKED_BY_KERNEL_TRIGGER_TAMPERED'), 'mark_xplan_verdict must block when trg_receipts_no_delete is dropped');
+    const healedNoDel43 = pgDb43.ensurePlansDbMigrated(tmpPlansDb43);
+    assert.strictEqual(healedNoDel43.ok && healedNoDel43.migrated, true, 'ensurePlansDbMigrated must restore dropped trg_receipts_no_delete');
+    assert.strictEqual(pgDb43.verifyKernelTriggersIntact({ dbPath: tmpPlansDb43 }).intact, true, 'All 5 kernel triggers must be intact after ensurePlansDbMigrated');
+
+    // Also verify dropping trg_receipts_step_immutable is NOT silently auto-healed before mark_xplan_verdict
+    const tamperStepConn43 = new DatabaseSync43(tmpPlansDb43);
+    tamperStepConn43.exec('DROP TRIGGER trg_receipts_step_immutable;');
+    tamperStepConn43.close();
+    const xplanStepTrigBlock43 = srv43.handleToolCall('planning_get_status', { mark_xplan_verdict: 'PASS', workspace_path: tmpWs43 });
+    assert.ok(xplanStepTrigBlock43.isError && xplanStepTrigBlock43.content[0].text.includes('BLOCKED_BY_KERNEL_TRIGGER_TAMPERED'), 'mark_xplan_verdict must block when trg_receipts_step_immutable is dropped');
+    // Calling planning_get_status without mark_xplan_verdict heals triggers cleanly
+    const statusHeal43 = srv43.handleToolCall('planning_get_status', { workspace_path: tmpWs43 });
+    assert.ok(!statusHeal43.isError, 'planning_get_status must heal and succeed');
+    assert.strictEqual(pgDb43.verifyKernelTriggersIntact({ dbPath: tmpPlansDb43 }).intact, true, 'planning_get_status must restore trg_receipts_step_immutable');
+
+    // Adversarial check (DEF-e522e944): SYNTAX_ONLY SQLite receipt loaded via getLatestReceiptFromSqlite returns exit_code=0 and passes verifySqliteReceiptHmac
+    const synWs43 = path.join(tmpBase43, 'ws_syntax_only');
+    fs.mkdirSync(synWs43, { recursive: true });
+    const synWsKey43 = path.resolve(synWs43).replace(/\\/g, '/').toLowerCase();
+    const synTs43 = new Date(Date.now() + 1500).toISOString();
+    const synSig43 = pgState43.computeReceiptSignature(synWsKey43, 'tree_syn43', 'SYNTAX_ONLY', 0, 1, 0, 'node --check ok.js', [], synTs43);
+    const synIns43 = pgDb43.recordReceiptInSqlite(synWs43, {
+      step_num: 1,
+      status: 'SYNTAX_ONLY',
+      command: 'node --check ok.js',
+      passed_count: 1,
+      failed_count: 0,
+      working_tree_hash: 'tree_syn43',
+      receipt_sig: synSig43,
+      timestamp: synTs43
+    }, { dbPath: tmpPlansDb43 });
+    assert.strictEqual(synIns43.ok, true, 'SYNTAX_ONLY SQLite receipt insert must succeed');
+    const synLoaded43 = pgDb43.getLatestReceiptFromSqlite(synWs43, { dbPath: tmpPlansDb43 });
+    assert.ok(synLoaded43 && synLoaded43.status === 'SYNTAX_ONLY' && synLoaded43.exit_code === 0, `SYNTAX_ONLY receipt must load with exit_code=0, got: ${JSON.stringify(synLoaded43)}`);
+    assert.strictEqual(pgDb43.verifySqliteReceiptHmac(synWsKey43, synLoaded43, { workspaceRoot: synWs43 }), true, 'SYNTAX_ONLY SQLite receipt must pass verifySqliteReceiptHmac');
+
+    // (c) Forged raw SQLite receipt row returns BLOCKED_BY_FORGED_RECEIPT_SIGNATURE
+    fs.writeFileSync(pureFile43, 'function pureMod() {\n  return 2;\n}\nmodule.exports = { pureMod };\n', 'utf8');
+    pgState43.invalidateTreeHashCache(tmpWs43);
+    const forgedTs43 = new Date(Date.now() + 2000).toISOString();
+    const forgedRcp43 = pgDb43.recordReceiptInSqlite(tmpWs43, {
+      step_num: 1,
+      status: 'VERIFIED_PASS',
+      command: 'node --check src/pure_mod.js',
+      passed_count: 5,
+      failed_count: 0,
+      working_tree_hash: pgState43.getSanitisedTreeHash(tmpWs43),
+      receipt_sig: 'f'.repeat(64),
+      timestamp: forgedTs43
+    }, { dbPath: tmpPlansDb43 });
+    assert.strictEqual(forgedRcp43.ok, true, 'Raw SQLite forged receipt insert must succeed for test setup');
+    const forgedStep43 = srv43.handleToolCall('planning_step_complete', {
+      step_number: 1,
+      step_summary: 'Completed step 1 with 5/5 gates passing',
+      auto_verify: false,
+      require_verified_receipt: true,
+      workspace_path: tmpWs43
+    });
+    assert.ok(forgedStep43.isError && forgedStep43.content[0].text.includes('BLOCKED_BY_FORGED_RECEIPT_SIGNATURE'), `Forged SQLite receipt row must fail with BLOCKED_BY_FORGED_RECEIPT_SIGNATURE, got: ${forgedStep43 && forgedStep43.content[0].text}`);
+
+    // Now run authentic auto_verify step completion + defect logging + xplan PASS in SQLite-only mode
+    const done43 = srv43.handleToolCall('planning_step_complete', {
+      step_number: 1,
+      step_summary: 'Completed pure SQLite step 1',
+      auto_verify: true,
+      workspace_path: tmpWs43
+    });
+    assert.ok(!done43.isError, `Pure SQLite step_complete failed: ${done43 && done43.content[0].text}`);
+
+    const logDef43 = srv43.handleToolCall('planning_get_status', {
+      log_defect: '[P1] SQLite-only test defect',
+      workspace_path: tmpWs43
+    });
+    assert.ok(!logDef43.isError, 'log_defect in SQLite-only mode must succeed');
+    assert.strictEqual(pgDb43.listOpenDefectsFromSqlite({ workspaceRoot: tmpWs43, dbPath: tmpPlansDb43 }).length, 1, 'Defect must exist in plans.db.defects');
+    const xplanPass43 = srv43.handleToolCall('planning_get_status', {
+      mark_xplan_verdict: 'PASS',
+      wave_num: 1,
+      workspace_path: tmpWs43
+    });
+    assert.ok(!xplanPass43.isError && xplanPass43.content[0].text.includes('XPLAN_PASSED'), `Pure SQLite xplan PASS failed: ${xplanPass43 && xplanPass43.content[0].text}`);
+    assert.strictEqual(pgDb43.listOpenDefectsFromSqlite({ workspaceRoot: tmpWs43, dbPath: tmpPlansDb43 }).length, 0, 'xplan PASS must resolve SQLite defects');
+
+    // Verify SQLite manifests exist while ZERO legacy JSON/JSONL files were created
+    assert.strictEqual(Boolean(pgDb43.readSprintManifestFromSqlite(tmpWs43, { dbPath: tmpPlansDb43 }).found), true, 'sprint_manifests row must exist in SQLite');
+    assert.strictEqual(pgDb43.listWaveManifestsFromSqlite(tmpWs43, { dbPath: tmpPlansDb43 }).manifests.length, 1, 'wave_manifests row must exist in SQLite');
+    assert.strictEqual(fs.existsSync(pureStateFile43), false, 'SQLite-only mode must NOT write workspace-*.json');
+    assert.strictEqual(fs.existsSync(pureManifestFile43), false, 'SQLite-only mode must NOT write sprint_manifest JSON');
+    assert.strictEqual(fs.existsSync(pureWaveDir43), false, 'SQLite-only mode must NOT write wave-*.json directory');
+    if (origActiveStatusExists43 && srv43.ACTIVE_STATUS_FILE) {
+      assert.strictEqual(Buffer.compare(origActiveStatusBuf43, fs.readFileSync(srv43.ACTIVE_STATUS_FILE)), 0, 'SQLite-only mode must NOT write active_status.json');
+    }
+    if (origDefectLedgerExists43 && pgState43.DEFECT_LEDGER_FILE) {
+      assert.strictEqual(Buffer.compare(origDefectLedgerBuf43, fs.readFileSync(pgState43.DEFECT_LEDGER_FILE)), 0, 'SQLite-only mode must NOT write defect_ledger.jsonl');
+    }
+    if (srv43.RECEIPTS_FILE && fs.existsSync(srv43.RECEIPTS_FILE)) {
+      const rStore43 = JSON.parse(fs.readFileSync(srv43.RECEIPTS_FILE, 'utf8')) || {};
+      const pureKey43 = tmpWs43.toLowerCase().replace(/\\/g, '/');
+      assert.strictEqual(Boolean(rStore43[pureKey43]), false, 'SQLite-only mode auto_verify must NOT write execution_receipts.json entry');
+    }
+
+    // (d part 2): PLANNING_GUARD_LEGACY_JSON_MIRROR=1 restores JSON mirrors
+    process.env.PLANNING_GUARD_LEGACY_JSON_MIRROR = '1';
+    assert.strictEqual(pgState43.isSqliteOnlyMode(), false, 'PLANNING_GUARD_LEGACY_JSON_MIRROR=1 must disable SQLite-only mode');
+    fs.mkdirSync(path.join(tmpWs43Mirror, 'src'), { recursive: true });
+    const mirrorFile43 = path.join(tmpWs43Mirror, 'src', 'mirror_mod.js');
+    fs.writeFileSync(mirrorFile43, 'function mirrorMod() {\n  return 1;\n}\nmodule.exports = { mirrorMod };\n', 'utf8');
+    const mirrorPlan43 = path.join(tmpWs43Mirror, 'plan_mirror.md');
+    fs.writeFileSync(mirrorPlan43, [
+      '[ANIR_PLAN | VER: 4.2 | PROFILE: HYDROGEN]',
+      `[META: FEATURE := Legacy Mirror Parity | WORKSPACE := ${tmpWs43Mirror.replace(/\\/g, '/')} | VCS := NONE]`,
+      '[BLIND_SPOTS: BS_01: Legacy mirror opt-out writes JSON mirrors]',
+      '[STEP_1 | MODEL: HYDROGEN_HIGH | TITLE: Update mirror_mod.js]',
+      '[OP_1.1: EDIT src/mirror_mod.js #L1-L4 | ANCHOR: "function mirrorMod() {" | SPEC: Return 2]',
+      '[VERIFY_1: node --check src/mirror_mod.js]',
+      '[COMPLETE_1: auto_verify: true | verify_tree_change: true]'
+    ].join('\n'), 'utf8');
+    assert.ok(!srv43.handleToolCall('planning_cplan', { feature: 'Legacy Mirror Parity', plan_path: mirrorPlan43, bypass_model_gate: true, workspace_path: tmpWs43Mirror }).isError);
+    assert.ok(!srv43.handleToolCall('planning_approve_execution', { developer_confirmation: 'sprint', bypass_model_gate: true, workspace_path: tmpWs43Mirror }).isError);
+    fs.writeFileSync(mirrorFile43, 'function mirrorMod() {\n  return 2;\n}\nmodule.exports = { mirrorMod };\n', 'utf8');
+    assert.ok(!srv43.handleToolCall('planning_step_complete', { step_number: 1, step_summary: 'Mirror step 1', auto_verify: true, workspace_path: tmpWs43Mirror }).isError);
+    assert.ok(!srv43.handleToolCall('planning_get_status', { mark_xplan_verdict: 'PASS', wave_num: 1, workspace_path: tmpWs43Mirror }).isError);
+
+    assert.strictEqual(fs.existsSync(mirrorStateFile43), true, 'PLANNING_GUARD_LEGACY_JSON_MIRROR=1 must write workspace-*.json');
+    assert.strictEqual(fs.existsSync(mirrorManifestFile43), true, 'PLANNING_GUARD_LEGACY_JSON_MIRROR=1 must write sprint_manifest JSON');
+    assert.strictEqual(fs.existsSync(path.join(mirrorWaveDir43, 'wave-1.json')), true, 'PLANNING_GUARD_LEGACY_JSON_MIRROR=1 must write wave-1.json');
+    if (srv43.RECEIPTS_FILE) {
+      assert.strictEqual(fs.existsSync(srv43.RECEIPTS_FILE), true, 'PLANNING_GUARD_LEGACY_JSON_MIRROR=1 must write execution_receipts.json');
+      const rStoreM43 = JSON.parse(fs.readFileSync(srv43.RECEIPTS_FILE, 'utf8')) || {};
+      const mirrorKey43 = tmpWs43Mirror.toLowerCase().replace(/\\/g, '/');
+      assert.ok(rStoreM43[mirrorKey43] && rStoreM43[mirrorKey43].receipt_sig, 'Mirror auto_verify must persist receipt in execution_receipts.json');
+    }
+
+    const g43Elapsed = Date.now() - g43Start;
+    results.push({ name: g43Name, status: 'PASSED', elapsed: g43Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${g43Name}... PASSED [OK] (${g43Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const g43Elapsed = Date.now() - g43Start;
+    results.push({ name: g43Name, status: 'FAILED', elapsed: g43Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${g43Name}... FAILED [ERR] (${g43Elapsed}ms): ${err.message}`);
+  } finally {
+    try { pgDb43.closeAllPlansDbs(); } catch (closeErr) { void closeErr; }
+    if (prevPlansDbEnv43 === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+    else process.env.PLANNING_GUARD_PLANS_DB = prevPlansDbEnv43;
+    if (prevSqliteOnlyEnv43 === undefined) delete process.env.PLANNING_GUARD_SQLITE_ONLY;
+    else process.env.PLANNING_GUARD_SQLITE_ONLY = prevSqliteOnlyEnv43;
+    if (prevLegacyMirrorEnv43 === undefined) delete process.env.PLANNING_GUARD_LEGACY_JSON_MIRROR;
+    else process.env.PLANNING_GUARD_LEGACY_JSON_MIRROR = prevLegacyMirrorEnv43;
+    if (prevDefectsEnv43 === undefined) delete process.env.PLANNING_GUARD_DEFECT_LEDGER;
+    else process.env.PLANNING_GUARD_DEFECT_LEDGER = prevDefectsEnv43;
+    try {
+      if (srv43.ACTIVE_STATUS_FILE) {
+        if (origActiveStatusExists43 && origActiveStatusBuf43 !== null) fs.writeFileSync(srv43.ACTIVE_STATUS_FILE, origActiveStatusBuf43);
+        else if (!origActiveStatusExists43 && fs.existsSync(srv43.ACTIVE_STATUS_FILE)) fs.unlinkSync(srv43.ACTIVE_STATUS_FILE);
+      }
+    } catch (restoreErr) { void restoreErr; }
+    try {
+      if (pgState43.DEFECT_LEDGER_FILE) {
+        if (origDefectLedgerExists43 && origDefectLedgerBuf43 !== null) fs.writeFileSync(pgState43.DEFECT_LEDGER_FILE, origDefectLedgerBuf43);
+        else if (!origDefectLedgerExists43 && fs.existsSync(pgState43.DEFECT_LEDGER_FILE)) fs.unlinkSync(pgState43.DEFECT_LEDGER_FILE);
+      }
+    } catch (restoreErr) { void restoreErr; }
+    try {
+      if (srv43.RECEIPTS_FILE) {
+        if (origReceiptsExists43 && origReceiptsBuf43 !== null) fs.writeFileSync(srv43.RECEIPTS_FILE, origReceiptsBuf43);
+        else if (!origReceiptsExists43 && fs.existsSync(srv43.RECEIPTS_FILE)) fs.unlinkSync(srv43.RECEIPTS_FILE);
+      }
+    } catch (restoreErr) { void restoreErr; }
+    try { pgState43.workspaceCache.delete(pureStateFile43); } catch (cacheErr) { void cacheErr; }
+    try { pgState43.workspaceCache.delete(mirrorStateFile43); } catch (cacheErr) { void cacheErr; }
+    try { pgState43.invalidateTreeHashCache(tmpWs43); } catch (invErr) { void invErr; }
+    try { pgState43.invalidateTreeHashCache(tmpWs43Mirror); } catch (invErr) { void invErr; }
+    try { if (fs.existsSync(pureStateFile43)) fs.unlinkSync(pureStateFile43); } catch (cleanupErr) { void cleanupErr; }
+    try { if (fs.existsSync(pureManifestFile43)) fs.unlinkSync(pureManifestFile43); } catch (cleanupErr) { void cleanupErr; }
+    try { if (fs.existsSync(pureWaveDir43)) fs.rmSync(pureWaveDir43, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+    try { if (fs.existsSync(mirrorStateFile43)) fs.unlinkSync(mirrorStateFile43); } catch (cleanupErr) { void cleanupErr; }
+    try { if (fs.existsSync(mirrorManifestFile43)) fs.unlinkSync(mirrorManifestFile43); } catch (cleanupErr) { void cleanupErr; }
+    try { if (fs.existsSync(mirrorWaveDir43)) fs.rmSync(mirrorWaveDir43, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+    try { srv43.clearWorkspaceBackups(tmpWs43); } catch (cleanupErr) { void cleanupErr; }
+    try { srv43.clearWorkspaceBackups(tmpWs43Mirror); } catch (cleanupErr) { void cleanupErr; }
+    try { if (fs.existsSync(tmpBase43)) fs.rmSync(tmpBase43, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+  }
+  }
+
+  // Gate 44: 1.44 RFC-003 v5.3.0 SQLite Kernel v5 (WITHOUT ROWID, GENERATED HUD, DAG Triggers, Audit Chain, Two-Phase Rollback & Step Risk)
+  if (shouldRunGate('1.44')) {
+  total++;
+  const g44Start = Date.now();
+  const g44Name = '1.44 RFC-003 v5.3.0 SQLite Kernel v5 (WITHOUT ROWID, GENERATED HUD, DAG Triggers, Audit Chain, Crash-Safe Rollback & Step Risk)';
+  const srv44 = require(SERVER_PATH);
+  const pgState44 = require(path.join(__dirname, 'pg_state.js'));
+  const pgDb44 = require(path.join(__dirname, 'pg_db.js'));
+  const prevPlansDbEnv44 = process.env.PLANNING_GUARD_PLANS_DB;
+  const prevSqliteOnlyEnv44 = process.env.PLANNING_GUARD_SQLITE_ONLY;
+  const prevLegacyMirrorEnv44 = process.env.PLANNING_GUARD_LEGACY_JSON_MIRROR;
+  const tmpBase44 = fs.mkdtempSync(path.join(os.tmpdir(), 'pg_gate44_'));
+  const tmpV4MigDb44 = path.join(tmpBase44, 'v4_to_v5.db');
+  const tmpPlansDb44 = path.join(tmpBase44, 'plans44.db');
+  const tmpWs44 = path.join(tmpBase44, 'ws44');
+  const tmpWs44Rb = path.join(tmpBase44, 'ws44_rb');
+  const tmpWs44Risk = path.join(tmpBase44, 'ws44_risk');
+  try {
+    pgDb44.closeAllPlansDbs();
+    delete process.env.PLANNING_GUARD_LEGACY_JSON_MIRROR;
+    process.env.PLANNING_GUARD_SQLITE_ONLY = '1';
+    process.env.PLANNING_GUARD_PLANS_DB = tmpPlansDb44;
+    const DatabaseSync44 = pgDb44.getDatabaseSync();
+    const zlib44 = require('node:zlib');
+    const crypto44 = require('node:crypto');
+
+    // (a) v4->v5 migration across 5 WITHOUT ROWID tables + GENERATED HUD + 3 partial indexes + mmap_size/optimize
+    const v4SeedDb = new DatabaseSync44(tmpV4MigDb44);
+    const seedWsNorm = path.resolve(tmpWs44).replace(/\\/g, '/');
+    const seedWsHash = crypto44.createHash('sha256').update(seedWsNorm.toLowerCase()).digest('hex').slice(0, 16);
+    const seedBlobRaw = Buffer.from('console.log("v4 preserved");\n', 'utf8');
+    const seedBlobSha = crypto44.createHash('sha256').update(seedBlobRaw).digest('hex');
+    const seedBlobZlib = zlib44.deflateSync(seedBlobRaw);
+    v4SeedDb.exec(`
+      PRAGMA foreign_keys = ON;
+      CREATE TABLE programs (program_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL UNIQUE, workspace_root TEXT NOT NULL, feature TEXT NOT NULL, plan_path TEXT, plan_view_path TEXT, plan_nonce TEXT, plan_version TEXT DEFAULT '4.2', executor_profile TEXT DEFAULT 'hydrogen', working_tree_hash TEXT, workflow_phase TEXT DEFAULT 'PLAN_LOCKED', active_wave INTEGER DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL) STRICT;
+      CREATE TABLE waves (wave_id TEXT PRIMARY KEY, program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE, wave_num INTEGER NOT NULL, label TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'PENDING', remediation_pass_count INTEGER NOT NULL DEFAULT 0, plan_path TEXT, plan_nonce TEXT, conversation_id TEXT, updated_at TEXT NOT NULL) STRICT;
+      CREATE TABLE steps (step_id TEXT PRIMARY KEY, wave_id TEXT NOT NULL REFERENCES waves(wave_id) ON DELETE CASCADE, program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE, step_num INTEGER NOT NULL, title TEXT NOT NULL, model_tier TEXT NOT NULL DEFAULT 'HYDROGEN_HIGH', status TEXT NOT NULL DEFAULT 'PENDING', require_receipt INTEGER NOT NULL DEFAULT 0, tree_hash_after TEXT, verify_cmd TEXT, fast_verify_cmd TEXT, contract_text TEXT, assert_text TEXT, probe_text TEXT, hygiene_text TEXT, sweep_text TEXT, complete_flags_json TEXT, is_stale INTEGER NOT NULL DEFAULT 0, stale_reason TEXT, summary TEXT, completed_at TEXT) STRICT;
+      CREATE TABLE ops (op_id TEXT PRIMARY KEY, step_id TEXT NOT NULL REFERENCES steps(step_id) ON DELETE CASCADE, program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE, op_code TEXT NOT NULL, verb TEXT NOT NULL, target_file TEXT NOT NULL, start_line INTEGER, end_line INTEGER, anchor_text TEXT, spec_text TEXT, expected_sha256 TEXT, patch_blob_hash TEXT, status TEXT NOT NULL DEFAULT 'PENDING') STRICT;
+      CREATE TABLE step_companions (companion_id TEXT PRIMARY KEY, step_id TEXT NOT NULL REFERENCES steps(step_id) ON DELETE CASCADE, program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE, companion_file TEXT NOT NULL, companion_kind TEXT NOT NULL DEFAULT 'AUTO', source_file TEXT) STRICT;
+      CREATE TABLE defects (defect_id TEXT PRIMARY KEY, program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE, workspace_hash TEXT NOT NULL, severity TEXT NOT NULL DEFAULT 'P1', status TEXT NOT NULL DEFAULT 'OPEN', wave_num INTEGER, step_num INTEGER, target_file TEXT, summary TEXT NOT NULL, source TEXT DEFAULT 'planning-guard', remediation_op_id TEXT, resolution TEXT, created_at TEXT NOT NULL, resolved_at TEXT) STRICT;
+      CREATE TABLE receipts (receipt_id TEXT PRIMARY KEY, program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE, step_id TEXT REFERENCES steps(step_id) ON DELETE SET NULL, step_num INTEGER NOT NULL, status TEXT NOT NULL CHECK (status IN ('VERIFIED_PASS', 'VERIFIED_FAIL', 'PASS', 'FAIL', 'FAILED', 'SYNTAX_ONLY', 'PARTIAL', 'SKIPPED', 'ERROR')), command TEXT, passed_count INTEGER DEFAULT 0, failed_count INTEGER DEFAULT 0, working_tree_hash TEXT, receipt_sig TEXT, created_at TEXT NOT NULL) STRICT;
+      CREATE TABLE ir_blobs (blob_hash TEXT PRIMARY KEY, encoding TEXT NOT NULL DEFAULT 'zlib', raw_bytes INTEGER NOT NULL, payload BLOB NOT NULL, created_at TEXT NOT NULL) STRICT;
+      CREATE TABLE op_snapshots (snapshot_id TEXT PRIMARY KEY, program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE, wave_num INTEGER NOT NULL DEFAULT 1, step_id TEXT REFERENCES steps(step_id) ON DELETE CASCADE, step_num INTEGER NOT NULL, target_file TEXT NOT NULL, existed INTEGER NOT NULL, content_sha256 TEXT, blob_hash TEXT REFERENCES ir_blobs(blob_hash) ON DELETE SET NULL, captured_at TEXT NOT NULL) STRICT;
+      CREATE TABLE slice_cache (cache_key TEXT PRIMARY KEY, program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE, session_key TEXT NOT NULL, target_file TEXT, start_line INTEGER, end_line INTEGER, slice_hash TEXT, sent_at TEXT NOT NULL) STRICT;
+      CREATE TABLE step_deps (step_id TEXT NOT NULL REFERENCES steps(step_id) ON DELETE CASCADE, depends_on_step_id TEXT NOT NULL REFERENCES steps(step_id) ON DELETE CASCADE, PRIMARY KEY (step_id, depends_on_step_id)) STRICT;
+      CREATE TABLE workspace_state (workspace_hash TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, stage TEXT NOT NULL DEFAULT 'STAGE_1_DISCUSSION', workflow_phase TEXT NOT NULL DEFAULT 'DISCUSSION', active_feature TEXT, plan_nonce TEXT, next_step INTEGER, next_step_model TEXT, execution_mode TEXT, working_tree_hash TEXT, state_json TEXT NOT NULL, updated_at TEXT NOT NULL) STRICT;
+      CREATE TABLE file_hash_cache (file_path TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, size_bytes INTEGER NOT NULL, mtime_ms REAL NOT NULL, sha256_16 TEXT NOT NULL, updated_at TEXT NOT NULL) STRICT;
+      CREATE TABLE sprint_manifests (workspace_hash TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, feature TEXT, plan_nonce TEXT, manifest_json TEXT NOT NULL, updated_at TEXT NOT NULL) STRICT;
+      CREATE TABLE wave_manifests (workspace_hash TEXT NOT NULL, wave_num INTEGER NOT NULL, workspace_root TEXT NOT NULL, plan_nonce TEXT, xplan_verdict TEXT, manifest_json TEXT NOT NULL, archived_at TEXT NOT NULL, PRIMARY KEY (workspace_hash, wave_num)) STRICT;
+      CREATE TABLE plan_archives (archive_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, collection_name TEXT, feature TEXT NOT NULL, wave_num INTEGER NOT NULL DEFAULT 1, total_waves INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL, retention_mode TEXT NOT NULL DEFAULT 'rolling', ttl_days INTEGER, expires_at TEXT, executor_profile TEXT DEFAULT 'hydrogen', steps_total INTEGER NOT NULL DEFAULT 0, steps_completed INTEGER NOT NULL DEFAULT 0, defects_caught INTEGER NOT NULL DEFAULT 0, defects_resolved INTEGER NOT NULL DEFAULT 0, coverage_json TEXT NOT NULL, compression_codec TEXT NOT NULL DEFAULT 'raw', raw_bytes INTEGER NOT NULL DEFAULT 0, stored_bytes INTEGER NOT NULL DEFAULT 0, payload_sha256 TEXT NOT NULL, payload_blob BLOB NOT NULL, plan_path TEXT, archived_at TEXT NOT NULL, updated_at TEXT NOT NULL) STRICT;
+      CREATE TABLE module_invariants (invariant_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, collection_name TEXT, target_pattern TEXT NOT NULL, rule_text TEXT NOT NULL, severity TEXT NOT NULL DEFAULT 'P1', active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL) STRICT;
+      CREATE TABLE ui_baselines (baseline_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, collection_name TEXT NOT NULL DEFAULT 'default', route_or_modal TEXT NOT NULL, viewport TEXT NOT NULL, geometry_json TEXT NOT NULL, recorded_at TEXT NOT NULL, updated_at TEXT NOT NULL) STRICT;
+      INSERT INTO programs VALUES ('PRG-${seedWsHash}', '${seedWsHash}', '${seedWsNorm}', 'V4 Migrated Feature', NULL, NULL, 'v4nonce', '4.2', 'hydrogen', 't44', 'PLAN_LOCKED', 1, '2026-12-01', '2026-12-01');
+      INSERT INTO waves VALUES ('PRG-${seedWsHash}:W1', 'PRG-${seedWsHash}', 1, 'Wave 1', 'ACTIVE', 0, NULL, 'v4nonce', NULL, '2026-12-01');
+      INSERT INTO steps VALUES ('PRG-${seedWsHash}:W1:S1', 'PRG-${seedWsHash}:W1', 'PRG-${seedWsHash}', 1, 'Seed Step', 'HYDROGEN_HIGH', 'PENDING', 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL);
+    `);
+    v4SeedDb.prepare('INSERT INTO ir_blobs VALUES (?, ?, ?, ?, ?)').run(seedBlobSha, 'zlib', seedBlobRaw.length, seedBlobZlib, '2026-12-01');
+    v4SeedDb.prepare('INSERT INTO op_snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run('SNP-v4-1', `PRG-${seedWsHash}`, 1, `PRG-${seedWsHash}:W1:S1`, 1, 'src/v4.js', 1, seedBlobSha, seedBlobSha, '2026-12-01');
+    v4SeedDb.prepare('INSERT INTO file_hash_cache VALUES (?, ?, ?, ?, ?, ?)').run('src/v4.js', seedWsHash, 29, 1000, 'abcd1234abcd1234', '2026-12-01');
+    v4SeedDb.prepare('INSERT INTO workspace_state VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+      seedWsHash, seedWsNorm, 'STAGE_2_EXECUTION', 'EXECUTING', 'V4 Preserved HUD', 'v4nonce', 2, 'HYDROGEN_XHIGH', 'BATCH_EXECUTION', 't44',
+      JSON.stringify({ stage: 'STAGE_2_EXECUTION', workflow_phase: 'EXECUTING', active_feature: 'V4 Preserved HUD', plan_nonce: 'v4nonce', next_step: 2 }),
+      '2026-12-01'
+    );
+    v4SeedDb.prepare('INSERT INTO sprint_manifests VALUES (?, ?, ?, ?, ?, ?)').run(seedWsHash, seedWsNorm, 'V4 Preserved', 'v4nonce', '{"ok":true}', '2026-12-01');
+    v4SeedDb.prepare('INSERT INTO wave_manifests VALUES (?, ?, ?, ?, ?, ?, ?)').run(seedWsHash, 1, seedWsNorm, 'v4nonce', 'PASS', '{"wave":1}', '2026-12-01');
+    v4SeedDb.exec('PRAGMA user_version = 4;');
+    v4SeedDb.close();
+
+    const v5MigRes = pgDb44.ensurePlansDbMigrated(tmpV4MigDb44);
+    assert.strictEqual(v5MigRes.ok && v5MigRes.migrated && v5MigRes.userVersion === 5, true, `v4->v5 migration must upgrade to v5: ${JSON.stringify(v5MigRes)}`);
+    const v5IdemRes = pgDb44.ensurePlansDbMigrated(tmpV4MigDb44);
+    assert.strictEqual(v5IdemRes.ok && !v5IdemRes.migrated && v5IdemRes.alreadyCurrent, true, 'Second v5 migration call must be idempotent no-op');
+
+    const v5Ro = pgDb44.openPlansDb({ dbPath: tmpV4MigDb44, readonly: true });
+    assert.strictEqual(Number(v5Ro.prepare('PRAGMA mmap_size').get().mmap_size), 67108864, 'RO openPlansDb must apply mmap_size=67108864');
+    for (const woTbl of ['file_hash_cache', 'workspace_state', 'ir_blobs', 'sprint_manifests', 'wave_manifests']) {
+      const ddl = v5Ro.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(woTbl);
+      assert.ok(ddl && /\bSTRICT\b/i.test(ddl.sql) && /\bWITHOUT\s+ROWID\b/i.test(ddl.sql), `${woTbl} must be rebuilt as STRICT, WITHOUT ROWID`);
+    }
+    const wsXinfo = v5Ro.prepare('PRAGMA table_xinfo(workspace_state)').all();
+    for (const vCol of ['stage', 'workflow_phase', 'active_feature', 'plan_nonce', 'next_step', 'total_steps', 'completed_steps_count']) {
+      const cMeta = wsXinfo.find(c => c.name === vCol);
+      assert.ok(cMeta && Number(cMeta.hidden) === 2, `workspace_state.${vCol} must be GENERATED VIRTUAL (hidden=2)`);
+    }
+    const hudLoaded = pgDb44.loadWorkspaceHudFromSqlite(tmpWs44, { db: v5Ro });
+    assert.ok(hudLoaded && hudLoaded.found && hudLoaded.source === 'sqlite_hud', 'loadWorkspaceHudFromSqlite must read GENERATED HUD');
+    assert.strictEqual(hudLoaded.hud.active_feature, 'V4 Preserved HUD');
+    assert.strictEqual(hudLoaded.hud.next_step, 2);
+    assert.strictEqual(hudLoaded.hud.total_steps, 0, 'Empty V4 HUD must project total_steps=0');
+    assert.strictEqual(hudLoaded.hud.completed_steps_count, 0, 'Empty V4 HUD must project completed_steps_count=0');
+    assert.strictEqual(v5Ro.prepare('SELECT COUNT(*) AS cnt FROM ir_blobs').get().cnt, 1, 'v4->v5 must preserve ir_blobs rows');
+    assert.strictEqual(v5Ro.prepare('SELECT COUNT(*) AS cnt FROM file_hash_cache').get().cnt, 1, 'v4->v5 must preserve file_hash_cache rows');
+    assert.strictEqual(v5Ro.prepare('SELECT COUNT(*) AS cnt FROM sprint_manifests').get().cnt, 1, 'v4->v5 must preserve sprint_manifests rows');
+    assert.strictEqual(v5Ro.prepare('SELECT COUNT(*) AS cnt FROM wave_manifests').get().cnt, 1, 'v4->v5 must preserve wave_manifests rows');
+    const idxNames44 = v5Ro.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all().map(r => r.name);
+    for (const reqIdx of ['idx_defects_open_only', 'idx_steps_active_only', 'idx_archives_expiring', 'idx_workspace_state_hud']) {
+      assert.ok(idxNames44.includes(reqIdx), `v5 migration must create index ${reqIdx}`);
+    }
+    pgDb44.closePlansDb(v5Ro);
+
+    const v5Rw = pgDb44.openPlansDb(tmpV4MigDb44);
+    assert.strictEqual(Number(v5Rw.prepare('PRAGMA mmap_size').get().mmap_size), 67108864, 'RW openPlansDb must apply mmap_size=67108864');
+    // Type-guard test: invalid/real next_step in JSON must coerce cleanly to NULL without STRICT error
+    // and FAILED entries in completed_steps must be excluded from completed_steps_count VIRTUAL HUD column
+    pgDb44.saveWorkspaceStateToSqlite(tmpWs44, {
+      stage: null,
+      workflow_phase: null,
+      active_feature: 99,
+      next_step: 1.5,
+      plan: { steps: ['S1', 'S2', 'S3'] },
+      completed_steps: [
+        { step: 1, status: 'COMPLETED' },
+        { step: 2, status: 'FAILED' }
+      ]
+    }, { db: v5Rw });
+    const guardedHud = pgDb44.loadWorkspaceHudFromSqlite(tmpWs44, { db: v5Rw });
+    assert.strictEqual(guardedHud.hud.stage, 'STAGE_1_DISCUSSION', 'Type-guarded stage fallback must default cleanly');
+    assert.strictEqual(guardedHud.hud.next_step, null, 'Non-integer next_step must type-guard to NULL');
+    assert.strictEqual(guardedHud.hud.total_steps, 3, 'GENERATED VIRTUAL total_steps must project 3');
+    assert.strictEqual(guardedHud.hud.completed_steps_count, 1, 'GENERATED VIRTUAL completed_steps_count must exclude FAILED step entries and project 1');
+    assert.strictEqual(pgDb44.closePlansDb(v5Rw), true, 'closePlansDb with PRAGMA optimize must succeed cleanly');
+
+    // (a2) purgeSyntheticTestWorkspacesInSqlite on isolated temp DB (real workspace + audit_chain preserved, WAL truncated)
+    const tmpPurgeDb44 = path.join(tmpBase44, 'purge44.db');
+    fs.mkdirSync(tmpWs44, { recursive: true });
+    const purgeSeedDb = pgDb44.openPlansDb(tmpPurgeDb44);
+    const journalLimitRow44 = purgeSeedDb.prepare('PRAGMA journal_size_limit').get();
+    assert.strictEqual(Number(journalLimitRow44 && journalLimitRow44.journal_size_limit), 2097152, 'openPlansDb must enforce PRAGMA journal_size_limit = 2097152 (2 MB)');
+    const realNorm44 = path.resolve(tmpWs44).replace(/\\/g, '/');
+    const realHash44 = crypto44.createHash('sha256').update(realNorm44.toLowerCase()).digest('hex').slice(0, 16);
+    pgDb44.saveWorkspaceStateToSqlite(tmpWs44, { stage: 'STAGE_2_EXECUTION', workflow_phase: 'EXECUTING', active_feature: 'Real Kept Feature', next_step: 1, plan: { steps: ['S1'] } }, { db: purgeSeedDb });
+    pgDb44.appendAuditChainEventInSqlite(tmpWs44, { eventType: 'REAL_EVENT', actor: 'verify44', payload: { keep: true } }, { db: purgeSeedDb });
+    const synthTmpBase44 = /(?:^|\/)(?:temp|tmp)$/i.test(os.tmpdir().replace(/\\/g, '/'))
+      ? os.tmpdir()
+      : path.join(os.tmpdir(), 'Temp');
+    const toPosix44 = (p) => p.replace(/\\/g, '/');
+    const synthTargets44 = [
+      'D:/StressRepo/BurstBenchmark',
+      'D:/SimulatedProjects/AlphaRepo',
+      toPosix44(path.join(synthTmpBase44, 'rfc003-hardened-ws-44')),
+      toPosix44(path.join(synthTmpBase44, '__mock_planning_guard_test_client_ws__')),
+      toPosix44(path.join(synthTmpBase44, 'test_compaction_44')),
+      toPosix44(path.join(synthTmpBase44, 'agy-audit-44', 'ws')),
+      'D:/Backup/WORKS/.Development/ProjectAlpha'
+    ];
+    for (let si = 0; si < synthTargets44.length; si++) {
+      const sRoot = synthTargets44[si];
+      const sHash = crypto44.createHash('sha256').update(sRoot.toLowerCase()).digest('hex').slice(0, 16);
+      const sPid = `PRG-${sHash}`;
+      pgDb44.saveWorkspaceStateToSqlite(sRoot, { stage: 'STAGE_1_DISCUSSION', workflow_phase: 'DISCUSSION', active_feature: `Synth ${si}` }, { db: purgeSeedDb });
+      purgeSeedDb.prepare('INSERT INTO programs VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?, NULL, ?, 1, ?, ?)').run(sPid, sHash, sRoot, `Synth ${si}`, '4.2', 'hydrogen', 'DISCUSSION', '2026-12-01', '2026-12-01');
+      purgeSeedDb.prepare('INSERT INTO plan_archives VALUES (?, ?, ?, NULL, ?, 1, 1, ?, ?, 30, ?, ?, 1, 1, 0, 0, ?, ?, 2, 2, ?, ?, NULL, ?, ?)').run(`ARC-${sHash}`, sHash, sRoot, `Synth ${si}`, 'XPLAN_PASSED', 'rolling', '2027-01-01', 'hydrogen', '{}', 'raw', 'abcd', Buffer.from('{}'), '2026-12-01', '2026-12-01');
+      purgeSeedDb.prepare('INSERT INTO sprint_manifests VALUES (?, ?, ?, NULL, ?, ?)').run(sHash, sRoot, `Synth ${si}`, '{}', '2026-12-01');
+      purgeSeedDb.prepare('INSERT INTO wave_manifests VALUES (?, 1, ?, NULL, ?, ?, ?)').run(sHash, sRoot, 'PASS', '{}', '2026-12-01');
+      purgeSeedDb.prepare('INSERT INTO file_hash_cache VALUES (?, ?, 10, 1000, ?, ?)').run(`src/s${si}.js`, sHash, '1234567890abcdef', '2026-12-01');
+      purgeSeedDb.prepare('INSERT INTO file_risk_stats VALUES (?, ?, 1, 0, 0, 0, NULL, ?)').run(sHash, `src/s${si}.js`, '2026-12-01');
+      purgeSeedDb.prepare('INSERT INTO job_metrics VALUES (?, ?, ?, ?, ?, 1, ?, 1, 1, 0, 0, 0, 0, 0, 0, 5, ?)').run(`MET-${sHash}`, sHash, sRoot, sPid, `Synth ${si}`, 'hydrogen', '2026-12-01');
+      purgeSeedDb.prepare("INSERT INTO plan_drafts (workspace_hash, workspace_root, draft_id, feature, wave_num, executor_profile, steps_json, ir_ops_json, chunk_count, created_at, updated_at) VALUES (?, ?, ?, ?, 1, 'hydrogen', '[\"S1\"]', '[]', 1, '2026-12-01', '2026-12-01')").run(sHash, sRoot, `DRF-${sHash}`, `Synth ${si}`);
+      purgeSeedDb.prepare("INSERT INTO workspace_defaults (workspace_hash, workspace_root, default_verify_timeout_ms, default_executor_profile, updated_at) VALUES (?, ?, 60000, 'hydrogen', '2026-12-01')").run(sHash, sRoot);
+      purgeSeedDb.prepare("INSERT INTO defect_history (defect_id, workspace_hash, workspace_root, severity, status, wave_num, step_num, target_file, summary, source, resolution, created_at, resolved_at, archived_at) VALUES (?, ?, ?, 'P1', 'RESOLVED', 1, 1, ?, ?, 'verify44', 'fixed', '2026-12-01', '2026-12-01', '2026-12-01')").run(`DEF-${sHash}`, sHash, sRoot, `src/s${si}.js`, `synthdefecttoken${si}`);
+      purgeSeedDb.prepare("INSERT INTO verify_timings (workspace_hash, cmd_hash, cmd_preview, duration_ms, exit_code, recorded_at) VALUES (?, ?, 'node verify.js', 120, 0, '2026-12-01')").run(sHash, `CMD-${sHash}`);
+      purgeSeedDb.prepare("INSERT INTO module_invariants (invariant_id, workspace_hash, workspace_root, collection_name, target_pattern, rule_text, severity, active, created_at, updated_at) VALUES (?, ?, ?, 'default', 'src/*.js', 'No eval', 'P1', 1, '2026-12-01', '2026-12-01')").run(`INV-${sHash}`, sHash, sRoot);
+      purgeSeedDb.prepare("INSERT INTO ui_baselines (baseline_id, workspace_hash, workspace_root, collection_name, route_or_modal, viewport, geometry_json, recorded_at, updated_at) VALUES (?, ?, ?, 'default', '/home', '1440x900', '{}', '2026-12-01', '2026-12-01')").run(`UIB-${sHash}`, sHash, sRoot);
+      pgDb44.appendAuditChainEventInSqlite(sRoot, { eventType: 'SYNTH_AUDIT', actor: 'verify44', payload: { sRoot } }, { db: purgeSeedDb });
+    }
+    pgDb44.closePlansDb(purgeSeedDb);
+    const purgeRes44 = pgDb44.purgeSyntheticTestWorkspacesInSqlite({ dbPath: tmpPurgeDb44 });
+    assert.strictEqual(purgeRes44.ok && purgeRes44.purgedWorkspaces === synthTargets44.length, true, `purgeSyntheticTestWorkspacesInSqlite must purge all ${synthTargets44.length} synthetic workspaces: ${JSON.stringify(purgeRes44)}`);
+    assert.strictEqual(purgeRes44.walTruncated && purgeRes44.vacuumed, true, 'purgeSyntheticTestWorkspacesInSqlite must truncate WAL and VACUUM');
+    const postPurgeDb44 = pgDb44.openPlansDb({ dbPath: tmpPurgeDb44, readonly: true });
+    assert.strictEqual(postPurgeDb44.prepare('SELECT COUNT(*) AS cnt FROM workspace_state').get().cnt, 1, 'Only real workspace must remain in workspace_state');
+    assert.strictEqual(postPurgeDb44.prepare('SELECT workspace_hash FROM workspace_state').get().workspace_hash, realHash44, 'Real workspace_hash must remain intact');
+    for (const purgedTbl of ['programs', 'plan_archives', 'sprint_manifests', 'wave_manifests', 'file_hash_cache', 'file_risk_stats', 'job_metrics', 'plan_drafts', 'workspace_defaults', 'defect_history', 'verify_timings', 'module_invariants', 'ui_baselines']) {
+      assert.strictEqual(postPurgeDb44.prepare(`SELECT COUNT(*) AS cnt FROM ${purgedTbl}`).get().cnt, 0, `Synthetic rows in ${purgedTbl} must be purged`);
+    }
+    assert.strictEqual(postPurgeDb44.prepare("SELECT COUNT(*) AS cnt FROM defect_history_fts WHERE defect_history_fts MATCH 'synthdefecttoken0'").get().cnt, 0, 'defect_history_fts must stay in sync after synthetic purge');
+    assert.strictEqual(postPurgeDb44.prepare('SELECT COUNT(*) AS cnt FROM audit_chain').get().cnt, 1 + synthTargets44.length, 'audit_chain must remain untouched by purge');
+    assert.strictEqual(pgDb44.verifyKernelTriggersIntact({ db: postPurgeDb44 }).intact, true, 'All kernel triggers must remain intact after purge');
+    pgDb44.closePlansDb(postPurgeDb44);
+    const walPath44 = `${tmpPurgeDb44}-wal`;
+    assert.ok(!fs.existsSync(walPath44) || fs.statSync(walPath44).size === 0, 'WAL file must be truncated to 0 bytes after purge');
+
+    // (a3) cleanupCompletedJob automatic maintenance: plan_drafts delete, per-workspace retention caps + FTS sync, and co-located synthetic purge
+    const autoWs44 = path.join(tmpBase44, 'ws44_auto_maint');
+    fs.mkdirSync(autoWs44, { recursive: true });
+    const autoNorm44 = path.resolve(autoWs44).replace(/\\/g, '/');
+    const autoHash44 = crypto44.createHash('sha256').update(autoNorm44.toLowerCase()).digest('hex').slice(0, 16);
+    const autoPid44 = `PRG-${autoHash44}`;
+    const autoSynthWs44 = toPosix44(path.join(synthTmpBase44, 'agy-audit-auto', 'ws'));
+    const autoSynthHash44 = crypto44.createHash('sha256').update(autoSynthWs44.toLowerCase()).digest('hex').slice(0, 16);
+    const autoSeedDb = pgDb44.openPlansDb(tmpPurgeDb44);
+    autoSeedDb.prepare("INSERT INTO workspace_defaults (workspace_hash, workspace_root, default_verify_timeout_ms, default_executor_profile, updated_at) VALUES (?, ?, 60000, 'hydrogen', '2026-12-01')").run(realHash44, realNorm44);
+    autoSeedDb.prepare("INSERT INTO defect_history (defect_id, workspace_hash, workspace_root, severity, status, wave_num, step_num, target_file, summary, source, resolution, created_at, resolved_at, archived_at) VALUES ('DEF-REAL-KEEP', ?, ?, 'P1', 'RESOLVED', 1, 1, 'src/real.js', 'realkeptdefecttoken', 'verify44', 'kept', '2026-12-01', '2026-12-01', '2026-12-01')").run(realHash44, realNorm44);
+    autoSeedDb.prepare('INSERT INTO programs VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?, NULL, ?, 1, ?, ?)').run(autoPid44, autoHash44, autoNorm44, 'Auto Maint Feature', '5.0', 'hydrogen', 'EXECUTING', '2026-12-01', '2026-12-01');
+    autoSeedDb.prepare("INSERT INTO plan_drafts (workspace_hash, workspace_root, draft_id, feature, wave_num, executor_profile, steps_json, ir_ops_json, chunk_count, created_at, updated_at) VALUES (?, ?, ?, 'Auto Maint Feature', 1, 'hydrogen', '[\"S1\"]', '[]', 1, '2026-12-01', '2026-12-01')").run(autoHash44, autoNorm44, `DRF-${autoHash44}`);
+    const dhTokens44 = ['oldprunealpha', 'oldprunebeta', 'oldprunegamma', 'newprunedelta', 'newpruneepsilon'];
+    for (let i = 0; i < dhTokens44.length; i++) {
+      const ts = `2026-12-0${i + 1}T00:00:00.000Z`;
+      autoSeedDb.prepare("INSERT INTO defect_history (defect_id, workspace_hash, workspace_root, severity, status, wave_num, step_num, target_file, summary, source, resolution, created_at, resolved_at, archived_at) VALUES (?, ?, ?, 'P1', 'RESOLVED', 1, 1, ?, ?, 'verify44', 'fixed', ?, ?, ?)").run(`DEF-AUTO-${i + 1}`, autoHash44, autoNorm44, `src/d${i + 1}.js`, dhTokens44[i], ts, ts, ts);
+    }
+    for (let i = 1; i <= 4; i++) {
+      const ts = `2026-12-0${i}T00:00:00.000Z`;
+      autoSeedDb.prepare('INSERT INTO job_metrics VALUES (?, ?, ?, ?, ?, 1, ?, 1, 1, 0, 0, 0, 0, 0, 0, 5, ?)').run(`MET-AUTO-${i}`, autoHash44, autoNorm44, autoPid44, `Auto ${i}`, 'hydrogen', ts);
+      autoSeedDb.prepare('INSERT INTO wave_manifests VALUES (?, ?, ?, NULL, ?, ?, ?)').run(autoHash44, i, autoNorm44, 'PASS', '{}', ts);
+    }
+    for (let i = 1; i <= 5; i++) {
+      const ts = `2026-12-0${i}T00:00:00.000Z`;
+      autoSeedDb.prepare('INSERT INTO file_risk_stats VALUES (?, ?, ?, 0, 0, 0, NULL, ?)').run(autoHash44, `src/f${i}.js`, i, ts);
+    }
+    pgDb44.saveWorkspaceStateToSqlite(autoSynthWs44, { stage: 'STAGE_1_DISCUSSION', workflow_phase: 'DISCUSSION', active_feature: 'Auto Synth' }, { db: autoSeedDb });
+    autoSeedDb.prepare("INSERT INTO plan_drafts (workspace_hash, workspace_root, draft_id, feature, wave_num, executor_profile, steps_json, ir_ops_json, chunk_count, created_at, updated_at) VALUES (?, ?, ?, 'Auto Synth', 1, 'hydrogen', '[\"S1\"]', '[]', 1, '2026-12-01', '2026-12-01')").run(autoSynthHash44, autoSynthWs44, `DRF-${autoSynthHash44}`);
+    autoSeedDb.prepare("INSERT INTO defect_history (defect_id, workspace_hash, workspace_root, severity, status, wave_num, step_num, target_file, summary, source, resolution, created_at, resolved_at, archived_at) VALUES (?, ?, ?, 'P1', 'RESOLVED', 1, 1, 'src/synth.js', 'autosynthtokenclean', 'verify44', 'fixed', '2026-12-01', '2026-12-01', '2026-12-01')").run(`DEF-${autoSynthHash44}`, autoSynthHash44, autoSynthWs44);
+    autoSeedDb.prepare("INSERT INTO verify_timings (workspace_hash, cmd_hash, cmd_preview, duration_ms, exit_code, recorded_at) VALUES (?, ?, 'node verify.js', 90, 0, '2026-12-01')").run(autoSynthHash44, `CMD-${autoSynthHash44}`);
+    pgDb44.closePlansDb(autoSeedDb);
+
+    const autoCleanRes44 = pgDb44.cleanupCompletedJob(autoWs44, {
+      dbPath: tmpPurgeDb44,
+      maxDefectHistory: 2,
+      maxJobMetrics: 2,
+      maxWaveManifests: 2,
+      maxFileRiskStats: 2
+    });
+    assert.strictEqual(autoCleanRes44.ok && !autoCleanRes44.skipped, true, `cleanupCompletedJob auto maintenance must succeed: ${JSON.stringify(autoCleanRes44)}`);
+    assert.strictEqual(autoCleanRes44.syntheticPurgedWorkspaces, 1, `cleanupCompletedJob must purge co-located synthetic workspace: ${JSON.stringify(autoCleanRes44)}`);
+    assert.strictEqual(autoCleanRes44.prunedHistoryRows, 11, `cleanupCompletedJob must prune 11 excess history/telemetry rows across capped tables: ${JSON.stringify(autoCleanRes44)}`);
+
+    const postAutoDb44 = pgDb44.openPlansDb({ dbPath: tmpPurgeDb44, readonly: true });
+    assert.strictEqual(postAutoDb44.prepare('SELECT COUNT(*) AS cnt FROM plan_drafts WHERE workspace_hash = ?').get(autoHash44).cnt, 0, 'Finished workspace plan_drafts row must be deleted by cleanupCompletedJob');
+    const keptAutoDh = postAutoDb44.prepare('SELECT defect_id FROM defect_history WHERE workspace_hash = ? ORDER BY archived_at ASC, id ASC').all(autoHash44).map(r => r.defect_id);
+    assert.deepStrictEqual(keptAutoDh, ['DEF-AUTO-4', 'DEF-AUTO-5'], 'defect_history cap must keep only the 2 newest rows');
+    for (const prunedTok of ['oldprunealpha', 'oldprunebeta', 'oldprunegamma', 'autosynthtokenclean']) {
+      assert.strictEqual(postAutoDb44.prepare('SELECT COUNT(*) AS cnt FROM defect_history_fts WHERE defect_history_fts MATCH ?').get(prunedTok).cnt, 0, `defect_history_fts must remove pruned token ${prunedTok}`);
+    }
+    for (const keptTok of ['newprunedelta', 'newpruneepsilon', 'realkeptdefecttoken']) {
+      assert.strictEqual(postAutoDb44.prepare('SELECT COUNT(*) AS cnt FROM defect_history_fts WHERE defect_history_fts MATCH ?').get(keptTok).cnt, 1, `defect_history_fts must retain kept token ${keptTok}`);
+    }
+    assert.strictEqual(postAutoDb44.prepare('SELECT COUNT(*) AS cnt FROM job_metrics WHERE workspace_hash = ?').get(autoHash44).cnt, 2, 'job_metrics cap must keep only 2 rows');
+    const keptWaves44 = postAutoDb44.prepare('SELECT wave_num FROM wave_manifests WHERE workspace_hash = ? ORDER BY wave_num ASC').all(autoHash44).map(r => r.wave_num);
+    assert.deepStrictEqual(keptWaves44, [3, 4], 'wave_manifests cap must keep only waves 3 and 4');
+    const keptRiskFiles44 = postAutoDb44.prepare('SELECT target_file FROM file_risk_stats WHERE workspace_hash = ? ORDER BY target_file ASC').all(autoHash44).map(r => r.target_file);
+    assert.deepStrictEqual(keptRiskFiles44, ['src/f4.js', 'src/f5.js'], 'file_risk_stats cap must keep only src/f4.js and src/f5.js');
+    for (const tbl of ['workspace_state', 'plan_drafts', 'programs', 'defect_history', 'verify_timings']) {
+      assert.strictEqual(postAutoDb44.prepare(`SELECT COUNT(*) AS cnt FROM ${tbl} WHERE workspace_hash = ?`).get(autoSynthHash44).cnt, 0, `Co-located synthetic workspace in ${tbl} must be purged`);
+    }
+    assert.strictEqual(postAutoDb44.prepare('SELECT COUNT(*) AS cnt FROM workspace_state WHERE workspace_hash = ?').get(realHash44).cnt, 1, 'realHash44 workspace_state must remain intact');
+    assert.strictEqual(postAutoDb44.prepare('SELECT COUNT(*) AS cnt FROM workspace_defaults WHERE workspace_hash = ?').get(realHash44).cnt, 1, 'realHash44 workspace_defaults must remain intact');
+    assert.strictEqual(postAutoDb44.prepare('SELECT COUNT(*) AS cnt FROM defect_history WHERE workspace_hash = ?').get(realHash44).cnt, 1, 'realHash44 defect_history must remain intact');
+    assert.strictEqual(postAutoDb44.prepare('SELECT COUNT(*) AS cnt FROM audit_chain WHERE workspace_hash = ?').get(realHash44).cnt, 1, 'realHash44 audit_chain must remain intact');
+    pgDb44.closePlansDb(postAutoDb44);
+
+    // (b) INSERT & UPDATE cycle triggers + stale-prereq rejection + getDagScheduleInSqlite
+    const dagDb = pgDb44.openPlansDb(tmpPlansDb44);
+    const dagWs = path.join(tmpBase44, 'ws44_dag');
+    fs.mkdirSync(path.join(dagWs, 'src'), { recursive: true });
+    for (const fn of ['a.js', 'b.js', 'c.js', 'd.js']) {
+      fs.writeFileSync(path.join(dagWs, 'src', fn), `module.exports = '${fn}';\n`, 'utf8');
+    }
+    const dagSync = pgDb44.ingestIrOpsToSqlite(dagWs, {
+      feature: 'DAG Schedule Diamond',
+      steps: ['[STEP_1 | TITLE: Root]', '[STEP_2 | TITLE: Left]', '[STEP_3 | TITLE: Right]', '[STEP_4 | TITLE: Join]'],
+      irOps: [
+        { seq: '1.1', step: 1, verb: 'EDIT', file: 'src/a.js', spec: 'S1' },
+        { seq: '2.1', step: 2, verb: 'EDIT', file: 'src/b.js', spec: 'S2' },
+        { seq: '3.1', step: 3, verb: 'EDIT', file: 'src/c.js', spec: 'S3' },
+        { seq: '4.1', step: 4, verb: 'EDIT', file: 'src/d.js', spec: 'S4' }
+      ],
+      stepDeps: { '2': [1], '3': [1], '4': [2, 3] }
+    }, { db: dagDb, viewPath: path.join(tmpBase44, 'dag_view.md') });
+    assert.strictEqual(dagSync.ok && dagSync.depCount === 4, true, 'Diamond DAG sync must succeed');
+
+    const sched = pgDb44.getDagScheduleInSqlite(dagWs, { db: dagDb });
+    assert.strictEqual(sched.criticalPathDepth, 3, `Expected criticalPathDepth=3, got ${sched.criticalPathDepth}`);
+    assert.deepStrictEqual(sched.batches.map(b => b.stepNums), [[1], [2, 3], [4]], 'Expected batches [[1],[2,3],[4]]');
+
+    const dagPid = dagSync.programId;
+    const s1Id = `${dagPid}:W1:S1`;
+    const s2Id = `${dagPid}:W1:S2`;
+    const s4Id = `${dagPid}:W1:S4`;
+    assert.throws(() => {
+      dagDb.prepare('INSERT INTO step_deps (step_id, depends_on_step_id) VALUES (?, ?)').run(s1Id, s4Id);
+    }, /ERR_KERNEL_DAG_CYCLE/, 'trg_step_deps_no_cycle must block cyclic INSERT');
+    assert.throws(() => {
+      dagDb.prepare('UPDATE step_deps SET depends_on_step_id = ? WHERE step_id = ? AND depends_on_step_id = ?').run(s4Id, s2Id, s1Id);
+    }, /ERR_KERNEL_DAG_CYCLE/, 'trg_step_deps_no_update_cycle must block cyclic UPDATE');
+    assert.throws(() => {
+      dagDb.prepare("UPDATE steps SET status = 'COMPLETED' WHERE step_id = ?").run(s2Id);
+    }, /ERR_KERNEL_UNSATISFIED_DEP/, 'trg_step_deps_satisfied must block COMPLETED while prereq PENDING');
+    dagDb.prepare("UPDATE steps SET status = 'COMPLETED', is_stale = 1 WHERE step_id = ?").run(s1Id);
+    assert.throws(() => {
+      dagDb.prepare("UPDATE steps SET status = 'COMPLETED' WHERE step_id = ?").run(s2Id);
+    }, /ERR_KERNEL_UNSATISFIED_DEP/, 'trg_step_deps_satisfied must block COMPLETED while prereq is_stale=1');
+    assert.strictEqual(pgDb44.verifyKernelTriggersIntact({ db: dagDb }).intact, true, 'All 10 Schema v5 kernel triggers must validate intact');
+    pgDb44.closePlansDb(dagDb);
+
+    // (c) audit_chain immutability + BLOCKED_BY_AUDIT_CHAIN_TAMPERED after DROP TRIGGER + planning_get_status(verify_audit_chain:true)
+    fs.mkdirSync(path.join(tmpWs44Rb, 'src'), { recursive: true });
+    const rbA = path.join(tmpWs44Rb, 'src', 'a.js');
+    const rbB = path.join(tmpWs44Rb, 'src', 'b.js');
+    fs.writeFileSync(rbA, 'function a() { return 1; }\nmodule.exports = { a };\n', 'utf8');
+    fs.writeFileSync(rbB, 'function b() { return 1; }\nmodule.exports = { b };\n', 'utf8');
+    const rbPlanPath = path.join(tmpWs44Rb, 'plan_rb44.md');
+    fs.writeFileSync(rbPlanPath, [
+      '[ANIR_PLAN | VER: 5.0 | PROFILE: HYDROGEN | GROUNDING: VERIFIED]',
+      `[META: FEATURE := Audit & Rollback Test | WORKSPACE := ${tmpWs44Rb.replace(/\\/g, '/')} | VCS := NONE]`,
+      '[BLIND_SPOTS: BS_01: Audit and two-phase rollback test]',
+      '[STEP_1 | MODEL: HYDROGEN_HIGH | TITLE: Edit a.js]',
+      '[ISA_OP|1.1|S1|EDIT|src/a.js|@sym:a|L1-L2|SPEC:Return 2]',
+      '[VERIFY_1: node --check src/a.js]',
+      '[STEP_2 | MODEL: HYDROGEN_HIGH | TITLE: Edit b.js | DEPS: S1]',
+      '[ISA_OP|2.1|S2|EDIT|src/b.js|@sym:b|L1-L2|SPEC:Return 2]',
+      '[VERIFY_2: node --check src/b.js]'
+    ].join('\n'), 'utf8');
+
+    assert.ok(!srv44.handleToolCall('planning_cplan', { feature: 'Audit & Rollback Test', plan_path: rbPlanPath, bypass_model_gate: true, workspace_path: tmpWs44Rb }).isError);
+    assert.ok(!srv44.handleToolCall('planning_approve_execution', { developer_confirmation: 'sprint', bypass_model_gate: true, workspace_path: tmpWs44Rb }).isError);
+
+    // Verify ZERO disk .bak files written in SQLite-only mode
+    const bakDir44 = pgState44.getStepBackupDir(tmpWs44Rb, 1);
+    assert.strictEqual(Boolean(bakDir44 && fs.existsSync(bakDir44)), false, 'SQLite-only mode must write zero disk .bak backup directories');
+
+    fs.writeFileSync(rbA, 'function a() { return 2; }\nmodule.exports = { a };\n', 'utf8');
+    assert.ok(!srv44.handleToolCall('planning_step_complete', { step_number: 1, step_summary: 'S1 done', auto_verify: true, bypass_model_gate: true, workspace_path: tmpWs44Rb }).isError);
+    fs.writeFileSync(rbB, 'function b() { return 2; }\nmodule.exports = { b };\n', 'utf8');
+    assert.ok(!srv44.handleToolCall('planning_step_complete', { step_number: 2, step_summary: 'S2 done', auto_verify: true, bypass_model_gate: true, workspace_path: tmpWs44Rb }).isError);
+
+    const rbWsNorm44 = path.resolve(tmpWs44Rb).replace(/\\/g, '/').toLowerCase();
+    const waveCheckDb44 = pgDb44.openPlansDb({ dbPath: tmpPlansDb44, readonly: true });
+    const w1AfterDone44 = waveCheckDb44.prepare("SELECT w.status FROM waves w JOIN programs p ON p.program_id = w.program_id WHERE LOWER(REPLACE(p.workspace_root, '\\', '/')) = ? AND w.wave_num = 1").get(rbWsNorm44);
+    assert.strictEqual(w1AfterDone44 && w1AfterDone44.status, 'EXECUTED_UNAUDITED', '100% step completion must sync waves.status to EXECUTED_UNAUDITED in SQLite');
+    pgDb44.closePlansDb(waveCheckDb44);
+
+    const tmpWs44Reg = path.join(tmpBase44, 'ws44_reg');
+    fs.mkdirSync(tmpWs44Reg, { recursive: true });
+    const regWsNorm44 = path.resolve(tmpWs44Reg).replace(/\\/g, '/').toLowerCase();
+    const regWaves44 = srv44.handleToolCall('planning_get_status', {
+      register_waves: [
+        { wave_num: 1, label: 'Registered Live Wave 1', status: 'ACTIVE' },
+        { wave_num: 2, label: 'Registered Live Wave 2', status: 'PENDING' }
+      ],
+      workspace_path: tmpWs44Reg
+    });
+    assert.ok(!regWaves44.isError, `register_waves must succeed cleanly: ${regWaves44 && regWaves44.content && regWaves44.content[0] && regWaves44.content[0].text}`);
+    const waveRegDb44 = pgDb44.openPlansDb({ dbPath: tmpPlansDb44, readonly: true });
+    const regRows44 = waveRegDb44.prepare("SELECT w.wave_num, w.label, w.status FROM waves w JOIN programs p ON p.program_id = w.program_id WHERE LOWER(REPLACE(p.workspace_root, '\\', '/')) = ? ORDER BY w.wave_num ASC").all(regWsNorm44);
+    assert.strictEqual(regRows44.length, 2, `register_waves must persist all wave rows into SQLite immediately (got ${regRows44.length})`);
+    assert.strictEqual(regRows44[1].label, 'Registered Live Wave 2', 'SQLite waves table must contain newly registered Wave 2 label');
+    assert.strictEqual(regRows44[1].status, 'PENDING', 'SQLite waves table must contain newly registered Wave 2 status');
+    pgDb44.closePlansDb(waveRegDb44);
+
+    const statusAcOk = srv44.handleToolCall('planning_get_status', { verify_audit_chain: true, workspace_path: tmpWs44Rb });
+    assert.ok(!statusAcOk.isError && statusAcOk.content[0].text.includes('AUDIT_CHAIN_VERIFIED'), `verify_audit_chain must pass: ${statusAcOk && statusAcOk.content[0].text}`);
+
+    // (d) Two-phase SHA-256 rollbackToStepInSqlite + orphan blob GC before VACUUM
+    const rawTamperBlobDb = new DatabaseSync44(tmpPlansDb44);
+    const s2SnapRow = rawTamperBlobDb.prepare("SELECT blob_hash FROM op_snapshots WHERE step_num = 2 AND target_file = 'src/b.js' ORDER BY captured_at DESC LIMIT 1").get();
+    assert.ok(s2SnapRow && s2SnapRow.blob_hash, 'S2 snapshot must exist in op_snapshots');
+    const badZlib = zlib44.deflateSync(Buffer.from('corrupt payload', 'utf8'));
+    rawTamperBlobDb.prepare('UPDATE ir_blobs SET payload = ? WHERE blob_hash = ?').run(badZlib, s2SnapRow.blob_hash);
+    rawTamperBlobDb.close();
+
+    const failRb = srv44.handleToolCall('planning_step_rollback', { step_number: 1, workspace_path: tmpWs44Rb });
+    assert.ok(failRb.isError && failRb.content[0].text.includes('BLOCKED_BY_ROLLBACK_INTEGRITY_FAILED'), `Corrupt blob must fail closed: ${failRb && failRb.content[0].text}`);
+    assert.ok(fs.readFileSync(rbA, 'utf8').includes('return 2'), 'Two-phase integrity failure must NOT partially overwrite S1 disk file');
+    assert.ok(fs.readFileSync(rbB, 'utf8').includes('return 2'), 'Two-phase integrity failure must NOT partially overwrite S2 disk file');
+
+    // Restore valid S2 blob, then corrupt S1 blob to verify S2-valid + S1-corrupt multi-step two-phase atomicity
+    const fixBlobDb = new DatabaseSync44(tmpPlansDb44);
+    const validB = Buffer.from('function b() { return 1; }\nmodule.exports = { b };\n', 'utf8');
+    fixBlobDb.prepare('UPDATE ir_blobs SET payload = ? WHERE blob_hash = ?').run(zlib44.deflateSync(validB), s2SnapRow.blob_hash);
+    const s1SnapRow = fixBlobDb.prepare("SELECT blob_hash FROM op_snapshots WHERE step_num = 1 AND target_file = 'src/a.js' ORDER BY captured_at DESC LIMIT 1").get();
+    assert.ok(s1SnapRow && s1SnapRow.blob_hash, 'S1 snapshot must exist in op_snapshots');
+    fixBlobDb.prepare('UPDATE ir_blobs SET payload = ? WHERE blob_hash = ?').run(badZlib, s1SnapRow.blob_hash);
+    fixBlobDb.close();
+
+    const failRbS1 = srv44.handleToolCall('planning_step_rollback', { step_number: 1, workspace_path: tmpWs44Rb });
+    assert.ok(failRbS1.isError && failRbS1.content[0].text.includes('BLOCKED_BY_ROLLBACK_INTEGRITY_FAILED'), `S2-valid + S1-corrupt rollback must fail closed: ${failRbS1 && failRbS1.content[0].text}`);
+    assert.ok(fs.readFileSync(rbA, 'utf8').includes('return 2'), 'S2-valid + S1-corrupt failure must NOT overwrite src/a.js');
+    assert.ok(fs.readFileSync(rbB, 'utf8').includes('return 2'), 'S2-valid + S1-corrupt failure must NOT partially overwrite src/b.js');
+
+    // Restore valid S1 blob, verify null-safe waveNum/stepNum coercion, and run real atomic multi-step rollback to Step 1
+    const fixS1Db = new DatabaseSync44(tmpPlansDb44);
+    const validA = Buffer.from('function a() { return 1; }\nmodule.exports = { a };\n', 'utf8');
+    fixS1Db.prepare('UPDATE ir_blobs SET payload = ? WHERE blob_hash = ?').run(zlib44.deflateSync(validA), s1SnapRow.blob_hash);
+    fixS1Db.prepare("INSERT OR IGNORE INTO ir_blobs VALUES ('orphan_deadbeef_44', 'raw', 4, ?, '2026-12-01')").run(Buffer.from('test'));
+    fixS1Db.close();
+
+    const nullAcRes = pgDb44.appendAuditChainEventInSqlite(tmpWs44Rb, {
+      eventType: 'NULL_COERCION_CHECK',
+      waveNum: null,
+      stepNum: null,
+      payload: { ok: true }
+    }, { dbPath: tmpPlansDb44 });
+    assert.ok(nullAcRes && nullAcRes.ok, 'appendAuditChainEventInSqlite must succeed with explicit waveNum:null and stepNum:null');
+    const verifyNullAc = pgDb44.verifyAuditChainInSqlite(tmpWs44Rb, { dbPath: tmpPlansDb44 });
+    assert.ok(verifyNullAc && verifyNullAc.ok && verifyNullAc.intact === true, `audit_chain must remain intact after null waveNum/stepNum append: ${JSON.stringify(verifyNullAc)}`);
+    const dagNullWave = pgDb44.getDagScheduleInSqlite(tmpWs44Rb, { waveNum: null, dbPath: tmpPlansDb44 });
+    assert.ok(dagNullWave && dagNullWave.ok && Array.isArray(dagNullWave.steps) && dagNullWave.steps.length >= 2, `getDagScheduleInSqlite(waveNum:null) must resolve activeWave: ${JSON.stringify(dagNullWave)}`);
+
+    const okRb = srv44.handleToolCall('planning_step_rollback', { step_number: 1, workspace_path: tmpWs44Rb });
+    assert.ok(!okRb.isError && okRb.content[0].text.includes('[DAG_BLAST_RADIUS:'), `Valid rollback must succeed with DAG invalidation: ${okRb && okRb.content[0].text}`);
+    assert.ok(fs.readFileSync(rbA, 'utf8').includes('return 1'), 'Rollback S1 must restore src/a.js');
+    assert.ok(fs.readFileSync(rbB, 'utf8').includes('return 1'), 'Multi-step rollback must restore src/b.js');
+
+    // Re-complete S1+S2 and verify xplan PASS cleanup deletes orphan ir_blobs & preserves audit_chain
+    assert.ok(!srv44.handleToolCall('planning_approve_execution', { developer_confirmation: 'sprint', bypass_model_gate: true, workspace_path: tmpWs44Rb }).isError);
+    fs.writeFileSync(rbA, 'function a() { return 3; }\nmodule.exports = { a };\n', 'utf8');
+    assert.ok(!srv44.handleToolCall('planning_step_complete', { step_number: 1, step_summary: 'S1 redo', auto_verify: true, bypass_model_gate: true, workspace_path: tmpWs44Rb }).isError);
+    fs.writeFileSync(rbB, 'function b() { return 3; }\nmodule.exports = { b };\n', 'utf8');
+    assert.ok(!srv44.handleToolCall('planning_step_complete', { step_number: 2, step_summary: 'S2 redo', auto_verify: true, bypass_model_gate: true, workspace_path: tmpWs44Rb }).isError);
+    const xplanOk44 = srv44.handleToolCall('planning_get_status', { mark_xplan_verdict: 'PASS', wave_num: 1, workspace_path: tmpWs44Rb });
+    assert.ok(!xplanOk44.isError && xplanOk44.content[0].text.includes('GC_BLOBS='), `cleanupCompletedJob must surface GC_BLOBS: ${xplanOk44 && xplanOk44.content[0].text}`);
+
+    const postCleanDb = new DatabaseSync44(tmpPlansDb44);
+    assert.strictEqual(postCleanDb.prepare('SELECT COUNT(*) AS cnt FROM ir_blobs').get().cnt, 0, 'Orphan ir_blobs must be purged before VACUUM');
+    const acCountAfterClean = postCleanDb.prepare('SELECT COUNT(*) AS cnt FROM audit_chain').get().cnt;
+    assert.ok(acCountAfterClean >= 5, `audit_chain must survive cleanupCompletedJob (count=${acCountAfterClean})`);
+
+    assert.throws(() => {
+      postCleanDb.exec("UPDATE audit_chain SET event_type = 'FORGED'");
+    }, /ERR_KERNEL_AUDIT_IMMUTABLE/, 'trg_audit_chain_no_update must block UPDATE');
+    assert.throws(() => {
+      postCleanDb.exec('DELETE FROM audit_chain');
+    }, /ERR_KERNEL_AUDIT_IMMUTABLE/, 'trg_audit_chain_no_delete must block DELETE');
+
+    // Simulate rogue tamper after DROP TRIGGER
+    postCleanDb.exec("DROP TRIGGER trg_audit_chain_no_update; UPDATE audit_chain SET payload_json = '{\"tampered\":true}' WHERE seq = 1;");
+    postCleanDb.close();
+
+    const statusAcFail = srv44.handleToolCall('planning_get_status', { verify_audit_chain: true, workspace_path: tmpWs44Rb });
+    assert.ok(statusAcFail.isError && statusAcFail.content[0].text.includes('BLOCKED_BY_AUDIT_CHAIN_TAMPERED'), 'verify_audit_chain must detect tampered chain');
+    const cplanTamperAc = srv44.handleToolCall('planning_cplan', { feature: 'Blocked', plan_path: rbPlanPath, bypass_model_gate: true, workspace_path: tmpWs44Rb });
+    assert.ok(cplanTamperAc.isError && cplanTamperAc.content[0].text.includes('BLOCKED_BY_AUDIT_CHAIN_TAMPERED'), 'Mutating handlers must fail closed with BLOCKED_BY_AUDIT_CHAIN_TAMPERED');
+    const rbTamperAc = srv44.handleToolCall('planning_step_rollback', { step_number: 1, workspace_path: tmpWs44Rb });
+    assert.ok(rbTamperAc.isError && rbTamperAc.content[0].text.includes('BLOCKED_BY_AUDIT_CHAIN_TAMPERED'), `planning_step_rollback must fail closed with BLOCKED_BY_AUDIT_CHAIN_TAMPERED: ${rbTamperAc && rbTamperAc.content[0].text}`);
+
+    // (e) [STEP_RISK] injection + scarred-file HYDROGEN_XHIGH auto-escalation
+    const riskDb44 = path.join(tmpBase44, 'plans44_risk.db');
+    process.env.PLANNING_GUARD_PLANS_DB = riskDb44;
+    fs.mkdirSync(path.join(tmpWs44Risk, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(tmpWs44Risk, 'src', 'scarred.js'), 'exports.x = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(tmpWs44Risk, 'src', 'clean.js'), 'exports.y = 1;\n', 'utf8');
+    pgDb44.ensurePlansDbMigrated(riskDb44);
+    pgDb44.recordFileRiskEventInSqlite(tmpWs44Risk, [
+      { eventType: 'rollback', targetFile: 'src/scarred.js' },
+      { eventType: 'defect', severity: 'P0', targetFile: 'src/scarred.js' }
+    ], { dbPath: riskDb44 });
+    const riskPlanPath = path.join(tmpWs44Risk, 'plan_risk44.md');
+    fs.writeFileSync(riskPlanPath, [
+      '[ANIR_PLAN | VER: 5.0 | PROFILE: HYDROGEN | GROUNDING: VERIFIED]',
+      `[META: FEATURE := Risk Escalation Test | WORKSPACE := ${tmpWs44Risk.replace(/\\/g, '/')} | VCS := NONE]`,
+      '[BLIND_SPOTS: BS_01: Scarred file escalation check]',
+      '[STEP_1 | MODEL: HYDROGEN_HIGH | TITLE: Touch scarred]',
+      '[ISA_OP|1.1|S1|EDIT|src/scarred.js|@sym:x|L1-L1|SPEC:Update x]',
+      '[VERIFY_1: node --check src/scarred.js]',
+      '[STEP_2 | MODEL: HYDROGEN_HIGH | TITLE: Touch clean]',
+      '[ISA_OP|2.1|S2|EDIT|src/clean.js|@sym:y|L1-L1|SPEC:Update y]',
+      '[VERIFY_2: node --check src/clean.js]'
+    ].join('\n'), 'utf8');
+    const cplanRisk = srv44.handleToolCall('planning_cplan', { feature: 'Risk Escalation Test', plan_path: riskPlanPath, bypass_model_gate: true, workspace_path: tmpWs44Risk });
+    assert.ok(!cplanRisk.isError && cplanRisk.content[0].text.includes('[RISK_AUTO_ESCALATION: S1->HYDROGEN_XHIGH'), `Scarred file must auto-escalate S1 to HYDROGEN_XHIGH: ${cplanRisk && cplanRisk.content[0].text}`);
+    const riskState = pgState44.getWorkspaceEntry(tmpWs44Risk).state;
+    assert.strictEqual(riskState.next_step_model, 'HYDROGEN_XHIGH', 'next_step_model must auto-escalate to HYDROGEN_XHIGH');
+    const micro1 = pgDb44.getStepMicroPayload(tmpWs44Risk, 1, { dbPath: riskDb44 });
+    const micro2 = pgDb44.getStepMicroPayload(tmpWs44Risk, 2, { dbPath: riskDb44 });
+    assert.ok(micro1 && micro1.modelTier === 'HYDROGEN_XHIGH' && micro1.anirText.includes('[STEP_RISK:'), `getStepMicroPayload S1 must inject [STEP_RISK] and HYDROGEN_XHIGH: ${micro1 && micro1.anirText}`);
+    assert.ok(micro2 && micro2.modelTier === 'HYDROGEN_HIGH' && !micro2.anirText.includes('[STEP_RISK:'), 'Unscarred S2 must stay HYDROGEN_HIGH with no [STEP_RISK]');
+
+    // (f) Warm 50-call planning_get_status latency < 1.0ms & resetStalenessCache immediate-detection
+    const pgDefects44 = require(path.join(__dirname, 'pg_defects.js'));
+    const warmSeed44 = srv44.handleToolCall('planning_get_status', { workspace_path: tmpWs44Risk });
+    assert.ok(!warmSeed44.isError, 'Warmup planning_get_status must succeed');
+    const tWarmStart44 = process.hrtime.bigint();
+    for (let wi = 0; wi < 50; wi++) {
+      const wRes44 = srv44.handleToolCall('planning_get_status', { workspace_path: tmpWs44Risk });
+      assert.ok(!wRes44.isError, `Warm planning_get_status call ${wi} failed`);
+    }
+    const warmAvgMs44 = Number(process.hrtime.bigint() - tWarmStart44) / 1e6 / 50;
+    assert.ok(warmAvgMs44 < 1.0, `Expected warm 50-call planning_get_status avg < 1.0ms, got ${warmAvgMs44.toFixed(3)}ms`);
+
+    const staleDir44 = path.join(tmpBase44, 'stale_ttl_44');
+    fs.mkdirSync(staleDir44, { recursive: true });
+    const staleMod44 = path.join(staleDir44, 'server.js');
+    fs.writeFileSync(staleMod44, '// boot v1\n', 'utf8');
+    const s1Clean44 = pgDefects44.checkMcpProcessStaleness(['server.js'], staleDir44);
+    assert.strictEqual(s1Clean44.stale, false, 'Initial staleness check must be clean');
+    fs.writeFileSync(staleMod44, '// modified v2\n', 'utf8');
+    const futureStale44 = Date.now() / 1000 + 2;
+    fs.utimesSync(staleMod44, futureStale44, futureStale44);
+    const s2Cached44 = pgDefects44.checkMcpProcessStaleness(['server.js'], staleDir44);
+    assert.strictEqual(s2Cached44.stale, false, '1000ms TTL cache must suppress immediate disk stat within TTL window');
+    pgDefects44.resetStalenessCache();
+    const s3Immediate44 = pgDefects44.checkMcpProcessStaleness(['server.js'], staleDir44);
+    assert.strictEqual(s3Immediate44.stale, true, 'resetStalenessCache must invalidate TTL cache for immediate drift detection');
+    assert.ok(s3Immediate44.driftedFiles.includes('server.js'), 'Immediate drift detection after resetStalenessCache must include server.js');
+
+    const g44Elapsed = Date.now() - g44Start;
+    results.push({ name: g44Name, status: 'PASSED', elapsed: g44Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${g44Name}... PASSED [OK] (${g44Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const g44Elapsed = Date.now() - g44Start;
+    results.push({ name: g44Name, status: 'FAILED', elapsed: g44Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${g44Name}... FAILED [ERR] (${g44Elapsed}ms): ${err.message}`);
+  } finally {
+    try { pgDb44.closeAllPlansDbs(); } catch (closeErr) { void closeErr; }
+    if (prevPlansDbEnv44 === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+    else process.env.PLANNING_GUARD_PLANS_DB = prevPlansDbEnv44;
+    if (prevSqliteOnlyEnv44 === undefined) delete process.env.PLANNING_GUARD_SQLITE_ONLY;
+    else process.env.PLANNING_GUARD_SQLITE_ONLY = prevSqliteOnlyEnv44;
+    if (prevLegacyMirrorEnv44 === undefined) delete process.env.PLANNING_GUARD_LEGACY_JSON_MIRROR;
+    else process.env.PLANNING_GUARD_LEGACY_JSON_MIRROR = prevLegacyMirrorEnv44;
+    for (const cleanWs of [tmpWs44, tmpWs44Rb, tmpWs44Risk]) {
+      try { pgState44.invalidateTreeHashCache(cleanWs); } catch (invErr) { void invErr; }
+      try { srv44.clearWorkspaceBackups(cleanWs); } catch (bkErr) { void bkErr; }
+      try { pgState44.workspaceCache.delete(pgState44.resolveWorkspaceStateFile(cleanWs).filePath); } catch (cacheErr) { void cacheErr; }
+    }
+    try { if (fs.existsSync(tmpBase44)) fs.rmSync(tmpBase44, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+  }
+  }
+
+  // Gate 45: 1.45 Pure SQLite-Native Chunked Planning, Zero-Disk-.md Default, Dry-Run Anchor Validator, Workspace Defaults & Adaptive Verify Timeout
+  if (shouldRunGate('1.45')) {
+  total++;
+  const g45Start = Date.now();
+  const g45Name = '1.45 Pure SQLite-Native Chunked Planning, Zero-Disk-.md Default, Dry-Run Anchor Validator, Workspace Defaults & Adaptive Verify Timeout';
+  const srv45 = require(SERVER_PATH);
+  const pgState45 = require(path.join(__dirname, 'pg_state.js'));
+  const pgDb45 = require(path.join(__dirname, 'pg_db.js'));
+  const pgComp45 = require(path.join(__dirname, 'pg_compiler.js'));
+  const crypto45 = require('node:crypto');
+  const os45 = require('node:os');
+  const prevPlansDbEnv45 = process.env.PLANNING_GUARD_PLANS_DB;
+  const prevSqliteOnlyEnv45 = process.env.PLANNING_GUARD_SQLITE_ONLY;
+  const prevLegacyMirrorEnv45 = process.env.PLANNING_GUARD_LEGACY_JSON_MIRROR;
+  const tmpBase45 = fs.mkdtempSync(path.join(os45.tmpdir(), 'pg_gate45_'));
+  const tmpPlansDb45 = path.join(tmpBase45, 'plans45.db');
+  const tmpWs45 = path.join(tmpBase45, 'ws45');
+  const home45 = process.env.USERPROFILE || process.env.HOME || '';
+  const wsHash45 = crypto45.createHash('sha256').update(tmpWs45.toLowerCase().replace(/\\/g, '/')).digest('hex').slice(0, 16);
+  const stateFile45 = path.join(getIsolatedPgHome(home45), 'workspaces', `workspace-${wsHash45}.json`);
+  const manifestFile45 = srv45.getSprintManifestPath(tmpWs45);
+  const waveDir45 = srv45.getWaveManifestDir(tmpWs45);
+  try {
+    pgDb45.closeAllPlansDbs();
+    delete process.env.PLANNING_GUARD_LEGACY_JSON_MIRROR;
+    process.env.PLANNING_GUARD_SQLITE_ONLY = '1';
+    process.env.PLANNING_GUARD_PLANS_DB = tmpPlansDb45;
+
+    fs.mkdirSync(path.join(tmpWs45, 'src'), { recursive: true });
+    const fileAlpha45 = path.join(tmpWs45, 'src', 'alpha.js');
+    const fileBeta45 = path.join(tmpWs45, 'src', 'beta.js');
+    fs.writeFileSync(fileAlpha45, 'function alphaFn() {\n  return 1;\n}\nmodule.exports = { alphaFn };\n', 'utf8');
+    fs.writeFileSync(fileBeta45, 'function betaFn() {\n  return 2;\n}\nmodule.exports = { betaFn };\n', 'utf8');
+
+    const txNeon45 = path.join(tmpWs45, 'tx_neon45.jsonl');
+    const txHydro45 = path.join(tmpWs45, 'tx_hydro45.jsonl');
+    writeAgedTxSync(txNeon45, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Model Selection: Gemini 4 Neon (High)\ncplan' }) + '\n', 'utf8');
+    writeAgedTxSync(txHydro45, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Model Selection: Gemini 4 Hydrogen (XHigh)\nsprint' }) + '\n', 'utf8');
+
+    // (1) Pure SQLite chunked draft_start -> draft_append -> patch_step -> draft_commit with structured steps/blind_spots/workspace_defaults
+    const pipeCh = String.fromCharCode(124);
+    const dStart45 = srv45.handleToolCall('planning_cplan', {
+      feature: 'Chunked SQLite Color Optimization',
+      mode: 'draft_start',
+      workspace_defaults: {
+        hygiene: `BOM=0 ${pipeCh} !EMDASH ${pipeCh} !NONASCII`,
+        sweep: `scope=src/alpha.js ${pipeCh} pattern=legacy_token ${pipeCh} expect=0`,
+        verify_timeout_ms: 90000
+      },
+      blind_spots: ['BS_01: Zero disk md files', 'BS_02: Dry-run validates anchors in memory'],
+      steps: [
+        { step: 1, model: 'HYDROGEN_HIGH', title: 'Update alphaFn', contract: 'alphaFn returns 10', verify: 'node --check src/alpha.js' }
+      ],
+      ir_ops: [
+        { seq: '1.1', step: 1, verb: 'EDIT', file: 'src/alpha.js', locator: '@sym:missingAnchor', spec: 'Update alphaFn behavior' }
+      ],
+      transcript_path: txNeon45,
+      workspace_path: tmpWs45
+    });
+    assert.ok(!dStart45.isError && dStart45.content[0].text.includes('SQLITE_DRAFT: DRAFT_START'), `draft_start must stage in SQLite (got: ${dStart45.content[0].text})`);
+    assert.strictEqual(pgState45.getWorkspaceEntry(tmpWs45).state.stage, 'STAGE_1_DISCUSSION', 'draft_start must keep workspace in STAGE_1_DISCUSSION');
+
+    const dAppend45 = srv45.handleToolCall('planning_cplan', {
+      feature: 'Chunked SQLite Color Optimization',
+      mode: 'draft_append',
+      steps: [
+        { step: 2, model: 'HYDROGEN_HIGH', title: 'Update betaFn', contract: 'betaFn returns 20', verify: 'node --check src/beta.js' }
+      ],
+      ir_ops: [
+        { seq: '2.1', step: 2, verb: 'EDIT', file: 'src/beta.js', locator: '@sym:betaFn', spec: 'Update betaFn' }
+      ],
+      step_deps: { 2: [1] },
+      transcript_path: txNeon45,
+      workspace_path: tmpWs45
+    });
+    assert.ok(!dAppend45.isError && dAppend45.content[0].text.includes('SQLITE_DRAFT: DRAFT_APPEND') && dAppend45.content[0].text.includes('CHUNKS=2'), `draft_append must accumulate chunk 2 (got: ${dAppend45.content[0].text})`);
+
+    // (2) In-memory dry-run validator blocks missing anchor at draft_commit without deleting draft
+    const commitFail45 = srv45.handleToolCall('planning_cplan', {
+      feature: 'Chunked SQLite Color Optimization',
+      mode: 'draft_commit',
+      transcript_path: txNeon45,
+      workspace_path: tmpWs45
+    });
+    assert.ok(commitFail45.isError && commitFail45.content[0].text.includes('BLOCKED_BY_DRY_RUN_VALIDATOR'), `draft_commit must block missing @sym anchor in memory (got: ${commitFail45.content[0].text})`);
+
+    // Fix Step 1 anchor via mode="patch_step" and commit cleanly
+    const dPatch45 = srv45.handleToolCall('planning_cplan', {
+      feature: 'Chunked SQLite Color Optimization',
+      mode: 'patch_step',
+      step_number: 1,
+      steps: [
+        { step: 1, model: 'HYDROGEN_HIGH', title: 'Update alphaFn fixed', contract: 'alphaFn returns 10', verify: 'node --check src/alpha.js' }
+      ],
+      ir_ops: [
+        { seq: '1.1', step: 1, verb: 'EDIT', file: 'src/alpha.js', locator: '@sym:alphaFn', spec: 'Update alphaFn behavior' }
+      ],
+      transcript_path: txNeon45,
+      workspace_path: tmpWs45
+    });
+    assert.ok(!dPatch45.isError && dPatch45.content[0].text.includes('SQLITE_DRAFT: PATCH_STEP'), `patch_step must succeed (got: ${dPatch45.content[0].text})`);
+
+    const commitOk45 = srv45.handleToolCall('planning_cplan', {
+      feature: 'Chunked SQLite Color Optimization',
+      mode: 'draft_commit',
+      transcript_path: txNeon45,
+      workspace_path: tmpWs45
+    });
+    assert.ok(!commitOk45.isError && commitOk45.content[0].text.includes('CCPLAN_PASSED') && commitOk45.content[0].text.includes('VIEW=none'), `draft_commit must promote to CCPLAN_PASSED with VIEW=none (got: ${commitOk45.content[0].text})`);
+    assert.strictEqual(fs.existsSync(path.join(tmpBase45, 'ir_plans')), false, 'Pure SQLite planning must create zero ir_plans/ dirs on disk');
+    assert.strictEqual(fs.existsSync(path.join(tmpBase45, 'plan_view.md')), false, 'Pure SQLite planning must create zero plan_view.md by default');
+    assert.strictEqual(fs.existsSync(path.join(tmpWs45, 'plan_view.md')), false, 'Workspace must have zero plan_view.md by default');
+
+    const dbCheck45 = pgDb45.openPlansDb({ dbPath: tmpPlansDb45, readonly: true });
+    for (const tblName45 of ['workspace_defaults', 'verify_timings', 'plan_drafts']) {
+      const ddl45 = dbCheck45.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(tblName45);
+      assert.ok(ddl45 && /\bSTRICT\b/i.test(ddl45.sql), `${tblName45} must exist as STRICT table in plans.db`);
+    }
+    const step1Row45 = dbCheck45.prepare('SELECT contract_text, hygiene_text, sweep_text FROM steps WHERE step_num = 1').get();
+    assert.ok(step1Row45 && step1Row45.contract_text === 'alphaFn returns 10' && /!NONASCII/.test(step1Row45.hygiene_text || ''), 'Step 1 must persist structured contract and inherited workspace_defaults hygiene');
+    const draftAfterCommit45 = dbCheck45.prepare('SELECT COUNT(*) AS cnt FROM plan_drafts').get().cnt;
+    assert.strictEqual(draftAfterCommit45, 0, 'Committed draft must be cleared from plan_drafts');
+    pgDb45.closePlansDb(dbCheck45);
+
+    // Inline mechanical patch JS syntax error rejected in memory by validateIrOpsDryRunInMemory
+    const drySyntax45 = pgComp45.validateIrOpsDryRunInMemory([
+      {
+        seq: '1.1',
+        step: 1,
+        verb: 'EDIT',
+        file: 'src/alpha.js',
+        locator: '@sym:alphaFn',
+        target: 'return 1;',
+        replacement: 'return (((;'
+      }
+    ], tmpWs45);
+    assert.strictEqual(drySyntax45.ok, false, 'validateIrOpsDryRunInMemory must reject invalid JS syntax in replacement slice');
+    assert.ok(drySyntax45.blockers.some(b => b.code === 'PATCH_SYNTAX_ERROR'), `Expected PATCH_SYNTAX_ERROR, got ${JSON.stringify(drySyntax45.blockers)}`);
+
+    // (3) Adaptive verify_timings scales p95*1.5 cleanly above 60000ms up to 240000ms
+    pgDb45.recordVerifyTimingInSqlite(tmpWs45, 'node --check src/alpha.js', 90000, { dbPath: tmpPlansDb45 });
+    const adpMid45 = pgDb45.getAdaptiveVerifyTimeoutMs(tmpWs45, 'node --check src/alpha.js', { dbPath: tmpPlansDb45 });
+    assert.strictEqual(adpMid45.timeoutMs, 135000, `Adaptive timeout for 90000ms sample must be 135000ms (got ${adpMid45.timeoutMs})`);
+    pgDb45.recordVerifyTimingInSqlite(tmpWs45, 'node --check src/beta.js', 200000, { dbPath: tmpPlansDb45 });
+    const adpCap45 = pgDb45.getAdaptiveVerifyTimeoutMs(tmpWs45, 'node --check src/beta.js', { dbPath: tmpPlansDb45 });
+    assert.strictEqual(adpCap45.timeoutMs, 240000, `Adaptive timeout must clamp at 240000ms ceiling (got ${adpCap45.timeoutMs})`);
+
+    // (4) workspace_defaults hygiene gate blocks UTF-8 BOM / em-dash on S1, then clean S1 completes with adaptive_timeout=135000ms
+    const unlock45 = srv45.handleToolCall('planning_approve_execution', {
+      developer_confirmation: 'sprint',
+      transcript_path: txHydro45,
+      workspace_path: tmpWs45
+    });
+    assert.ok(!unlock45.isError, `Sprint unlock must succeed (got: ${unlock45.content[0].text})`);
+    fs.writeFileSync(fileAlpha45, '\uFEFFfunction alphaFn() {\n  // dash \u2014 leak\n  return 10;\n}\nmodule.exports = { alphaFn };\n', 'utf8');
+    const bomBlocked45 = srv45.handleToolCall('planning_step_complete', {
+      step_number: 1,
+      step_summary: 'Dirty edit',
+      auto_verify: true,
+      skip_delta_check: true,
+      transcript_path: txHydro45,
+      workspace_path: tmpWs45
+    });
+    assert.ok(bomBlocked45.isError && bomBlocked45.content[0].text.includes('BLOCKED_BY_HYGIENE_GATE'), `Inherited workspace_defaults hygiene must block UTF-8 BOM and em-dash (got: ${bomBlocked45.content[0].text})`);
+
+    fs.writeFileSync(fileAlpha45, 'function alphaFn() {\n  return 10;\n}\nmodule.exports = { alphaFn };\n', 'utf8');
+    const done1_45 = srv45.handleToolCall('planning_step_complete', {
+      step_number: 1,
+      step_summary: 'Updated alphaFn cleanly',
+      auto_verify: true,
+      transcript_path: txHydro45,
+      workspace_path: tmpWs45
+    });
+    assert.ok(!done1_45.isError && done1_45.content[0].text.includes('adaptive_timeout=135000ms'), `Step 1 auto_verify must pass with adaptive_timeout=135000ms (got: ${done1_45.content[0].text})`);
+
+    // (5) Zero-boilerplate auto_verify in-process hygiene gate catches UTF-8 BOM even when [HYGIENE_k] and workspace_defaults are omitted
+    const tmpWs45Zero = path.join(tmpBase45, 'ws45_zero');
+    fs.mkdirSync(path.join(tmpWs45Zero, 'src'), { recursive: true });
+    const fileGamma45 = path.join(tmpWs45Zero, 'src', 'gamma.js');
+    fs.writeFileSync(fileGamma45, 'function gammaFn() {\n  return 1;\n}\nmodule.exports = { gammaFn };\n', 'utf8');
+    const cplanZero45 = srv45.handleToolCall('planning_cplan', {
+      feature: 'Zero Boilerplate Hygiene Check',
+      mode: 'single',
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Edit gammaFn', verify: 'node --check src/gamma.js' }],
+      ir_ops: [{ seq: '1.1', step: 1, verb: 'EDIT', file: 'src/gamma.js', locator: '@sym:gammaFn', spec: 'Update gammaFn' }],
+      transcript_path: txNeon45,
+      workspace_path: tmpWs45Zero
+    });
+    assert.ok(!cplanZero45.isError && cplanZero45.content[0].text.includes('CCPLAN_PASSED'), `Zero-boilerplate cplan must pass (got: ${cplanZero45.content[0].text})`);
+    assert.ok(!srv45.handleToolCall('planning_approve_execution', { developer_confirmation: 'sprint', transcript_path: txHydro45, workspace_path: tmpWs45Zero }).isError);
+    fs.writeFileSync(fileGamma45, '\uFEFFfunction gammaFn() {\n  return 2;\n}\nmodule.exports = { gammaFn };\n', 'utf8');
+    const autoHygBlock45 = srv45.handleToolCall('planning_step_complete', {
+      step_number: 1,
+      step_summary: 'BOM edit without explicit HYGIENE_1',
+      auto_verify: true,
+      skip_delta_check: true,
+      transcript_path: txHydro45,
+      workspace_path: tmpWs45Zero
+    });
+    assert.ok(autoHygBlock45.isError && autoHygBlock45.content[0].text.includes('BLOCKED_BY_AUTO_VERIFY_HYGIENE'), `auto_verify in-process hygiene must catch BOM even without [HYGIENE_1] (got: ${autoHygBlock45.content[0].text})`);
+    pgState45.invalidateTreeHashCache(tmpWs45Zero);
+    srv45.clearWorkspaceBackups(tmpWs45Zero);
+    pgState45.workspaceCache.delete(pgState45.resolveWorkspaceStateFile(tmpWs45Zero).filePath);
+
+    // (6) Wave 1 Remediation regressions: DEF-152a4a63, DEF-6589e0c3, DEF-5068159a, DEF-9e9bcb89, DEF-e4d71ce1
+    const tmpWs45Rem = path.join(tmpBase45, 'ws45_rem');
+    const tmpWs45Merge = path.join(tmpBase45, 'ws45_merge');
+    try {
+      fs.mkdirSync(path.join(tmpWs45Rem, 'src'), { recursive: true });
+      const fileRem45 = path.join(tmpWs45Rem, 'src', 'rem.js');
+      fs.writeFileSync(fileRem45, 'function remFn() {\n  return 1;\n}\nmodule.exports = { remFn };\n', 'utf8');
+      const convOwner45 = '11111111-2222-4333-8444-555555555555';
+      const convForeign45 = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+
+      // (6a) DEF-152a4a63: verify_blueprint:true and mark_ccplan_passed:true validate sqlite://plans.db blueprints and block unaddressed open defects
+      const cplanRemClean = srv45.handleToolCall('planning_cplan', {
+        feature: 'SQLite Blueprint Verification Regression',
+        mode: 'single',
+        auto_ccplan: false,
+        conversation_id: convOwner45,
+        workspace_defaults: { verify_timeout_ms: 75000, extras: { vcs: 'SVN' } },
+        steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Update remFn', verify: 'node --check src/rem.js' }],
+        ir_ops: [{ seq: '1.1', step: 1, verb: 'EDIT', file: 'src/rem.js', locator: '@sym:remFn', spec: 'Update remFn cleanly' }],
+        transcript_path: txNeon45,
+        workspace_path: tmpWs45Rem
+      });
+      assert.ok(!cplanRemClean.isError, `SQLite cplan with auto_ccplan:false must succeed (got: ${cplanRemClean.content[0].text})`);
+      const remStateAfterCplan = pgState45.getWorkspaceEntry(tmpWs45Rem).state;
+      assert.strictEqual(remStateAfterCplan.plan.plan_path, 'sqlite://plans.db', 'Pure SQLite cplan must record sqlite://plans.db');
+      assert.ok(typeof remStateAfterCplan.plan.compiled_anir_md === 'string' && remStateAfterCplan.plan.compiled_anir_md.includes('[STEP_1'), 'state.plan.compiled_anir_md must be persisted');
+
+      const verifySqlOk = srv45.handleToolCall('planning_get_status', {
+        verify_blueprint: true,
+        workspace_path: tmpWs45Rem
+      });
+      assert.ok(!verifySqlOk.isError && !verifySqlOk.content[0].text.includes('BLOCKED_BY_MISSING_BLUEPRINT'), `verify_blueprint:true must validate sqlite://plans.db without BLOCKED_BY_MISSING_BLUEPRINT (got: ${verifySqlOk.content[0].text})`);
+      assert.strictEqual(pgState45.getWorkspaceEntry(tmpWs45Rem).state.workflow_phase, 'CCPLAN_PASSED', 'verify_blueprint:true must promote valid SQLite blueprint to CCPLAN_PASSED');
+
+      // Log an open defect, re-stage SQLite plan without referencing the defect ID, verify both verify_blueprint and mark_ccplan_passed fail closed
+      const logDefRes = srv45.handleToolCall('planning_get_status', {
+        log_defect: 'P0 unaddressed sqlite blueprint defect for DEF-152a4a63 regression',
+        workspace_path: tmpWs45Rem
+      });
+      assert.ok(!logDefRes.isError, `log_defect must succeed (got: ${logDefRes.content[0].text})`);
+      const defIdMatch = logDefRes.content[0].text.match(/DEF-[a-f0-9]+/i);
+      assert.ok(defIdMatch, `Expected DEF-* id in log_defect response (got: ${logDefRes.content[0].text})`);
+      const openDefId45 = defIdMatch[0];
+
+      const cplanRemWithDefect = srv45.handleToolCall('planning_cplan', {
+        feature: 'SQLite Blueprint Verification With Open Defect',
+        mode: 'single',
+        auto_ccplan: false,
+        conversation_id: convOwner45,
+        steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Unrelated remFn tweak', verify: 'node --check src/rem.js' }],
+        ir_ops: [{ seq: '1.1', step: 1, verb: 'EDIT', file: 'src/rem.js', locator: '@sym:remFn', spec: 'Unrelated remFn tweak' }],
+        transcript_path: txNeon45,
+        workspace_path: tmpWs45Rem
+      });
+      assert.ok(!cplanRemWithDefect.isError, `Re-staging cplan with auto_ccplan:false must succeed (got: ${cplanRemWithDefect.content[0].text})`);
+
+      const verifySqlBlocked = srv45.handleToolCall('planning_get_status', {
+        verify_blueprint: true,
+        workspace_path: tmpWs45Rem
+      });
+      assert.ok(!verifySqlBlocked.content[0].text.includes('BLOCKED_BY_MISSING_BLUEPRINT'), 'verify_blueprint must never fail with BLOCKED_BY_MISSING_BLUEPRINT on sqlite://plans.db');
+      assert.notStrictEqual(pgState45.getWorkspaceEntry(tmpWs45Rem).state.workflow_phase, 'CCPLAN_PASSED', 'verify_blueprint must NOT promote when open defect is unaddressed');
+
+      const markBlocked = srv45.handleToolCall('planning_get_status', {
+        mark_ccplan_passed: true,
+        workspace_path: tmpWs45Rem
+      });
+      assert.ok(markBlocked.isError && markBlocked.content[0].text.includes('BLOCKED_BY_BLUEPRINT_VERIFIER'), `mark_ccplan_passed:true must fail closed with BLOCKED_BY_BLUEPRINT_VERIFIER on unaddressed open defect (got: ${markBlocked.content[0].text})`);
+
+      srv45.handleToolCall('planning_get_status', { resolve_defect: openDefId45, workspace_path: tmpWs45Rem });
+
+      // (6b) DEF-6589e0c3: Foreign conversation draft_start and workspace_defaults mutations blocked before SQLite writes
+      const foreignAwaiting = srv45.handleToolCall('planning_cplan', {
+        feature: 'Foreign Hijack Attempt',
+        mode: 'draft_start',
+        conversation_id: convForeign45,
+        workspace_defaults: { verify_timeout_ms: 123456, extras: { vcs: 'FORGED' } },
+        steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Hijack', verify: 'node --check src/rem.js' }],
+        ir_ops: [{ seq: '1.1', step: 1, verb: 'EDIT', file: 'src/rem.js', locator: '@sym:remFn', spec: 'Hijack' }],
+        transcript_path: txNeon45,
+        workspace_path: tmpWs45Rem
+      });
+      assert.ok(foreignAwaiting.isError && foreignAwaiting.content[0].text.includes('BLOCKED_BY_CONCURRENT_AWAITING_APPROVAL'), `Foreign draft_start in AWAITING_APPROVAL must be blocked (got: ${foreignAwaiting.content[0].text})`);
+      const wsDefAfterBlock = pgDb45.getWorkspaceDefaultsInSqlite(tmpWs45Rem, { dbPath: tmpPlansDb45 });
+      assert.ok(wsDefAfterBlock.found && wsDefAfterBlock.defaults.verify_timeout_ms === 75000 && wsDefAfterBlock.defaults.extras.vcs === 'SVN', 'Blocked foreign draft_start must not mutate workspace_defaults in SQLite');
+      const draftAfterBlock = pgDb45.loadPlanDraftFromSqlite(tmpWs45Rem, { dbPath: tmpPlansDb45 });
+      assert.strictEqual(draftAfterBlock.found, false, 'Blocked foreign draft_start must not create a row in plan_drafts');
+
+      // Unlock STAGE_2_EXECUTION and verify foreign draft_start is blocked with BLOCKED_BY_CONCURRENT_ACTIVE_SPRINT
+      const markOkRem = srv45.handleToolCall('planning_get_status', { mark_ccplan_passed: true, workspace_path: tmpWs45Rem });
+      assert.ok(!markOkRem.isError, `mark_ccplan_passed after resolving defect must succeed (got: ${markOkRem.content[0].text})`);
+      const unlockRem = srv45.handleToolCall('planning_approve_execution', { developer_confirmation: 'sprint', transcript_path: txHydro45, workspace_path: tmpWs45Rem });
+      assert.ok(!unlockRem.isError, `Unlock rem workspace must succeed (got: ${unlockRem.content[0].text})`);
+      const foreignStage2 = srv45.handleToolCall('planning_cplan', {
+        feature: 'Foreign Stage 2 Hijack',
+        mode: 'draft_start',
+        conversation_id: convForeign45,
+        workspace_defaults: { verify_timeout_ms: 199999, extras: { vcs: 'STAGE2_FORGED' } },
+        steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Hijack 2', verify: 'node --check src/rem.js' }],
+        ir_ops: [{ seq: '1.1', step: 1, verb: 'EDIT', file: 'src/rem.js', locator: '@sym:remFn', spec: 'Hijack 2' }],
+        transcript_path: txNeon45,
+        workspace_path: tmpWs45Rem
+      });
+      assert.ok(foreignStage2.isError && foreignStage2.content[0].text.includes('BLOCKED_BY_CONCURRENT_ACTIVE_SPRINT'), `Foreign draft_start in STAGE_2_EXECUTION must be blocked (got: ${foreignStage2.content[0].text})`);
+      const wsDefAfterStage2 = pgDb45.getWorkspaceDefaultsInSqlite(tmpWs45Rem, { dbPath: tmpPlansDb45 });
+      assert.ok(wsDefAfterStage2.found && wsDefAfterStage2.defaults.verify_timeout_ms === 75000 && wsDefAfterStage2.defaults.extras.vcs === 'SVN', 'Blocked foreign Stage 2 draft_start must not mutate workspace_defaults');
+
+      // (6c) DEF-5068159a: draft_commit merges explicit step numbers without duplication, preserves sparse step slots, deep-merges workspace_defaults.extras, and forwards noCollisionByStep
+      fs.mkdirSync(path.join(tmpWs45Merge, 'src'), { recursive: true });
+      const fileM1 = path.join(tmpWs45Merge, 'src', 'm1.js');
+      const fileM2 = path.join(tmpWs45Merge, 'src', 'm2.js');
+      fs.writeFileSync(fileM1, 'function m1Fn() {\n  return 1;\n}\nmodule.exports = { m1Fn };\n', 'utf8');
+      fs.writeFileSync(fileM2, 'function m2Fn() {\n  return 2;\n}\nmodule.exports = { m2Fn };\n', 'utf8');
+
+      const dStartMerge = srv45.handleToolCall('planning_cplan', {
+        feature: 'Draft Merge Hygiene Regression',
+        mode: 'draft_start',
+        workspace_defaults: {
+          hygiene: `BOM=0 ${pipeCh} !EMDASH`,
+          extras: { vcs: 'SVN', contract: 'base contract' }
+        },
+        steps: [
+          null,
+          { step: 2, model: 'HYDROGEN_HIGH', title: 'Original S2 Title', verify: 'node --check src/m2.js', no_collision: `file="src/m2.js" ${pipeCh} token="FORBIDDEN_MERGE_TOK"` }
+        ],
+        ir_ops: [
+          { seq: '1.1', step: 1, verb: 'EDIT', file: 'src/m1.js', locator: '@sym:m1Fn', spec: 'Edit m1Fn' },
+          { seq: '2.1', step: 2, verb: 'EDIT', file: 'src/m2.js', locator: '@sym:m2Fn', spec: 'Edit m2Fn' }
+        ],
+        transcript_path: txNeon45,
+        workspace_path: tmpWs45Merge
+      });
+      assert.ok(!dStartMerge.isError, `Merge draft_start must succeed (got: ${dStartMerge.content[0].text})`);
+
+      const dCommitMerge = srv45.handleToolCall('planning_cplan', {
+        feature: 'Draft Merge Hygiene Regression',
+        mode: 'draft_commit',
+        workspace_defaults: {
+          extras: { probe: 'node --check src/m1.js' }
+        },
+        steps: [
+          { step: 2, model: 'HYDROGEN_HIGH', title: 'Updated S2 Title', verify: 'node --check src/m2.js', no_collision: `file="src/m2.js" ${pipeCh} token="FORBIDDEN_MERGE_TOK"` }
+        ],
+        transcript_path: txNeon45,
+        workspace_path: tmpWs45Merge
+      });
+      assert.ok(!dCommitMerge.isError && dCommitMerge.content[0].text.includes('CCPLAN_PASSED'), `Merge draft_commit must succeed and promote to CCPLAN_PASSED (got: ${dCommitMerge.content[0].text})`);
+
+      const mergeState = pgState45.getWorkspaceEntry(tmpWs45Merge).state;
+      assert.strictEqual(mergeState.plan.steps.length, 2, `Merged step count must be 2 with zero duplication (got ${mergeState.plan.steps.length}: ${JSON.stringify(mergeState.plan.steps)})`);
+      assert.ok(!mergeState.plan.steps[0].includes('Updated S2 Title'), `Sparse step 2 must never shift onto step 1 (got S1="${mergeState.plan.steps[0]}")`);
+      assert.ok(mergeState.plan.steps[1].includes('Updated S2 Title'), `Step 2 must carry merged title without duplication (got S2="${mergeState.plan.steps[1]}")`);
+      assert.ok(mergeState.plan.step_no_collisions && Array.isArray(mergeState.plan.step_no_collisions['2']) && mergeState.plan.step_no_collisions['2'].length === 1, 'noCollisionByStep must be parsed and persisted on state.plan.step_no_collisions');
+
+      const wsDefMerged = pgDb45.getWorkspaceDefaultsInSqlite(tmpWs45Merge, { dbPath: tmpPlansDb45 });
+      assert.ok(wsDefMerged.found && wsDefMerged.defaults.extras.vcs === 'SVN' && wsDefMerged.defaults.extras.contract === 'base contract' && wsDefMerged.defaults.extras.probe === 'node --check src/m1.js', `workspace_defaults.extras must deep-merge losslessly (got: ${JSON.stringify(wsDefMerged.defaults && wsDefMerged.defaults.extras)})`);
+
+      // (6d) DEF-9e9bcb89: planning_safe_write_file guards sqlite://plans.db cleanly
+      const unlockMerge = srv45.handleToolCall('planning_approve_execution', { developer_confirmation: 'sprint', transcript_path: txHydro45, workspace_path: tmpWs45Merge });
+      assert.ok(!unlockMerge.isError, `Unlock merge workspace must succeed (got: ${unlockMerge.content[0].text})`);
+      const safeWriteOk = srv45.handleToolCall('planning_safe_write_file', {
+        file_path: fileM1,
+        content: 'function m1Fn() {\n  return 11;\n}\nmodule.exports = { m1Fn };\n',
+        workspace_path: tmpWs45Merge
+      });
+      assert.ok(!safeWriteOk.isError, `planning_safe_write_file must work cleanly when plan_path is sqlite://plans.db (got: ${safeWriteOk.content[0].text})`);
+      const safeWriteOut = srv45.handleToolCall('planning_safe_write_file', {
+        file_path: path.join(tmpWs45Merge, 'other_dir', 'outside.js'),
+        content: 'module.exports = {};\n',
+        workspace_path: tmpWs45Merge
+      });
+      assert.ok(safeWriteOut.isError && safeWriteOut.content[0].text.includes('BLOCKED_BY_SAFE_WRITE_FENCE'), `Out-of-blast-radius write must still be blocked under sqlite://plans.db (got: ${safeWriteOut.content[0].text})`);
+
+      // (6e) DEF-e4d71ce1: README automated gate count parity (45/45)
+      const readmeText45 = fs.readFileSync(path.join(__dirname, 'README.md'), 'utf8');
+      assert.ok(readmeText45.includes('45/45 automated gates') && !readmeText45.includes('44/44 automated gates'), 'README.md must report 45/45 automated gates');
+
+      // (6f) Live Audit Remediation Regressions (B1-B11, I1-I6)
+      const pgCompiler45 = require('./pg_compiler');
+      const pgVerifier45 = require('./pg_verifier');
+      const tmpWs45Audit = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-gate45-audit-'));
+      fs.mkdirSync(path.join(tmpWs45Audit, 'src'), { recursive: true });
+      const fileAudA = path.join(tmpWs45Audit, 'src', 'aud_a.js');
+      const fileAudB = path.join(tmpWs45Audit, 'src', 'aud_b.js');
+      fs.writeFileSync(fileAudA, 'function audAlpha() {\n  return 1;\n}\nmodule.exports = { audAlpha };\n', 'utf8');
+      fs.writeFileSync(fileAudB, 'function audBeta() {\n  return 2;\n}\nmodule.exports = { audBeta };\n', 'utf8');
+      const prevDrift45 = global.__PLANNING_GUARD_SCHEMA_DRIFT__;
+      try {
+        // B10: !BOM hygiene alias accepted by both strict verifier and compiler parser
+        const hyStrict45 = pgVerifier45.validateHygieneDirectiveStrict(`file="src/aud_a.js" ${pipeCh} !BOM ${pipeCh} !EMDASH`, 1);
+        assert.ok(hyStrict45.ok && hyStrict45.parsed.bom === 0, `B10 strict hygiene must accept !BOM as BOM=0 (got: ${JSON.stringify(hyStrict45)})`);
+        const hyComp45 = pgCompiler45.parseHygieneDirective(`file="src/aud_a.js" ${pipeCh} !BOM ${pipeCh} !EMDASH`, 1);
+        assert.strictEqual(hyComp45.bom, 0, 'B10 parseHygieneDirective must accept !BOM as bom=0');
+        assert.strictEqual(hyComp45.unknownTokens.length, 0, 'B10 parseHygieneDirective must report 0 unknown tokens for !BOM');
+
+        // B9: DELETE-then-EDIT and DELETE-then-DELETE blocked with DELETED_TARGET_FILE; DELETE-then-CREATE-then-EDIT passes
+        const drDelEdit = pgCompiler45.validateIrOpsDryRunInMemory([
+          { step: 1, verb: 'DELETE', file: 'src/aud_b.js', spec: 'Remove aud_b.js' },
+          { step: 2, verb: 'EDIT', file: 'src/aud_b.js', locator: '@sym:audBeta', spec: 'Edit deleted file' }
+        ], tmpWs45Audit);
+        assert.ok(!drDelEdit.ok && drDelEdit.blockers.some(b => b.code === 'DELETED_TARGET_FILE'), `B9 DELETE->EDIT must fail with DELETED_TARGET_FILE (got: ${JSON.stringify(drDelEdit)})`);
+        const drDelRecreate = pgCompiler45.validateIrOpsDryRunInMemory([
+          { step: 1, verb: 'DELETE', file: 'src/aud_b.js', spec: 'Remove aud_b.js' },
+          { step: 2, verb: 'CREATE', file: 'src/aud_b.js', content: 'function audBeta() { return 99; }\n', spec: 'Recreate aud_b.js' },
+          { step: 3, verb: 'EDIT', file: 'src/aud_b.js', locator: '@sym:audBeta', spec: 'Edit recreated file' }
+        ], tmpWs45Audit);
+        assert.ok(drDelRecreate.ok, `B9 DELETE->CREATE->EDIT must succeed (got: ${JSON.stringify(drDelRecreate)})`);
+
+        // I5: planning_amend_step with no active plan returns BLOCKED_BY_MISSING_PLAN
+        const amendMissing45 = srv45.handleToolCall('planning_amend_step', { step_number: 1, reason: 'test', workspace_path: tmpWs45Audit });
+        assert.ok(amendMissing45.isError && amendMissing45.content[0].text.includes('BLOCKED_BY_MISSING_PLAN'), `I5 amend_step without plan must return BLOCKED_BY_MISSING_PLAN (got: ${amendMissing45.content[0].text})`);
+
+        // B1 + B4: draft_start(render_view:true) -> draft_append(no render_view) -> draft_commit resolves plan_view.md next to plans.db
+        const expectedViewPath45 = path.join(path.dirname(tmpPlansDb45), 'plan_view.md');
+        if (fs.existsSync(expectedViewPath45)) fs.unlinkSync(expectedViewPath45);
+        const badSqliteDir45 = path.join(tmpWs45Audit, 'sqlite:');
+        const dStartB4 = srv45.handleToolCall('planning_cplan', {
+          feature: 'Audit B1 B4 Draft View',
+          mode: 'draft_start',
+          render_view: true,
+          steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Edit aud_a', verify: 'node --check src/aud_a.js' }],
+          ir_ops: [{ seq: '1.1', step: 1, verb: 'EDIT', file: 'src/aud_a.js', locator: '@sym:audAlpha', target: 'return 1;', replacement: 'return 42;', spec: 'Update audAlpha return' }],
+          transcript_path: txNeon45,
+          workspace_path: tmpWs45Audit
+        });
+        assert.ok(!dStartB4.isError, `B4 draft_start must succeed (got: ${dStartB4.content[0].text})`);
+        const dAppB4 = srv45.handleToolCall('planning_cplan', {
+          feature: 'Audit B1 B4 Draft View',
+          mode: 'draft_append',
+          steps: [{ step: 2, model: 'HYDROGEN_HIGH', title: 'Create aud_c', verify: 'node --check src/aud_c.js' }],
+          ir_ops: [{ seq: '2.1', step: 2, verb: 'CREATE', file: 'src/aud_c.js', content: 'module.exports = { created: true };\n', spec: 'Create aud_c.js' }],
+          transcript_path: txNeon45,
+          workspace_path: tmpWs45Audit
+        });
+        assert.ok(!dAppB4.isError, `B4 draft_append must succeed (got: ${dAppB4.content[0].text})`);
+        const dComB4 = srv45.handleToolCall('planning_cplan', {
+          feature: 'Audit B1 B4 Draft View',
+          mode: 'draft_commit',
+          transcript_path: txNeon45,
+          workspace_path: tmpWs45Audit
+        });
+        assert.ok(!dComB4.isError && dComB4.content[0].text.includes('VIEW=plan_view.md'), `B1+B4 draft_commit must preserve render_view:true and render plan_view.md (got: ${dComB4.content[0].text})`);
+        assert.ok(fs.existsSync(expectedViewPath45), `B1 plan_view.md must be written next to plans.db at ${expectedViewPath45}`);
+        assert.ok(!fs.existsSync(badSqliteDir45), 'B1 must never create ws/sqlite: directory');
+
+        // B5/I2: mode="patch_step" on locked AWAITING_APPROVAL SQLite blueprint without active draft row
+        const lockedPatch45 = srv45.handleToolCall('planning_cplan', {
+          feature: 'Audit B1 B4 Draft View',
+          mode: 'patch_step',
+          step_number: 2,
+          steps: [{ step: 2, model: 'HYDROGEN_HIGH', title: 'Create aud_c patched', verify: 'node --check src/aud_c.js' }],
+          ir_ops: [{ seq: '2.1', step: 2, verb: 'CREATE', file: 'src/aud_c.js', content: 'module.exports = { created: 2 };\n', spec: 'Create patched aud_c.js' }],
+          transcript_path: txNeon45,
+          workspace_path: tmpWs45Audit
+        });
+        assert.ok(!lockedPatch45.isError && lockedPatch45.content[0].text.includes('CCPLAN_PASSED'), `B5/I2 patch_step on locked AWAITING_APPROVAL SQLite plan must succeed (got: ${lockedPatch45.content[0].text})`);
+        const patchedSt45 = pgState45.getWorkspaceEntry(tmpWs45Audit).state;
+        assert.ok(patchedSt45.plan.steps[1].includes('Create aud_c patched'), `B5/I2 patched step 2 title must persist (got: ${patchedSt45.plan.steps[1]})`);
+
+        // B2: apply_compiled_patches auto-applies both EDIT (step 1) and CREATE (step 2) from ir_ops
+        assert.ok(Array.isArray(patchedSt45.plan.compiled_patches) && patchedSt45.plan.compiled_patches.length >= 2, `B2 compiled_patches must contain EDIT and CREATE patches (got: ${patchedSt45.plan.compiled_patches.length})`);
+        const unlockAud45 = srv45.handleToolCall('planning_approve_execution', {
+          developer_confirmation: 'sprint',
+          apply_compiled_patches: true,
+          transcript_path: txHydro45,
+          workspace_path: tmpWs45Audit
+        });
+        assert.ok(!unlockAud45.isError, `B2 unlock with apply_compiled_patches must succeed (got: ${unlockAud45.content[0].text})`);
+        assert.ok(fs.readFileSync(fileAudA, 'utf8').includes('return 42;'), 'B2 EDIT compiled patch must be auto-applied to src/aud_a.js');
+        const applyCreateRes45 = pgCompiler45.applyCompiledPatches(patchedSt45.plan.compiled_patches, tmpWs45Audit, 2);
+        assert.ok(applyCreateRes45.ok && fs.existsSync(path.join(tmpWs45Audit, 'src', 'aud_c.js')) && fs.readFileSync(path.join(tmpWs45Audit, 'src', 'aud_c.js'), 'utf8').includes('created: 2'), `B2 CREATE compiled patch must write src/aud_c.js (got: ${JSON.stringify(applyCreateRes45)})`);
+
+        // B8 + B11: CMD-only SQLite blueprint (structured steps, empty ir_ops) promotes to CCPLAN_PASSED and persists steps.cmds_json
+        const tmpWs45Cmd = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-gate45-cmd-'));
+        try {
+          const cplanCmdOnly = srv45.handleToolCall('planning_cplan', {
+            feature: 'CMD Only SQLite Plan B8 B11',
+            steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Run version probe', cmd: ['node -v'], verify: 'node -v' }],
+            transcript_path: txNeon45,
+            workspace_path: tmpWs45Cmd
+          });
+          assert.ok(!cplanCmdOnly.isError && cplanCmdOnly.content[0].text.includes('CCPLAN_PASSED'), `B8 CMD-only SQLite plan must succeed and promote to CCPLAN_PASSED (got: ${cplanCmdOnly.content[0].text})`);
+          const cmdState45 = pgState45.getWorkspaceEntry(tmpWs45Cmd).state;
+          assert.strictEqual(cmdState45.plan.plan_path, 'sqlite://plans.db', 'B8 CMD-only structured steps must default to sqlite://plans.db');
+          const { DatabaseSync: DbSync45 } = require('node:sqlite');
+          const chkDb45 = new DbSync45(tmpPlansDb45, { readOnly: true });
+          try {
+            const cmdRow45 = chkDb45.prepare('SELECT cmds_json FROM steps WHERE title LIKE ? ORDER BY rowid DESC LIMIT 1').get('%Run version probe%');
+            assert.ok(cmdRow45 && typeof cmdRow45.cmds_json === 'string' && JSON.parse(cmdRow45.cmds_json).includes('node -v'), `B11 steps.cmds_json must persist step commands (got: ${JSON.stringify(cmdRow45)})`);
+          } finally {
+            chkDb45.close();
+          }
+        } finally {
+          try { pgState45.invalidateTreeHashCache(tmpWs45Cmd); } catch (invErrCmd) { void invErrCmd; }
+          try { srv45.clearWorkspaceBackups(tmpWs45Cmd); } catch (bkErrCmd) { void bkErrCmd; }
+          try {
+            const sfCmd = pgState45.resolveWorkspaceStateFile(tmpWs45Cmd).filePath;
+            pgState45.workspaceCache.delete(sfCmd);
+            if (fs.existsSync(sfCmd)) fs.unlinkSync(sfCmd);
+          } catch (cleanErrCmd) { void cleanErrCmd; }
+          try { fs.rmSync(tmpWs45Cmd, { recursive: true, force: true }); } catch (rmErrCmd) { void rmErrCmd; }
+        }
+
+        // B3 + I1: server.js advertises capabilities.tools.listChanged=true and handleGetStatus surfaces [WARN: MCP_SCHEMA_DRIFT]
+        const srvSrc45 = fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8');
+        assert.ok(srvSrc45.includes('listChanged: true') && srvSrc45.includes('notifications/tools/list_changed'), 'B3 server.js must advertise listChanged:true and emit notifications/tools/list_changed');
+        global.__PLANNING_GUARD_SCHEMA_DRIFT__ = true;
+        const driftStat45 = srv45.handleToolCall('planning_get_status', { workspace_path: tmpWs45Audit });
+        assert.ok(driftStat45.content[0].text.includes('[WARN: MCP_SCHEMA_DRIFT'), `I1 planning_get_status must surface [WARN: MCP_SCHEMA_DRIFT] when schema drift flag is set (got: ${driftStat45.content[0].text})`);
+        global.__PLANNING_GUARD_SCHEMA_DRIFT__ = false;
+
+        // B7 + I4 + I6: install.js non-TTY askConfirmation fail-closed (no CONIN$ hang) + 150000ms default verify timeout
+        const instSrc45 = fs.readFileSync(path.join(__dirname, 'install.js'), 'utf8');
+        assert.ok(instSrc45.includes("process.env.AGY_FORCE_CONIN !== '1'"), 'B7/I6 planning-guard/install.js must fail closed on non-TTY unless AGY_FORCE_CONIN=1');
+        assert.ok(instSrc45.includes('|| 150000'), 'I4 planning-guard/install.js default verifyTimeoutMs must be 150000');
+        const { spawnSync: spawnSync45 } = require('child_process');
+        const instNonTty45 = spawnSync45(process.execPath, [path.join(__dirname, 'install.js')], {
+          input: '',
+          encoding: 'utf8',
+          timeout: 8000,
+          windowsHide: true,
+          env: { ...process.env, AGY_FORCE_CONIN: '', HOME: tmpWs45Audit, USERPROFILE: tmpWs45Audit }
+        });
+        assert.ok(!instNonTty45.error && instNonTty45.status === 0, `B7 non-TTY install.js must abort cleanly without hanging (err=${instNonTty45.error && instNonTty45.error.message}, status=${instNonTty45.status})`);
+
+        // Gap 1: planning-guard/uninstall.js non-TTY fail-closed without CONIN$ hang
+        const uninstSrc45 = fs.readFileSync(path.join(__dirname, 'uninstall.js'), 'utf8');
+        assert.ok(uninstSrc45.includes("process.env.AGY_FORCE_CONIN !== '1'"), 'Gap1 planning-guard/uninstall.js must fail closed on non-TTY unless AGY_FORCE_CONIN=1');
+        const uninstNonTty45 = spawnSync45(process.execPath, [path.join(__dirname, 'uninstall.js')], {
+          input: '',
+          encoding: 'utf8',
+          timeout: 8000,
+          windowsHide: true,
+          env: { ...process.env, AGY_FORCE_CONIN: '', HOME: tmpWs45Audit, USERPROFILE: tmpWs45Audit }
+        });
+        assert.ok(!uninstNonTty45.error && uninstNonTty45.status === 0, `Gap1 non-TTY uninstall.js must abort cleanly without hanging (err=${uninstNonTty45.error && uninstNonTty45.error.message}, status=${uninstNonTty45.status})`);
+
+        // DEF-a32e3f6f (P2/B3/I1): server.js clears __PLANNING_GUARD_SCHEMA_DRIFT__ on revert to clientKnownToolsHash
+        assert.ok(
+          /nextToolsHash !== clientKnownToolsHash[\s\S]{0,260}\}\s*else\s*\{\s*global\.__PLANNING_GUARD_SCHEMA_DRIFT__\s*=\s*false;/.test(srvSrc45),
+          'DEF-a32e3f6f server.js must clear global.__PLANNING_GUARD_SCHEMA_DRIFT__=false when tools hash reverts to clientKnownToolsHash'
+        );
+
+        // DEF-c2cef6c3 (P0/B2), Gap 2 (CREATE->EDIT memFiles seeding), DEF-08c5181e (P1 patch ordering),
+        // DEF-63cb6587 (P1 locked patch_step step_deps clear), DEF #6b (sqlite:// plan_content guard),
+        // and Pure SQLite-Native auto-probe + xplan_remediation zero-.md preflight parity
+        const pgComp45 = require('./pg_compiler');
+        const tmpWs45RemPass = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-g45-rempass-'));
+        try {
+          // 1. DEF-c2cef6c3: TARGET_START/TARGET_END with interior template-literal backticks + outer backtick wrapper compat
+          const tplFile45 = path.join(tmpWs45RemPass, 'tpl_sample.js');
+          fs.writeFileSync(tplFile45, [
+            'function greet(name) {',
+            '  const msg = `hello ${name}`;',
+            '  const plain = 1;',
+            '  return `${msg}:${plain}`;',
+            '}',
+            'module.exports = { greet };',
+            ''
+          ].join('\n'), 'utf8');
+
+          const btMd45 = [
+            '[ANIR_PLAN | VER: 5.0 | PROFILE: HYDROGEN | GROUNDING: VERIFIED]',
+            '[STEP_1 | MODEL: HYDROGEN_HIGH | TITLE: Update template literal and plain constant]',
+            '[ISA_OP|1.1|S1|EDIT|tpl_sample.js|@sym:greet|L1-5|SPEC:Update backtick template line]',
+            'TARGET_START: const msg = `hello ${name}`;',
+            'TARGET_END: return `${msg}:${plain}`;',
+            '<<<REPLACE',
+            '  const msg = `hi ${name}`;',
+            '  const plain = 2;',
+            '  return `${msg}:${plain}`;',
+            'REPLACE>>>',
+            '[ISA_OP|1.2|S1|EDIT|tpl_sample.js|@sym:greet|L1-5|SPEC:Outer backtick wrapped directive compat]',
+            'TARGET_START: `const plain = 2;`',
+            '<<<REPLACE',
+            '  const plain = 3;',
+            'REPLACE>>>',
+            '[VERIFY_1: node --check tpl_sample.js]',
+            ''
+          ].join('\n');
+          const btDry45 = pgComp45.simulateFplanDryRun(btMd45, tmpWs45RemPass, 'hydrogen');
+          assert.ok(btDry45.ok && btDry45.errors.length === 0, `DEF-c2cef6c3 backtick TARGET_START/TARGET_END must pass dry-run (errs=${JSON.stringify(btDry45.errors)})`);
+          assert.strictEqual(btDry45.patches.length, 2, 'DEF-c2cef6c3 must produce 2 patches (interior template backticks + outer wrapper compat)');
+          assert.ok(btDry45.patches[0].targetSlice.includes('`hello ${name}`'), 'DEF-c2cef6c3 must preserve interior template-literal backticks without truncation');
+
+          // 2. Gap 2 + DEF-08c5181e: CREATE (OP_1.1) -> EDIT (OP_1.2) -> EDIT (OP_1.10) on new file via SQLite-native planning_cplan
+          const ordCplan45 = srv45.handleToolCall('planning_cplan', {
+            workspace_path: tmpWs45RemPass,
+            feature: 'Gap2 and DEF-08c5181e CREATE to EDIT ordering',
+            executor_profile: 'hydrogen',
+            steps: [{ step: 1, title: 'Create and patch new module', verify: 'node --check new_mod.js' }],
+            ir_ops: [
+              {
+                step: 1,
+                seq: '1.1',
+                verb: 'CREATE',
+                file: 'new_mod.js',
+                spec: 'Create new_mod.js with template literal',
+                content: 'function fmt(v) {\n  const out = `val=${v}`;\n  const tag = 1;\n  return `${out}:${tag}`;\n}\nmodule.exports = { fmt };\n'
+              },
+              {
+                step: 1,
+                seq: '1.2',
+                verb: 'EDIT',
+                file: 'new_mod.js',
+                locator: '@sym:fmt',
+                target: 'const out = `val=${v}`;',
+                replacement: '  const out = `v2=${v}`;',
+                spec: 'Edit newly created file line with backticks'
+              },
+              {
+                step: 1,
+                seq: '1.10',
+                verb: 'EDIT',
+                file: 'new_mod.js',
+                locator: '@sym:fmt',
+                target: 'const tag = 1;',
+                replacement: '  const tag = 10;',
+                spec: 'Second edit at OP_1.10 to verify numeric sort'
+              }
+            ]
+          });
+          assert.ok(!ordCplan45.isError, `Gap2+DEF-08c5181e CREATE->EDIT SQLite cplan must succeed (got: ${ordCplan45.content[0].text})`);
+          const ordState45 = pgState45.getWorkspaceEntry(tmpWs45RemPass).state;
+          const ordPatches45 = (ordState45.plan && Array.isArray(ordState45.plan.compiled_patches)) ? ordState45.plan.compiled_patches : [];
+          assert.strictEqual(ordPatches45.length, 3, `DEF-08c5181e must retain all 3 patches (got ${ordPatches45.length})`);
+          assert.deepStrictEqual(
+            ordPatches45.map(p => p.opId),
+            ['OP_1.1', 'OP_1.2', 'OP_1.10'],
+            `DEF-08c5181e compiledPatchesMerged must sort numerically by opId so CREATE executes before EDIT (got ${JSON.stringify(ordPatches45.map(p => p.opId))})`
+          );
+
+          // 3. DEF-63cb6587: locked-plan patch_step must replace/clear targetStepNum step_deps instead of additive merge
+          const depCplan45 = srv45.handleToolCall('planning_cplan', {
+            workspace_path: tmpWs45RemPass,
+            feature: 'DEF-63cb6587 locked patch_step step_deps clear',
+            executor_profile: 'hydrogen',
+            steps: [
+              { step: 1, title: 'Step one edit', verify: 'node --check tpl_sample.js' },
+              { step: 2, title: 'Step two edit', deps: [1], verify: 'node --check tpl_sample.js' }
+            ],
+            step_deps: { '2': [1] },
+            ir_ops: [
+              { step: 1, verb: 'EDIT', file: 'tpl_sample.js', locator: '@sym:greet', spec: 'Edit step 1' },
+              { step: 2, verb: 'EDIT', file: 'tpl_sample.js', locator: '@sym:greet', spec: 'Edit step 2' }
+            ]
+          });
+          assert.ok(!depCplan45.isError, `DEF-63cb6587 initial cplan must succeed (got: ${depCplan45.content[0].text})`);
+          const patchClear45 = srv45.handleToolCall('planning_cplan', {
+            workspace_path: tmpWs45RemPass,
+            mode: 'patch_step',
+            step_number: 2,
+            step_deps: { '2': [] }
+          });
+          assert.ok(!patchClear45.isError, `DEF-63cb6587 locked patch_step clear must succeed (got: ${patchClear45.content[0].text})`);
+          const depState45 = pgState45.getWorkspaceEntry(tmpWs45RemPass).state;
+          const s2DepsAfter45 = depState45.plan && depState45.plan.step_deps && (depState45.plan.step_deps['2'] || depState45.plan.step_deps[2]);
+          assert.ok(!s2DepsAfter45 || s2DepsAfter45.length === 0, `DEF-63cb6587 locked patch_step must clear step 2 deps (got: ${JSON.stringify(depState45.plan && depState45.plan.step_deps)})`);
+
+          // 4. DEF #6b: callerProvidedPlanContent with sqlite:// plan_path must NOT write ws/sqlite: on disk
+          const sqliteContentMd45 = [
+            '[ANIR_PLAN | VER: 5.0 | PROFILE: HYDROGEN | GROUNDING: VERIFIED]',
+            '[META: FEATURE := Sqlite URI Plan Content Guard | WORKSPACE := ' + tmpWs45RemPass.replace(/\\/g, '/') + ' | VCS := SVN]',
+            '[BLIND_SPOTS: BS_01: Keep sqlite URI in memory]',
+            '[STEP_1 | MODEL: HYDROGEN_HIGH | TITLE: Edit tpl_sample.js in memory]',
+            '[OP_1.1: EDIT tpl_sample.js #L1-L6 | ANCHOR: "@sym:greet" | SPEC: Verify sqlite URI stays in memory]',
+            '[VERIFY_1: node --check tpl_sample.js]',
+            ''
+          ].join('\n');
+          const sqUriRes45 = srv45.handleToolCall('planning_cplan', {
+            workspace_path: tmpWs45RemPass,
+            feature: 'DEF 6b sqlite URI plan_content guard',
+            plan_path: 'sqlite://plans.db',
+            plan_content: sqliteContentMd45,
+            executor_profile: 'hydrogen'
+          });
+          assert.ok(!sqUriRes45.isError, `DEF #6b sqlite:// plan_content cplan must succeed (got: ${sqUriRes45.content[0].text})`);
+          assert.ok(!fs.existsSync(path.join(tmpWs45RemPass, 'sqlite:')), 'DEF #6b sqlite:// plan_path must not create a sqlite: directory in workspace');
+
+          // 5. Pure SQLite-Native auto-probe for test/verify JS files + xplan_remediation zero-.md Gate 19 parity
+          const autoProbeMd45 = pgComp45.compileIrOpsToAnirPlan({
+            steps: [{ step: 1, title: 'Add regression test' }],
+            ir_ops: [{ step: 1, verb: 'EDIT', file: 'mcps/planning-guard/verify.js', locator: '@sym:runAll', spec: 'Add test' }]
+          }, 'Auto Probe Test', { profile: 'hydrogen', workspace: tmpWs45RemPass });
+          assert.ok(/\[PROBE_1:\s*node --check mcps\/planning-guard\/verify\.js\]/.test(autoProbeMd45), `Auto-probe must emit [PROBE_1: node --check ...] for test JS edits (got: ${autoProbeMd45})`);
+
+          const rfcSimWs45 = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-g45-rfc-'));
+          try {
+            fs.mkdirSync(path.join(rfcSimWs45, 'rfcs'), { recursive: true });
+            fs.mkdirSync(path.join(rfcSimWs45, 'tests'), { recursive: true });
+            fs.mkdirSync(path.join(rfcSimWs45, 'mcps', 'planning-guard'), { recursive: true });
+            fs.writeFileSync(path.join(rfcSimWs45, 'tests', 'sync_all_gists.js'), '// stub\n', 'utf8');
+            fs.writeFileSync(path.join(rfcSimWs45, 'mcps', 'planning-guard', 'pg_compiler.js'), 'function demo() { return 1; }\n', 'utf8');
+            fs.writeFileSync(path.join(rfcSimWs45, 'mcps', 'planning-guard', 'verify.js'), 'process.exit(0);\n', 'utf8');
+            const zeroMdRemPlan45 = [
+              '[ANIR_PLAN | VER: 5.0 | PROFILE: HYDROGEN | GROUNDING: VERIFIED]',
+              '[META: FEATURE := Zero MD Remediation | WORKSPACE := ' + rfcSimWs45.replace(/\\/g, '/') + ' | VCS := SVN]',
+              '[BLIND_SPOTS: BS_01: Keep Gate 19 strict for normal plans]',
+              '[STEP_1 | MODEL: HYDROGEN_HIGH | TITLE: Patch pg_compiler.js and run verify.js]',
+              '[OP_1.1: EDIT mcps/planning-guard/pg_compiler.js #L1-L1 | ANCHOR: "@sym:demo" | SPEC: Fix compiler]',
+              '[VERIFY_1: node mcps/planning-guard/verify.js]',
+              '[COMPLETE_1: auto_verify=true]',
+              ''
+            ].join('\n');
+            const g19Strict45 = pgComp45.auditBlueprintPreflight(
+              ['Step 1: Patch pg_compiler.js and run verify.js'],
+              'sqlite://plans.db',
+              ['mcps/planning-guard/pg_compiler.js'],
+              rfcSimWs45,
+              { plan_content: zeroMdRemPlan45, enforce_preflight_audit: true, enforce_deployment_gate: true, xplan_remediation: false }
+            );
+            assert.ok(!g19Strict45.ok && g19Strict45.errorText.includes('BLOCKED_BY_RFC_LEGE_ARTIS_GATE'), 'Gate 19 must stay strict for normal non-remediation non-deferred plans');
+            const g19RemPass45 = pgComp45.auditBlueprintPreflight(
+              ['Step 1: Patch pg_compiler.js and run verify.js'],
+              'sqlite://plans.db',
+              ['mcps/planning-guard/pg_compiler.js'],
+              rfcSimWs45,
+              { plan_content: zeroMdRemPlan45, enforce_preflight_audit: true, enforce_deployment_gate: true, xplan_remediation: true }
+            );
+            assert.ok(g19RemPass45.ok, `Zero-MD xplan_remediation plan must pass Gate 19 preflight (got: ${g19RemPass45.errorText})`);
+          } finally {
+            try { fs.rmSync(rfcSimWs45, { recursive: true, force: true }); } catch (rmRfcErr) { void rmRfcErr; }
+          }
+        } finally {
+          try { pgState45.invalidateTreeHashCache(tmpWs45RemPass); } catch (invRemErr) { void invRemErr; }
+          try { srv45.clearWorkspaceBackups(tmpWs45RemPass); } catch (bkRemErr) { void bkRemErr; }
+          try {
+            const sfRemPass = pgState45.resolveWorkspaceStateFile(tmpWs45RemPass).filePath;
+            pgState45.workspaceCache.delete(sfRemPass);
+            if (fs.existsSync(sfRemPass)) fs.unlinkSync(sfRemPass);
+          } catch (sfRemErr) { void sfRemErr; }
+          try { fs.rmSync(tmpWs45RemPass, { recursive: true, force: true }); } catch (rmRemErr) { void rmRemErr; }
+        }
+      } finally {
+        global.__PLANNING_GUARD_SCHEMA_DRIFT__ = prevDrift45;
+        try { pgState45.invalidateTreeHashCache(tmpWs45Audit); } catch (invErrAud) { void invErrAud; }
+        try { srv45.clearWorkspaceBackups(tmpWs45Audit); } catch (bkErrAud) { void bkErrAud; }
+        try {
+          const sfAud = pgState45.resolveWorkspaceStateFile(tmpWs45Audit).filePath;
+          pgState45.workspaceCache.delete(sfAud);
+          if (fs.existsSync(sfAud)) fs.unlinkSync(sfAud);
+        } catch (cleanErrAud) { void cleanErrAud; }
+        try { fs.rmSync(tmpWs45Audit, { recursive: true, force: true }); } catch (rmErrAud) { void rmErrAud; }
+      }
+    } finally {
+      for (const extraWs of [tmpWs45Rem, tmpWs45Merge]) {
+        try { pgState45.invalidateTreeHashCache(extraWs); } catch (invErr45) { void invErr45; }
+        try { srv45.clearWorkspaceBackups(extraWs); } catch (bkErr45) { void bkErr45; }
+        try {
+          const sf = pgState45.resolveWorkspaceStateFile(extraWs).filePath;
+          pgState45.workspaceCache.delete(sf);
+          if (fs.existsSync(sf)) fs.unlinkSync(sf);
+        } catch (cleanErr45) { void cleanErr45; }
+      }
+    }
+
+    const g45Elapsed = Date.now() - g45Start;
+    results.push({ name: g45Name, status: 'PASSED', elapsed: g45Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${g45Name}... PASSED [OK] (${g45Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const g45Elapsed = Date.now() - g45Start;
+    results.push({ name: g45Name, status: 'FAILED', elapsed: g45Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${g45Name}... FAILED [ERR] (${g45Elapsed}ms): ${err.message}`);
+  } finally {
+    try { pgDb45.closeAllPlansDbs(); } catch (closeErr) { void closeErr; }
+    if (prevPlansDbEnv45 === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+    else process.env.PLANNING_GUARD_PLANS_DB = prevPlansDbEnv45;
+    if (prevSqliteOnlyEnv45 === undefined) delete process.env.PLANNING_GUARD_SQLITE_ONLY;
+    else process.env.PLANNING_GUARD_SQLITE_ONLY = prevSqliteOnlyEnv45;
+    if (prevLegacyMirrorEnv45 === undefined) delete process.env.PLANNING_GUARD_LEGACY_JSON_MIRROR;
+    else process.env.PLANNING_GUARD_LEGACY_JSON_MIRROR = prevLegacyMirrorEnv45;
+    try { pgState45.invalidateTreeHashCache(tmpWs45); } catch (invErr) { void invErr; }
+    try { srv45.clearWorkspaceBackups(tmpWs45); } catch (bkErr) { void bkErr; }
+    try { pgState45.workspaceCache.delete(stateFile45); } catch (cacheErr) { void cacheErr; }
+    try { if (fs.existsSync(stateFile45)) fs.unlinkSync(stateFile45); } catch (cleanErr) { void cleanErr; }
+    try { if (manifestFile45 && fs.existsSync(manifestFile45)) fs.unlinkSync(manifestFile45); } catch (cleanErr) { void cleanErr; }
+    try { if (waveDir45 && fs.existsSync(waveDir45)) fs.rmSync(waveDir45, { recursive: true, force: true }); } catch (cleanErr) { void cleanErr; }
+    try { if (fs.existsSync(tmpBase45)) fs.rmSync(tmpBase45, { recursive: true, force: true }); } catch (cleanErr) { void cleanErr; }
+  }
+  }
+
+  // Gate 46: 1.46 Fleet Adversarial Fixes (Dry-Run CRLF/BOM/ESM/Patch, @sym Preflight, Composable Status, Xplan Lock, Bounds, Draft Dry-Run/Neon, Prune Legacy & Home Isolation)
+  if (shouldRunGate('1.46')) {
+  total++;
+  const g46Start = Date.now();
+  const g46Name = '1.46 Fleet Adversarial Fixes (Dry-Run CRLF/BOM/ESM/Patch, @sym Preflight, Composable Status, Xplan Lock, Bounds, Draft Dry-Run/Neon, Prune Legacy & Home Isolation)';
+  const os46 = require('node:os');
+  const srv46 = require(SERVER_PATH);
+  const pgState46 = require(path.join(__dirname, 'pg_state.js'));
+  const pgDb46 = require(path.join(__dirname, 'pg_db.js'));
+  const pgComp46 = require(path.join(__dirname, 'pg_compiler.js'));
+  const pgVer46 = require(path.join(__dirname, 'pg_verifier.js'));
+  const tmpBase46 = fs.mkdtempSync(path.join(os46.tmpdir(), 'pg_gate46_'));
+  const tmpWs46 = path.join(tmpBase46, 'ws46');
+  const tmpDb46 = path.join(tmpBase46, 'plans46.db');
+  const prevPlansDb46 = process.env.PLANNING_GUARD_PLANS_DB;
+  const prevSqliteOnly46 = process.env.PLANNING_GUARD_SQLITE_ONLY;
+  const prevLegacyMirror46 = process.env.PLANNING_GUARD_LEGACY_JSON_MIRROR;
+  const prevBootToolsHash46 = global.__PLANNING_GUARD_BOOT_TOOLS_HASH__;
+  const seededManifests46 = [];
+  try {
+    pgDb46.closeAllPlansDbs();
+    delete process.env.PLANNING_GUARD_LEGACY_JSON_MIRROR;
+    process.env.PLANNING_GUARD_SQLITE_ONLY = '1';
+    process.env.PLANNING_GUARD_PLANS_DB = tmpDb46;
+
+    // 1. PLANNING_GUARD_HOME_DIR isolation + 112 exports + boot TOOLS hash + schema extensions
+    assert.ok(
+      pgState46.PLANNING_GUARD_HOME_DIR &&
+      pgState46.PLANNING_GUARD_HOME_DIR.toLowerCase().startsWith(os46.tmpdir().toLowerCase()),
+      `verify.js must isolate PLANNING_GUARD_HOME_DIR into os.tmpdir(), got: ${pgState46.PLANNING_GUARD_HOME_DIR}`
+    );
+    assert.strictEqual(Object.keys(srv46).length, 112, `Expected exact 112 exports in server.js, got ${Object.keys(srv46).length}`);
+    assert.ok(
+      typeof global.__PLANNING_GUARD_BOOT_TOOLS_HASH__ === 'string' && /^[a-f0-9]{64}$/.test(global.__PLANNING_GUARD_BOOT_TOOLS_HASH__),
+      'server.js must expose 64-hex global.__PLANNING_GUARD_BOOT_TOOLS_HASH__'
+    );
+    const tStatus46 = srv46.TOOLS.find(t => t.name === 'planning_get_status');
+    const tCplan46 = srv46.TOOLS.find(t => t.name === 'planning_cplan');
+    const tArchive46 = srv46.TOOLS.find(t => t.name === 'planning_archive');
+    assert.ok(tStatus46.inputSchema.properties.force && tStatus46.inputSchema.properties.force.type === 'boolean', 'planning_get_status schema must include force boolean');
+    assert.ok(tCplan46.inputSchema.properties.plan_path && tCplan46.inputSchema.properties.plan_path.type === 'string', 'planning_cplan schema must include plan_path string');
+    assert.ok(tCplan46.inputSchema.properties.executor_profile && Array.isArray(tCplan46.inputSchema.properties.executor_profile.enum) && tCplan46.inputSchema.properties.executor_profile.enum.includes('neon_high'), 'planning_cplan schema must preserve executor_profile enum');
+    assert.strictEqual(tCplan46.inputSchema.properties.ir_ops, undefined, 'Option A Tier-2: eager planning_cplan must omit ir_ops sub-schema');
+    assert.strictEqual(tCplan46.inputSchema.properties.op, undefined, 'Option A Tier-2: eager planning_cplan must omit op sub-schema');
+    assert.strictEqual(tCplan46.inputSchema.properties.workspace_defaults, undefined, 'Option A Tier-2: eager planning_cplan must omit workspace_defaults sub-schema');
+    assert.ok(Buffer.byteLength(JSON.stringify(tCplan46), 'utf8') <= 1800, `Option A Tier-2: eager planning_cplan JSON must stay <=1800B (got ${Buffer.byteLength(JSON.stringify(tCplan46), 'utf8')})`);
+    assert.ok(tArchive46.inputSchema.properties.action.enum.includes('prune_legacy'), 'planning_archive.action.enum must include prune_legacy');
+
+    // 2. Dry-run CRLF + BOM + op.patch + ESM + duplicate class method syntax fixes
+    fs.mkdirSync(path.join(tmpWs46, 'src'), { recursive: true });
+    const bomCrlfJs = path.join(tmpWs46, 'src', 'crlf_bom.js');
+    const esmMjs = path.join(tmpWs46, 'src', 'esm_mod.mjs');
+    const classJs = path.join(tmpWs46, 'src', 'cls_mod.js');
+    fs.writeFileSync(bomCrlfJs, '\uFEFFfunction greet() {\r\n  return 1;\r\n}\r\nmodule.exports = { greet };\r\n', 'utf8');
+    fs.writeFileSync(esmMjs, 'export function doubleVal(x) {\n  return x * 2;\n}\n', 'utf8');
+    fs.writeFileSync(classJs, 'class Box {\n  open() { return 1; }\n}\nclass Crate {\n  open() { return 2; }\n}\nmodule.exports = { Box, Crate };\n', 'utf8');
+
+    const drGood46 = pgComp46.validateIrOpsDryRunInMemory([
+      {
+        seq: '1.1',
+        step: 1,
+        verb: 'EDIT',
+        file: 'src/crlf_bom.js',
+        patch: '<<<REPLACE\nfunction greet() {\n  return 1;\n}\n===\nfunction greet() {\n  return 42;\n}\nREPLACE>>>'
+      },
+      {
+        seq: '1.2',
+        step: 1,
+        verb: 'EDIT',
+        file: 'src/esm_mod.mjs',
+        target: 'export function doubleVal(x) {\n  return x * 2;\n}',
+        replacement: 'export function doubleVal(x) {\n  return x * 3;\n}'
+      }
+    ], tmpWs46);
+    assert.strictEqual(drGood46.ok, true, `Dry-run CRLF/BOM op.patch and ESM EDIT must pass: ${JSON.stringify(drGood46.blockers)}`);
+
+    const drDupMethod46 = pgComp46.validateIrOpsDryRunInMemory([
+      {
+        seq: '1.3',
+        step: 1,
+        verb: 'EDIT',
+        file: 'src/cls_mod.js',
+        locator: '@sym:open'
+      }
+    ], tmpWs46);
+    assert.strictEqual(drDupMethod46.ok, false, 'Duplicate class method @sym anchor without startLine must fail');
+    assert.ok(drDupMethod46.blockers.some(b => b.code === 'AMBIGUOUS_SYMBOL_ANCHOR'), `Expected AMBIGUOUS_SYMBOL_ANCHOR for duplicate class method: ${JSON.stringify(drDupMethod46.blockers)}`);
+
+    const drSyntaxErr46 = pgComp46.validateIrOpsDryRunInMemory([
+      {
+        seq: '1.4',
+        step: 1,
+        verb: 'EDIT',
+        file: 'src/cls_mod.js',
+        target: '  open() { return 1; }',
+        replacement: '  open( { return 1; }'
+      }
+    ], tmpWs46);
+    assert.strictEqual(drSyntaxErr46.ok, false, 'Malformed replacement syntax in dry-run must fail syntax check');
+    assert.ok(drSyntaxErr46.blockers.some(b => b.code === 'PATCH_SYNTAX_ERROR'), `Expected PATCH_SYNTAX_ERROR for syntax error: ${JSON.stringify(drSyntaxErr46.blockers)}`);
+
+    // 3. @sym: EDIT preflight !BOM/!EMDASH bypass fix (issues outside @sym span are still caught)
+    const emDashSymJs = path.join(tmpWs46, 'src', 'sym_emdash.js');
+    fs.writeFileSync(emDashSymJs, '\uFEFF// header \u2014 em-dash\nfunction symBad() {\n  return 1;\n}\nmodule.exports = { symBad };\n', 'utf8');
+    const bpSymEm = [
+      '# Preflight @sym Hygiene Check',
+      'VER: 5.0',
+      'PROFILE: HYDROGEN',
+      '[STEP_1 | TITLE: Update symBad]',
+      '[ISA_OP|1.1|S1|EDIT|src/sym_emdash.js|@sym:symBad|SPEC:clean]',
+      '[VERIFY_1: node --check src/sym_emdash.js]'
+    ].join('\n');
+    const verSymBom = pgVer46.verifyBlueprintDeterministic(bpSymEm, tmpWs46, {});
+    assert.strictEqual(verSymBom.ok, false, '@sym EDIT target with pre-existing BOM/em-dash outside @sym span must fail preflight');
+    assert.ok(
+      verSymBom.blockers.some(b => /PREFLIGHT_HYGIENE/i.test(String(b)) && /BOM|em-dash/i.test(String(b))),
+      `Expected PREFLIGHT_HYGIENE BOM/em-dash blocker for @sym target, got: ${JSON.stringify(verSymBom.blockers)}`
+    );
+
+    // 4. Composable status flags, mark_xplan_verdict guard, strict step bounds, draft validate/nplan carry-over & MCP_SCHEMA_DRIFT
+    const txNeon46 = path.join(tmpWs46, 'tx_neon46.jsonl');
+    const txHydro46 = path.join(tmpWs46, 'tx_hydro46.jsonl');
+    writeAgedTxSync(txNeon46, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Model Selection: Gemini 4 Neon (High)\ncplan neon' }) + '\n', 'utf8');
+    writeAgedTxSync(txHydro46, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Model Selection: Gemini 4 Hydrogen (XHigh)\nsprint' }) + '\n', 'utf8');
+
+    const cleanTarget46 = path.join(tmpWs46, 'src', 'clean46.js');
+    fs.writeFileSync(cleanTarget46, 'function cleanRun() {\n  return 10;\n}\nmodule.exports = { cleanRun };\n', 'utf8');
+
+    const badDraftStart = srv46.handleToolCall('planning_cplan', {
+      feature: 'Gate 46 Draft Carry-Over Test',
+      mode: 'draft_start',
+      executor_profile: 'neon_high',
+      steps: [{ step: 1, model: 'NEON_HIGH', title: 'Update cleanRun', verify: 'node --check src/clean46.js' }],
+      transcript_path: txNeon46,
+      workspace_path: tmpWs46
+    });
+    assert.ok(!badDraftStart.isError, `draft_start must succeed: ${badDraftStart.content[0].text}`);
+
+    const badDraftAppend = srv46.handleToolCall('planning_cplan', {
+      mode: 'draft_append',
+      ir_ops: [{ seq: '1.1', step: 1, verb: 'EDIT', file: 'src/clean46.js', locator: '@sym:nonExistentSym', spec: 'fail eager dry run' }],
+      transcript_path: txNeon46,
+      workspace_path: tmpWs46
+    });
+    assert.strictEqual(badDraftAppend.isError, true, 'Eager draft_append dry-run must block missing @sym anchor');
+    assert.ok(badDraftAppend.content[0].text.includes('BLOCKED_BY_DRY_RUN_VALIDATOR'), 'Expected BLOCKED_BY_DRY_RUN_VALIDATOR');
+
+    const deferredAppend = srv46.handleToolCall('planning_cplan', {
+      mode: 'draft_append',
+      validate: false,
+      ir_ops: [{ seq: '1.1', step: 1, verb: 'EDIT', file: 'src/clean46.js', locator: '@sym:cleanRun', target: 'return 10;', replacement: 'return 20;', spec: 'update cleanRun' }],
+      transcript_path: txNeon46,
+      workspace_path: tmpWs46
+    });
+    assert.ok(!deferredAppend.isError, `draft_append with validate:false must succeed: ${deferredAppend.content[0].text}`);
+
+    const commitRes46 = srv46.handleToolCall('planning_cplan', {
+      mode: 'draft_commit',
+      transcript_path: txNeon46,
+      workspace_path: tmpWs46
+    });
+    assert.ok(!commitRes46.isError && commitRes46.content[0].text.includes('CCPLAN_PASSED'), `draft_commit with carried-over nplan must pass: ${commitRes46.content[0].text}`);
+
+    const composedRes46 = srv46.handleToolCall('planning_get_status', {
+      list_defects: true,
+      verify_audit_chain: true,
+      workspace_path: tmpWs46
+    });
+    const composedTxt46 = composedRes46.content[0].text;
+    assert.ok(
+      composedTxt46.includes('DEFECT_LEDGER') && composedTxt46.includes('AUDIT_CHAIN_VERIFIED'),
+      `Composable status flags must emit both defect ledger and audit chain verification, got: ${composedTxt46}`
+    );
+
+    global.__PLANNING_GUARD_BOOT_TOOLS_HASH__ = '0'.repeat(64);
+    const driftStatus46 = srv46.handleToolCall('planning_get_status', { workspace_path: tmpWs46 });
+    assert.ok(driftStatus46.content[0].text.includes('MCP_SCHEMA_DRIFT'), 'Boot TOOLS hash mismatch must surface [WARN: MCP_SCHEMA_DRIFT]');
+    global.__PLANNING_GUARD_BOOT_TOOLS_HASH__ = prevBootToolsHash46;
+
+    const unlockRes46 = srv46.handleToolCall('planning_approve_execution', {
+      developer_confirmation: 'sprint',
+      transcript_path: txNeon46,
+      workspace_path: tmpWs46
+    });
+    assert.ok(!unlockRes46.isError, `Neon sprint unlock must succeed: ${unlockRes46.content[0].text}`);
+
+    const oobGetStep = srv46.handleToolCall('planning_get_step', { step_number: 99, workspace_path: tmpWs46 });
+    assert.strictEqual(oobGetStep.isError, true, 'planning_get_step out-of-range step must error');
+    assert.ok(oobGetStep.content[0].text.includes('STEP_NOT_FOUND'), 'planning_get_step out-of-range step must return STEP_NOT_FOUND');
+
+    for (const [label, toolArgs] of [
+      ['step_number=99', { step_number: 99, step_summary: 'Out of bounds test', workspace_path: tmpWs46 }],
+      ['step_number=0', { step_number: 0, step_summary: 'Out of bounds zero test', workspace_path: tmpWs46 }],
+      ['steps_completed=[99]', { steps_completed: [99], step_summary: 'Out of bounds batch test', workspace_path: tmpWs46 }]
+    ]) {
+      const oobRes = srv46.handleToolCall('planning_step_complete', toolArgs);
+      assert.strictEqual(oobRes.isError, true, `planning_step_complete(${label}) must error`);
+      assert.ok(oobRes.content[0].text.includes('BLOCKED_BY_STEP_OUT_OF_RANGE'), `planning_step_complete(${label}) must return BLOCKED_BY_STEP_OUT_OF_RANGE`);
+    }
+
+    const blockedXplan46 = srv46.handleToolCall('planning_get_status', {
+      mark_xplan_verdict: 'PASS',
+      transcript_path: txNeon46,
+      workspace_path: tmpWs46
+    });
+    assert.strictEqual(blockedXplan46.isError, true, 'mark_xplan_verdict while unlocked/incomplete must block');
+    assert.ok(blockedXplan46.content[0].text.includes('BLOCKED_BY_INCOMPLETE_SPRINT_XPLAN'), 'Expected BLOCKED_BY_INCOMPLETE_SPRINT_XPLAN');
+
+    const forcedXplan46 = srv46.handleToolCall('planning_get_status', {
+      mark_xplan_verdict: 'PASS',
+      force: true,
+      transcript_path: txNeon46,
+      workspace_path: tmpWs46
+    });
+    assert.ok(!forcedXplan46.isError && forcedXplan46.content[0].text.includes('XPLAN_PASSED'), `mark_xplan_verdict with force:true must override cleanly: ${forcedXplan46.content[0].text}`);
+
+    // 5. planning_archive(action: "prune_legacy") dry-run preview & confirmed orphan cleanup
+    const manDir46 = pgState46.MANIFESTS_DIR;
+    fs.mkdirSync(manDir46, { recursive: true });
+    const orphanMan46 = path.join(manDir46, '__gate46_orphan_manifest.json');
+    const keepMan46 = path.join(manDir46, '__gate46_keep_manifest.json');
+    seededManifests46.push(orphanMan46, keepMan46);
+    fs.writeFileSync(orphanMan46, JSON.stringify({ workspace_root: path.join(tmpBase46, '__mock_missing_ws__') }), 'utf8');
+    fs.writeFileSync(keepMan46, JSON.stringify({ workspace_root: __dirname }), 'utf8');
+
+    const pruneDry46 = srv46.handleToolCall('planning_archive', { action: 'prune_legacy', workspace_path: tmpWs46 });
+    assert.ok(pruneDry46.content[0].text.includes('PRUNE_LEGACY_BLOCKED_UNTIL_CONFIRMED') && fs.existsSync(orphanMan46), 'prune_legacy without confirm:true must preview without deleting');
+
+    const pruneConfirmed46 = srv46.handleToolCall('planning_archive', { action: 'prune_legacy', confirm: true, workspace_path: tmpWs46 });
+    assert.ok(pruneConfirmed46.content[0].text.includes('LEGACY_MANIFESTS_PRUNED') && !fs.existsSync(orphanMan46) && fs.existsSync(keepMan46), 'prune_legacy with confirm:true must delete orphan and preserve live manifest');
+
+    // 7. Regression coverage: BOM-prefixed unique literal anchor (DEF-51755f7a) & cumulative draft_start(CREATE)->draft_append(EDIT) (DEF-8a606a92)
+    const bomLitFile46 = path.join(tmpWs46, 'src', 'bom_literal_anchor.js');
+    fs.writeFileSync(bomLitFile46, '\uFEFFconst alphaBom = 1;\nconst betaBom = 2;\nmodule.exports = { alphaBom, betaBom };\n', 'utf8');
+    const bomLitDry46 = pgComp46.validateIrOpsDryRunInMemory([{
+      step: 1,
+      verb: 'EDIT',
+      file: 'src/bom_literal_anchor.js',
+      locator: 'const betaBom = 2;',
+      target: 'const betaBom = 2;',
+      replacement: 'const betaBom = 3;'
+    }], tmpWs46);
+    assert.strictEqual(bomLitDry46.ok, true, `Unique literal anchor in BOM file must pass dry-run without AMBIGUOUS_ANCHOR, got: ${JSON.stringify(bomLitDry46.blockers)}`);
+
+    const multiDraftWs46 = path.join(tmpBase46, 'ws46_multidraft');
+    fs.mkdirSync(path.join(multiDraftWs46, 'src'), { recursive: true });
+    const mdStart46 = srv46.handleToolCall('planning_cplan', {
+      workspace_path: multiDraftWs46,
+      mode: 'draft_start',
+      feature: 'Multi-Chunk Create Then Edit',
+      steps: [{ step: 1, title: 'Create generated helper' }],
+      ir_ops: [{ step: 1, verb: 'CREATE', file: 'src/gen_helper.js', content: 'function calc(n) {\n  return n + 1;\n}\nmodule.exports = { calc };\n' }],
+      bypass_model_gate: true
+    });
+    assert.ok(!mdStart46.isError, `draft_start CREATE must succeed, got: ${mdStart46.content[0].text}`);
+    const mdAppend46 = srv46.handleToolCall('planning_cplan', {
+      workspace_path: multiDraftWs46,
+      mode: 'draft_append',
+      feature: 'Multi-Chunk Create Then Edit',
+      steps: [{ step: 2, title: 'Edit generated helper' }],
+      ir_ops: [{ step: 2, verb: 'EDIT', file: 'src/gen_helper.js', locator: '@sym:calc', target: 'return n + 1;', replacement: 'return n + 2;' }],
+      bypass_model_gate: true
+    });
+    assert.ok(!mdAppend46.isError, `draft_append EDIT on file created in draft_start must pass cumulative dry-run, got: ${mdAppend46.content[0].text}`);
+
+    // 8. Regression coverage: SQLite-native cplan with per-step deps (parseStepDepsTokens), multi-wave XPLAN_PASSED trigger refresh with wave_num=NULL defect, stale plan_nonce fallback, and approve_execution guard
+    const syncDepsWs46 = path.join(tmpBase46, 'ws46_sync_deps');
+    fs.mkdirSync(path.join(syncDepsWs46, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(syncDepsWs46, 'src', 'mod_a.js'), 'const a = 1;\nmodule.exports = { a };\n', 'utf8');
+    fs.writeFileSync(path.join(syncDepsWs46, 'src', 'mod_b.js'), 'const b = 1;\nmodule.exports = { b };\n', 'utf8');
+    const cplanDeps46A = srv46.handleToolCall('planning_cplan', {
+      workspace_path: syncDepsWs46,
+      feature: 'Pass 11 Prior Plan',
+      wave_num: 1,
+      wave_queue: [
+        { wave_num: 1, label: 'Wave 1', status: 'ACTIVE' },
+        { wave_num: 2, label: 'Wave 2', status: 'XPLAN_PASSED' }
+      ],
+      steps: [
+        { step: 1, title: 'Pass 11 Step 1', verify: 'node -v', contract: 'old contract', complete: 'auto_verify: true' }
+      ],
+      ir_ops: [
+        { step: 1, seq: '1.1', verb: 'EDIT', file: 'src/mod_a.js', locator: 'const a = 1;', target: 'const a = 1;', replacement: 'const a = 2;' }
+      ],
+      blind_spots: ['BS_01: old pass'],
+      bypass_model_gate: true
+    });
+    assert.ok(!cplanDeps46A.isError && cplanDeps46A.content[0].text.includes('[SQLITE_PLAN: SYNCED'), `Pass 11 cplan must sync SQLite, got: ${cplanDeps46A.content[0].text}`);
+    pgDb46.recordReceiptInSqlite(syncDepsWs46, { step_num: 1, status: 'VERIFIED_PASS', command: 'node -v', working_tree_hash: 'h11', receipt_sig: 's11' }, { dbPath: tmpDb46 });
+    pgDb46.markStepStatusInSqlite(syncDepsWs46, 1, 'COMPLETED', { summary: 'pass 11 completed' }, { dbPath: tmpDb46 });
+    pgDb46.syncDefectsToSqlite(syncDepsWs46, [{ id: 'DEF-46NULLW', severity: 'P1', wave_num: null, summary: 'Cross-wave open defect with null wave_num' }], { dbPath: tmpDb46 });
+
+    const cplanDeps46B = srv46.handleToolCall('planning_cplan', {
+      workspace_path: syncDepsWs46,
+      feature: 'Pass 12 Fresh Plan With Step Deps',
+      wave_num: 1,
+      wave_queue: [
+        { wave_num: 1, label: 'Wave 1', status: 'REMEDIATING', remediation_pass_count: 12 },
+        { wave_num: 2, label: 'Wave 2', status: 'XPLAN_PASSED' }
+      ],
+      steps: [
+        { step: 1, title: 'Pass 12 Fresh S1', assert: ['CONTAINS(src/mod_a.js, "a = 3")', 'CONTAINS(src/mod_a.js, "module.exports")'], contract: 'fresh s1 contract', verify: 'node -v', complete: 'auto_verify: true' },
+        { step: 2, title: 'Pass 12 Fresh S2', deps: [1], contract: 'fresh s2 contract', verify: 'node -v', complete: 'auto_verify: true' }
+      ],
+      ir_ops: [
+        { step: 1, seq: '1.1', verb: 'EDIT', file: 'src/mod_a.js', locator: 'const a = 1;', target: 'const a = 1;', replacement: 'const a = 3;' },
+        { step: 2, seq: '2.1', verb: 'EDIT', file: 'src/mod_b.js', locator: 'const b = 1;', target: 'const b = 1;', replacement: 'const b = 2;' }
+      ],
+      blind_spots: ['BS_01: fresh pass with step deps and W2 XPLAN_PASSED'],
+      bypass_model_gate: true
+    });
+    assert.ok(!cplanDeps46B.isError && cplanDeps46B.content[0].text.includes('[SQLITE_PLAN: SYNCED') && cplanDeps46B.content[0].text.includes('DEPS=1'), `Pass 12 cplan with step deps and W2=XPLAN_PASSED must sync cleanly, got: ${cplanDeps46B.content[0].text}`);
+
+    const getStep46Fresh1 = srv46.handleToolCall('planning_get_step', { step_number: 1, workspace_path: syncDepsWs46 });
+    const getStep46Fresh2 = srv46.handleToolCall('planning_get_step', { step_number: 2, workspace_path: syncDepsWs46 });
+    assert.ok(!getStep46Fresh1.isError && getStep46Fresh1.content[0].text.includes('STATUS:PENDING') && getStep46Fresh1.content[0].text.includes('SRC:sqlite') && getStep46Fresh1.content[0].text.includes('Pass 12 Fresh S1'), `planning_get_step(1) must return fresh PENDING SQLite step, got: ${getStep46Fresh1.content[0].text}`);
+    assert.ok(getStep46Fresh1.content[0].text.includes('CONTAINS(src/mod_a.js, "a = 3") | CONTAINS(src/mod_a.js, "module.exports")'), `Array assert must join with ' | ', got: ${getStep46Fresh1.content[0].text}`);
+    assert.ok(!getStep46Fresh2.isError && getStep46Fresh2.content[0].text.includes('[DEPS: S1]') && getStep46Fresh2.content[0].text.includes('Pass 12 Fresh S2'), `planning_get_step(2) must reflect persisted [DEPS: S1], got: ${getStep46Fresh2.content[0].text}`);
+
+    assert.throws(() => {
+      pgDb46.markWaveStatusInSqlite(syncDepsWs46, 1, 'XPLAN_PASSED', { dbPath: tmpDb46 });
+    }, /ERR_KERNEL_OPEN_DEFECTS/, 'trg_wave_zero_nit_xplan must still block transitioning ACTIVE wave to XPLAN_PASSED while OPEN defect exists');
+
+    // Simulate stale SQLite nonce drift: planning_get_step must fall back to state_fallback with [SQLITE_SYNC_STALE] and approve_execution must not leak stale SQLite STEP_MICRO
+    const driftDb46 = pgDb46.openPlansDb(tmpDb46);
+    const driftProgId46 = driftDb46.prepare('SELECT program_id FROM programs WHERE LOWER(workspace_root) = LOWER(?)').get(path.resolve(syncDepsWs46).replace(/\\/g, '/')).program_id;
+    driftDb46.prepare("UPDATE programs SET plan_nonce = 'stale_nonce_p11' WHERE program_id = ?").run(driftProgId46);
+    driftDb46.prepare("UPDATE waves SET plan_nonce = 'stale_nonce_p11' WHERE program_id = ? AND wave_num = 1").run(driftProgId46);
+    driftDb46.prepare("UPDATE steps SET title = 'STALE_PASS11_TITLE', require_receipt = 0, status = 'COMPLETED' WHERE program_id = ? AND step_num = 1").run(driftProgId46);
+    pgDb46.closePlansDb(driftDb46);
+
+    const readyDrift46 = pgDb46.getReadyStepsInSqlite(syncDepsWs46, { dbPath: tmpDb46, planNonce: 'fresh_nonce_expected' });
+    assert.strictEqual(readyDrift46.staleNonce, true, 'getReadyStepsInSqlite must report staleNonce=true when plan_nonce disagrees');
+
+    const getStep46Drift = srv46.handleToolCall('planning_get_step', { step_number: 1, workspace_path: syncDepsWs46 });
+    assert.ok(!getStep46Drift.isError && getStep46Drift.content[0].text.includes('SRC:state_fallback') && getStep46Drift.content[0].text.includes('STATUS:PENDING') && getStep46Drift.content[0].text.includes('[SQLITE_SYNC_STALE:') && !getStep46Drift.content[0].text.includes('STALE_PASS11_TITLE'), `Stale SQLite nonce must fall back cleanly to active state plan, got: ${getStep46Drift.content[0].text}`);
+
+    const approve46Drift = srv46.handleToolCall('planning_approve_execution', { developer_confirmation: 'go 1', workspace_path: syncDepsWs46, apply_compiled_patches: false, bypass_model_gate: true });
+    assert.ok(!approve46Drift.isError && !approve46Drift.content[0].text.includes('STALE_PASS11_TITLE') && approve46Drift.content[0].text.includes('[SQLITE_SYNC_STALE:'), `planning_approve_execution must surface [SQLITE_SYNC_STALE] and never embed stale SQLite STEP_MICRO on nonce mismatch, got: ${approve46Drift.content[0].text}`);
+
+    // Regression coverage (DEF-9fd9486a): null/empty waveNum must preserve activeWave > 1 and defect_history must persist NULL (not NaN)
+    const nullWaveWs46 = path.join(tmpBase46, 'ws46_null_wave');
+    fs.mkdirSync(path.join(nullWaveWs46, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(nullWaveWs46, 'src', 'w2_mod.js'), 'const w2 = 1;\nmodule.exports = { w2 };\n', 'utf8');
+    const cplanNullW46 = srv46.handleToolCall('planning_cplan', {
+      workspace_path: nullWaveWs46,
+      feature: 'Wave 2 Null Coercion Guard',
+      wave_num: 2,
+      wave_queue: [
+        { wave_num: 1, label: 'Wave 1', status: 'XPLAN_PASSED' },
+        { wave_num: 2, label: 'Wave 2', status: 'ACTIVE' }
+      ],
+      steps: [{ step: 1, title: 'Wave 2 Step 1', verify: 'node -v', contract: 'w2 contract', complete: 'auto_verify: true' }],
+      ir_ops: [{ step: 1, seq: '1.1', verb: 'EDIT', file: 'src/w2_mod.js', locator: 'const w2 = 1;', target: 'const w2 = 1;', replacement: 'const w2 = 2;' }],
+      blind_spots: ['BS_01: preserve activeWave=2 on null waveNum'],
+      bypass_model_gate: true
+    });
+    assert.ok(!cplanNullW46.isError && cplanNullW46.content[0].text.includes('[SQLITE_PLAN: SYNCED'), `Wave 2 cplan must sync, got: ${cplanNullW46.content[0].text}`);
+    const microNullW46 = pgDb46.getStepMicroPayload(nullWaveWs46, 1, { dbPath: tmpDb46, waveNum: null, state: { plan: { wave_num: null } } });
+    assert.ok(microNullW46 && microNullW46.ok && microNullW46.source === 'sqlite' && microNullW46.title.includes('Wave 2 Step 1'), `getStepMicroPayload(waveNum: null) must preserve activeWave=2, got: ${JSON.stringify(microNullW46)}`);
+    const markNullW46 = pgDb46.markStepStatusInSqlite(nullWaveWs46, 1, 'IN_PROGRESS', {}, { dbPath: tmpDb46, waveNum: null });
+    assert.ok(markNullW46 && markNullW46.ok && markNullW46.updated === 1, `markStepStatusInSqlite(waveNum: null) must update activeWave=2 step, got: ${JSON.stringify(markNullW46)}`);
+    const defSyncNull46 = pgDb46.syncDefectsToSqlite(nullWaveWs46, [{ id: 'DEF-46HISTNULL', severity: 'P1', wave_num: null, step_num: null, summary: 'Null wave and step defect history check' }], { dbPath: tmpDb46 });
+    assert.ok(defSyncNull46 && defSyncNull46.ok, `syncDefectsToSqlite with null wave_num/step_num must succeed, got: ${JSON.stringify(defSyncNull46)}`);
+    const histDb46 = pgDb46.openPlansDb(tmpDb46);
+    const histRow46 = histDb46.prepare('SELECT wave_num, step_num FROM defect_history WHERE defect_id = ?').get('DEF-46HISTNULL');
+    pgDb46.closePlansDb(histDb46);
+    assert.ok(histRow46 && histRow46.wave_num === null && histRow46.step_num === null, `defect_history must store SQL NULL for null wave_num/step_num, got: ${JSON.stringify(histRow46)}`);
+
+    // Verify [SQLITE_PLAN: SYNC_ERROR] banner & state.plan.sqlite_sync_error persistence when SQLite sync throws
+    const syncErrWs46 = path.join(tmpBase46, 'ws46_sync_err');
+    fs.mkdirSync(path.join(syncErrWs46, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(syncErrWs46, 'src', 'err_mod.js'), 'const e = 1;\nmodule.exports = { e };\n', 'utf8');
+    const origIngestIr46 = pgDb46.ingestIrOpsToSqlite;
+    pgDb46.ingestIrOpsToSqlite = () => { throw new Error('MOCK_SQLITE_SYNC_THROW'); };
+    let cplanSyncErr46 = null;
+    try {
+      cplanSyncErr46 = srv46.handleToolCall('planning_cplan', {
+        workspace_path: syncErrWs46,
+        feature: 'Surfaced Sync Error Check',
+        steps: [{ step: 1, title: 'Step 1', verify: 'node -v', contract: 'check sync err', complete: 'auto_verify: true' }],
+        ir_ops: [{ step: 1, seq: '1.1', verb: 'EDIT', file: 'src/err_mod.js', locator: 'const e = 1;', target: 'const e = 1;', replacement: 'const e = 2;' }],
+        blind_spots: ['BS_01: surface sync error'],
+        bypass_model_gate: true
+      });
+    } finally {
+      pgDb46.ingestIrOpsToSqlite = origIngestIr46;
+    }
+    assert.ok(!cplanSyncErr46.isError && cplanSyncErr46.content[0].text.includes('[SQLITE_PLAN: SYNC_ERROR | ERR=MOCK_SQLITE_SYNC_THROW]'), `cplan must surface [SQLITE_PLAN: SYNC_ERROR], got: ${cplanSyncErr46 && cplanSyncErr46.content[0].text}`);
+    const errStateEntry46 = pgState46.getWorkspaceEntry(syncErrWs46).state;
+    assert.strictEqual(errStateEntry46 && errStateEntry46.plan && errStateEntry46.plan.sqlite_sync_error, 'MOCK_SQLITE_SYNC_THROW', 'state.plan.sqlite_sync_error must record sync failure');
+
+    const g46Elapsed = Date.now() - g46Start;
+    results.push({ name: g46Name, status: 'PASSED', elapsed: g46Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${g46Name}... PASSED [OK] (${g46Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const g46Elapsed = Date.now() - g46Start;
+    results.push({ name: g46Name, status: 'FAILED', elapsed: g46Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${g46Name}... FAILED [ERR] (${g46Elapsed}ms): ${err.message}`);
+  } finally {
+    global.__PLANNING_GUARD_BOOT_TOOLS_HASH__ = prevBootToolsHash46;
+    for (const mf of seededManifests46) {
+      try { if (fs.existsSync(mf)) fs.unlinkSync(mf); } catch (mfErr) { void mfErr; }
+    }
+    try { pgDb46.closeAllPlansDbs(); } catch (closeErr46) { void closeErr46; }
+    if (prevPlansDb46 === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+    else process.env.PLANNING_GUARD_PLANS_DB = prevPlansDb46;
+    if (prevSqliteOnly46 === undefined) delete process.env.PLANNING_GUARD_SQLITE_ONLY;
+    else process.env.PLANNING_GUARD_SQLITE_ONLY = prevSqliteOnly46;
+    if (prevLegacyMirror46 === undefined) delete process.env.PLANNING_GUARD_LEGACY_JSON_MIRROR;
+    else process.env.PLANNING_GUARD_LEGACY_JSON_MIRROR = prevLegacyMirror46;
+    try { pgState46.invalidateTreeHashCache(tmpWs46); } catch (invErr46) { void invErr46; }
+    try { srv46.clearWorkspaceBackups(tmpWs46); } catch (bkErr46) { void bkErr46; }
+    try {
+      const sf46 = pgState46.resolveWorkspaceStateFile(tmpWs46).filePath;
+      pgState46.workspaceCache.delete(sf46);
+      if (fs.existsSync(sf46)) fs.unlinkSync(sf46);
+    } catch (sfErr46) { void sfErr46; }
+    try { if (fs.existsSync(tmpBase46)) fs.rmSync(tmpBase46, { recursive: true, force: true }); } catch (rmErr46) { void rmErr46; }
+  }
+  }
+
+  // Gate 47: 1.47 Sprint 1 Stop-the-Bleeding (|| Pipe Round-Trip, Large @sym Body Range, Lossless OP_SPECS, Aggregated Cplan + patch_op, Wave Rollover, Banner Dedup, Receipt Reuse & --gate)
+  if (shouldRunGate('1.47')) {
+  total++;
+  const g47Start = Date.now();
+  const g47Name = '1.47 Sprint 1 Stop-the-Bleeding (|| Pipe Round-Trip, Large @sym Body Range, Lossless OP_SPECS, Aggregated Cplan + patch_op, Wave Rollover, Banner Dedup, Receipt Reuse & --gate)';
+  const os47 = require('node:os');
+  const srv47 = require(SERVER_PATH);
+  const pgState47 = require(path.join(__dirname, 'pg_state.js'));
+  const pgCompiler47 = require(path.join(__dirname, 'pg_compiler.js'));
+  const pgVerifier47 = require(path.join(__dirname, 'pg_verifier.js'));
+  const pgDb47 = require(path.join(__dirname, 'pg_db.js'));
+  const tmpBase47 = fs.mkdtempSync(path.join(os47.tmpdir(), 'pg_g47_'));
+  const tmpDb47 = path.join(tmpBase47, 'plans47.db');
+  const tmpWs47 = path.join(tmpBase47, 'ws47');
+  const wsAgg47 = path.join(tmpBase47, 'ws47_agg');
+  const wsRoll47 = path.join(tmpBase47, 'ws47_roll');
+  const wsStatusRoll47 = path.join(tmpBase47, 'ws47_status_roll');
+  const wsSqlReuse47 = path.join(tmpBase47, 'ws47_sql_reuse');
+  const wsPatchOp47 = path.join(tmpBase47, 'ws47_patch_op');
+  const wsResetDraft47 = path.join(tmpBase47, 'ws47_reset_draft');
+  const prevPlansDb47 = process.env.PLANNING_GUARD_PLANS_DB;
+  const prevSqliteOnly47 = process.env.PLANNING_GUARD_SQLITE_ONLY;
+  const prevReceipts47 = srv47.RECEIPTS_FILE;
+  process.env.PLANNING_GUARD_PLANS_DB = tmpDb47;
+  process.env.PLANNING_GUARD_SQLITE_ONLY = '1';
+  try {
+    fs.mkdirSync(path.join(tmpWs47, 'src'), { recursive: true });
+    // (1) || anchor pipe preservation + (2) large @sym:fn body-range validation (>250L)
+    const pipeContent47 = 'const val = opts.a || opts.b;\nmodule.exports = { val };\n';
+    fs.writeFileSync(path.join(tmpWs47, 'src', 'pipe_mod.js'), pipeContent47, 'utf8');
+    const bigBody47 = ['function bigHandler(x) {'];
+    for (let li = 0; li < 380; li++) bigBody47.push(`  const k_${li} = x + ${li};`);
+    bigBody47.push('  return k_379;\n}\nmodule.exports = { bigHandler };\n');
+    fs.writeFileSync(path.join(tmpWs47, 'src', 'big_mod.js'), bigBody47.join('\n'), 'utf8');
+
+    const md47 = pgCompiler47.compileIrOpsToAnirPlan({
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Pipe and big fn test', contract: 'Preserve pipe and large sym', verify: 'node --check src/pipe_mod.js' }],
+      ir_ops: [
+        { step: 1, seq: '1.1', verb: 'EDIT', file: 'src/pipe_mod.js', locator: 'opts.a || opts.b', lines: 'L1-2', spec: 'Preserve || anchor' },
+        { step: 1, seq: '1.2', verb: 'EDIT', file: 'src/big_mod.js', locator: '@sym:bigHandler', lines: 'L340-355', spec: 'Edit inside 380L fn' }
+      ]
+    }, 'G47 Pipe & BigSym', { workspace: tmpWs47 });
+    assert.ok(md47.includes('{{PIPE}}{{PIPE}}'), `compileIrOpsToAnirPlan must encode || as {{PIPE}}{{PIPE}}: ${md47}`);
+    assert.ok(!md47.includes('opts.a // opts.b'), 'compileIrOpsToAnirPlan must never corrupt || into //');
+    const ver47 = pgVerifier47.verifyBlueprintDeterministic(md47, tmpWs47);
+    assert.strictEqual(ver47.ok, true, `verifyBlueprintDeterministic must pass || and >300L @sym body range: ${ver47.blockers.join(' | ')}`);
+    const drPipe47 = pgCompiler47.validateIrOpsDryRunInMemory([
+      { step: 1, seq: '1.1', verb: 'EDIT', file: 'src/pipe_mod.js', locator: 'opts.a || opts.b', lines: 'L1-2' }
+    ], tmpWs47);
+    assert.strictEqual(drPipe47.ok, true, `Dry-run must validate || locator verbatim: ${JSON.stringify(drPipe47.blockers)}`);
+
+    // (3) Lossless getStepMicroPayload [OP_SPECS: ...] hydration + explicit maxBytes compatibility + includePatches
+    const longSpec47 = 'Detailed surgical spec '.repeat(140).trim();
+    const sync47 = pgDb47.ingestIrOpsToSqlite(tmpWs47, {
+      feature: 'G47 Lossless Hydration',
+      planNonce: 'nonce_g47_lossless',
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Lossless step', verify: 'node --check src/pipe_mod.js', contract: 'Lossless OP_SPECS contract' }],
+      irOps: [{ step: 1, seq: '1.1', verb: 'EDIT', file: 'src/pipe_mod.js', locator: 'opts.a || opts.b', lines: 'L1-2', spec: longSpec47 }],
+      compiledPatches: [{ stepNum: 1, opId: 'OP_1.1', relFile: 'src/pipe_mod.js', targetSlice: 'opts.a || opts.b', replacement: 'opts.a || opts.c' }]
+    }, { dbPath: tmpDb47 });
+    assert.strictEqual(sync47.ok, true, 'ingestIrOpsToSqlite must succeed for G47 lossless test');
+    const microDefault47 = pgDb47.getStepMicroPayload(tmpWs47, 1, { dbPath: tmpDb47, includePatches: true });
+    assert.ok(microDefault47.anirText.includes('[OPS: OP_1.1:EDIT:src/pipe_mod.js#L1-2]'), 'getStepMicroPayload must retain [OPS: ...]');
+    assert.ok(microDefault47.anirText.includes('[OP_SPECS: OP_1.1:EDIT:src/pipe_mod.js#L1-2 | ANCHOR:"opts.a || opts.b" | SPEC:'), 'getStepMicroPayload must emit lossless [OP_SPECS: ...] with decoded || anchor and spec');
+    assert.ok(microDefault47.anirText.includes('| PATCH:') && microDefault47.anirText.length > 2400, 'Default 12000B budget must preserve long specs + unapplied patch');
+    const microBounded47 = pgDb47.getStepMicroPayload(tmpWs47, 1, { dbPath: tmpDb47, maxBytes: 420 });
+    assert.ok(Buffer.byteLength(microBounded47.anirText, 'utf8') <= 420, `Explicit maxBytes=420 must be strictly honoured (got ${Buffer.byteLength(microBounded47.anirText, 'utf8')})`);
+
+    // (4) Aggregated 1-pass handleCplan blockers + auto-stashed draft + mode=patch_op & patch_step recovery + (6) banner dedup + 64KB warn lift
+    fs.mkdirSync(path.join(wsAgg47, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(wsAgg47, 'src', 'a.js'), 'const alpha = 1;\nmodule.exports = { alpha };\n', 'utf8');
+    fs.writeFileSync(path.join(wsAgg47, 'src', 'b.js'), 'const beta = 1;\nmodule.exports = { beta };\n', 'utf8');
+    const longValidSpec47 = 'Safe descriptive spec without issues '.repeat(550).trim();
+    const aggReject47 = srv47.handleToolCall('planning_cplan', {
+      workspace_path: wsAgg47,
+      feature: 'G47 Aggregated Reject',
+      steps: [
+        { step: 1, model: 'HYDROGEN_HIGH', title: 'Bad op 1.1 and 1.2', verify: 'rm -rf src', contract: 'Clean step' }
+      ],
+      ir_ops: [
+        { step: 1, seq: '1.1', verb: 'EDIT', file: 'src/a.js', locator: 'NONEXISTENT_ANCHOR_47', lines: 'L1-2', spec: 'Fix missing anchor' },
+        { step: 1, seq: '1.2', verb: 'EDIT', file: 'src/b.js', locator: 'const beta = 1;', lines: 'L1-2', spec: longValidSpec47 }
+      ],
+      blind_spots: ['BS_01: aggregated check'],
+      bypass_model_gate: true
+    });
+    assert.strictEqual(aggReject47.isError, true, 'Invalid SQLite cplan must reject');
+    const rejTxt47 = aggReject47.content[0].text;
+    assert.ok(rejTxt47.includes('BLOCKED_BY_DRY_RUN_VALIDATOR'), `Aggregated reject must include DRY_RUN header: ${rejTxt47}`);
+    assert.ok(rejTxt47.includes('BLOCKED_BY_PREFLIGHT_PLAN_AUDIT') || rejTxt47.includes('BLOCKED_BY_UNSAFE_VERIFY_CMD') || rejTxt47.includes('BLOCKED_BY_MUTATING_VERIFY_CMD'), `Aggregated reject must continue into preflight/verifier in 1 pass: ${rejTxt47}`);
+    assert.ok(rejTxt47.includes('[AUTO_STASHED_DRAFT:') && rejTxt47.includes('mode: "patch_op"'), `Rejected mode=single must auto-stash draft with patch_op hint: ${rejTxt47}`);
+
+    const patchOpDraft47 = srv47.handleToolCall('planning_cplan', {
+      workspace_path: wsAgg47,
+      feature: 'G47 Aggregated Reject',
+      mode: 'patch_op',
+      op_id: '1.1',
+      locator: 'const alpha = 1;',
+      bypass_model_gate: true
+    });
+    assert.ok(!patchOpDraft47.isError && patchOpDraft47.content[0].text.includes('[SQLITE_DRAFT: PATCH_OP'), `patch_op on stashed draft must succeed: ${patchOpDraft47.content[0].text}`);
+
+    const patchStepDraft47 = srv47.handleToolCall('planning_cplan', {
+      workspace_path: wsAgg47,
+      feature: 'G47 Aggregated Reject',
+      mode: 'patch_step',
+      step_number: 1,
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Fixed step 1', verify: 'node --check src/a.js', contract: 'Clean step' }],
+      bypass_model_gate: true
+    });
+    assert.ok(!patchStepDraft47.isError && patchStepDraft47.content[0].text.includes('[SQLITE_DRAFT: PATCH_STEP'), `patch_step on stashed draft must succeed: ${patchStepDraft47.content[0].text}`);
+
+    const commitRecovered47 = srv47.handleToolCall('planning_cplan', {
+      workspace_path: wsAgg47,
+      feature: 'G47 Aggregated Reject',
+      mode: 'draft_commit',
+      bypass_model_gate: true
+    });
+    assert.ok(!commitRecovered47.isError && commitRecovered47.content[0].text.includes('CCPLAN_PASSED'), `draft_commit after patch_op + patch_step must promote to CCPLAN_PASSED: ${commitRecovered47.content[0].text}`);
+    const cplanTxt47 = commitRecovered47.content[0].text;
+    assert.ok(!cplanTxt47.includes('[HUD_PHASES]:') && !cplanTxt47.includes('[HUD_CONTEXT]:'), 'Banner dedup must remove redundant HUD_PHASES/HUD_CONTEXT lines');
+    assert.ok(cplanTxt47.includes('[HUD | FLIGHT_DECK') && cplanTxt47.includes('[HUD_NEXT_ACTION]:') && cplanTxt47.includes('[MODEL_SWITCH_DIRECTIVE:') && cplanTxt47.includes('[NEXT_STEP_GUIDE'), 'Banner dedup must preserve asserted HUD, switch directive, and Next Step Guide');
+    assert.ok(!cplanTxt47.includes('[BLUEPRINT_SIZE_WARN:'), `20KB SQLite blueprint (<64KB) must not trigger legacy 16KB BLUEPRINT_SIZE_WARN: ${cplanTxt47}`);
+
+    // Also verify mode=patch_op directly on locked AWAITING_APPROVAL SQLite blueprint
+    const patchOpLocked47 = srv47.handleToolCall('planning_cplan', {
+      workspace_path: wsAgg47,
+      feature: 'G47 Aggregated Reject',
+      mode: 'patch_op',
+      op_id: '1.1',
+      spec: 'Updated locked op spec via patch_op',
+      bypass_model_gate: true
+    });
+    assert.ok(!patchOpLocked47.isError && patchOpLocked47.content[0].text.includes('CCPLAN_PASSED'), `patch_op on locked AWAITING_APPROVAL SQLite plan must update and re-lock: ${patchOpLocked47.content[0].text}`);
+
+    // (5) Clean wave-queue rollover resetting stale pass counts and pruning old W3..W6 rows
+    fs.mkdirSync(path.join(wsRoll47, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(wsRoll47, 'src', 'w.js'), 'const w = 1;\nmodule.exports = { w };\n', 'utf8');
+    pgDb47.syncPlanToSqlite(wsRoll47, {
+      active_feature: 'Old Multi-Wave',
+      workflow_phase: 'XPLAN_PASSED',
+      wave_program: {
+        active_wave: 3,
+        waves: [
+          { wave_num: 1, label: 'Old W1', status: 'XPLAN_PASSED', remediation_pass_count: 13 },
+          { wave_num: 2, label: 'Old W2', status: 'XPLAN_PASSED', remediation_pass_count: 8 },
+          { wave_num: 3, label: 'Old W3', status: 'XPLAN_PASSED', remediation_pass_count: 6 }
+        ]
+      },
+      plan: { plan_path: 'sqlite://plans.db', wave_num: 3, steps: ['Step 1: Old'] }
+    }, { dbPath: tmpDb47 });
+    const rollRes47 = srv47.handleToolCall('planning_cplan', {
+      workspace_path: wsRoll47,
+      feature: 'Fresh Sprint After Passed Waves',
+      wave_num: 1,
+      wave_queue: [
+        { wave_num: 1, label: 'Fresh W1', status: 'ACTIVE' },
+        { wave_num: 2, label: 'Fresh W2', status: 'PENDING' }
+      ],
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Fresh step', verify: 'node --check src/w.js', contract: 'Clean wave' }],
+      ir_ops: [{ step: 1, seq: '1.1', verb: 'EDIT', file: 'src/w.js', locator: 'const w = 1;', lines: 'L1-2', spec: 'Rollover check' }],
+      blind_spots: ['BS_01: clean rollover'],
+      bypass_model_gate: true
+    });
+    assert.ok(!rollRes47.isError, `Wave rollover cplan must succeed: ${rollRes47.content[0].text}`);
+    const dbCheck47 = pgDb47.openPlansDb(tmpDb47, { readonly: true });
+    const progRow47 = dbCheck47.prepare('SELECT program_id FROM programs WHERE LOWER(workspace_root) = LOWER(?)').get(path.resolve(wsRoll47).replace(/\\/g, '/'));
+    const waveRows47 = dbCheck47.prepare('SELECT wave_num, status, remediation_pass_count FROM waves WHERE program_id = ? ORDER BY wave_num').all(progRow47.program_id);
+    pgDb47.closePlansDb(dbCheck47);
+    assert.strictEqual(waveRows47.length, 2, `Rollover must prune superseded W3 row (got ${JSON.stringify(waveRows47)})`);
+    assert.strictEqual(waveRows47.every(r => Number(r.remediation_pass_count) === 0), true, `Rollover must reset remediation_pass_count to 0 (got ${JSON.stringify(waveRows47)})`);
+
+    // (7) Same-tree HMAC receipt reuse in handleStepComplete without cmdDuplicatesVerify
+    const verifyCmd47 = 'node --check src/w.js';
+    const unlock47 = srv47.handleToolCall('planning_approve_execution', {
+      workspace_path: wsRoll47,
+      developer_confirmation: 'go 1',
+      apply_compiled_patches: false,
+      bypass_model_gate: true
+    });
+    assert.ok(!unlock47.isError, `Unlock failed: ${unlock47.content[0].text}`);
+    fs.writeFileSync(path.join(wsRoll47, 'src', 'w.js'), 'const w = 2;\nmodule.exports = { w };\n', 'utf8');
+    pgState47.invalidateTreeHashCache(wsRoll47);
+    const currTree47 = pgState47.getSanitisedTreeHash(wsRoll47);
+    const wsKey47 = path.resolve(wsRoll47).toLowerCase().replace(/\\/g, '/');
+    const recTime47 = new Date().toISOString();
+    const recSig47 = pgState47.computeReceiptSignature(wsKey47, currTree47, 'VERIFIED_PASS', 0, 1, 0, verifyCmd47, [], recTime47);
+    const rStore47 = (prevReceipts47 && fs.existsSync(prevReceipts47)) ? (JSON.parse(fs.readFileSync(prevReceipts47, 'utf8')) || {}) : {};
+    rStore47[wsKey47] = {
+      status: 'VERIFIED_PASS',
+      exit_code: 0,
+      passed_count: 1,
+      failed_count: 0,
+      command: verifyCmd47,
+      working_tree_hash: currTree47,
+      receipt_sig: recSig47,
+      timestamp: recTime47
+    };
+    fs.mkdirSync(path.dirname(prevReceipts47), { recursive: true });
+    fs.writeFileSync(prevReceipts47, JSON.stringify(rStore47, null, 2), 'utf8');
+    const stepReuse47 = srv47.handleToolCall('planning_step_complete', {
+      workspace_path: wsRoll47,
+      step_number: 1,
+      step_summary: 'Verified receipt reuse on unchanged tree',
+      auto_verify: true,
+      verify_cmd: verifyCmd47,
+      bypass_model_gate: true
+    });
+    assert.ok(!stepReuse47.isError && stepReuse47.content[0].text.includes('DEDUP_REUSED'), `Same-tree verified receipt must reuse cleanly with DEDUP_REUSED: ${stepReuse47.content[0].text}`);
+
+    // (8) verify.js --gate <N> CLI filter test (invoking fast Gate 7 to avoid recursion)
+    const gateCli47 = cp.spawnSync(process.execPath, [__filename, '--gate', '7'], {
+      encoding: 'utf8',
+      env: { ...process.env, PLANNING_GUARD_PLANS_DB: path.join(tmpBase47, 'cli_plans.db') }
+    });
+    assert.strictEqual(gateCli47.status, 0, `verify.js --gate 7 must exit 0 (stderr: ${gateCli47.stderr})`);
+    assert.ok(gateCli47.stdout.includes('TOTAL GATES: 1 | PASSED: 1') && gateCli47.stdout.includes('[Gate 1] 1.7 CLI Flag Engine'), `--gate 7 must run exactly 1 gate (got: ${gateCli47.stdout})`);
+
+    // (9) DEF-8c3edb6a: estimateSymbolEndLine tracks signature parenDepth, multi-line templates, and regex literals
+    const pgDir47 = __dirname;
+    const realSymMd47 = pgCompiler47.compileIrOpsToAnirPlan({
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Large handler and db @sym spans', contract: 'Verify deep body lines pass', verify: 'node --check pg_handlers.js' }],
+      ir_ops: [
+        { step: 1, seq: '1.1', verb: 'EDIT', file: 'pg_handlers.js', locator: '@sym:handleCplan', lines: 'L1700-1790', spec: 'Patch deep inside handleCplan' },
+        { step: 1, seq: '1.2', verb: 'EDIT', file: 'pg_db.js', locator: '@sym:savePlanDraftInSqlite', lines: 'L5980-6060', spec: 'Patch deep inside savePlanDraftInSqlite with opts = {}' }
+      ]
+    }, 'G47 Real Large @sym Spans', { workspace: pgDir47 });
+    const verReal47 = pgVerifier47.verifyBlueprintDeterministic(realSymMd47, pgDir47);
+    assert.strictEqual(verReal47.ok, true, `DEF-8c3edb6a: @sym:handleCplan and @sym:savePlanDraftInSqlite deep lines must pass: ${verReal47.blockers.join(' | ')}`);
+
+    const trickyPad47 = Array.from({ length: 24 }, (_, idx) => `  const pad_${idx} = ${idx};`);
+    const trickySrc47 = [
+      'function trickyFn(a, opts = {}) {',
+      '  const rx = /^[\'"`{}]+\\/test\\/[a/b]/g;',
+      '  const tmpl = `line1',
+      '    ${(() => { const x = { k: 1 }; return `${x.k}`; })()}',
+      '    line3 with } and \'quotes\'`;',
+      ...trickyPad47,
+      '  return { rx, tmpl, pad_23 };',
+      '}'
+    ].join('\n') + '\n';
+    fs.writeFileSync(path.join(tmpWs47, 'src', 'tricky_mod.js'), trickySrc47, 'utf8');
+    const trickyMd47 = pgCompiler47.compileIrOpsToAnirPlan({
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Tricky regex/template @sym span', contract: 'Verify deep line past opts={}, template, regex', verify: 'node --check src/tricky_mod.js' }],
+      ir_ops: [{ step: 1, seq: '1.1', verb: 'EDIT', file: 'src/tricky_mod.js', locator: '@sym:trickyFn', lines: 'L28-31', spec: 'Edit end of trickyFn' }]
+    }, 'G47 Tricky @sym Span', { workspace: tmpWs47 });
+    const verTricky47 = pgVerifier47.verifyBlueprintDeterministic(trickyMd47, tmpWs47);
+    assert.strictEqual(verTricky47.ok, true, `DEF-8c3edb6a: trickyFn deep body line must pass: ${verTricky47.blockers.join(' | ')}`);
+
+    // (10) DEF-5a793b96: planning_get_status(register_waves, reset_waves: true) prunes superseded rows and resets pass counts
+    fs.mkdirSync(path.join(wsStatusRoll47, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(wsStatusRoll47, 'src', 's.js'), 'const s = 1;\n', 'utf8');
+    pgDb47.syncWaveProgramToSqlite(wsStatusRoll47, {
+      active_wave: 3,
+      waves: [
+        { wave_num: 1, label: 'Stale W1', status: 'XPLAN_PASSED', remediation_pass_count: 9, plan_nonce: 'stale_nonce_1' },
+        { wave_num: 2, label: 'Stale W2', status: 'REMEDIATING', remediation_pass_count: 4, plan_nonce: 'stale_nonce_2' },
+        { wave_num: 3, label: 'Stale W3', status: 'PENDING', remediation_pass_count: 2, plan_nonce: 'stale_nonce_3' }
+      ]
+    }, { dbPath: tmpDb47 });
+    const regReset47 = srv47.handleToolCall('planning_get_status', {
+      workspace_path: wsStatusRoll47,
+      register_waves: [
+        { wave_num: 1, label: 'Clean W1', status: 'ACTIVE' },
+        { wave_num: 2, label: 'Clean W2', status: 'PENDING' }
+      ],
+      reset_waves: true
+    });
+    assert.ok(!regReset47.isError, `planning_get_status(register_waves, reset_waves:true) must succeed: ${regReset47.content[0].text}`);
+    const dbStatusRoll47 = pgDb47.openPlansDb(tmpDb47, { readonly: true });
+    const progStatus47 = dbStatusRoll47.prepare('SELECT program_id FROM programs WHERE LOWER(workspace_root) = LOWER(?)').get(path.resolve(wsStatusRoll47).replace(/\\/g, '/'));
+    const waveStatusRows47 = dbStatusRoll47.prepare('SELECT wave_num, status, remediation_pass_count, plan_nonce FROM waves WHERE program_id = ? ORDER BY wave_num').all(progStatus47.program_id);
+    pgDb47.closePlansDb(dbStatusRoll47);
+    assert.strictEqual(waveStatusRows47.length, 2, `DEF-5a793b96: reset_waves=true must prune W3 (got ${JSON.stringify(waveStatusRows47)})`);
+    assert.strictEqual(waveStatusRows47.every(r => Number(r.remediation_pass_count) === 0 && r.plan_nonce === null), true, `DEF-5a793b96: reset_waves=true must zero pass counts and clear stale nonces (got ${JSON.stringify(waveStatusRows47)})`);
+
+    // (11) DEF-17855b23: SQLite-only same-tree HMAC receipt reuse emits DEDUP_REUSED from SQLite without RECEIPTS_FILE
+    fs.mkdirSync(path.join(wsSqlReuse47, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(wsSqlReuse47, 'src', 'r.js'), 'const r = 1;\nmodule.exports = { r };\n', 'utf8');
+    const cplanSqlReuse47 = srv47.handleToolCall('planning_cplan', {
+      workspace_path: wsSqlReuse47,
+      feature: 'G47 SQLite Receipt Reuse',
+      steps: [
+        { step: 1, model: 'HYDROGEN_HIGH', title: 'Step 1 runs verify', verify: 'node --check src/r.js', contract: 'Generate SQLite receipt' },
+        { step: 2, model: 'HYDROGEN_HIGH', title: 'Step 2 reuses SQLite receipt', verify: 'node --check src/r.js', contract: 'Reuse SQLite receipt on unchanged tree' }
+      ],
+      ir_ops: [
+        { step: 1, seq: '1.1', verb: 'EDIT', file: 'src/r.js', locator: 'const r = 1;', lines: 'L1-2', spec: 'Update r for step 1' },
+        { step: 2, seq: '2.1', verb: 'EDIT', file: 'src/r.js', locator: 'module.exports', lines: 'L1-2', spec: 'Check r for step 2' }
+      ],
+      blind_spots: ['BS_01: SQLite-only receipt reuse'],
+      bypass_model_gate: true
+    });
+    assert.ok(!cplanSqlReuse47.isError, `cplan for SQLite receipt reuse failed: ${cplanSqlReuse47.content[0].text}`);
+    const unlockSqlReuse47 = srv47.handleToolCall('planning_approve_execution', {
+      workspace_path: wsSqlReuse47,
+      developer_confirmation: 'go all',
+      apply_compiled_patches: false,
+      bypass_model_gate: true
+    });
+    assert.ok(!unlockSqlReuse47.isError, `unlock for SQLite receipt reuse failed: ${unlockSqlReuse47.content[0].text}`);
+    fs.writeFileSync(path.join(wsSqlReuse47, 'src', 'r.js'), 'const r = 2;\nmodule.exports = { r };\n', 'utf8');
+    pgState47.invalidateTreeHashCache(wsSqlReuse47);
+    const step1Sql47 = srv47.handleToolCall('planning_step_complete', {
+      workspace_path: wsSqlReuse47,
+      step_number: 1,
+      step_summary: 'Modified src/r.js and verified syntax',
+      auto_verify: true,
+      verify_cmd: 'node --check src/r.js',
+      verify_tree_change: true,
+      bypass_model_gate: true
+    });
+    assert.ok(!step1Sql47.isError && step1Sql47.content[0].text.includes('[VERIFY:PASS'), `Step 1 auto_verify must pass: ${step1Sql47.content[0].text}`);
+    if (prevReceipts47 && fs.existsSync(prevReceipts47)) {
+      const rCheck47 = JSON.parse(fs.readFileSync(prevReceipts47, 'utf8')) || {};
+      assert.strictEqual(rCheck47[path.resolve(wsSqlReuse47).toLowerCase().replace(/\\/g, '/')], undefined, 'SQLite-only auto_verify must not rely on RECEIPTS_FILE');
+    }
+    const step2Sql47 = srv47.handleToolCall('planning_step_complete', {
+      workspace_path: wsSqlReuse47,
+      step_number: 2,
+      step_summary: 'Verified same-tree SQLite receipt reuse',
+      auto_verify: true,
+      verify_cmd: 'node --check src/r.js',
+      verify_tree_change: false,
+      skip_delta_check: true,
+      bypass_model_gate: true
+    });
+    assert.ok(!step2Sql47.isError && step2Sql47.content[0].text.includes('DEDUP_REUSED'), `DEF-17855b23: Step 2 must reuse SQLite receipt with DEDUP_REUSED: ${step2Sql47.content[0].text}`);
+
+    // (12) DEF-74f4d317 + Option A Tier-2: eager planning_cplan omits op/ir_ops sub-schemas to prevent giant-JSON bloat while runtime patch_op handles args.op + alias replacement
+    const cplanSchemaTool47 = (srv47.TOOLS || []).find(t => t && t.name === 'planning_cplan');
+    const cplanProps47 = cplanSchemaTool47 && cplanSchemaTool47.inputSchema && cplanSchemaTool47.inputSchema.properties;
+    assert.ok(cplanProps47 && cplanProps47.feature && cplanProps47.plan_path, 'Option A Tier-2: eager planning_cplan must expose feature and plan_path');
+    assert.strictEqual(cplanProps47.op, undefined, 'Option A Tier-2: eager planning_cplan intentionally omits op sub-schema');
+    assert.strictEqual(cplanProps47.ir_ops, undefined, 'Option A Tier-2: eager planning_cplan intentionally omits ir_ops sub-schema');
+
+    fs.mkdirSync(path.join(wsPatchOp47, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(wsPatchOp47, 'src', 'p.js'), 'const alpha = 1;\nmodule.exports = { alpha };\n', 'utf8');
+    const draftStartOp47 = srv47.handleToolCall('planning_cplan', {
+      workspace_path: wsPatchOp47,
+      feature: 'G47 patch_op args.op',
+      mode: 'draft_start',
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Draft op', verify: 'node --check src/p.js', contract: 'Alias replacement clean' }],
+      ir_ops: [{ step: 1, seq: '1.1', verb: 'EDIT', file: 'src/p.js', anchor: 'BAD_ANCHOR_47', start_line: 1, end_line: 2, spec: 'Initial' }],
+      blind_spots: ['BS_01: patch_op schema parity'],
+      bypass_model_gate: true
+    });
+    assert.ok(!draftStartOp47.isError, `draft_start failed: ${draftStartOp47.content[0].text}`);
+    const patchViaOp47 = srv47.handleToolCall('planning_cplan', {
+      workspace_path: wsPatchOp47,
+      feature: 'G47 patch_op args.op',
+      mode: 'patch_op',
+      op_id: '1.1',
+      op: { locator: 'const alpha = 1;', lines: 'L1-2', spec: 'Updated via args.op without repeating file' },
+      bypass_model_gate: true
+    });
+    assert.ok(!patchViaOp47.isError && patchViaOp47.content[0].text.includes('[SQLITE_DRAFT: PATCH_OP'), `DEF-74f4d317: mode=patch_op with args.op (anchor->locator, start_line->lines) must pass eager dry-run: ${patchViaOp47.content[0].text}`);
+    const patchBackAlias47 = srv47.handleToolCall('planning_cplan', {
+      workspace_path: wsPatchOp47,
+      feature: 'G47 patch_op args.op',
+      mode: 'patch_op',
+      op_id: '1.1',
+      op: { anchor: 'const alpha = 1;', start_line: 1, end_line: 2, spec: 'Switched back to anchor + start_line cleanly' },
+      bypass_model_gate: true
+    });
+    assert.ok(!patchBackAlias47.isError && patchBackAlias47.content[0].text.includes('[SQLITE_DRAFT: PATCH_OP'), `DEF-74f4d317: replacing lines/locator with start_line/anchor must pass dry-run: ${patchBackAlias47.content[0].text}`);
+    const commitOp47 = srv47.handleToolCall('planning_cplan', {
+      workspace_path: wsPatchOp47,
+      feature: 'G47 patch_op args.op',
+      mode: 'draft_commit',
+      bypass_model_gate: true
+    });
+    assert.ok(!commitOp47.isError && commitOp47.content[0].text.includes('CCPLAN_PASSED'), `draft_commit after args.op patches must pass: ${commitOp47.content[0].text}`);
+
+    // (12b) DEF-42b59612: patch_op alias parity (snake_case start_line/end_line over camelCase startLine/endLine, expectedSha256 over sha, direct title field)
+    const pSlice47 = fs.readFileSync(path.join(wsPatchOp47, 'src', 'p.js'), 'utf8').split(/\r?\n/).slice(0, 2).join('\n');
+    const pSha47 = require('node:crypto').createHash('sha256').update(pSlice47, 'utf8').digest('hex');
+    const draftAlias47 = srv47.handleToolCall('planning_cplan', {
+      workspace_path: wsPatchOp47,
+      feature: 'G47 patch_op alias parity',
+      mode: 'draft_start',
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Draft alias op', verify: 'node --check src/p.js', contract: 'Alias persistence clean' }],
+      ir_ops: [{ step: 1, seq: '1.1', verb: 'EDIT', file: 'src/p.js', anchor: 'const alpha = 1;', startLine: 99, endLine: 105, sha: '0000000000000000', spec: 'Initial' }],
+      blind_spots: ['BS_01: alias parity'],
+      bypass_model_gate: true
+    });
+    assert.ok(!draftAlias47.isError, `draftAlias47 failed: ${draftAlias47.content[0].text}`);
+    const patchAlias47 = srv47.handleToolCall('planning_cplan', {
+      workspace_path: wsPatchOp47,
+      feature: 'G47 patch_op alias parity',
+      mode: 'patch_op',
+      op_id: '1.1',
+      start_line: 1,
+      end_line: 2,
+      expectedSha256: pSha47,
+      title: 'Direct title alias check',
+      bypass_model_gate: true
+    });
+    assert.ok(!patchAlias47.isError && patchAlias47.content[0].text.includes('[SQLITE_DRAFT: PATCH_OP'), `DEF-42b59612: patch_op with start_line/end_line/expectedSha256/title must pass: ${patchAlias47.content[0].text}`);
+    const loadedAliasDraft47 = pgDb47.loadPlanDraftFromSqlite(wsPatchOp47, { dbPath: tmpDb47 });
+    const patchedOpRow47 = loadedAliasDraft47 && loadedAliasDraft47.draft && loadedAliasDraft47.draft.ir_ops && loadedAliasDraft47.draft.ir_ops[0];
+    assert.ok(patchedOpRow47, 'DEF-42b59612: patched draft op must exist in SQLite');
+    assert.strictEqual(patchedOpRow47.startLine, undefined, 'DEF-42b59612: startLine must be cleared when start_line is patched');
+    assert.strictEqual(patchedOpRow47.endLine, undefined, 'DEF-42b59612: endLine must be cleared when end_line is patched');
+    assert.strictEqual(patchedOpRow47.start_line, 1, 'DEF-42b59612: start_line must persist');
+    assert.strictEqual(patchedOpRow47.end_line, 2, 'DEF-42b59612: end_line must persist');
+    assert.strictEqual(patchedOpRow47.sha, undefined, 'DEF-42b59612: stale sha must be cleared when expectedSha256 is patched');
+    assert.strictEqual(patchedOpRow47.expectedSha256, pSha47, 'DEF-42b59612: expectedSha256 must persist');
+    assert.strictEqual(patchedOpRow47.title, 'Direct title alias check', 'DEF-42b59612: direct title field must persist');
+    const commitAlias47 = srv47.handleToolCall('planning_cplan', {
+      workspace_path: wsPatchOp47,
+      feature: 'G47 patch_op alias parity',
+      mode: 'draft_commit',
+      bypass_model_gate: true
+    });
+    assert.ok(!commitAlias47.isError && commitAlias47.content[0].text.includes('CCPLAN_PASSED'), `DEF-42b59612: draft_commit after alias patch must pass: ${commitAlias47.content[0].text}`);
+
+    // (12c) DEF-d3761365: draft_start with reset_waves=true preserved across draft_append and draft_commit
+    fs.mkdirSync(path.join(wsResetDraft47, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(wsResetDraft47, 'src', 'rw.js'), 'const rw = 1;\nmodule.exports = { rw };\n', 'utf8');
+    const regOldWaves47 = srv47.handleToolCall('planning_get_status', {
+      workspace_path: wsResetDraft47,
+      register_waves: [
+        { wave_num: 1, label: 'Old Active W1', status: 'ACTIVE', remediation_pass_count: 2 },
+        { wave_num: 2, label: 'Old Pending W2', status: 'PENDING', remediation_pass_count: 1 }
+      ]
+    });
+    assert.ok(!regOldWaves47.isError, `Seed wave queue failed: ${regOldWaves47.content[0].text}`);
+    const draftResetStart47 = srv47.handleToolCall('planning_cplan', {
+      workspace_path: wsResetDraft47,
+      feature: 'G47 Reset Waves Draft Carry-Over',
+      mode: 'draft_start',
+      reset_waves: true,
+      wave_num: 1,
+      wave_queue: [{ wave_num: 1, label: 'Fresh Reset W1', status: 'ACTIVE' }],
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Reset wave step', verify: 'node --check src/rw.js', contract: 'Carry reset_waves to commit' }],
+      blind_spots: ['BS_01: reset_waves draft propagation'],
+      bypass_model_gate: true
+    });
+    assert.ok(!draftResetStart47.isError, `draftResetStart47 failed: ${draftResetStart47.content[0].text}`);
+    const draftResetAppend47 = srv47.handleToolCall('planning_cplan', {
+      workspace_path: wsResetDraft47,
+      feature: 'G47 Reset Waves Draft Carry-Over',
+      mode: 'draft_append',
+      ir_ops: [{ step: 1, seq: '1.1', verb: 'EDIT', file: 'src/rw.js', locator: 'const rw = 1;', lines: 'L1-2', spec: 'Append op without repeating reset_waves' }],
+      bypass_model_gate: true
+    });
+    assert.ok(!draftResetAppend47.isError, `draftResetAppend47 failed: ${draftResetAppend47.content[0].text}`);
+    const draftResetCommit47 = srv47.handleToolCall('planning_cplan', {
+      workspace_path: wsResetDraft47,
+      feature: 'G47 Reset Waves Draft Carry-Over',
+      mode: 'draft_commit',
+      bypass_model_gate: true
+    });
+    assert.ok(!draftResetCommit47.isError && draftResetCommit47.content[0].text.includes('CCPLAN_PASSED'), `DEF-d3761365: draft_commit with inherited reset_waves must pass: ${draftResetCommit47.content[0].text}`);
+    const dbResetCheck47 = pgDb47.openPlansDb(tmpDb47, { readonly: true });
+    const resetProgRow47 = dbResetCheck47.prepare('SELECT program_id FROM programs WHERE LOWER(workspace_root) = LOWER(?)').get(path.resolve(wsResetDraft47).replace(/\\/g, '/'));
+    const resetWaveRows47 = dbResetCheck47.prepare('SELECT wave_num, label, status, remediation_pass_count FROM waves WHERE program_id = ? ORDER BY wave_num').all(resetProgRow47.program_id);
+    pgDb47.closePlansDb(dbResetCheck47);
+    assert.strictEqual(resetWaveRows47.length, 1, `DEF-d3761365: reset_waves=true on draft_start must prune prior W2 across draft_commit (got ${JSON.stringify(resetWaveRows47)})`);
+    assert.strictEqual(Number(resetWaveRows47[0].remediation_pass_count), 0, 'DEF-d3761365: reset_waves=true carry-over must reset remediation_pass_count to 0');
+
+    // (13) DEF-3e411a30 & DEF-8a6f7687: benchmark_planning_guard.js handles Windows backslash --workspace, isolates non-planning output, and anchors isBlockedResult to first status line
+    const bmCliPath47 = [
+      path.resolve(__dirname, '..', '..', 'scripts', 'benchmark_planning_guard.js'),
+      path.resolve(process.cwd(), 'scripts', 'benchmark_planning_guard.js')
+    ].find(p => fs.existsSync(p));
+    if (bmCliPath47) {
+      const bmHome47 = path.join(tmpBase47, 'bm_home');
+      const bmLogDir47 = path.join(bmHome47, '.gemini', 'antigravity', 'brain', 'bm_chat_1', '.system_generated', 'logs');
+      fs.mkdirSync(bmLogDir47, { recursive: true });
+      const bmTranscript47 = [
+        JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-08T10:00:00Z', output_tokens: 100, tool_calls: [{ name: 'mcp_planning-guard_planning_cplan', args: JSON.stringify({ mode: 'draft_start', workspace_path: '"D:\\\\TestWs\\\\MyRepo"' }) }] }),
+        JSON.stringify({ type: 'GENERIC', created_at: '2026-12-08T10:00:01Z', content: 'Created At: 2026-12-08T10:00:01Z\nCompleted At: 2026-12-08T10:00:01Z\n[SQLITE_DRAFT: STARTED]' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-08T10:00:10Z', output_tokens: 150, tool_calls: [{ name: 'mcp_planning-guard_planning_cplan', args: JSON.stringify({ mode: 'draft_commit', workspace_path: '"D:\\\\TestWs\\\\MyRepo"' }) }] }),
+        JSON.stringify({ type: 'GENERIC', created_at: '2026-12-08T10:00:12Z', content: 'Created At: 2026-12-08T10:00:12Z\nCompleted At: 2026-12-08T10:00:12Z\n### [PLAN] CPLAN BLUEPRINT RECORDED' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-08T10:00:20Z', output_tokens: 80, tool_calls: [{ name: 'mcp_planning-guard_planning_approve_execution', args: JSON.stringify({ developer_confirmation: 'sprint', workspace_path: '"D:\\\\TestWs\\\\MyRepo"' }) }] }),
+        JSON.stringify({ type: 'GENERIC', created_at: '2026-12-08T10:00:21Z', content: 'Created At: 2026-12-08T10:00:21Z\nCompleted At: 2026-12-08T10:00:21Z\n[OK] **EXECUTION GATE UNLOCKED**\n[OP_SPECS: OP_1.1:SPEC:Handle [BLOCKED] and BLOCKED_BY_DRY_RUN_VALIDATOR cleanly]' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-08T10:00:25Z', output_tokens: 90, tool_calls: [{ name: 'read_file', args: JSON.stringify({ Path: '"D:\\\\TestWs\\\\MyRepo\\\\verify.js"' }) }] }),
+        JSON.stringify({ type: 'GENERIC', created_at: '2026-12-08T10:00:26Z', content: 'Created At: 2026-12-08T10:00:26Z\nCompleted At: 2026-12-08T10:00:26Z\n[OK] **Step 99 Completed**\n[BLOCKED] BLOCKED_BY_FAKE\n[XPLAN_PASSED]\nXPLAN_REMEDIATE' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-08T10:00:30Z', output_tokens: 70, tool_calls: [{ name: 'mcp_planning-guard_planning_step_complete', args: JSON.stringify({ step_number: 1, workspace_path: '"D:\\\\TestWs\\\\MyRepo"' }) }] }),
+        JSON.stringify({ type: 'GENERIC', created_at: '2026-12-08T10:00:31Z', content: 'Created At: 2026-12-08T10:00:31Z\nCompleted At: 2026-12-08T10:00:31Z\n[OK] **Step 1 Completed**\n[NEXT_STEP_CONTEXT]\n[OP_SPECS: OP_2.1:SPEC:Body mentions [BLOCKED] and BLOCKED_BY_DETERMINISTIC_VERIFIER]' })
+      ].join('\n') + '\n';
+      fs.writeFileSync(path.join(bmLogDir47, 'transcript.jsonl'), bmTranscript47, 'utf8');
+      const bmRun47 = cp.spawnSync(process.execPath, [bmCliPath47, '--workspace', 'D:\\TestWs\\MyRepo', '--json'], {
+        encoding: 'utf8',
+        env: { ...process.env, USERPROFILE: bmHome47, HOME: bmHome47 }
+      });
+      assert.strictEqual(bmRun47.status, 0, `benchmark_planning_guard.js failed (stderr: ${bmRun47.stderr})`);
+      const bmJson47 = JSON.parse(bmRun47.stdout);
+      assert.strictEqual(bmJson47.matchedChats, 1, `DEF-3e411a30: Windows backslash --workspace must match 1 chat (got ${bmRun47.stdout})`);
+      assert.strictEqual(bmJson47.cohorts.sqlite.avgRetryOutTokens, 0, 'DEF-3e411a30: clean draft_start/draft_commit must report 0 retry tokens');
+      assert.strictEqual(bmJson47.cohorts.sqlite.stepsCompleted, 1, 'DEF-3e411a30: read_file output must not inflate stepsCompleted');
+      assert.strictEqual(bmJson47.cohorts.sqlite.stepCompleteRejectRatePct, 0, 'DEF-8a6f7687: embedded [BLOCKED] / BLOCKED_BY_ in [OK] body must produce 0 false rejects');
+      assert.strictEqual(bmJson47.cohorts.sqlite.xplanCount, 0, 'DEF-3e411a30: read_file output must not inflate xplanCount');
+      assert.ok(bmJson47.cohorts.sqlite.avgSecPerStep !== null && Number.isFinite(bmJson47.cohorts.sqlite.avgSecPerStep), `DEF-8a6f7687: embedded BLOCKED_BY_ in [OK] unlock/step_complete must preserve non-null avgSecPerStep (got ${JSON.stringify(bmJson47.cohorts.sqlite)})`);
+
+      const bmErrHome47 = path.join(tmpBase47, 'bm_err_home');
+      const bmErrLogDir47 = path.join(bmErrHome47, '.gemini', 'antigravity', 'brain', 'bm_chat_2', '.system_generated', 'logs');
+      fs.mkdirSync(bmErrLogDir47, { recursive: true });
+      const bmErrTranscript47 = [
+        JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-08T11:00:00Z', output_tokens: 100, tool_calls: [{ name: 'mcp_planning-guard_planning_cplan', args: JSON.stringify({ mode: 'draft_start', workspace_path: '"D:\\\\TestWs\\\\MyRepo"' }) }] }),
+        JSON.stringify({ type: 'GENERIC', created_at: '2026-12-08T11:00:01Z', content: 'Created At: 2026-12-08T11:00:01Z\nCompleted At: 2026-12-08T11:00:01Z\nEncountered error in step execution: [BLOCKED] **BLOCKED_BY_DRY_RUN_VALIDATOR**' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-08T11:00:10Z', output_tokens: 150, tool_calls: [{ name: 'mcp_planning-guard_planning_cplan', args: JSON.stringify({ mode: 'draft_commit', workspace_path: '"D:\\\\TestWs\\\\MyRepo"' }) }] }),
+        JSON.stringify({ type: 'GENERIC', created_at: '2026-12-08T11:00:12Z', content: 'Created At: 2026-12-08T11:00:12Z\nCompleted At: 2026-12-08T11:00:12Z\n### [PLAN] CPLAN BLUEPRINT RECORDED' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-08T11:00:20Z', output_tokens: 80, tool_calls: [{ name: 'mcp_planning-guard_planning_approve_execution', args: JSON.stringify({ developer_confirmation: 'sprint', workspace_path: '"D:\\\\TestWs\\\\MyRepo"' }) }] }),
+        JSON.stringify({ type: 'GENERIC', created_at: '2026-12-08T11:00:21Z', content: 'Created At: 2026-12-08T11:00:21Z\nCompleted At: 2026-12-08T11:00:21Z\n[OK] **EXECUTION GATE UNLOCKED**' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-08T11:00:25Z', output_tokens: 70, tool_calls: [{ name: 'mcp_planning-guard_planning_step_complete', args: JSON.stringify({ step_number: 1, workspace_path: '"D:\\\\TestWs\\\\MyRepo"' }) }] }),
+        JSON.stringify({ type: 'GENERIC', created_at: '2026-12-08T11:00:26Z', content: 'Created At: 2026-12-08T11:00:26Z\nCompleted At: 2026-12-08T11:00:26Z\nEncountered error in step execution: [BLOCKED] **BLOCKED_BY_VERIFICATION_FAILURE**' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-08T11:00:35Z', output_tokens: 70, tool_calls: [{ name: 'mcp_planning-guard_planning_step_complete', args: JSON.stringify({ step_number: 1, workspace_path: '"D:\\\\TestWs\\\\MyRepo"' }) }] }),
+        JSON.stringify({ type: 'GENERIC', created_at: '2026-12-08T11:00:36Z', content: 'Created At: 2026-12-08T11:00:36Z\nCompleted At: 2026-12-08T11:00:36Z\n[OK] **Step 1 Completed**' })
+      ].join('\n') + '\n';
+      fs.writeFileSync(path.join(bmErrLogDir47, 'transcript.jsonl'), bmErrTranscript47, 'utf8');
+      const bmErrRun47 = cp.spawnSync(process.execPath, [bmCliPath47, '--workspace', 'D:\\TestWs\\MyRepo', '--json'], {
+        encoding: 'utf8',
+        env: { ...process.env, USERPROFILE: bmErrHome47, HOME: bmErrHome47 }
+      });
+      assert.strictEqual(bmErrRun47.status, 0, `benchmark_planning_guard.js error-prefix run failed (stderr: ${bmErrRun47.stderr})`);
+      const bmErrJson47 = JSON.parse(bmErrRun47.stdout);
+      assert.strictEqual(bmErrJson47.cohorts.sqlite.avgRetryOutTokens, 150, 'DEF-8a6f7687: real Encountered error in step execution: [BLOCKED] on cplan must record retry tokens');
+      assert.strictEqual(bmErrJson47.cohorts.sqlite.stepCompleteRejectRatePct, 50, 'DEF-8a6f7687: real Encountered error in step execution: [BLOCKED] on step_complete must increment rejects');
+    }
+
+    const g47Elapsed = Date.now() - g47Start;
+    results.push({ name: g47Name, status: 'PASSED', elapsed: g47Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${g47Name}... PASSED [OK] (${g47Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const g47Elapsed = Date.now() - g47Start;
+    results.push({ name: g47Name, status: 'FAILED', elapsed: g47Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${g47Name}... FAILED [ERR] (${g47Elapsed}ms): ${err.message}`);
+  } finally {
+    try { pgDb47.closeAllPlansDbs(); } catch (cErr47) { void cErr47; }
+    if (prevPlansDb47 === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+    else process.env.PLANNING_GUARD_PLANS_DB = prevPlansDb47;
+    if (prevSqliteOnly47 === undefined) delete process.env.PLANNING_GUARD_SQLITE_ONLY;
+    else process.env.PLANNING_GUARD_SQLITE_ONLY = prevSqliteOnly47;
+    try {
+      if (prevReceipts47 && fs.existsSync(prevReceipts47)) {
+        const rs = JSON.parse(fs.readFileSync(prevReceipts47, 'utf8')) || {};
+        delete rs[path.resolve(wsRoll47).toLowerCase().replace(/\\/g, '/')];
+        delete rs[path.resolve(wsSqlReuse47).toLowerCase().replace(/\\/g, '/')];
+        fs.writeFileSync(prevReceipts47, JSON.stringify(rs, null, 2), 'utf8');
+      }
+    } catch (recErr47) { void recErr47; }
+    for (const wDir of [tmpWs47, wsAgg47, wsRoll47, wsStatusRoll47, wsSqlReuse47, wsPatchOp47, wsResetDraft47]) {
+      try { pgState47.invalidateTreeHashCache(wDir); } catch (invErr47) { void invErr47; }
+      try { srv47.clearWorkspaceBackups(wDir); } catch (bkErr47) { void bkErr47; }
+      try {
+        const sf = pgState47.resolveWorkspaceStateFile(wDir).filePath;
+        pgState47.workspaceCache.delete(sf);
+        if (fs.existsSync(sf)) fs.unlinkSync(sf);
+      } catch (sfErr47) { void sfErr47; }
+      try {
+        const mf = srv47.getSprintManifestPath(wDir);
+        if (mf && fs.existsSync(mf)) fs.unlinkSync(mf);
+      } catch (mfErr47) { void mfErr47; }
+    }
+    try { if (fs.existsSync(tmpBase47)) fs.rmSync(tmpBase47, { recursive: true, force: true }); } catch (rmErr47) { void rmErr47; }
+  }
+  }
+
+  // Gate 48: 1.48 Sprint 2 Stage 2 Execution Acceleration & High-Signal Diagnostics
+  if (shouldRunGate('1.48')) {
+  total++;
+  const g48Start = Date.now();
+  const g48Name = '1.48 Sprint 2 Stage 2 Execution Acceleration & High-Signal Diagnostics';
+  const os48 = require('node:os');
+  const srv48 = require(SERVER_PATH);
+  const pgState48 = require(path.join(__dirname, 'pg_state.js'));
+  const pgCompiler48 = require(path.join(__dirname, 'pg_compiler.js'));
+  const pgHandlers48 = require(path.join(__dirname, 'pg_handlers.js'));
+  const pgDb48 = require(path.join(__dirname, 'pg_db.js'));
+  const tmpBase48 = fs.mkdtempSync(path.join(os48.tmpdir(), 'pg_g48_'));
+  const tmpDb48 = path.join(tmpBase48, 'plans48.db');
+  const tmpWs48 = path.join(tmpBase48, 'ws48');
+  const wsBatch48 = path.join(tmpBase48, 'ws48_batch');
+  const prevPlansDb48 = process.env.PLANNING_GUARD_PLANS_DB;
+  const prevSqliteOnly48 = process.env.PLANNING_GUARD_SQLITE_ONLY;
+  const prevReceipts48 = srv48.RECEIPTS_FILE;
+  process.env.PLANNING_GUARD_PLANS_DB = tmpDb48;
+  process.env.PLANNING_GUARD_SQLITE_ONLY = '1';
+  try {
+    fs.mkdirSync(path.join(tmpWs48, 'src'), { recursive: true });
+
+    // (1) preLoadDiskTargets: 7KB/60L budget, dynamic banner, wider non-symbol radius, OP line-range fallback, sentSliceHashes & opt-out
+    const rangeLines48 = Array.from({ length: 60 }, (_, idx) => `const line_${idx + 1} = ${idx + 1};`).join('\n') + '\n';
+    fs.writeFileSync(path.join(tmpWs48, 'src', 'range_only.js'), rangeLines48, 'utf8');
+    fs.writeFileSync(path.join(tmpWs48, 'src', 'single_line.js'), rangeLines48, 'utf8');
+    const mixedLines48 = [
+      'function anchorFn() {',
+      '  const a = 1;',
+      '  return a;',
+      '}',
+      ...Array.from({ length: 45 }, (_, idx) => `const pad_${idx + 5} = ${idx + 5};`)
+    ].join('\n') + '\n';
+    fs.writeFileSync(path.join(tmpWs48, 'src', 'anchor_cov.js'), mixedLines48, 'utf8');
+
+    const hashes48 = new Set();
+    const opsFallback48 = [
+      '[OP_1.1:EDIT:src/range_only.js:#L20-24]',
+      '[OP_1.2:EDIT:src/single_line.js:#L15]',
+      '[OP_1.3:EDIT:src/anchor_cov.js:#L2-3]',
+      '[ANCHOR: src/anchor_cov.js | "@sym:anchorFn"]',
+      '[OP_1.4:EDIT:src/anchor_cov.js:#L40-44]'
+    ];
+    const sliceOut1 = pgCompiler48.preLoadDiskTargets(opsFallback48, tmpWs48, 'hydrogen', { sentSliceHashes: hashes48 });
+    assert.ok(sliceOut1.includes('[NEXT_STEP_CONTEXT | MAX<=7.0KB | <=60L/OP]'), `Expected dynamic 7.0KB/60L banner (got: ${sliceOut1.slice(0, 200)})`);
+    assert.ok(sliceOut1.includes('[TARGET_SLICE: src/range_only.js #L14-L30]'), `Expected +/-6 fallback #L14-L30 (got: ${sliceOut1})`);
+    assert.ok(sliceOut1.includes('[TARGET_SLICE: src/single_line.js #L9-L21]'), `Expected single-line fallback #L9-L21 (got: ${sliceOut1})`);
+    assert.ok(sliceOut1.includes('[TARGET_SLICE: src/anchor_cov.js #L1-L4 | @sym:anchorFn]'), 'Anchor slice must hydrate');
+    assert.ok(sliceOut1.includes('[TARGET_SLICE: src/anchor_cov.js #L34-L50]'), `Disjoint OP fallback in same file must still hydrate (got: ${sliceOut1})`);
+    assert.strictEqual((sliceOut1.match(/\[TARGET_SLICE: src\/anchor_cov\.js/g) || []).length, 2, 'Anchor-covered OP_1.3 must not duplicate #L1-L4');
+
+    const wideRadiusOut48 = pgCompiler48.preLoadDiskTargets(['[ANCHOR: src/range_only.js | "const line_25 = 25;"]'], tmpWs48, 'hydrogen');
+    assert.ok(wideRadiusOut48.includes('[TARGET_SLICE: src/range_only.js #L19-L39]'), `Standard non-symbol radius must be -6..+14 (#L19-L39, got: ${wideRadiusOut48})`);
+    const flashRadiusOut48 = pgCompiler48.preLoadDiskTargets(['[ANCHOR: src/range_only.js | "const line_25 = 25;"]'], tmpWs48, 'flash_handoff');
+    assert.ok(flashRadiusOut48.includes('[TARGET_SLICE: src/range_only.js #L22-L31]'), `flash_handoff non-symbol radius must be -3..+6 (#L22-L31, got: ${flashRadiusOut48})`);
+
+    const sliceOut2 = pgCompiler48.preLoadDiskTargets(opsFallback48, tmpWs48, 'hydrogen', { sentSliceHashes: hashes48 });
+    assert.ok(sliceOut2.includes('[SLICE_CACHED: src/range_only.js #L14-L30'), 'Second call must deduplicate via sentSliceHashes');
+    assert.strictEqual(pgCompiler48.preLoadDiskTargets(opsFallback48, tmpWs48, 'hydrogen', { includeNextContext: false }), '', 'includeNextContext=false must return empty string');
+
+    const bigLines48 = Array.from({ length: 120 }, (_, idx) => `const big_${idx + 1} = "${'x'.repeat(100)}_${idx + 1}";`).join('\n') + '\n';
+    fs.writeFileSync(path.join(tmpWs48, 'src', 'big_budget.js'), bigLines48, 'utf8');
+    const midBudgetOut48 = pgCompiler48.preLoadDiskTargets([
+      '[OP_1.1:EDIT:src/big_budget.js:#L10-50]'
+    ], tmpWs48, 'hydrogen');
+    assert.ok(Buffer.byteLength(midBudgetOut48, 'utf8') > 3584 && !midBudgetOut48.includes('[TARGET_SLICES_TRUNCATED:'), '5KB slice must fit inside raised 7KB budget without truncation');
+    const overBudgetOut48 = pgCompiler48.preLoadDiskTargets([
+      '[OP_1.1:EDIT:src/big_budget.js:#L10-50]',
+      '[OP_1.2:EDIT:src/big_budget.js:#L70-110]'
+    ], tmpWs48, 'hydrogen');
+    assert.ok(overBudgetOut48.includes('[TARGET_SLICES_TRUNCATED: <= 7.0 KB budget reached]'), 'Slices > 7KB must truncate cleanly at 7.0 KB ceiling');
+
+    // (2) evaluateStepHygieneChecks pinpoint L<line>:<col> U+XXXX diagnostics for !EMDASH and !NONASCII
+    const emTxt48 = [
+      'const clean = 1;',
+      'const a1 = "foo \u2014 bar";',
+      'const a2 = "\u2014 \u2014 \u2014";',
+      'const a3 = "\u2014 \u2014 \u2014";'
+    ].join('\r\n') + '\r\n';
+    fs.writeFileSync(path.join(tmpWs48, 'src', 'hyg_em.js'), emTxt48, 'utf8');
+    fs.writeFileSync(path.join(tmpWs48, 'src', 'hyg_na.js'), 'const ok = 1;\nconst bad = "caf\u00E9";\n', 'utf8');
+    const directPos48 = pgCompiler48.findOffendingCharPositions(emTxt48, ch => ch === '\u2014', 5);
+    assert.strictEqual(directPos48.total, 7, 'findOffendingCharPositions must count all 7 em-dashes across CRLF lines');
+    assert.strictEqual(directPos48.hits.length, 5, 'findOffendingCharPositions must cap hits at maxHits=5');
+    assert.strictEqual(directPos48.hits[0].line, 2);
+    assert.strictEqual(directPos48.hits[0].col, 17);
+    const hygRes48 = pgCompiler48.evaluateStepHygieneChecks([
+      { stepNum: 1, file: 'src/hyg_em.js', noEmdash: true },
+      { stepNum: 1, file: 'src/hyg_na.js', noNonAscii: true }
+    ], tmpWs48);
+    assert.strictEqual(hygRes48.ok, false);
+    const emFail48 = hygRes48.failures.find(f => f.includes('hyg_em.js')) || '';
+    const naFail48 = hygRes48.failures.find(f => f.includes('hyg_na.js')) || '';
+    assert.ok(emFail48.includes('forbidden U+2014 em-dash detected (!EMDASH)') && emFail48.includes('L2:17 (U+2014') && emFail48.includes('7 total'), `Unexpected !EMDASH diagnostic: ${emFail48}`);
+    assert.ok(naFail48.includes('forbidden non-ASCII character (byte > 127) detected (!NONASCII)') && naFail48.includes('L2:17 (U+00E9'), `Unexpected !NONASCII diagnostic: ${naFail48}`);
+    assert.strictEqual(/[^\x00-\x7F]/.test(emFail48) || /[^\x00-\x7F]/.test(naFail48), false, 'Hygiene diagnostics snippets must remain pure 7-bit ASCII');
+
+    // (3) checkStepScopeBoundaryFence plan-wide checksums.json companion inheritance + align_fleet_versions --refresh-checksums
+    fs.mkdirSync(path.join(tmpWs48, 'mcps', 'pkg-a'), { recursive: true });
+    fs.mkdirSync(path.join(tmpWs48, 'mcps', 'pkg-b'), { recursive: true });
+    fs.mkdirSync(path.join(tmpWs48, 'docs'), { recursive: true });
+    const pkgAMod48 = path.join(tmpWs48, 'mcps', 'pkg-a', 'mod.js');
+    const pkgAOther48 = path.join(tmpWs48, 'mcps', 'pkg-a', 'other.js');
+    const pkgACheck48 = path.join(tmpWs48, 'mcps', 'pkg-a', 'checksums.json');
+    const pkgBCheck48 = path.join(tmpWs48, 'mcps', 'pkg-b', 'checksums.json');
+    const doc48 = path.join(tmpWs48, 'docs', 'README.md');
+    fs.writeFileSync(pkgAMod48, 'const a = 1;\n', 'utf8');
+    fs.writeFileSync(pkgAOther48, 'const o = 1;\n', 'utf8');
+    fs.writeFileSync(pkgACheck48, '{"mod.js":"1"}\n', 'utf8');
+    fs.writeFileSync(pkgBCheck48, '{"b.js":"1"}\n', 'utf8');
+    fs.writeFileSync(doc48, '# Doc\n', 'utf8');
+    const snapStart48 = pgState48.snapshotWorkspaceCodeStatus(tmpWs48);
+    const planOps48 = {
+      1: ['[OP_1.1:EDIT:mcps/pkg-a/mod.js]'],
+      2: ['[OP_2.1:EDIT:docs/README.md]'],
+      3: ['[OP_3.1:EDIT:mcps/pkg-b/mod.js]']
+    };
+    fs.writeFileSync(pkgACheck48, '{"mod.js":"2"}\n', 'utf8');
+    const fenceInheritOk48 = pgState48.checkStepScopeBoundaryFence(tmpWs48, 2, snapStart48, planOps48[2], [], {}, null, [], planOps48);
+    assert.strictEqual(fenceInheritOk48.ok, true, `Step 2 must inherit Step 1 pkg-a checksums.json companion (offenders: ${fenceInheritOk48.offenders.join(', ')})`);
+
+    fs.writeFileSync(pkgBCheck48, '{"b.js":"2"}\n', 'utf8');
+    const fenceFutureBlocked48 = pgState48.checkStepScopeBoundaryFence(tmpWs48, 2, snapStart48, planOps48[2], [], {}, null, [], planOps48);
+    assert.strictEqual(fenceFutureBlocked48.ok, false);
+    assert.ok(fenceFutureBlocked48.offenders.includes('mcps/pkg-b/checksums.json'), 'Untargeted/future pkg-b checksums.json must remain blocked without align_fleet_versions --refresh-checksums');
+
+    const fenceAlignOk48 = pgState48.checkStepScopeBoundaryFence(
+      tmpWs48,
+      2,
+      snapStart48,
+      planOps48[2],
+      [],
+      {},
+      null,
+      [{ id: '1', cmd: 'node scripts/align_fleet_versions.js --refresh-checksums' }],
+      planOps48
+    );
+    assert.strictEqual(fenceAlignOk48.ok, true, `align_fleet_versions --refresh-checksums must whitelist mcps/*/checksums.json (offenders: ${fenceAlignOk48.offenders.join(', ')})`);
+
+    fs.writeFileSync(pkgAOther48, 'const o = 2;\n', 'utf8');
+    const fenceCodeBlocked48 = pgState48.checkStepScopeBoundaryFence(
+      tmpWs48,
+      2,
+      snapStart48,
+      planOps48[2],
+      [],
+      {},
+      null,
+      [{ id: '1', cmd: 'node scripts/align_fleet_versions.js --refresh-checksums' }],
+      planOps48
+    );
+    assert.strictEqual(fenceCodeBlocked48.ok, false);
+    assert.ok(fenceCodeBlocked48.offenders.includes('mcps/pkg-a/other.js'), 'Code-file scope fence must stay strict even when checksums companions are whitelisted');
+
+    // (4) formatAutoVerifyFailureDiagnostic: startup noise filtering, AssertionError/SyntaxError retention & tail fallback
+    const noise48 = Array.from({ length: 65 }, (_, i) => `[Gate ${i + 1}] startup check passed ok ${'x'.repeat(30)}`).join('\n');
+    const buriedDiag48 = pgHandlers48.formatAutoVerifyFailureDiagnostic({
+      stdout: `${noise48}\nrunning assertions...\n[FAIL] gate mismatch`,
+      stderr: 'AssertionError [ERR_ASSERTION]: Expected 1 to equal 2\nExpected: 1\nActual: 2\n    at Object.<anonymous> (test.js:12:5)'
+    }, 1200);
+    assert.ok(buriedDiag48.length <= 1200, 'Diagnostic must stay within maxChars=1200');
+    assert.ok(!buriedDiag48.includes('[Gate 1] startup check passed'), 'Top startup noise must be stripped');
+    assert.ok(buriedDiag48.includes('AssertionError') && buriedDiag48.includes('Expected: 1') && buriedDiag48.includes('Actual: 2'), `Buried AssertionError details must be surfaced (got: ${buriedDiag48})`);
+
+    const synDiag48 = pgHandlers48.formatAutoVerifyFailureDiagnostic({
+      stdout: '',
+      stderr: 'file.js:4\nconst x = ;\n          ^\nSyntaxError: Unexpected token \';\''
+    }, 1200);
+    assert.ok(synDiag48.includes('SyntaxError: Unexpected token'), 'SyntaxError must be retained');
+
+    const noSigDiag48 = pgHandlers48.formatAutoVerifyFailureDiagnostic({
+      stdout: `${noise48}\nfinal custom crash sentinel at line 999`,
+      stderr: ''
+    }, 200);
+    assert.ok(noSigDiag48.length <= 200 && noSigDiag48.includes('final custom crash sentinel at line 999') && !noSigDiag48.includes('[Gate 1] startup'), `Tail fallback must keep end of output (got: ${noSigDiag48})`);
+
+    // (5) BATCH_EXECUTION handleStepComplete STEP_MICRO + TARGET_SLICE next-step handoff & handleGetStep include_slices opt-in
+    fs.mkdirSync(path.join(wsBatch48, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(wsBatch48, 'src', 's1.js'), 'const s1 = 1;\nmodule.exports = { s1 };\n', 'utf8');
+    fs.writeFileSync(path.join(wsBatch48, 'src', 's2.js'), 'function nextStepTarget(x) {\n  return x + 1;\n}\nmodule.exports = { nextStepTarget };\n', 'utf8');
+    const cplan48 = srv48.handleToolCall('planning_cplan', {
+      workspace_path: wsBatch48,
+      feature: 'Gate 48 Batch Handoff',
+      bypass_model_gate: true,
+      skip_preflight_audit: true,
+      steps: [
+        { step: 1, model: 'HYDROGEN_HIGH', title: 'Edit s1', contract: 's1 returns 2', verify: 'node --check src/s1.js' },
+        { step: 2, model: 'HYDROGEN_HIGH', title: 'Edit s2', contract: 's2 returns x+2', verify: 'node --check src/s2.js' }
+      ],
+      ir_ops: [
+        { step: 1, seq: '1.1', verb: 'EDIT', file: 'src/s1.js', locator: 'const s1 = 1;', lines: 'L1-2', spec: 'Update s1 constant' },
+        { step: 2, seq: '2.1', verb: 'EDIT', file: 'src/s2.js', locator: '@sym:nextStepTarget', lines: 'L1-3', spec: 'Update nextStepTarget body' }
+      ]
+    });
+    assert.ok(!cplan48.isError, `cplan failed: ${cplan48.content[0].text}`);
+    const unlock48 = srv48.handleToolCall('planning_approve_execution', {
+      workspace_path: wsBatch48,
+      developer_confirmation: 'sprint',
+      apply_compiled_patches: false,
+      bypass_model_gate: true
+    });
+    assert.ok(!unlock48.isError, `unlock failed: ${unlock48.content[0].text}`);
+
+    const getStepDefault48 = srv48.handleToolCall('planning_get_step', { workspace_path: wsBatch48, step_number: 2 });
+    assert.ok(!getStepDefault48.isError, 'planning_get_step default failed');
+    const defaultTxt48 = getStepDefault48.content[0].text;
+    assert.ok(defaultTxt48.length < 1024 && !defaultTxt48.includes('[TARGET_SLICE:'), `Default planning_get_step must stay <1KB without slices (len=${defaultTxt48.length}): ${defaultTxt48}`);
+
+    const getStepSlices48 = srv48.handleToolCall('planning_get_step', { workspace_path: wsBatch48, step_number: 2, include_slices: true });
+    assert.ok(!getStepSlices48.isError, 'planning_get_step include_slices failed');
+    const sliceTxt48 = getStepSlices48.content[0].text;
+    assert.ok(sliceTxt48.includes('[TARGET_SLICE: src/s2.js #L1-L3 | @sym:nextStepTarget]') && sliceTxt48.includes('function nextStepTarget(x)'), `include_slices=true must hydrate TARGET_SLICE (got: ${sliceTxt48})`);
+
+    fs.writeFileSync(path.join(wsBatch48, 'src', 's1.js'), 'const s1 = 2;\nmodule.exports = { s1 };\n', 'utf8');
+    const step1Done48 = srv48.handleToolCall('planning_step_complete', {
+      workspace_path: wsBatch48,
+      step_number: 1,
+      step_summary: 'Completed s1 edit for Gate 48 batch handoff check',
+      auto_verify: true,
+      verify_cmd: 'node --check src/s1.js',
+      bypass_model_gate: true
+    });
+    assert.ok(!step1Done48.isError, `step 1 complete failed: ${step1Done48.content[0].text}`);
+    const handoffTxt48 = step1Done48.content[0].text;
+    assert.ok(handoffTxt48.includes('[LOOP] Continuing BATCH_EXECUTION mode.'), 'Must continue BATCH_EXECUTION');
+    assert.ok(handoffTxt48.includes('[STEP_MICRO S2 |'), `BATCH_EXECUTION handoff must embed [STEP_MICRO S2 (got: ${handoffTxt48})`);
+    assert.ok(handoffTxt48.includes('[OP_SPECS: OP_2.1:EDIT:src/s2.js#L1-3'), `BATCH_EXECUTION handoff must embed Step 2 OP_SPECS (got: ${handoffTxt48})`);
+    assert.ok(handoffTxt48.includes('[TARGET_SLICE: src/s2.js #L1-L3 | @sym:nextStepTarget]'), `BATCH_EXECUTION handoff must embed Step 2 TARGET_SLICE (got: ${handoffTxt48})`);
+
+    // (6) Remediation coverage: leading newline i===0 boundary, cold SQLite micro.ops slice synthesis & sqliteNonceMismatch guard
+    const leadingNl48 = pgCompiler48.findOffendingCharPositions('\nabc', ch => ch === '\n', 5);
+    assert.strictEqual(leadingNl48.total, 1, `Expected 1 leading newline hit (got: ${leadingNl48.total})`);
+    assert.strictEqual(leadingNl48.hits.length, 1, 'Expected 1 recorded hit for leading newline');
+    assert.strictEqual(leadingNl48.hits[0].line, 1, 'Leading newline at i===0 must report line 1');
+    assert.strictEqual(leadingNl48.hits[0].col, 1, 'Leading newline at i===0 must report col 1');
+    assert.ok(leadingNl48.hits[0].label.startsWith('L1:1 '), `Leading newline label must start with L1:1 (got: ${leadingNl48.hits[0].label})`);
+
+    const batchEntry48 = pgState48.getWorkspaceEntry(wsBatch48);
+    const savedOps48 = batchEntry48.state.plan.anir_ops_by_step;
+    const savedPlanNonce48 = batchEntry48.state.plan_nonce;
+    const savedInnerNonce48 = batchEntry48.state.plan.plan_nonce;
+    try {
+      // (6b) Cold SQLite micro.ops slice synthesis when state.plan.anir_ops_by_step is empty
+      batchEntry48.state.plan.anir_ops_by_step = {};
+      const coldSlicesRes48 = srv48.handleToolCall('planning_get_step', { workspace_path: wsBatch48, step_number: 2, include_slices: true });
+      assert.ok(!coldSlicesRes48.isError, `cold SQLite micro.ops include_slices failed: ${coldSlicesRes48.content[0].text}`);
+      const coldSlicesTxt48 = coldSlicesRes48.content[0].text;
+      assert.ok(
+        coldSlicesTxt48.includes('[TARGET_SLICE: src/s2.js #L1-L3 | @sym:nextStepTarget]') && coldSlicesTxt48.includes('function nextStepTarget(x)'),
+        `cold SQLite micro.ops must synthesise TARGET_SLICE when state.plan.anir_ops_by_step is empty (got: ${coldSlicesTxt48})`
+      );
+
+      // (6c) sqliteNonceMismatch must suppress TARGET_SLICE even with include_slices=true and populated state ops
+      batchEntry48.state.plan.anir_ops_by_step = savedOps48;
+      batchEntry48.state.plan_nonce = 'stale0000nonce48';
+      batchEntry48.state.plan.plan_nonce = 'stale0000nonce48';
+      const mismatchRes48 = srv48.handleToolCall('planning_get_step', { workspace_path: wsBatch48, step_number: 2, include_slices: true });
+      assert.ok(!mismatchRes48.isError, `sqliteNonceMismatch planning_get_step failed: ${mismatchRes48.content[0].text}`);
+      const mismatchTxt48 = mismatchRes48.content[0].text;
+      assert.ok(mismatchTxt48.includes('[SQLITE_SYNC_STALE:'), `sqliteNonceMismatch must emit SQLITE_SYNC_STALE banner (got: ${mismatchTxt48})`);
+      assert.ok(!mismatchTxt48.includes('[TARGET_SLICE:'), `sqliteNonceMismatch must suppress TARGET_SLICE (got: ${mismatchTxt48})`);
+    } finally {
+      batchEntry48.state.plan.anir_ops_by_step = savedOps48;
+      batchEntry48.state.plan_nonce = savedPlanNonce48;
+      batchEntry48.state.plan.plan_nonce = savedInnerNonce48;
+    }
+
+    const g48Elapsed = Date.now() - g48Start;
+    results.push({ name: g48Name, status: 'PASSED', elapsed: g48Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${g48Name}... PASSED [OK] (${g48Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const g48Elapsed = Date.now() - g48Start;
+    results.push({ name: g48Name, status: 'FAILED', elapsed: g48Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${g48Name}... FAILED [ERR] (${g48Elapsed}ms): ${err.message}`);
+  } finally {
+    try { pgDb48.closeAllPlansDbs(); } catch (cErr48) { void cErr48; }
+    if (prevPlansDb48 === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+    else process.env.PLANNING_GUARD_PLANS_DB = prevPlansDb48;
+    if (prevSqliteOnly48 === undefined) delete process.env.PLANNING_GUARD_SQLITE_ONLY;
+    else process.env.PLANNING_GUARD_SQLITE_ONLY = prevSqliteOnly48;
+    try {
+      if (prevReceipts48 && fs.existsSync(prevReceipts48)) {
+        const rs = JSON.parse(fs.readFileSync(prevReceipts48, 'utf8')) || {};
+        delete rs[path.resolve(wsBatch48).toLowerCase().replace(/\\/g, '/')];
+        fs.writeFileSync(prevReceipts48, JSON.stringify(rs, null, 2), 'utf8');
+      }
+    } catch (recErr48) { void recErr48; }
+    for (const wDir of [tmpWs48, wsBatch48]) {
+      try { pgState48.invalidateTreeHashCache(wDir); } catch (invErr48) { void invErr48; }
+      try { srv48.clearWorkspaceBackups(wDir); } catch (bkErr48) { void bkErr48; }
+      try {
+        const sf = pgState48.resolveWorkspaceStateFile(wDir).filePath;
+        pgState48.workspaceCache.delete(sf);
+        if (fs.existsSync(sf)) fs.unlinkSync(sf);
+      } catch (sfErr48) { void sfErr48; }
+      try {
+        const mf = srv48.getSprintManifestPath(wDir);
+        if (mf && fs.existsSync(mf)) fs.unlinkSync(mf);
+      } catch (mfErr48) { void mfErr48; }
+    }
+    try { if (fs.existsSync(tmpBase48)) fs.rmSync(tmpBase48, { recursive: true, force: true }); } catch (rmErr48) { void rmErr48; }
+  }
+  }
+
+  // Gate 49: 1.49 Sprint 3 Vaccines (Patch Atomicity, Cplan Validation, Stage 2 Windowing, SVN Add Fence & 112 Exports)
+  if (shouldRunGate('1.49')) {
+  total++;
+  const g49Start = Date.now();
+  const g49Name = '1.49 Sprint 3 Vaccines (Patch Atomicity, Cplan Validation, Stage 2 Windowing, SVN Add Fence & 112 Exports)';
+  const os49 = require('node:os');
+  const srv49 = require(SERVER_PATH);
+  const pgState49 = require(path.join(__dirname, 'pg_state.js'));
+  const pgCompiler49 = require(path.join(__dirname, 'pg_compiler.js'));
+  const pgVerifier49 = require(path.join(__dirname, 'pg_verifier.js'));
+  const pgDb49 = require(path.join(__dirname, 'pg_db.js'));
+  const tmpBase49 = fs.mkdtempSync(path.join(os49.tmpdir(), 'pg_g49_'));
+  const tmpDb49 = path.join(tmpBase49, 'plans49.db');
+  const wsPatch49 = path.join(tmpBase49, 'ws_patch49');
+  const wsLong49 = path.join(tmpBase49, 'ws_long49');
+  const wsSvn49 = path.join(tmpBase49, 'ws_svn49');
+  const prevPlansDb49 = process.env.PLANNING_GUARD_PLANS_DB;
+  const prevSqliteOnly49 = process.env.PLANNING_GUARD_SQLITE_ONLY;
+  const prevReceipts49 = srv49.RECEIPTS_FILE;
+  process.env.PLANNING_GUARD_PLANS_DB = tmpDb49;
+  process.env.PLANNING_GUARD_SQLITE_ONLY = '1';
+  try {
+    fs.mkdirSync(path.join(wsPatch49, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(wsLong49, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(wsSvn49, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(wsSvn49, '.svn'), { recursive: true });
+
+    // (1) Lossless multi-line patch compilation, closest TARGET_END selection, tail overlap rejection & atomic vm.Script zero-write rollback
+    const tailDupFile49 = path.join(wsPatch49, 'src', 'tail_dup.js');
+    const tailDupOrig49 = [
+      'const firstLine49 = 1;',
+      'const trailingGuardOne = 100;',
+      'const trailingGuardTwo = 200;',
+      ''
+    ].join('\n');
+    fs.writeFileSync(tailDupFile49, tailDupOrig49, 'utf8');
+    const tailOverlapRes49 = pgCompiler49.applyCompiledPatches([{
+      stepNum: 1,
+      opId: 'OP_1.1',
+      relFile: 'src/tail_dup.js',
+      targetSlice: 'const firstLine49 = 1;',
+      replacement: 'const firstLine49 = 10;\nconst trailingGuardOne = 100;'
+    }], wsPatch49, 1);
+    assert.strictEqual(tailOverlapRes49.ok, false, 'Tail-duplicating replacement must be rejected');
+    assert.ok(tailOverlapRes49.error.includes('BLOCKED_BY_PATCH_BOUNDARY_OVERLAP'), `Expected BLOCKED_BY_PATCH_BOUNDARY_OVERLAP, got: ${tailOverlapRes49.error}`);
+    assert.strictEqual(fs.readFileSync(tailDupFile49, 'utf8'), tailDupOrig49, 'Tail overlap rejection must not mutate disk');
+
+    const goodAtomicFile49 = path.join(wsPatch49, 'src', 'good_atomic.js');
+    const badAtomicFile49 = path.join(wsPatch49, 'src', 'bad_atomic.js');
+    fs.writeFileSync(goodAtomicFile49, 'const goodVal49 = 1;\n', 'utf8');
+    fs.writeFileSync(badAtomicFile49, 'const badVal49 = 1;\n', 'utf8');
+    const atomicRes49 = pgCompiler49.applyCompiledPatches([
+      { stepNum: 1, opId: 'OP_1.1', relFile: 'src/good_atomic.js', targetSlice: 'const goodVal49 = 1;', replacement: 'const goodVal49 = 2;' },
+      { stepNum: 1, opId: 'OP_1.2', relFile: 'src/bad_atomic.js', targetSlice: 'const badVal49 = 1;', replacement: 'const badVal49 = ;' }
+    ], wsPatch49, 1);
+    assert.strictEqual(atomicRes49.ok, false, 'Syntactically invalid sibling patch must abort step atomically');
+    assert.ok(atomicRes49.error.includes('BLOCKED_BY_PATCH_SYNTAX_ERROR'), `Expected BLOCKED_BY_PATCH_SYNTAX_ERROR, got: ${atomicRes49.error}`);
+    assert.strictEqual(fs.readFileSync(goodAtomicFile49, 'utf8'), 'const goodVal49 = 1;\n', 'Atomic vm.Script check must leave valid sibling file untouched');
+    assert.strictEqual(fs.readFileSync(badAtomicFile49, 'utf8'), 'const badVal49 = 1;\n', 'Atomic vm.Script check must leave invalid file untouched');
+
+    const endPickFile49 = path.join(wsPatch49, 'src', 'end_pick.js');
+    fs.writeFileSync(endPickFile49, [
+      'function earlierHelper49() {',
+      '  return 0;',
+      '}',
+      ...Array.from({ length: 10 }, (_, idx) => `const padLine49_${idx} = ${idx};`),
+      'function targetFn49(flag) {',
+      '  const uniqueStart49 = 10;',
+      '  if (flag) {',
+      '    return 1;',
+      '  }',
+      '  return 2;',
+      '}',
+      ''
+    ].join('\n'), 'utf8');
+    const compiledDual49 = pgCompiler49.compileIrOpsToAnirPlan({
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Update targetFn49', verify: 'node --check src/end_pick.js' }],
+      ir_ops: [{
+        step: 1,
+        seq: '1.1',
+        verb: 'EDIT',
+        file: 'src/end_pick.js',
+        locator: '@sym:targetFn49',
+        lines: 'L14-L20',
+        target: '  const uniqueStart49 = 10;\n  if (flag) {\n    return 1;\n  }\n  return 2;\n}',
+        replacement: '  const uniqueStart49 = 20;\n  if (flag) {\n    return 10;\n  }\n  return 20;\n}',
+        spec: 'Update multi-line targetFn49 body'
+      }]
+    }, 'Gate 49 Dual Compile', { workspace: wsPatch49 });
+    assert.ok(compiledDual49.includes('<<<REPLACE\n  const uniqueStart49 = 10;') && compiledDual49.includes('\n===\n  const uniqueStart49 = 20;'), 'compileIrOpsToAnirPlan must emit lossless <<<REPLACE dual-block');
+    const closestEndAnir49 = [
+      '[ANIR_PLAN | VER: 4.1 | PROFILE: HYDROGEN | GROUNDING: VERIFIED]',
+      '[META: FEATURE := Closest End Test | WORKSPACE := ' + wsPatch49 + ' | VCS := SVN]',
+      '[BLIND_SPOTS: BS_01: Closest TARGET_END selection]',
+      '[STEP_1 | MODEL: HYDROGEN_HIGH | TITLE: Update targetFn49]',
+      '[OP_1.1: EDIT src/end_pick.js #L14-L20 | SPEC: Select L20 closing brace]',
+      'TARGET_START: const uniqueStart49 = 10;',
+      'TARGET_END: }',
+      '<<<REPLACE',
+      'const uniqueStart49 = 20;\n  if (flag) {\n    return 10;\n  }\n  return 20;\n}',
+      'REPLACE>>>',
+      '[VERIFY_1: node --check src/end_pick.js]'
+    ].join('\n');
+    const closestSim49 = pgCompiler49.simulateFplanDryRun(closestEndAnir49, wsPatch49, 'hydrogen');
+    assert.strictEqual(closestSim49.ok, true, `Closest TARGET_END selection must succeed, got: ${JSON.stringify(closestSim49.errors)}`);
+    assert.ok(closestSim49.patches[0].targetSlice.endsWith('return 2;\n}'), `Must pick L20 closing brace over L18 inner brace, got: ${closestSim49.patches[0].targetSlice}`);
+
+    // (2) Unified single + batched mode=patch_op dry-run validation on draft and locked plans
+    const modFile49 = path.join(wsPatch49, 'src', 'mod.js');
+    fs.writeFileSync(modFile49, 'const alpha = 1;\nconst beta = 2;\nmodule.exports = { alpha, beta };\n', 'utf8');
+    const draftStart49 = srv49.handleToolCall('planning_cplan', {
+      mode: 'draft_start',
+      workspace_path: wsPatch49,
+      feature: 'Gate49 PatchOp Unified',
+      bypass_model_gate: true,
+      skip_preflight_audit: true,
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Edit mod', verify: 'node --check src/mod.js' }],
+      ir_ops: [
+        { step: 1, seq: '1.1', verb: 'EDIT', file: 'src/mod.js', locator: 'const alpha = 1;', target: 'const alpha = 1;', replacement: 'const alpha = 5;', spec: 'Update alpha' },
+        { step: 1, seq: '1.2', verb: 'EDIT', file: 'src/mod.js', locator: 'const beta = 2;', target: 'const beta = 2;', replacement: 'const beta = 6;', spec: 'Update beta' }
+      ]
+    });
+    assert.ok(!draftStart49.isError, `draft_start failed: ${draftStart49.content[0].text}`);
+
+    const badSingleDraft49 = srv49.handleToolCall('planning_cplan', {
+      mode: 'patch_op',
+      workspace_path: wsPatch49,
+      feature: 'Gate49 PatchOp Unified',
+      op_id: '1.1',
+      op: { locator: 'MISSING_LOCATOR_49' },
+      bypass_model_gate: true
+    });
+    assert.ok(badSingleDraft49.isError && badSingleDraft49.content[0].text.includes('BLOCKED_BY_DRY_RUN_VALIDATOR') && badSingleDraft49.content[0].text.includes('draft unchanged'), `Single bad draft patch_op must fail eagerly: ${badSingleDraft49.content[0].text}`);
+
+    const badBatchDraft49 = srv49.handleToolCall('planning_cplan', {
+      mode: 'patch_op',
+      workspace_path: wsPatch49,
+      feature: 'Gate49 PatchOp Unified',
+      ir_ops: [
+        { seq: '1.1', target: 'const alpha = 1;', replacement: 'const alpha = 10;' },
+        { seq: '1.2', target: 'const beta = 2;', replacement: 'const beta = ;' }
+      ],
+      bypass_model_gate: true
+    });
+    assert.ok(badBatchDraft49.isError && badBatchDraft49.content[0].text.includes('BLOCKED_BY_DRY_RUN_VALIDATOR') && badBatchDraft49.content[0].text.includes('PATCH_SYNTAX_ERROR') && badBatchDraft49.content[0].text.includes('draft unchanged'), `Batched bad draft patch_op must fail eagerly: ${badBatchDraft49.content[0].text}`);
+
+    const goodBatchDraft49 = srv49.handleToolCall('planning_cplan', {
+      mode: 'patch_op',
+      workspace_path: wsPatch49,
+      feature: 'Gate49 PatchOp Unified',
+      ir_ops: [
+        { seq: '1.1', target: 'const alpha = 1;', replacement: 'const alpha = 10;' },
+        { seq: '1.2', target: 'const beta = 2;', replacement: 'const beta = 20;' }
+      ],
+      bypass_model_gate: true
+    });
+    assert.ok(!goodBatchDraft49.isError, `Valid batched draft patch_op failed: ${goodBatchDraft49.content[0].text}`);
+
+    const commit49 = srv49.handleToolCall('planning_cplan', {
+      mode: 'draft_commit',
+      workspace_path: wsPatch49,
+      feature: 'Gate49 PatchOp Unified',
+      bypass_model_gate: true,
+      skip_preflight_audit: true
+    });
+    assert.ok(!commit49.isError && commit49.content[0].text.includes('CPLAN BLUEPRINT RECORDED'), `draft_commit failed: ${commit49.content[0].text}`);
+
+    const badSingleLocked49 = srv49.handleToolCall('planning_cplan', {
+      mode: 'patch_op',
+      workspace_path: wsPatch49,
+      feature: 'Gate49 PatchOp Unified',
+      op_id: '1.1',
+      op: { replacement: 'const alpha = ;' },
+      bypass_model_gate: true
+    });
+    assert.ok(badSingleLocked49.isError && badSingleLocked49.content[0].text.includes('BLOCKED_BY_DRY_RUN_VALIDATOR') && badSingleLocked49.content[0].text.includes('locked blueprint unchanged'), `Single bad locked patch_op must fail eagerly: ${badSingleLocked49.content[0].text}`);
+
+    const badBatchLocked49 = srv49.handleToolCall('planning_cplan', {
+      mode: 'patch_op',
+      workspace_path: wsPatch49,
+      feature: 'Gate49 PatchOp Unified',
+      ir_ops: [
+        { seq: '1.1', replacement: 'const alpha = 11;' },
+        { seq: '1.2', replacement: 'const beta = ;' }
+      ],
+      bypass_model_gate: true
+    });
+    assert.ok(badBatchLocked49.isError && badBatchLocked49.content[0].text.includes('BLOCKED_BY_DRY_RUN_VALIDATOR') && badBatchLocked49.content[0].text.includes('locked blueprint unchanged'), `Batched bad locked patch_op must fail eagerly: ${badBatchLocked49.content[0].text}`);
+    const lockedPatches49 = pgState49.getWorkspaceEntry(wsPatch49).state.plan.compiled_patches || [];
+    assert.ok(lockedPatches49.some(p => p.replacement && p.replacement.includes('const alpha = 10;')) && lockedPatches49.some(p => p.replacement && p.replacement.includes('const beta = 20;')), 'Failed locked patch_op must leave existing compiled_patches intact');
+
+    // (3) Per-step opCode index, AMBIGUOUS_ANCHOR line hints + unique inline bypass, HYGIENE/SWEEP aliases & UNSAFE_PWSH_CMD alignment
+    const perStepDr49 = pgCompiler49.validateIrOpsDryRunInMemory([
+      { step: 1, verb: 'EDIT', file: 'src/mod.js', locator: 'const alpha = 1;' },
+      { step: 2, verb: 'EDIT', file: 'src/missing_s2.js', locator: 'const x = 1;' }
+    ], wsPatch49);
+    assert.strictEqual(perStepDr49.ok, false);
+    assert.strictEqual(perStepDr49.blockers[0].op, 'OP_2.1', `Step 2 first op without explicit seq must report OP_2.1, got: ${JSON.stringify(perStepDr49.blockers[0])}`);
+
+    const dupAnchorFile49 = path.join(wsPatch49, 'src', 'dup_anchor.js');
+    fs.writeFileSync(dupAnchorFile49, [
+      '// marker A',
+      'let dupTag49 = 1;',
+      'const gap1 = 1;',
+      'const gap2 = 2;',
+      'dupTag49 = 1;',
+      'const gap3 = 3;',
+      'const gap4 = 4;',
+      'const gap5 = 5;',
+      'dupTag49 = 1;',
+      'const gap6 = 6;',
+      'const gap7 = 7;',
+      'dupTag49 = 1;',
+      ''
+    ].join('\n'), 'utf8');
+    const ambigHintDr49 = pgCompiler49.validateIrOpsDryRunInMemory([
+      { step: 1, seq: '1.1', verb: 'EDIT', file: 'src/dup_anchor.js', locator: 'dupTag49 = 1;', spec: 'Update dupTag49' }
+    ], wsPatch49);
+    assert.strictEqual(ambigHintDr49.ok, false);
+    assert.strictEqual(ambigHintDr49.blockers[0].code, 'AMBIGUOUS_ANCHOR');
+    assert.ok(ambigHintDr49.blockers[0].detail.includes('L2, L5, L9 (+1 more)'), `AMBIGUOUS_ANCHOR must include line hints, got: ${ambigHintDr49.blockers[0].detail}`);
+
+    const uniqueInlineDr49 = pgCompiler49.validateIrOpsDryRunInMemory([
+      { step: 1, seq: '1.1', verb: 'EDIT', file: 'src/dup_anchor.js', locator: 'dupTag49 = 1;', target: '// marker A\nlet dupTag49 = 1;', replacement: '// marker A\nlet dupTag49 = 99;', spec: 'Unique inline target bypasses AMBIGUOUS_ANCHOR' }
+    ], wsPatch49);
+    assert.strictEqual(uniqueInlineDr49.ok, true, `Unique inline target must bypass AMBIGUOUS_ANCHOR, got: ${JSON.stringify(uniqueInlineDr49.blockers)}`);
+
+    const hygAlias1 = pgVerifier49.validateHygieneDirectiveStrict('BOM=0 | NO_EMDASH | NO_NONASCII', 1);
+    const hygAlias2 = pgVerifier49.validateHygieneDirectiveStrict('ASCII_ONLY | EOL=LF', 1);
+    assert.strictEqual(hygAlias1.ok && hygAlias1.parsed.noEmdash && hygAlias1.parsed.noNonAscii, true, 'HYGIENE must accept NO_EMDASH & NO_NONASCII');
+    assert.strictEqual(hygAlias2.ok && hygAlias2.parsed.noNonAscii && hygAlias2.parsed.eol === 'LF', true, 'HYGIENE must accept ASCII_ONLY');
+    const swpAlias49 = pgVerifier49.validateSweepDirectiveStrict('file=src/mod.js | regex=alpha | expect=0', wsPatch49, 1);
+    assert.strictEqual(swpAlias49.ok && swpAlias49.parsed.dir === 'src/mod.js' && swpAlias49.parsed.expectMax === 0, true, `SWEEP aliases failed: ${JSON.stringify(swpAlias49)}`);
+    const vcmdEnv49 = pgVerifier49.validateVerifyCmdSafe("$env:AGY_SKIP_MCP_REFRESH='1'; node --check src/mod.js", 1);
+    assert.strictEqual(vcmdEnv49.ok, true, `validateVerifyCmdSafe must allow leading $env: prefix: ${JSON.stringify(vcmdEnv49.errors)}`);
+    const assertExemptMd49 = [
+      '[ANIR_PLAN | VER: 4.1 | PROFILE: HYDROGEN | GROUNDING: VERIFIED]',
+      '[META: FEATURE := Assert Exempt | WORKSPACE := ' + wsPatch49 + ' | VCS := SVN]',
+      '[BLIND_SPOTS: BS_01: Pure machine assert check]',
+      '[STEP_1 | MODEL: HYDROGEN_HIGH | TITLE: Assert tilde]',
+      '[OP_1.1: EDIT src/mod.js #L1-L2 | ANCHOR: "const alpha = 1;" | SPEC: Check assert exemption]',
+      '[ASSERT_1: CONTAINS(src/mod.js, "~/foo")]',
+      '[VERIFY_1: node --check src/mod.js]'
+    ].join('\n');
+    const assertLint49 = pgCompiler49.runAnirV4CcplanLinter(assertExemptMd49, ['Edit src/mod.js'], pgCompiler49.compilePlanToAnir(assertExemptMd49, wsPatch49), wsPatch49, 'hydrogen');
+    assert.ok(!assertLint49.some(i => i.includes('BLOCKED_BY_UNSAFE_PWSH_CMD')), `Pure machine ASSERT CONTAINS("~/foo") must not trigger BLOCKED_BY_UNSAFE_PWSH_CMD, got: ${JSON.stringify(assertLint49)}`);
+
+    // (4) >60L @sym: op-line windowing in preLoadDiskTargets & [AUTO_VERIFY_HANDLES_CHECK cue
+    const longBodyLines49 = ['function longTargetFn49(x) {'];
+    for (let ln = 2; ln <= 69; ln++) longBodyLines49.push(`  const pad_${ln} = ${ln};`);
+    longBodyLines49.push('  const targetMarker70 = x + 70;');
+    for (let ln = 71; ln <= 80; ln++) longBodyLines49.push(`  const tail_${ln} = ${ln};`);
+    longBodyLines49.push('  return targetMarker70;');
+    longBodyLines49.push('}');
+    fs.writeFileSync(path.join(wsLong49, 'src', 'long_fn.js'), longBodyLines49.join('\n') + '\n', 'utf8');
+    const winSlice49 = pgCompiler49.preLoadDiskTargets(
+      ['[ANCHOR: src/long_fn.js | "@sym:longTargetFn49"]'],
+      wsLong49,
+      'hydrogen',
+      { opLineRanges: ['[OP_1.1:EDIT:src/long_fn.js:#L70-72]'] }
+    );
+    assert.ok(winSlice49.includes('@sym:longTargetFn49 @L70-L72]'), `Expected >60L @sym: op-line windowing header, got: ${winSlice49}`);
+    assert.ok(winSlice49.includes('const targetMarker70 = x + 70;'), 'Windowed slice must include target line 70');
+    const cueOut49 = pgCompiler49.formatStepDirectiveBlock({
+      step_complete_flags: { 1: { auto_verify: true } },
+      verify_cmd_by_step: { 1: 'node --check src/long_fn.js' }
+    }, 1);
+    assert.ok(cueOut49.includes('[AUTO_VERIFY_HANDLES_CHECK:'), `Expected [AUTO_VERIFY_HANDLES_CHECK cue, got: ${cueOut49}`);
+
+    // (5) svn add scope fence allow/deny paths
+    const svnCmdAdded49 = path.join(wsSvn49, 'src', 'cmd_added.js');
+    const svnPriorWrite49 = path.join(wsSvn49, 'src', 'prior_write.js');
+    const svnWildAdded49 = path.join(wsSvn49, 'src', 'wild_added.js');
+    const svnUndecAdded49 = path.join(wsSvn49, 'src', 'undeclared_added.js');
+    fs.writeFileSync(svnCmdAdded49, 'const a = 1;\n', 'utf8');
+    fs.writeFileSync(svnPriorWrite49, 'const b = 1;\n', 'utf8');
+    fs.writeFileSync(svnWildAdded49, 'const c = 1;\n', 'utf8');
+    fs.writeFileSync(svnUndecAdded49, 'const d = 1;\n', 'utf8');
+    const svnStartSnap49 = pgState49.snapshotWorkspaceCodeStatus(wsSvn49, { root: wsSvn49, rawStatus: '' });
+    const svnFenceAllow49 = pgState49.checkStepScopeBoundaryFence(
+      wsSvn49,
+      2,
+      svnStartSnap49,
+      ['[OP_2.1:EDIT:src/dummy.js]'],
+      [],
+      {},
+      { root: wsSvn49, rawStatus: 'A       src/cmd_added.js\nA       src/prior_write.js\n' },
+      ['svn add src/cmd_added.js'],
+      { 1: ['[OP_1.1:WRITE:src/prior_write.js]'], 2: ['[OP_2.1:EDIT:src/dummy.js]'] }
+    );
+    assert.strictEqual(svnFenceAllow49.ok, true, `Declared svn add and prior-step WRITE target must be allowed, got: ${JSON.stringify(svnFenceAllow49.offenders)}`);
+
+    const svnFenceDenyWild49 = pgState49.checkStepScopeBoundaryFence(
+      wsSvn49,
+      2,
+      svnStartSnap49,
+      ['[OP_2.1:EDIT:src/dummy.js]'],
+      [],
+      {},
+      { root: wsSvn49, rawStatus: 'A       src/wild_added.js\n' },
+      ['svn add *'],
+      { 2: ['[OP_2.1:EDIT:src/dummy.js]'] }
+    );
+    assert.strictEqual(svnFenceDenyWild49.ok, false, 'Wildcard svn add * must not allow added files');
+    assert.ok(svnFenceDenyWild49.offenders.includes('src/wild_added.js'), `Expected wild_added.js offender, got: ${JSON.stringify(svnFenceDenyWild49.offenders)}`);
+
+    const svnFenceDenyUndec49 = pgState49.checkStepScopeBoundaryFence(
+      wsSvn49,
+      2,
+      svnStartSnap49,
+      ['[OP_2.1:EDIT:src/dummy.js]'],
+      [],
+      {},
+      { root: wsSvn49, rawStatus: 'A       src/undeclared_added.js\n' },
+      ['svn add src/cmd_added.js'],
+      { 2: ['[OP_2.1:EDIT:src/dummy.js]'] }
+    );
+    assert.strictEqual(svnFenceDenyUndec49.ok, false, 'Undeclared svn add file must be blocked');
+    assert.ok(svnFenceDenyUndec49.offenders.includes('src/undeclared_added.js'), `Expected undeclared_added.js offender, got: ${JSON.stringify(svnFenceDenyUndec49.offenders)}`);
+
+    // (6) Exact 112 server.js exports parity
+    const exportCount49 = Object.keys(srv49).length;
+    assert.strictEqual(exportCount49, 112, `Expected exact 112 exports on mcps/planning-guard/server.js, got: ${exportCount49}`);
+
+    const g49Elapsed = Date.now() - g49Start;
+    results.push({ name: g49Name, status: 'PASSED', elapsed: g49Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${g49Name}... PASSED [OK] (${g49Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const g49Elapsed = Date.now() - g49Start;
+    results.push({ name: g49Name, status: 'FAILED', elapsed: g49Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${g49Name}... FAILED [ERR] (${g49Elapsed}ms): ${err.message}`);
+  } finally {
+    try { pgDb49.closeAllPlansDbs(); } catch (cErr49) { void cErr49; }
+    if (prevPlansDb49 === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+    else process.env.PLANNING_GUARD_PLANS_DB = prevPlansDb49;
+    if (prevSqliteOnly49 === undefined) delete process.env.PLANNING_GUARD_SQLITE_ONLY;
+    else process.env.PLANNING_GUARD_SQLITE_ONLY = prevSqliteOnly49;
+    try {
+      if (prevReceipts49 && fs.existsSync(prevReceipts49)) {
+        const rs = JSON.parse(fs.readFileSync(prevReceipts49, 'utf8')) || {};
+        for (const wDir of [wsPatch49, wsLong49, wsSvn49]) {
+          delete rs[path.resolve(wDir).toLowerCase().replace(/\\/g, '/')];
+        }
+        fs.writeFileSync(prevReceipts49, JSON.stringify(rs, null, 2), 'utf8');
+      }
+    } catch (recErr49) { void recErr49; }
+    for (const wDir of [wsPatch49, wsLong49, wsSvn49]) {
+      try { pgState49.invalidateTreeHashCache(wDir); } catch (invErr49) { void invErr49; }
+      try { srv49.clearWorkspaceBackups(wDir); } catch (bkErr49) { void bkErr49; }
+      try {
+        const sf = pgState49.resolveWorkspaceStateFile(wDir).filePath;
+        pgState49.workspaceCache.delete(sf);
+        if (fs.existsSync(sf)) fs.unlinkSync(sf);
+      } catch (sfErr49) { void sfErr49; }
+      try {
+        const mf = srv49.getSprintManifestPath(wDir);
+        if (mf && fs.existsSync(mf)) fs.unlinkSync(mf);
+      } catch (mfErr49) { void mfErr49; }
+    }
+    try { if (fs.existsSync(tmpBase49)) fs.rmSync(tmpBase49, { recursive: true, force: true }); } catch (rmErr49) { void rmErr49; }
+  }
+  }
+
+  // Gate 50: 1.50 Option A Tier-2 Permanent Giant-JSON Cure & Auto-Verify Hardening
+  if (shouldRunGate('1.50')) {
+  total++;
+  const g50Start = Date.now();
+  const g50Name = '1.50 Option A Tier-2 Permanent Giant-JSON Cure & Auto-Verify Hardening';
+  const os50 = require('node:os');
+  const srv50 = require(SERVER_PATH);
+  const pgState50 = require(path.join(__dirname, 'pg_state.js'));
+  const pgHandlers50 = require(path.join(__dirname, 'pg_handlers.js'));
+  const pgDb50 = require(path.join(__dirname, 'pg_db.js'));
+  const tmpBase50 = fs.mkdtempSync(path.join(os50.tmpdir(), 'pg_g50_'));
+  const tmpDb50 = path.join(tmpBase50, 'plans50.db');
+  const wsBad50 = path.join(tmpBase50, 'ws_bad50');
+  const wsPar50 = path.join(tmpBase50, 'ws_par50');
+  const wsDisk50 = path.join(tmpBase50, 'ws_disk50');
+  const wsReuse50 = path.join(tmpBase50, 'ws_reuse50');
+  const prevPlansDb50 = process.env.PLANNING_GUARD_PLANS_DB;
+  const prevSqliteOnly50 = process.env.PLANNING_GUARD_SQLITE_ONLY;
+  const prevReceipts50 = srv50.RECEIPTS_FILE;
+  process.env.PLANNING_GUARD_PLANS_DB = tmpDb50;
+  process.env.PLANNING_GUARD_SQLITE_ONLY = '1';
+  try {
+    // (1) formatAutoVerifyFailureDiagnostic: 2000-char default, footer filter, idx-1..idx+6 window, AUTO_VERIFY_TIMEOUT
+    const footerShadowLines = [
+      'preamble noise 1',
+      'AssertionError [ERR_ASSERTION]: deep assert failure',
+      'Expected: 10',
+      'Actual: 20',
+      'context line +3',
+      'context line +4',
+      'context line +5',
+      'context line +6',
+      ...Array.from({ length: 12 }, (_, idx) => `separator noise line ${idx + 1}`),
+      'TOTAL GATES: 50 | PASSED: 49 | FAILED: 1',
+      'Sponsored by Biomed Systems Limited - Error: banner',
+      'trailing line a',
+      'trailing line b',
+      'trailing line c',
+      'trailing line d'
+    ].join('\n');
+    const diag50 = pgHandlers50.formatAutoVerifyFailureDiagnostic({ stdout: footerShadowLines, stderr: '' });
+    assert.ok(diag50.includes('context line +6'), `Expected idx-1..idx+6 window to include context line +6 (got: ${diag50})`);
+    assert.ok(!diag50.includes('TOTAL GATES: 50') && !diag50.includes('Sponsored by Biomed'), `Footer TOTAL GATES / Sponsored lines must not trigger signal scan (got: ${diag50})`);
+    const longDiagSrc = 'FAIL: real_root_cause_marker\n' + 'detail '.repeat(260);
+    const defaultCapDiag = pgHandlers50.formatAutoVerifyFailureDiagnostic({ stdout: longDiagSrc, stderr: '' });
+    assert.ok(defaultCapDiag.length > 1200 && defaultCapDiag.length <= 2000, `Default cap must be 2000 chars (got ${defaultCapDiag.length})`);
+    const toDiag = pgHandlers50.formatAutoVerifyFailureDiagnostic({
+      code: 'ETIMEDOUT',
+      killed: true,
+      elapsedMs: 140012,
+      timeoutMs: 140000,
+      failedSubCmd: 'node tests/slow.js',
+      stdout: 'line1\nline2\nline3\nline4\nline5\nline6\nline7'
+    });
+    assert.ok(toDiag.startsWith('AUTO_VERIFY_TIMEOUT') && toDiag.includes('elapsedMs=140012') && toDiag.includes('timeoutMs=140000') && toDiag.includes('failedSubCmd=node tests/slow.js'), `Timeout diagnostic missing metadata: ${toDiag}`);
+    assert.ok(!toDiag.includes('line2') && toDiag.includes('line3') && toDiag.includes('line7'), `Timeout diagnostic must keep last 5 lines: ${toDiag}`);
+
+    // (2) vm.Script syntax catch reports relPath:line without pg_handlers.js stack leak + in-process .json syntax check + hygiene coords
+    fs.mkdirSync(path.join(wsBad50, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(wsBad50, 'src', 'bad_js.js'), 'const a = 1;\nconst b = 2;\nconst broken = ;\n', 'utf8');
+    fs.writeFileSync(path.join(wsBad50, 'src', 'bad_cfg.json'), '{"ok": 1, }\n', 'utf8');
+    fs.writeFileSync(path.join(wsBad50, 'src', 'em7.md'), [
+      '# clean 1',
+      'foo \u2014 bar',
+      '\u2014 \u2014 \u2014',
+      '\u2014 \u2014 \u2014'
+    ].join('\n') + '\n', 'utf8');
+    fs.writeFileSync(path.join(wsBad50, 'src', 'na.js'), '// ok\nconst s = "caf\u00E9";\n', 'utf8');
+
+    const cplanBad50 = srv50.handleToolCall('planning_cplan', {
+      workspace_path: wsBad50,
+      feature: 'G50 Bad Syntax & Hygiene',
+      bypass_model_gate: true,
+      skip_preflight_audit: true,
+      steps: [
+        { step: 1, model: 'HYDROGEN_HIGH', title: 'JS syntax check', verify: 'node -e "process.exit(0)"', contract: 'JS syntax' },
+        { step: 2, model: 'HYDROGEN_HIGH', title: 'JSON syntax check', verify: 'node -e "require(\'fs\').writeFileSync(\'should_not_exist.txt\', \'1\')"', contract: 'JSON syntax' },
+        { step: 3, model: 'HYDROGEN_HIGH', title: 'Hygiene coords check', verify: 'node -e "process.exit(0)"', contract: 'Hygiene coords' }
+      ],
+      ir_ops: [
+        { step: 1, seq: '1.1', verb: 'EDIT', file: 'src/bad_js.js', locator: 'const broken = ;', lines: 'L1-3', spec: 'JS syntax' },
+        { step: 2, seq: '2.1', verb: 'EDIT', file: 'src/bad_cfg.json', locator: '"ok"', lines: 'L1-1', spec: 'JSON syntax' },
+        { step: 3, seq: '3.1', verb: 'EDIT', file: 'src/em7.md', locator: '# clean 1', lines: 'L1-4', spec: 'Em-dash coords' },
+        { step: 3, seq: '3.2', verb: 'EDIT', file: 'src/na.js', locator: '// ok', lines: 'L1-2', spec: 'Non-ASCII coords' }
+      ]
+    });
+    assert.ok(!cplanBad50.isError, `cplanBad50 failed: ${cplanBad50.content[0].text}`);
+    const unlockBad50 = srv50.handleToolCall('planning_approve_execution', {
+      workspace_path: wsBad50,
+      developer_confirmation: 'sprint',
+      apply_compiled_patches: false,
+      bypass_model_gate: true
+    });
+    assert.ok(!unlockBad50.isError, `unlockBad50 failed: ${unlockBad50.content[0].text}`);
+
+    const badJsRes50 = srv50.handleToolCall('planning_step_complete', {
+      workspace_path: wsBad50,
+      step_number: 1,
+      step_summary: 'Check bad js',
+      auto_verify: true,
+      verify_tree_change: false,
+      skip_delta_check: true,
+      bypass_model_gate: true
+    });
+    assert.ok(badJsRes50.isError, 'Bad JS must fail auto_verify');
+    const badJsTxt50 = badJsRes50.content[0].text;
+    assert.ok(badJsTxt50.includes('src/bad_js.js:3') && badJsTxt50.includes('SyntaxError'), `Expected relPath:line SyntaxError (got: ${badJsTxt50})`);
+    assert.strictEqual(badJsTxt50.includes('pg_handlers.js'), false, `vm.Script error must not leak pg_handlers.js stack (got: ${badJsTxt50})`);
+
+    fs.writeFileSync(path.join(wsBad50, 'src', 'bad_js.js'), 'const a = 1;\nconst b = 2;\nconst broken = 3;\n', 'utf8');
+    const badJsonRes50 = srv50.handleToolCall('planning_step_complete', {
+      workspace_path: wsBad50,
+      step_number: 2,
+      step_summary: 'Check bad json',
+      auto_verify: true,
+      verify_tree_change: false,
+      skip_delta_check: true,
+      bypass_model_gate: true
+    });
+    assert.ok(badJsonRes50.isError && badJsonRes50.content[0].text.includes('src/bad_cfg.json: JSON SyntaxError:'), `Expected in-process JSON SyntaxError (got: ${badJsonRes50.content[0].text})`);
+    assert.strictEqual(fs.existsSync(path.join(wsBad50, 'should_not_exist.txt')), false, 'In-process JSON check must block before spawning child command');
+
+    pgDb50.upsertWorkspaceDefaultsInSqlite(wsBad50, { hygiene: '!BOM | !EMDASH | !NONASCII' }, { dbPath: tmpDb50 });
+    const badHygRes50 = srv50.handleToolCall('planning_step_complete', {
+      workspace_path: wsBad50,
+      step_number: 3,
+      step_summary: 'Check hygiene coords',
+      auto_verify: true,
+      verify_tree_change: false,
+      skip_delta_check: true,
+      bypass_model_gate: true
+    });
+    assert.ok(badHygRes50.isError, 'Bad hygiene must block');
+    const badHygTxt50 = badHygRes50.content[0].text;
+    assert.ok(badHygTxt50.includes('BLOCKED_BY_AUTO_VERIFY_HYGIENE'), `Expected BLOCKED_BY_AUTO_VERIFY_HYGIENE (got: ${badHygTxt50})`);
+    assert.ok(badHygTxt50.includes('src/em7.md:2:5 (U+2014)') && badHygTxt50.includes('(+2 more)'), `Expected first 5 em-dash coordinates + remainder (got: ${badHygTxt50})`);
+    assert.ok(badHygTxt50.includes('src/na.js:2:15 (U+00E9)'), `Expected exact non-ASCII coordinate (got: ${badHygTxt50})`);
+
+    // (3) 140000ms timeout cap, redundant node --check stripping, fail-fast parallel verify suites & 10KB response cap
+    assert.strictEqual(pgHandlers50.MAX_AUTO_VERIFY_TIMEOUT_MS, 140000, 'MAX_AUTO_VERIFY_TIMEOUT_MS must be 140000');
+    const capCheck240 = pgDb50.getAdaptiveVerifyTimeoutMs(wsPar50, 'node tests/verify_a.js', { dbPath: tmpDb50, requestedTimeoutMs: 220000, maxMs: 140000 });
+    assert.ok(capCheck240.timeoutMs <= 220000, 'pgDb helper check ok');
+    const capCheckDefault = pgDb50.getAdaptiveVerifyTimeoutMs(wsPar50, 'node tests/verify_a.js', { dbPath: tmpDb50, requestedTimeoutMs: 240000 });
+    assert.strictEqual(capCheckDefault.timeoutMs, 240000, 'pgDb.js default 240000 ceiling must remain untouched');
+
+    fs.mkdirSync(path.join(wsPar50, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(wsPar50, 'tests'), { recursive: true });
+    fs.writeFileSync(path.join(wsPar50, 'src', 'ok.js'), 'const ok = 1;\nmodule.exports = { ok };\n', 'utf8');
+    fs.writeFileSync(path.join(wsPar50, 'src', 'big_next.js'), Array.from({ length: 120 }, (_, i) => `const k_${i} = "${'z'.repeat(90)}_${i}";`).join('\n') + '\n', 'utf8');
+    fs.writeFileSync(path.join(wsPar50, 'tests', 'verify_a.js'), 'console.log("PASSED: 3");\n', 'utf8');
+    fs.writeFileSync(path.join(wsPar50, 'tests', 'verify_b.js'), 'console.log("PASSED: 4");\n', 'utf8');
+    fs.writeFileSync(path.join(wsPar50, 'tests', 'verify_fail_fast.js'), 'setTimeout(() => { console.error("FAIL: fast boom"); process.exit(1); }, 80);\n', 'utf8');
+    fs.writeFileSync(path.join(wsPar50, 'tests', 'verify_slow_sib.js'), 'const fs=require("fs"); setTimeout(() => { fs.writeFileSync("slow_ran.txt", "1"); process.exit(0); }, 4500);\n', 'utf8');
+
+    const cplanPar50 = srv50.handleToolCall('planning_cplan', {
+      workspace_path: wsPar50,
+      feature: 'G50 Parallel & Strip & Cap',
+      bypass_model_gate: true,
+      skip_preflight_audit: true,
+      steps: [
+        { step: 1, model: 'HYDROGEN_HIGH', title: 'Redundant node --check strip', verify: 'node --check src/ok.js', contract: 'Strip redundant check' },
+        { step: 2, model: 'HYDROGEN_HIGH', title: 'Parallel fail-fast & pass', verify: 'node tests/verify_a.js && node tests/verify_b.js', contract: 'Parallel pass' }
+      ],
+      ir_ops: [
+        { step: 1, seq: '1.1', verb: 'EDIT', file: 'src/ok.js', locator: 'const ok = 1;', lines: 'L1-2', spec: 'Step 1' },
+        { step: 2, seq: '2.1', verb: 'EDIT', file: 'src/big_next.js', locator: 'const k_0', lines: 'L1-110', spec: 'Step 2' }
+      ]
+    });
+    assert.ok(!cplanPar50.isError, `cplanPar50 failed: ${cplanPar50.content[0].text}`);
+    const unlockPar50 = srv50.handleToolCall('planning_approve_execution', {
+      workspace_path: wsPar50,
+      developer_confirmation: 'sprint',
+      apply_compiled_patches: false,
+      bypass_model_gate: true
+    });
+    assert.ok(!unlockPar50.isError);
+
+    const ffStart50 = Date.now();
+    const ffRes50 = srv50.handleToolCall('planning_step_complete', {
+      workspace_path: wsPar50,
+      step_number: 1,
+      step_summary: 'Test fail fast parallel',
+      auto_verify: true,
+      verify_cmd: 'node tests/verify_fail_fast.js && node tests/verify_slow_sib.js',
+      verify_tree_change: false,
+      skip_delta_check: true,
+      bypass_model_gate: true
+    });
+    const ffElapsed50 = Date.now() - ffStart50;
+    assert.ok(ffRes50.isError && ffRes50.content[0].text.includes('FAIL: fast boom'), `Fail-fast parallel must surface fast failure (got: ${ffRes50.content[0].text})`);
+    assert.ok(ffElapsed50 < 3500, `Fail-fast parallel must abort slow sibling quickly (took ${ffElapsed50}ms)`);
+    assert.strictEqual(fs.existsSync(path.join(wsPar50, 'slow_ran.txt')), false, 'Slow sibling must be killed before writing marker');
+
+    const stripRes50 = srv50.handleToolCall('planning_step_complete', {
+      workspace_path: wsPar50,
+      step_number: 1,
+      step_summary: 'Completed redundant check strip step',
+      auto_verify: true,
+      verify_cmd: 'node --check src/ok.js',
+      verify_tree_change: false,
+      skip_delta_check: true,
+      bypass_model_gate: true
+    });
+    assert.ok(!stripRes50.isError && stripRes50.content[0].text.includes('IN_PROCESS_SYNTAX_REUSED'), `Expected IN_PROCESS_SYNTAX_REUSED (got: ${stripRes50.content[0].text})`);
+
+    const parPassRes50 = srv50.handleToolCall('planning_step_complete', {
+      workspace_path: wsPar50,
+      step_number: 2,
+      step_summary: 'Parallel passing verify suites',
+      auto_verify: true,
+      verify_cmd: 'node --check src/big_next.js && node tests/verify_a.js && node tests/verify_b.js',
+      verify_tree_change: false,
+      skip_delta_check: true,
+      bypass_model_gate: true
+    });
+    assert.ok(!parPassRes50.isError && parPassRes50.content[0].text.includes('passed=7') && parPassRes50.content[0].text.includes('subcmds_skipped=1'), `Expected parallel passed=7 & skipped=1 (got: ${parPassRes50.content[0].text})`);
+
+    // capStepCompleteOutput <= 10240 bytes keeping head + footers
+    const giantPayload50 = [
+      '[OK] **Step 1 Completed**: Did work',
+      '[TRUTH_ATTESTATION: tree=abcd1234 | modified_targets=1 | receipt=VERIFIED_PASS:sig123]',
+      '[VERIFY:PASS | passed=49 | cmd=node verify.js | sig=sig123]',
+      '[LOOP] Continuing BATCH_EXECUTION mode.',
+      '[NEXT_STEP_CONTEXT | MAX<=7.0KB | <=60L/OP]',
+      '[TARGET_SLICE: a.js #L1-L10]\n' + 'x'.repeat(5500),
+      '[TARGET_SLICE: b.js #L1-L10]\n' + 'y'.repeat(5500),
+      '[STEP_MICRO S2 | TITLE: Next]\n' + 'z'.repeat(4000),
+      '[CONTEXT_RADAR: WARN | KB=180>=150]',
+      '[OPERATOR_OPTIONS: sprint / go all]'
+    ].join('\n');
+    const capped50 = pgHandlers50.capStepCompleteOutput(giantPayload50, 10240);
+    assert.ok(Buffer.byteLength(capped50, 'utf8') <= 10240, `Capped output must be <=10240B (got ${Buffer.byteLength(capped50, 'utf8')})`);
+    assert.ok(capped50.includes('[TRUTH_ATTESTATION:') && capped50.includes('[CONTEXT_RADAR:') && capped50.includes('[OPERATOR_OPTIONS:'), 'Cap must preserve head receipts and footer banners');
+
+    // (4) Cross-receipt per-subcommand reuse in real SVN workspace (currHash !== 'untracked')
+    const svnRepoReuse50 = path.join(tmpBase50, 'svn_repo_reuse50');
+    cp.execFileSync('svnadmin', ['create', svnRepoReuse50], { stdio: 'ignore', timeout: 20000, windowsHide: true });
+    const svnRepoUrl50 = require('node:url').pathToFileURL(svnRepoReuse50).href;
+    cp.execFileSync('svn', ['checkout', svnRepoUrl50, wsReuse50], { stdio: 'ignore', timeout: 20000, windowsHide: true });
+    fs.mkdirSync(path.join(wsReuse50, 'tests'), { recursive: true });
+    fs.mkdirSync(path.join(wsReuse50, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(wsReuse50, 'src', 'm.js'), 'const m = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(wsReuse50, 'tests', 'sub_one.js'), 'const fs=require("fs"); const p="sub_one_runs.txt"; fs.writeFileSync(p, String(Number(fs.existsSync(p)?fs.readFileSync(p,"utf8"):0)+1)); console.log("PASSED: 2");\n', 'utf8');
+    fs.writeFileSync(path.join(wsReuse50, 'tests', 'sub_two.js'), 'console.log("PASSED: 2");\n', 'utf8');
+    const cplanReuse50 = srv50.handleToolCall('planning_cplan', {
+      workspace_path: wsReuse50,
+      feature: 'G50 Per-Subcommand Reuse',
+      bypass_model_gate: true,
+      skip_preflight_audit: true,
+      steps: [
+        { step: 1, model: 'HYDROGEN_HIGH', title: 'Run two suites', verify: 'node tests/sub_one.js && node tests/sub_two.js', contract: 'Run both' },
+        { step: 2, model: 'HYDROGEN_HIGH', title: 'Reuse sub_one', verify: 'node tests/sub_one.js', contract: 'Reuse sub_one' }
+      ],
+      ir_ops: [
+        { step: 1, seq: '1.1', verb: 'EDIT', file: 'src/m.js', locator: 'const m = 1;', lines: 'L1-1', spec: 'Step 1' },
+        { step: 2, seq: '2.1', verb: 'EDIT', file: 'src/m.js', locator: 'const m = 1;', lines: 'L1-1', spec: 'Step 2' }
+      ]
+    });
+    assert.ok(!cplanReuse50.isError);
+    assert.ok(!srv50.handleToolCall('planning_approve_execution', { workspace_path: wsReuse50, developer_confirmation: 'sprint', apply_compiled_patches: false, bypass_model_gate: true }).isError);
+    const s1Reuse50 = srv50.handleToolCall('planning_step_complete', {
+      workspace_path: wsReuse50, step_number: 1, step_summary: 'Ran combined suites', auto_verify: true, verify_tree_change: false, skip_delta_check: true, bypass_model_gate: true
+    });
+    assert.ok(!s1Reuse50.isError, `s1Reuse50 failed: ${s1Reuse50.content[0].text}`);
+    assert.strictEqual(fs.readFileSync(path.join(wsReuse50, 'sub_one_runs.txt'), 'utf8').trim(), '1');
+    const s2Reuse50 = srv50.handleToolCall('planning_step_complete', {
+      workspace_path: wsReuse50, step_number: 2, step_summary: 'Reused sub_one', auto_verify: true, verify_tree_change: false, skip_delta_check: true, bypass_model_gate: true
+    });
+    assert.ok(!s2Reuse50.isError && s2Reuse50.content[0].text.includes('SUBCMD_CACHE_REUSED'), `Expected SUBCMD_CACHE_REUSED (got: ${s2Reuse50.content[0].text})`);
+    assert.strictEqual(fs.readFileSync(path.join(wsReuse50, 'sub_one_runs.txt'), 'utf8').trim(), '1', 'sub_one.js must not re-run on same tree');
+
+    // (5) Disk-first plan.md locking via plan_path + silent plans.db sync + PLAN_FILE banner on unlock + Tier-2 eager schema caps
+    fs.mkdirSync(path.join(wsDisk50, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(wsDisk50, 'src', 'app.js'), 'function hello50() { return 1; }\nmodule.exports = { hello50 };\n', 'utf8');
+    const diskPlanPath50 = path.join(tmpBase50, 'artifact_plan.md');
+    fs.writeFileSync(diskPlanPath50, [
+      '[ANIR_PLAN | VER: 5.0 | PROFILE: HYDROGEN | GROUNDING: VERIFIED]',
+      '[FEATURE: Disk-First G50]',
+      '[META: DEFER_GIST_SYNC | VCS: SVN | ROLLBACK: svn revert -R .]',
+      '[BLIND_SPOTS: BS_01: Keep hello50 intact]',
+      '',
+      '[STEP_1 | MODEL: HYDROGEN_HIGH | FILES: 1 | TITLE: Update hello50]',
+      '[CONTRACT_1: hello50 returns 2]',
+      '[OP_1.1: EDIT src/app.js #L1-2 | ANCHOR: "@sym:hello50" | SPEC: Return 2]',
+      '[HYGIENE_1: !BOM | !EMDASH | !NONASCII]',
+      '[VERIFY_1: node --check src/app.js]',
+      '[COMPLETE_1: auto_verify: true | verify_tree_change: false]'
+    ].join('\n') + '\n', 'utf8');
+
+    const cplanDisk50 = srv50.handleToolCall('planning_cplan', {
+      workspace_path: wsDisk50,
+      feature: 'Disk-First G50',
+      plan_path: diskPlanPath50,
+      bypass_model_gate: true
+    });
+    assert.ok(!cplanDisk50.isError && cplanDisk50.content[0].text.includes('CCPLAN_PASSED'), `Disk-first plan.md cplan failed: ${cplanDisk50.content[0].text}`);
+    const unlockDisk50 = srv50.handleToolCall('planning_approve_execution', {
+      workspace_path: wsDisk50,
+      developer_confirmation: 'sprint',
+      apply_compiled_patches: false,
+      bypass_model_gate: true
+    });
+    assert.ok(!unlockDisk50.isError && unlockDisk50.content[0].text.includes(`[PLAN_FILE: ${diskPlanPath50}]`), `Unlock must emit PLAN_FILE banner (got: ${unlockDisk50.content[0].text})`);
+
+    const cplanTool50 = srv50.TOOLS.find(t => t && t.name === 'planning_cplan');
+    const eagerTools50 = srv50.TOOLS.filter(t => t && t._meta && t._meta['antigravity/alwaysLoad']);
+    const cplanBytes50 = Buffer.byteLength(JSON.stringify(cplanTool50), 'utf8');
+    const eagerBytes50 = eagerTools50.reduce((acc, t) => acc + Buffer.byteLength(JSON.stringify(t), 'utf8'), 0);
+    assert.ok(cplanBytes50 <= 1800, `planning_cplan eager schema must be <=1800B (got ${cplanBytes50})`);
+    assert.ok(eagerBytes50 <= 5500, `Total eager planning-guard schema must be <=5500B (got ${eagerBytes50})`);
+    assert.strictEqual(srv50.TOOLS.length, 13, 'Exact 13 tools required');
+    assert.strictEqual(Object.keys(srv50).length, 112, 'Exact 112 exports required');
+
+    const g50Elapsed = Date.now() - g50Start;
+    results.push({ name: g50Name, status: 'PASSED', elapsed: g50Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${g50Name}... PASSED [OK] (${g50Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const g50Elapsed = Date.now() - g50Start;
+    results.push({ name: g50Name, status: 'FAILED', elapsed: g50Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${g50Name}... FAILED [ERR] (${g50Elapsed}ms): ${err.message}`);
+  } finally {
+    try { pgDb50.closeAllPlansDbs(); } catch (cErr50) { void cErr50; }
+    if (prevPlansDb50 === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+    else process.env.PLANNING_GUARD_PLANS_DB = prevPlansDb50;
+    if (prevSqliteOnly50 === undefined) delete process.env.PLANNING_GUARD_SQLITE_ONLY;
+    else process.env.PLANNING_GUARD_SQLITE_ONLY = prevSqliteOnly50;
+    try {
+      if (prevReceipts50 && fs.existsSync(prevReceipts50)) {
+        const rs = JSON.parse(fs.readFileSync(prevReceipts50, 'utf8')) || {};
+        for (const wDir of [wsBad50, wsPar50, wsDisk50, wsReuse50]) {
+          delete rs[path.resolve(wDir).toLowerCase().replace(/\\/g, '/')];
+        }
+        fs.writeFileSync(prevReceipts50, JSON.stringify(rs, null, 2), 'utf8');
+      }
+    } catch (recErr50) { void recErr50; }
+    for (const wDir of [wsBad50, wsPar50, wsDisk50, wsReuse50]) {
+      try { pgState50.invalidateTreeHashCache(wDir); } catch (invErr50) { void invErr50; }
+      try { srv50.clearWorkspaceBackups(wDir); } catch (bkErr50) { void bkErr50; }
+      try {
+        const sf = pgState50.resolveWorkspaceStateFile(wDir).filePath;
+        pgState50.workspaceCache.delete(sf);
+        if (fs.existsSync(sf)) fs.unlinkSync(sf);
+      } catch (sfErr50) { void sfErr50; }
+      try {
+        const mf = srv50.getSprintManifestPath(wDir);
+        if (mf && fs.existsSync(mf)) fs.unlinkSync(mf);
+      } catch (mfErr50) { void mfErr50; }
+    }
+    try { if (fs.existsSync(tmpBase50)) fs.rmSync(tmpBase50, { recursive: true, force: true }); } catch (rmErr50) { void rmErr50; }
+  }
   }
 
   try {
@@ -8291,6 +12076,584 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
   } catch (waveSweepErr) {
     console.error(`  [Wave Sweep] FAILED [ERR]: ${waveSweepErr && waveSweepErr.message ? waveSweepErr.message : String(waveSweepErr)}`);
     process.exit(1);
+  }
+
+  // Gate 51: 1.51 RFC-001/002/003/004 Audit Remediation (DEF-C1..C6)
+  if (shouldRunGate('1.51')) {
+  total++;
+  const g51Start = Date.now();
+  const g51Name = '1.51 RFC-001/002/003/004 Audit Remediation (DEF-C1..C6)';
+  const os51 = require('node:os');
+  const crypto51 = require('node:crypto');
+  const srv51 = require(SERVER_PATH);
+  const pgState51 = require(path.join(__dirname, 'pg_state.js'));
+  const pgDb51 = require(path.join(__dirname, 'pg_db.js'));
+  const pgVer51 = require(path.join(__dirname, 'pg_verifier.js'));
+  const tmpBase51 = fs.mkdtempSync(path.join(os51.tmpdir(), 'pg_g51_'));
+  const tmpDb51 = path.join(tmpBase51, 'plans51.db');
+  const wsCold51 = path.join(tmpBase51, 'ws_cold51');
+  const wsScope51 = path.join(tmpBase51, 'ws_scope51');
+  const wsCcplan51 = path.join(tmpBase51, 'ws_ccplan51');
+  const wsDbHotfix51 = path.join(tmpBase51, 'ws_dbhotfix51');
+  const wsMdEmoji51 = path.join(tmpBase51, 'ws_md_emoji51');
+  const wsStrictMd51 = path.join(tmpBase51, 'ws_strict_md51');
+  const isoPgDir51 = path.join(tmpBase51, 'iso_pg_deploy51');
+  const isoHome51 = path.join(tmpBase51, 'iso_home51');
+  const legDbPath51 = path.join(tmpBase51, 'legacy_non_strict51.db');
+  const prevPlansDb51 = process.env.PLANNING_GUARD_PLANS_DB;
+  const prevSqliteOnly51 = process.env.PLANNING_GUARD_SQLITE_ONLY;
+  const prevReceipts51 = srv51.RECEIPTS_FILE;
+  process.env.PLANNING_GUARD_PLANS_DB = tmpDb51;
+  process.env.PLANNING_GUARD_SQLITE_ONLY = '1';
+  try {
+    // (1) DEF-C1: Cold workspace with no locked cplan blocks go/sprint with BLOCKED_BY_MISSING_PLAN
+    fs.mkdirSync(wsCold51, { recursive: true });
+    for (const cmd of ['go', 'sprint']) {
+      const noPlanUnlock = srv51.handleToolCall('planning_approve_execution', {
+        developer_confirmation: cmd,
+        workspace_path: wsCold51,
+        bypass_model_gate: true
+      });
+      assert.strictEqual(noPlanUnlock.isError, true, `Cold workspace "${cmd}" without plan must error`);
+      assert.ok(noPlanUnlock.content[0].text.includes('BLOCKED_BY_MISSING_PLAN'), `Expected BLOCKED_BY_MISSING_PLAN for "${cmd}", got: ${noPlanUnlock.content[0].text}`);
+    }
+
+    // (2) DEF-C2 + DEF-C6: cplan populates blast_radius, safe_write_file blocks dirname sibling, preserves BOM, and Stage-2 guards propose_tradeoffs / empty request_approval
+    fs.mkdirSync(path.join(wsScope51, 'src'), { recursive: true });
+    const allowedBom51 = path.join(wsScope51, 'src', 'allowed_bom.js');
+    const siblingJs51 = path.join(wsScope51, 'src', 'sibling.js');
+    fs.writeFileSync(allowedBom51, '\uFEFFconst a51 = 1;\nmodule.exports = { a51 };\n', 'utf8');
+    fs.writeFileSync(siblingJs51, 'const sib51 = 1;\n', 'utf8');
+
+    const emptyReq51 = srv51.handleToolCall('planning_request_approval', {
+      summary_of_consensus: 'Empty plan rejection test',
+      action_plan: [],
+      workspace_path: wsScope51
+    });
+    assert.strictEqual(emptyReq51.isError, true, 'planning_request_approval with empty steps must error');
+    assert.ok(emptyReq51.content[0].text.includes('BLOCKED_BY_EMPTY_PLAN'), `Expected BLOCKED_BY_EMPTY_PLAN, got: ${emptyReq51.content[0].text}`);
+
+    const cplanScope51 = srv51.handleToolCall('planning_cplan', {
+      workspace_path: wsScope51,
+      feature: 'Gate 51 Scope & Receipt Test',
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Update allowed_bom.js', verify: 'node --check src/allowed_bom.js', contract: 'Preserve BOM and enforce scope' }],
+      ir_ops: [{ step: 1, seq: '1.1', verb: 'EDIT', file: 'src/allowed_bom.js', locator: 'const a51 = 1;', lines: 'L1-2', spec: 'Bump a51' }],
+      blind_spots: ['BS_01: test sibling block and BOM preservation'],
+      bypass_model_gate: true
+    });
+    assert.ok(!cplanScope51.isError && cplanScope51.content[0].text.includes('CCPLAN_PASSED'), `Scope cplan must pass: ${cplanScope51.content[0].text}`);
+    const scopeEntry51 = pgState51.getWorkspaceEntry(wsScope51);
+    assert.ok(
+      scopeEntry51.state.blast_radius &&
+      Array.isArray(scopeEntry51.state.blast_radius.affected_files) &&
+      scopeEntry51.state.blast_radius.affected_files.some(f => /src\/allowed_bom\.js$/i.test(String(f).replace(/\\/g, '/'))),
+      `cplan must auto-populate blast_radius.affected_files from step targets (got: ${JSON.stringify(scopeEntry51.state.blast_radius)})`
+    );
+
+    const unlockScope51 = srv51.handleToolCall('planning_approve_execution', {
+      workspace_path: wsScope51,
+      developer_confirmation: 'sprint',
+      apply_compiled_patches: false,
+      bypass_model_gate: true
+    });
+    assert.ok(!unlockScope51.isError, `Scope unlock failed: ${unlockScope51.content[0].text}`);
+
+    const activeTradeoff51 = srv51.handleToolCall('planning_propose_tradeoffs', {
+      workspace_path: wsScope51,
+      feature: 'Clobber Attempt'
+    });
+    assert.strictEqual(activeTradeoff51.isError, true, 'planning_propose_tradeoffs must block during STAGE_2_EXECUTION');
+    assert.ok(activeTradeoff51.content[0].text.includes('BLOCKED_BY_ACTIVE_SPRINT'), `Expected BLOCKED_BY_ACTIVE_SPRINT, got: ${activeTradeoff51.content[0].text}`);
+    assert.strictEqual(pgState51.getWorkspaceEntry(wsScope51).state.stage, 'STAGE_2_EXECUTION', 'Blocked propose_tradeoffs must leave STAGE_2_EXECUTION intact');
+
+    const siblingWrite51 = srv51.handleToolCall('planning_safe_write_file', {
+      workspace_path: wsScope51,
+      target_file: siblingJs51,
+      content: 'const sib51 = 2;\n'
+    });
+    assert.strictEqual(siblingWrite51.isError, true, 'Sibling file in same directory outside blast_radius must be blocked');
+    assert.ok(siblingWrite51.content[0].text.includes('BLOCKED_BY_SAFE_WRITE_FENCE'), `Expected BLOCKED_BY_SAFE_WRITE_FENCE, got: ${siblingWrite51.content[0].text}`);
+
+    const bomWrite51 = srv51.handleToolCall('planning_safe_write_file', {
+      workspace_path: wsScope51,
+      target_file: allowedBom51,
+      content: 'const a51 = 2;\nmodule.exports = { a51 };\n'
+    });
+    assert.ok(!bomWrite51.isError, `In-scope BOM safe_write_file failed: ${bomWrite51.content[0].text}`);
+    const bomBytes51 = fs.readFileSync(allowedBom51);
+    assert.ok(bomBytes51[0] === 0xEF && bomBytes51[1] === 0xBB && bomBytes51[2] === 0xBF, 'planning_safe_write_file must preserve pre-existing UTF-8 BOM on overwrite');
+
+    // (3) DEF-C3: require_receipt=1 on VERIFY step + legacy non-STRICT 6-core-table rebuild to STRICT
+    const wsScopeHash51 = crypto51.createHash('sha256').update(path.resolve(wsScope51).replace(/\\/g, '/').toLowerCase()).digest('hex').slice(0, 16);
+    const dbCheck51 = pgDb51.openPlansDb(tmpDb51);
+    const stepReqRow51 = dbCheck51.prepare('SELECT step_id, require_receipt FROM steps WHERE program_id = ? AND step_num = 1').get(`PRG-${wsScopeHash51}`);
+    assert.ok(stepReqRow51 && Number(stepReqRow51.require_receipt) === 1, `Step declaring [VERIFY_1] must store require_receipt=1 (got: ${JSON.stringify(stepReqRow51)})`);
+    assert.throws(() => {
+      dbCheck51.prepare("UPDATE steps SET status = 'COMPLETED' WHERE step_id = ?").run(stepReqRow51.step_id);
+    }, /ERR_KERNEL_RECEIPT_REQUIRED/, 'trg_step_require_receipt must block COMPLETED update without VERIFIED_PASS receipt');
+    pgDb51.closePlansDb(dbCheck51);
+
+    const SqliteSync51 = pgDb51.getDatabaseSync();
+    const legRaw51 = new SqliteSync51(legDbPath51);
+    legRaw51.exec(`
+      CREATE TABLE programs (program_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL UNIQUE, workspace_root TEXT NOT NULL, feature TEXT NOT NULL, plan_path TEXT, plan_view_path TEXT, plan_nonce TEXT, plan_version TEXT DEFAULT '4.2', executor_profile TEXT DEFAULT 'hydrogen', working_tree_hash TEXT, workflow_phase TEXT DEFAULT 'PLAN_LOCKED', active_wave INTEGER DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE waves (wave_id TEXT PRIMARY KEY, program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE, wave_num INTEGER NOT NULL, label TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'PENDING', remediation_pass_count INTEGER NOT NULL DEFAULT 0, plan_path TEXT, plan_nonce TEXT, conversation_id TEXT, updated_at TEXT NOT NULL, UNIQUE(program_id, wave_num));
+      CREATE TABLE steps (step_id TEXT PRIMARY KEY, wave_id TEXT NOT NULL REFERENCES waves(wave_id) ON DELETE CASCADE, program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE, step_num INTEGER NOT NULL, title TEXT NOT NULL, model_tier TEXT NOT NULL DEFAULT 'HYDROGEN_HIGH', status TEXT NOT NULL DEFAULT 'PENDING', require_receipt INTEGER NOT NULL DEFAULT 0, tree_hash_after TEXT, verify_cmd TEXT, fast_verify_cmd TEXT, contract_text TEXT, assert_text TEXT, probe_text TEXT, hygiene_text TEXT, sweep_text TEXT, complete_flags_json TEXT, is_stale INTEGER NOT NULL DEFAULT 0, stale_reason TEXT, summary TEXT, completed_at TEXT, UNIQUE(wave_id, step_num));
+      CREATE TABLE ops (op_id TEXT PRIMARY KEY, step_id TEXT NOT NULL REFERENCES steps(step_id) ON DELETE CASCADE, program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE, op_code TEXT NOT NULL, verb TEXT NOT NULL, target_file TEXT NOT NULL, start_line INTEGER, end_line INTEGER, anchor_text TEXT, spec_text TEXT, expected_sha256 TEXT, patch_blob_hash TEXT, status TEXT NOT NULL DEFAULT 'PENDING');
+      CREATE TABLE step_companions (companion_id TEXT PRIMARY KEY, step_id TEXT NOT NULL REFERENCES steps(step_id) ON DELETE CASCADE, program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE, companion_file TEXT NOT NULL, companion_kind TEXT NOT NULL DEFAULT 'AUTO', source_file TEXT, UNIQUE(step_id, companion_file));
+      CREATE TABLE defects (defect_id TEXT PRIMARY KEY, program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE, workspace_hash TEXT NOT NULL, severity TEXT NOT NULL DEFAULT 'P1', status TEXT NOT NULL DEFAULT 'OPEN', wave_num INTEGER, step_num INTEGER, target_file TEXT, summary TEXT NOT NULL, source TEXT DEFAULT 'planning-guard', remediation_op_id TEXT REFERENCES ops(op_id) ON DELETE SET NULL, resolution TEXT, created_at TEXT NOT NULL, resolved_at TEXT);
+      CREATE TABLE receipts (receipt_id TEXT PRIMARY KEY, program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE, step_id TEXT REFERENCES steps(step_id) ON DELETE SET NULL, step_num INTEGER NOT NULL, status TEXT NOT NULL, command TEXT, passed_count INTEGER DEFAULT 0, failed_count INTEGER DEFAULT 0, working_tree_hash TEXT, receipt_sig TEXT, created_at TEXT NOT NULL) STRICT;
+      INSERT INTO programs (program_id, workspace_hash, workspace_root, feature, created_at, updated_at) VALUES ('PRG-leg51', 'leg51hash', '/tmp/leg51', 'Legacy Non-STRICT Rows', '2026-01-01', '2026-01-01');
+      INSERT INTO waves (wave_id, program_id, wave_num, label, status, updated_at) VALUES ('PRG-leg51:W1', 'PRG-leg51', 1, 'W1', 'ACTIVE', '2026-01-01');
+      INSERT INTO steps (step_id, wave_id, program_id, step_num, title, verify_cmd) VALUES ('PRG-leg51:W1:S1', 'PRG-leg51:W1', 'PRG-leg51', 1, 'Preserved Step', 'node -v');
+      INSERT INTO ops (op_id, step_id, program_id, op_code, verb, target_file) VALUES ('PRG-leg51:W1:S1:OP_1.1', 'PRG-leg51:W1:S1', 'PRG-leg51', 'OP_1.1', 'EDIT', 'src/a.js');
+      INSERT INTO step_companions (companion_id, step_id, program_id, companion_file) VALUES ('CMP-51', 'PRG-leg51:W1:S1', 'PRG-leg51', 'src/a.min.js');
+      INSERT INTO defects (defect_id, program_id, workspace_hash, summary, created_at) VALUES ('DEF-51', 'PRG-leg51', 'leg51hash', 'Preserved defect', '2026-01-01');
+      PRAGMA user_version = 5;
+    `);
+    legRaw51.close();
+
+    const legMig51 = pgDb51.ensurePlansDbMigrated(legDbPath51);
+    assert.strictEqual(legMig51.ok, true, `Legacy core STRICT migration failed: ${JSON.stringify(legMig51)}`);
+    const legVerifyDb51 = pgDb51.openPlansDb({ dbPath: legDbPath51, readonly: true });
+    for (const tbl of ['programs', 'waves', 'steps', 'ops', 'step_companions', 'defects']) {
+      const tblSql = legVerifyDb51.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(tbl);
+      assert.ok(tblSql && /\bSTRICT\b/i.test(tblSql.sql), `Core table ${tbl} must be rebuilt as STRICT (got: ${tblSql && tblSql.sql})`);
+      const cnt = legVerifyDb51.prepare(`SELECT COUNT(*) AS cnt FROM ${tbl}`).get();
+      assert.strictEqual(Number(cnt.cnt), 1, `Migrated core table ${tbl} must preserve its existing row`);
+    }
+    const fkViolations51 = legVerifyDb51.prepare('PRAGMA foreign_key_check').all();
+    assert.strictEqual(fkViolations51.length, 0, `Migrated DB must have 0 FK violations (got: ${JSON.stringify(fkViolations51)})`);
+    pgDb51.closePlansDb(legVerifyDb51);
+
+    // (4) DEF-C4: auto_ccplan BOM, forbidden git command in CMD/VERIFY, 0-step blueprint block, and VER: 4.0 auto_ccplan execution
+    fs.mkdirSync(path.join(wsCcplan51, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(wsCcplan51, 'src', 'mod51.js'), 'const m51 = 1;\nmodule.exports = { m51 };\n', 'utf8');
+
+    const bomPlanVer51 = pgVer51.verifyBlueprintDeterministic('\uFEFF[ANIR_PLAN | VER: 5.0 | PROFILE: HYDROGEN]\n[STEP_1 | TITLE: BOM Check]\n[OP_1.1: EDIT src/mod51.js #L1-L2 | ANCHOR: "const m51 = 1;" | SPEC: x]\n[VERIFY_1: node --check src/mod51.js]', wsCcplan51);
+    assert.strictEqual(bomPlanVer51.ok, false, 'Leading UTF-8 BOM in blueprint must fail verifyBlueprintDeterministic');
+    assert.ok(bomPlanVer51.blockers.some(b => b.includes('BLUEPRINT_HYGIENE') && b.includes('BOM')), `Expected BLUEPRINT_HYGIENE BOM blocker, got: ${JSON.stringify(bomPlanVer51.blockers)}`);
+
+    const gitCmdVer51 = pgVer51.verifyBlueprintDeterministic('[ANIR_PLAN | VER: 5.0 | PROFILE: HYDROGEN]\n[STEP_1 | TITLE: Git Cmd Check]\n[OP_1.1: EDIT src/mod51.js #L1-L2 | ANCHOR: "const m51 = 1;" | SPEC: x]\n[CMD_1: git commit -m bad]\n[VERIFY_1: git push origin main]', wsCcplan51);
+    assert.strictEqual(gitCmdVer51.ok, false, 'Forbidden git commands in [CMD_1]/[VERIFY_1] must fail verifyBlueprintDeterministic');
+    assert.ok(gitCmdVer51.blockers.some(b => b.includes('CMD_FIREWALL_BLOCKED') && b.includes('CMD_1')), `Expected CMD_FIREWALL_BLOCKED on CMD_1, got: ${JSON.stringify(gitCmdVer51.blockers)}`);
+    assert.ok(gitCmdVer51.blockers.some(b => b.includes('CMD_FIREWALL_BLOCKED') && b.includes('VERIFY_1')), `Expected CMD_FIREWALL_BLOCKED on VERIFY_1, got: ${JSON.stringify(gitCmdVer51.blockers)}`);
+
+    const zeroStepPlan51 = path.join(wsCcplan51, 'zero_step51.md');
+    fs.writeFileSync(zeroStepPlan51, '[ANIR_PLAN | VER: 5.0 | PROFILE: HYDROGEN]\n[BLIND_SPOTS: BS_01: zero steps]\n', 'utf8');
+    const zeroStepCplan51 = srv51.handleToolCall('planning_cplan', {
+      workspace_path: wsCcplan51,
+      feature: 'Zero Step Rejection Test',
+      plan_path: zeroStepPlan51,
+      bypass_model_gate: true
+    });
+    assert.strictEqual(zeroStepCplan51.isError, true, '0-step blueprint must be rejected by planning_cplan');
+    assert.ok(zeroStepCplan51.content[0].text.includes('BLOCKED_BY_EMPTY_PLAN'), `Expected BLOCKED_BY_EMPTY_PLAN, got: ${zeroStepCplan51.content[0].text}`);
+
+    const v4AutoPlan51 = path.join(wsCcplan51, 'v4_auto51.md');
+    fs.writeFileSync(v4AutoPlan51, [
+      '[ANIR_PLAN | VER: 4.0 | PROFILE: HYDROGEN | GROUNDING: VERIFIED]',
+      '[BLIND_SPOTS: BS_01: verify auto_ccplan runs for v4.0]',
+      '[STEP_1 | MODEL: HYDROGEN_HIGH | TITLE: V4 Auto CCPLAN Check]',
+      '[OP_1.1: EDIT src/mod51.js #L1-L2 | ANCHOR: "const m51 = 1;" | SPEC: bump]',
+      '[VERIFY_1: node --check src/mod51.js]'
+    ].join('\n'), 'utf8');
+    const v4AutoRes51 = srv51.handleToolCall('planning_cplan', {
+      workspace_path: wsCcplan51,
+      feature: 'V4 Auto CCPLAN Promotion',
+      plan_path: v4AutoPlan51,
+      bypass_model_gate: true
+    });
+    assert.ok(!v4AutoRes51.isError && v4AutoRes51.content[0].text.includes('CCPLAN_PASSED'), `VER: 4.0 blueprint with auto_ccplan default must auto-promote to CCPLAN_PASSED (got: ${v4AutoRes51.content[0].text})`);
+
+    // (5) DEF-C5: db_error_log fast-path enforces retired/wrong-model gate
+    fs.mkdirSync(wsDbHotfix51, { recursive: true });
+    fs.writeFileSync(path.join(wsDbHotfix51, 'fix.sql'), '-- sql\n', 'utf8');
+    const txRetiredSql51 = path.join(wsDbHotfix51, 'tx_retired.jsonl');
+    fs.writeFileSync(txRetiredSql51, [
+      JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Claude Sonnet 4 (Thinking).\nSqlException (0x80131904): Msg 207, Level 16, State 1, Invalid column name.' })
+    ].join('\n') + '\n', 'utf8');
+    const dbRetiredBlock51 = srv51.handleToolCall('planning_approve_execution', {
+      fast_path: 'db_error_log',
+      target_files: ['fix.sql'],
+      transcript_path: txRetiredSql51,
+      workspace_path: wsDbHotfix51
+    });
+    assert.strictEqual(dbRetiredBlock51.isError, true, 'db_error_log with retired Claude Sonnet 4 must be blocked');
+    assert.ok(dbRetiredBlock51.content[0].text.includes('BLOCKED_BY_RETIRED_OR_WEAK_MODEL'), `Expected BLOCKED_BY_RETIRED_OR_WEAK_MODEL for db_error_log, got: ${dbRetiredBlock51.content[0].text}`);
+
+    // (6) Markdown !NONASCII exemption for workspace_defaults vs explicit step-level [HYGIENE_1] !NONASCII & isolated Gate 47 @sym parity
+    fs.mkdirSync(path.join(wsMdEmoji51, 'docs'), { recursive: true });
+    fs.writeFileSync(path.join(wsMdEmoji51, 'README.md'), '# \u{1F4BC} Fleet Overview\nClean ASCII body.\n', 'utf8');
+    fs.writeFileSync(path.join(wsMdEmoji51, 'ok51.js'), 'const ok51 = 1;\nmodule.exports = { ok51 };\n', 'utf8');
+    pgDb51.upsertWorkspaceDefaultsInSqlite(wsMdEmoji51, { hygiene: '!BOM | !EMDASH | !NONASCII' }, { dbPath: tmpDb51 });
+    const planMdEmoji51 = path.join(wsMdEmoji51, 'plan_md_emoji51.md');
+    fs.writeFileSync(planMdEmoji51, [
+      '[ANIR_PLAN | VER: 5.0 | PROFILE: HYDROGEN | GROUNDING: EXEMPT]',
+      '[BLIND_SPOTS: BS_01: Keep emoji in README.md while enforcing !NONASCII on JS via workspace_defaults]',
+      '[STEP_1 | MODEL: HYDROGEN_HIGH | TITLE: Update README and JS]',
+      '[OP_1.1: EDIT README.md #L1-L2 | ANCHOR: "Fleet Overview" | SPEC: Preserve UTF-8 emoji heading]',
+      '[OP_1.2: EDIT ok51.js #L1-L2 | ANCHOR: "const ok51 = 1;" | SPEC: Keep JS ASCII]',
+      '[VERIFY_1: node --check ok51.js]'
+    ].join('\n'), 'utf8');
+    const cplanMd51 = srv51.handleToolCall('planning_cplan', {
+      workspace_path: wsMdEmoji51,
+      feature: 'Markdown Emoji Workspace Defaults Check',
+      plan_path: planMdEmoji51,
+      bypass_model_gate: true
+    });
+    assert.ok(!cplanMd51.isError && cplanMd51.content[0].text.includes('CCPLAN_PASSED'), `Markdown emoji cplan must pass: ${cplanMd51.content[0].text}`);
+    const unlockMd51 = srv51.handleToolCall('planning_approve_execution', {
+      workspace_path: wsMdEmoji51,
+      developer_confirmation: 'sprint',
+      apply_compiled_patches: false,
+      bypass_model_gate: true
+    });
+    assert.ok(!unlockMd51.isError, `Markdown emoji unlock failed: ${unlockMd51.content[0].text}`);
+    const stepMdOk51 = srv51.handleToolCall('planning_step_complete', {
+      workspace_path: wsMdEmoji51,
+      step_number: 1,
+      step_summary: 'Completed Markdown emoji update without step-level !NONASCII',
+      auto_verify: true,
+      verify_tree_change: false,
+      skip_delta_check: true,
+      bypass_model_gate: true
+    });
+    assert.ok(!stepMdOk51.isError, `workspace_defaults !NONASCII must allow UTF-8 emoji in .md when step_hygiene lacks !NONASCII (got: ${stepMdOk51.content[0].text})`);
+
+    fs.mkdirSync(path.join(wsStrictMd51, 'docs'), { recursive: true });
+    fs.writeFileSync(path.join(wsStrictMd51, 'docs', 'strict.md'), '# Strict Docs\ncaf\u00E9\n', 'utf8');
+    const planStrictMd51 = path.join(wsStrictMd51, 'plan_strict_md51.md');
+    fs.writeFileSync(planStrictMd51, [
+      '[ANIR_PLAN | VER: 5.0 | PROFILE: HYDROGEN | GROUNDING: EXEMPT]',
+      '[BLIND_SPOTS: BS_01: Explicit step-level !NONASCII on Markdown file must still block]',
+      '[STEP_1 | MODEL: HYDROGEN_HIGH | TITLE: Enforce strict ASCII on docs/strict.md]',
+      '[OP_1.1: EDIT docs/strict.md #L1-L2 | ANCHOR: "# Strict Docs" | SPEC: Strict ASCII doc]',
+      '[HYGIENE_1: file=docs/strict.md | !NONASCII]',
+      '[VERIFY_1: node -e "process.exit(0)"]'
+    ].join('\n'), 'utf8');
+    const cplanStrict51 = srv51.handleToolCall('planning_cplan', {
+      workspace_path: wsStrictMd51,
+      feature: 'Strict Markdown Step Hygiene Check',
+      plan_path: planStrictMd51,
+      bypass_model_gate: true
+    });
+    assert.ok(!cplanStrict51.isError && cplanStrict51.content[0].text.includes('CCPLAN_PASSED'), `Strict Markdown cplan must pass: ${cplanStrict51.content[0].text}`);
+    const unlockStrict51 = srv51.handleToolCall('planning_approve_execution', {
+      workspace_path: wsStrictMd51,
+      developer_confirmation: 'sprint',
+      apply_compiled_patches: false,
+      bypass_model_gate: true
+    });
+    assert.ok(!unlockStrict51.isError, `Strict Markdown unlock failed: ${unlockStrict51.content[0].text}`);
+    const stepStrictFail51 = srv51.handleToolCall('planning_step_complete', {
+      workspace_path: wsStrictMd51,
+      step_number: 1,
+      step_summary: 'Attempt strict Markdown completion with non-ASCII byte',
+      auto_verify: true,
+      verify_tree_change: false,
+      skip_delta_check: true,
+      bypass_model_gate: true
+    });
+    assert.strictEqual(stepStrictFail51.isError, true, 'Explicit step-level [HYGIENE_1: file=docs/strict.md | !NONASCII] must block non-ASCII in Markdown');
+    assert.ok(/BLOCKED_BY_(?:AUTO_VERIFY_)?HYGIENE/.test(stepStrictFail51.content[0].text), `Expected hygiene block for explicit Markdown !NONASCII, got: ${stepStrictFail51.content[0].text}`);
+
+    fs.mkdirSync(isoPgDir51, { recursive: true });
+    fs.mkdirSync(isoHome51, { recursive: true });
+    for (const copyRel of [...RUNTIME_FILES, 'package.json', 'verify.js']) {
+      fs.copyFileSync(path.join(__dirname, copyRel), path.join(isoPgDir51, copyRel));
+    }
+    const isoGate47 = cp.spawnSync(process.execPath, [path.join(isoPgDir51, 'verify.js'), '--gate', '47'], {
+      cwd: isoPgDir51,
+      encoding: 'utf8',
+      windowsHide: true,
+      env: {
+        ...process.env,
+        HOME: isoHome51,
+        USERPROFILE: isoHome51,
+        PLANNING_GUARD_HOME_DIR: isoHome51,
+        PLANNING_GUARD_PLANS_DB: path.join(tmpBase51, 'iso_plans47.db')
+      }
+    });
+    assert.strictEqual(isoGate47.status, 0, `Isolated non-trunk Gate 47 must exit 0 (stderr: ${isoGate47.stderr}\nstdout: ${isoGate47.stdout})`);
+    assert.ok(isoGate47.stdout.includes('TOTAL GATES: 1 | PASSED: 1'), `Isolated non-trunk Gate 47 must pass 1/1 (got: ${isoGate47.stdout})`);
+
+    const g51Elapsed = Date.now() - g51Start;
+    results.push({ name: g51Name, status: 'PASSED', elapsed: g51Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${g51Name}... PASSED [OK] (${g51Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const g51Elapsed = Date.now() - g51Start;
+    results.push({ name: g51Name, status: 'FAILED', elapsed: g51Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${g51Name}... FAILED [ERR] (${g51Elapsed}ms): ${err.message}`);
+  } finally {
+    try { pgDb51.closeAllPlansDbs(); } catch (cErr51) { void cErr51; }
+    if (prevPlansDb51 === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+    else process.env.PLANNING_GUARD_PLANS_DB = prevPlansDb51;
+    if (prevSqliteOnly51 === undefined) delete process.env.PLANNING_GUARD_SQLITE_ONLY;
+    else process.env.PLANNING_GUARD_SQLITE_ONLY = prevSqliteOnly51;
+    try {
+      if (prevReceipts51 && fs.existsSync(prevReceipts51)) {
+        const rs = JSON.parse(fs.readFileSync(prevReceipts51, 'utf8')) || {};
+        for (const wDir of [wsCold51, wsScope51, wsCcplan51, wsDbHotfix51, wsMdEmoji51, wsStrictMd51]) {
+          delete rs[path.resolve(wDir).toLowerCase().replace(/\\/g, '/')];
+        }
+        fs.writeFileSync(prevReceipts51, JSON.stringify(rs, null, 2), 'utf8');
+      }
+    } catch (recErr51) { void recErr51; }
+    for (const wDir of [wsCold51, wsScope51, wsCcplan51, wsDbHotfix51, wsMdEmoji51, wsStrictMd51]) {
+      try { pgState51.invalidateTreeHashCache(wDir); } catch (invErr51) { void invErr51; }
+      try { srv51.clearWorkspaceBackups(wDir); } catch (bkErr51) { void bkErr51; }
+      try {
+        const sf = pgState51.resolveWorkspaceStateFile(wDir).filePath;
+        pgState51.workspaceCache.delete(sf);
+        if (fs.existsSync(sf)) fs.unlinkSync(sf);
+      } catch (sfErr51) { void sfErr51; }
+      try {
+        const mf = srv51.getSprintManifestPath(wDir);
+        if (mf && fs.existsSync(mf)) fs.unlinkSync(mf);
+      } catch (mfErr51) { void mfErr51; }
+    }
+    try { if (fs.existsSync(tmpBase51)) fs.rmSync(tmpBase51, { recursive: true, force: true }); } catch (rmErr51) { void rmErr51; }
+  }
+  }
+
+  // Gate 52: 1.52 RFC-001/002/003/004 Audit Remediation (P1-3, P2-2, P2-6, P3-2, P3-3)
+  if (shouldRunGate('1.52')) {
+  total++;
+  const g52Start = Date.now();
+  const g52Name = '1.52 Audit Remediation: Spaced OP Paths, Empty Tradeoffs, Agent Approval, Sub-Action Guard, JSONL Telemetry & Scoped Teardown';
+  const os52 = require('node:os');
+  const srv52 = require(SERVER_PATH);
+  const pgState52 = require(path.join(__dirname, 'pg_state.js'));
+  const pgDb52 = require(path.join(__dirname, 'pg_db.js'));
+  const pgTel52 = require(path.join(__dirname, 'pg_telemetry.js'));
+  const tmpBase52 = fs.mkdtempSync(path.join(os52.tmpdir(), 'pg_g52_'));
+  const tmpDb52 = path.join(tmpBase52, 'plans52.db');
+  const ws52 = path.join(tmpBase52, 'ws_52');
+  const prevPlansDb52 = process.env.PLANNING_GUARD_PLANS_DB;
+  const prevSqliteOnly52 = process.env.PLANNING_GUARD_SQLITE_ONLY;
+  process.env.PLANNING_GUARD_PLANS_DB = tmpDb52;
+  process.env.PLANNING_GUARD_SQLITE_ONLY = '1';
+  try {
+    fs.mkdirSync(ws52, { recursive: true });
+
+    // 1. P2-2: extractStepTargetRelPaths handles whitespace around colons in [OP_1.1: EDIT: module.js]
+    const rels52 = pgState52.extractStepTargetRelPaths([
+      '[OP_1.1: EDIT: module.js]',
+      '[OP_1.2: WRITE : sub/new_file.js #L1-10]'
+    ], [], 1);
+    assert.deepStrictEqual(rels52, ['module.js', 'sub/new_file.js'], `Expected spaced OP target paths, got: ${JSON.stringify(rels52)}`);
+
+    // 2. P3-2a: planning_propose_tradeoffs rejects empty approaches and missing feature
+    const emptyApp52 = srv52.handleToolCall('planning_propose_tradeoffs', {
+      workspace_path: ws52,
+      feature: 'ValidFeature52',
+      candidate_approaches: []
+    });
+    assert.strictEqual(emptyApp52.isError, true, 'Empty candidate_approaches must return isError:true');
+    assert.ok(emptyApp52.content[0].text.includes('BLOCKED_BY_EMPTY_TRADEOFFS'), `Expected BLOCKED_BY_EMPTY_TRADEOFFS, got: ${emptyApp52.content[0].text}`);
+
+    const emptyFeat52 = srv52.handleToolCall('planning_propose_tradeoffs', {
+      workspace_path: ws52,
+      candidate_approaches: [{ name: 'A', pros: ['p'], cons: ['c'] }]
+    });
+    assert.strictEqual(emptyFeat52.isError, true, 'Missing feature must return isError:true');
+    assert.ok(emptyFeat52.content[0].text.includes('BLOCKED_BY_EMPTY_TRADEOFFS'));
+
+    // 3. P3-2b: planning_request_approval allows concise internal agent steps while blocking user delegation
+    const okApp52 = srv52.handleToolCall('planning_request_approval', {
+      workspace_path: ws52,
+      action_plan: ['Edit mod.js', 'Run node test_mod.js']
+    });
+    assert.ok(!okApp52.isError, `Concise internal agent step "Run node test_mod.js" must not false-positive: ${JSON.stringify(okApp52)}`);
+
+    const badApp52 = srv52.handleToolCall('planning_request_approval', {
+      workspace_path: ws52,
+      action_plan: ['In PowerShell, run `svn status`']
+    });
+    assert.strictEqual(badApp52.isError, true, 'User-directed shell delegation must remain blocked');
+    assert.ok(badApp52.content[0].text.includes('BLOCKED_BY_ANTI_DELEGATION_MANDATE'));
+
+    // 4. P3-3a: handleArchive rejects unsupported sub_action on baseline & invariant
+    const badBase52 = srv52.handleToolCall('planning_archive', { action: 'baseline', sub_action: 'bogus_sub', workspace_path: ws52 });
+    assert.strictEqual(badBase52.isError, true, 'Unsupported baseline sub_action must error');
+    assert.ok(badBase52.content[0].text.includes('INVALID_SUB_ACTION'));
+
+    const badInv52 = srv52.handleToolCall('planning_archive', { action: 'invariant', sub_action: 'bogus_inv', workspace_path: ws52 });
+    assert.strictEqual(badInv52.isError, true, 'Unsupported invariant sub_action must error');
+    assert.ok(badInv52.content[0].text.includes('INVALID_SUB_ACTION'));
+
+    // 5. P3-3b: scanModelSelectionInChunk trims JSONL quote boundary cleanly
+    const jsonlChunk52 = JSON.stringify({
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh).'
+    });
+    const parsedModel52 = pgTel52.scanModelSelectionInChunk(jsonlChunk52);
+    assert.strictEqual(parsedModel52, 'Gemini 4 Hydrogen (XHigh)', `Expected clean model label without JSONL quote bleed, got: ${parsedModel52}`);
+
+    // 6. P2-6 & P1-3: install.js purges legacy state.json with [1/6]..[6/6], uninstall.js & template scope strictly to serverDir with zero pgrep
+    const instSrc52 = fs.readFileSync(path.join(__dirname, 'install.js'), 'utf8');
+    const uninstSrc52 = fs.readFileSync(path.join(__dirname, 'uninstall.js'), 'utf8');
+    const tplUninstPath52 = path.join(__dirname, '..', '_template', 'uninstall.js');
+    for (let stepIdx = 1; stepIdx <= 6; stepIdx++) {
+      assert.ok(instSrc52.includes(`[${stepIdx}/6]`), `install.js must contain step banner [${stepIdx}/6]`);
+    }
+    assert.ok(!instSrc52.includes('[1/4]') && !instSrc52.includes('[3/4]') && !instSrc52.includes('[1/5]') && !instSrc52.includes('[5/5]'), 'install.js step numbering must use [1/6]..[6/6] without stale [1/4], [3/4], or [1/5]..[5/5] banners');
+    assert.ok(instSrc52.includes("'state.json'") && !instSrc52.includes('Initialise state.json'), 'install.js must purge legacy state.json instead of creating it');
+    const uninstTargets52 = [['planning-guard/uninstall.js', uninstSrc52]];
+    if (fs.existsSync(tplUninstPath52)) {
+      uninstTargets52.push(['_template/uninstall.js', fs.readFileSync(tplUninstPath52, 'utf8')]);
+    }
+    for (const [label, src] of uninstTargets52) {
+      assert.ok(!/\bpgrep\b/.test(src), `${label} must have zero pgrep references`);
+      assert.ok(!src.includes('cmdLine.includes(serverName.toLowerCase())'), `${label} must not match broad serverName`);
+      assert.ok(src.includes('isTargetDaemonCmd(cmdLine, targetServerDir)'), `${label} must scope teardown audit to targetServerDir`);
+    }
+
+    // 7. P2-2a: Destructive command firewall & bullet-prefixed [VERIFY_k]/[VERIFY] directives in pg_verifier.js
+    const pgVerifier52 = require(path.join(__dirname, 'pg_verifier.js'));
+    for (const dangerousCmd of [
+      'rm -rf /tmp/bad',
+      'Remove-Item -Path C:\\Temp\\x -Recurse -Force',
+      'del /s /q C:\\Temp\\x',
+      'sqlcmd -Q "DROP TABLE dbo.Samples"',
+      'sqlcmd -Q "DROP DATABASE prod_db"',
+      'sqlcmd -Q "TRUNCATE TABLE dbo.Samples"'
+    ]) {
+      const safeRes52 = pgVerifier52.validateVerifyCmdSafe(dangerousCmd, 1);
+      assert.strictEqual(safeRes52.ok, false, `validateVerifyCmdSafe must block destructive command: ${dangerousCmd}`);
+      assert.ok(safeRes52.errors.some(e => e.includes('BLOCKED_BY_UNSAFE_VERIFY_CMD')), `Expected BLOCKED_BY_UNSAFE_VERIFY_CMD for ${dangerousCmd}`);
+    }
+    const bulletWs52 = path.join(tmpBase52, 'ws_bullet_52');
+    fs.mkdirSync(path.join(bulletWs52, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(bulletWs52, 'src', 'app52.js'), 'const a = 1;\n', 'utf8');
+    const bulletMd52 = [
+      '[ANIR_PLAN | VER: 4.2 | PROFILE: HYDROGEN]',
+      '[STEP_1 | MODEL: HYDROGEN_HIGH | TITLE: Bullet verify check]',
+      '[OP_1.1: EDIT src/app52.js #L1-L1 | ANCHOR: "a = 1" | SPEC: Bump a]',
+      '- [VERIFY_1: rm -rf ./tmp_evil]',
+      '* [VERIFY: del /s /q ./tmp_evil]'
+    ].join('\n');
+    const bulletVer52 = pgVerifier52.verifyBlueprintDeterministic(bulletMd52, bulletWs52);
+    assert.strictEqual(bulletVer52.ok, false, 'Bullet-prefixed destructive verify directives must fail verifyBlueprintDeterministic');
+    assert.ok(bulletVer52.blockers.some(b => b.includes('BLOCKED_BY_UNSAFE_VERIFY_CMD')), `Expected BLOCKED_BY_UNSAFE_VERIFY_CMD blocker, got: ${JSON.stringify(bulletVer52.blockers)}`);
+
+    // 8. P2-2b: Failed auto_ccplan suppresses "Stage 1 blueprint verified" switchBanner in planning_cplan
+    const badPlanPath52 = path.join(tmpBase52, 'bad_plan52.md');
+    fs.writeFileSync(badPlanPath52, bulletMd52, 'utf8');
+    const badCplanRes52 = srv52.handleToolCall('planning_cplan', {
+      workspace_path: bulletWs52,
+      feature: 'Failed AutoCCPlan Banner 52',
+      plan_path: badPlanPath52,
+      auto_ccplan: true
+    });
+    assert.ok(badCplanRes52 && !badCplanRes52.isError, 'planning_cplan should record disk plan while keeping workflow unpromoted');
+    assert.strictEqual(badCplanRes52.content[0].text.includes('Stage 1 blueprint verified'), false, `Failed auto_ccplan must not emit Stage 1 blueprint verified: ${badCplanRes52.content[0].text}`);
+    assert.ok(badCplanRes52.content[0].text.includes('FAILED deterministic verification'), `Expected remediation banner on failed auto_ccplan: ${badCplanRes52.content[0].text}`);
+
+    // 9. P2-4: Non-VCS (working_tree_hash === 'untracked') detects target file modified after receipt.timestamp + 250ms
+    const nonVcsWs52 = path.join(tmpBase52, 'ws_nonvcs_52');
+    fs.mkdirSync(path.join(nonVcsWs52, 'src'), { recursive: true });
+    const nonVcsMod52 = path.join(nonVcsWs52, 'src', 'mod52.js');
+    fs.writeFileSync(nonVcsMod52, 'const v52 = 1;\n', 'utf8');
+    const nonVcsPlanPath52 = path.join(tmpBase52, 'nonvcs_plan52.md');
+    fs.writeFileSync(nonVcsPlanPath52, [
+      '[ANIR_PLAN | VER: 4.2 | PROFILE: HYDROGEN]',
+      '[STEP_1 | MODEL: HYDROGEN_HIGH | TITLE: Non-VCS target edit]',
+      '[OP_1.1: EDIT src/mod52.js #L1-L1 | ANCHOR: "v52 = 1" | SPEC: Bump v52 to 2]',
+      '[VERIFY_1: node --check src/mod52.js]'
+    ].join('\n'), 'utf8');
+    const nvCplan52 = srv52.handleToolCall('planning_cplan', {
+      workspace_path: nonVcsWs52,
+      feature: 'Non-VCS Stale Receipt 52',
+      plan_path: nonVcsPlanPath52,
+      auto_ccplan: true
+    });
+    assert.ok(!nvCplan52.isError && nvCplan52.content[0].text.includes('CCPLAN_PASSED'), `Expected non-VCS cplan CCPLAN_PASSED: ${nvCplan52.content[0].text}`);
+    const nvApprove52 = srv52.handleToolCall('planning_approve_execution', {
+      workspace_path: nonVcsWs52,
+      developer_confirmation: 'go',
+      bypass_model_gate: true
+    });
+    assert.ok(!nvApprove52.isError, `planning_approve_execution must succeed: ${nvApprove52.content[0].text}`);
+
+    const recTs52 = new Date().toISOString();
+    const nvWsKey52 = path.resolve(nonVcsWs52).toLowerCase().replace(/\\/g, '/');
+    const nvSig52 = pgState52.computeReceiptSignature(nvWsKey52, 'untracked', 'VERIFIED_PASS', 0, 2, 0, 'node test52.js', [], recTs52);
+    const nvRecIns52 = pgDb52.recordReceiptInSqlite(nonVcsWs52, {
+      step_num: 1,
+      status: 'VERIFIED_PASS',
+      command: 'node test52.js',
+      passed_count: 2,
+      failed_count: 0,
+      working_tree_hash: 'untracked',
+      timestamp: recTs52,
+      receipt_sig: nvSig52
+    }, { dbPath: tmpDb52 });
+    assert.strictEqual(nvRecIns52.ok, true, 'recordReceiptInSqlite for non-VCS stale check must succeed');
+
+    fs.writeFileSync(nonVcsMod52, 'const v52 = 2;\n', 'utf8');
+    const futureSec52 = (Date.now() + 5000) / 1000;
+    fs.utimesSync(nonVcsMod52, futureSec52, futureSec52);
+
+    const staleStepRes52 = srv52.handleToolCall('planning_step_complete', {
+      workspace_path: nonVcsWs52,
+      step_number: 1,
+      summary: 'All tests passed after edit',
+      require_verified_receipt: true,
+      auto_verify: false,
+      bypass_model_gate: true
+    });
+    assert.strictEqual(staleStepRes52.isError, true, 'Post-receipt target edit in non-VCS workspace must fail with stale execution receipt');
+    assert.ok(staleStepRes52.content[0].text.includes('BLOCKED_BY_STALE_EXECUTION_RECEIPT'), `Expected BLOCKED_BY_STALE_EXECUTION_RECEIPT, got: ${staleStepRes52.content[0].text}`);
+
+    const freshPastSec52 = (Date.now() - 2000) / 1000;
+    fs.utimesSync(nonVcsMod52, freshPastSec52, freshPastSec52);
+    const freshTs52 = new Date().toISOString();
+    const freshSig52 = pgState52.computeReceiptSignature(nvWsKey52, 'untracked', 'VERIFIED_PASS', 0, 2, 0, 'node test52.js', [], freshTs52);
+    pgDb52.recordReceiptInSqlite(nonVcsWs52, {
+      step_num: 1,
+      status: 'VERIFIED_PASS',
+      command: 'node test52.js',
+      passed_count: 2,
+      failed_count: 0,
+      working_tree_hash: 'untracked',
+      timestamp: freshTs52,
+      receipt_sig: freshSig52
+    }, { dbPath: tmpDb52 });
+    const freshStepRes52 = srv52.handleToolCall('planning_step_complete', {
+      workspace_path: nonVcsWs52,
+      step_number: 1,
+      summary: 'All tests passed after fresh run',
+      require_verified_receipt: true,
+      auto_verify: false,
+      bypass_model_gate: true
+    });
+    assert.ok(!freshStepRes52.isError, `Fresh non-VCS receipt must allow planning_step_complete: ${freshStepRes52.content[0].text}`);
+
+    const g52Elapsed = Date.now() - g52Start;
+    results.push({ name: g52Name, status: 'PASSED', elapsed: g52Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${g52Name}... PASSED [OK] (${g52Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const g52Elapsed = Date.now() - g52Start;
+    results.push({ name: g52Name, status: 'FAILED', elapsed: g52Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${g52Name}... FAILED [ERR] (${g52Elapsed}ms): ${err.message}`);
+  } finally {
+    try { pgDb52.closeAllPlansDbs(); } catch (cErr52) { void cErr52; }
+    if (prevPlansDb52 === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+    else process.env.PLANNING_GUARD_PLANS_DB = prevPlansDb52;
+    if (prevSqliteOnly52 === undefined) delete process.env.PLANNING_GUARD_SQLITE_ONLY;
+    else process.env.PLANNING_GUARD_SQLITE_ONLY = prevSqliteOnly52;
+    try {
+      const sf52 = pgState52.resolveWorkspaceStateFile(ws52).filePath;
+      pgState52.workspaceCache.delete(sf52);
+      if (fs.existsSync(sf52)) fs.unlinkSync(sf52);
+    } catch (sfErr52) { void sfErr52; }
+    try { if (fs.existsSync(tmpBase52)) fs.rmSync(tmpBase52, { recursive: true, force: true }); } catch (rmErr52) { void rmErr52; }
+  }
   }
 
   console.log('\n================================================================================');

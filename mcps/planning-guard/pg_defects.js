@@ -1,5 +1,5 @@
 /**
- * planning-guard v5.0.0 - L1 Persistent Defect Ledger & Boot-Hash Stale-MCP Sentinel (pg_defects.js)
+ * planning-guard v5.3.0 - L1 Persistent Defect Ledger & Boot-Hash Stale-MCP Sentinel (pg_defects.js)
  * Architecture: Flat 8-File Acyclic DAG (L1: imports ./pg_state + Node builtins only)
  * Author: Tom Zafred (Biomed Systems Limited)
  */
@@ -21,6 +21,8 @@ const DEFAULT_RUNTIME_MODULES = Object.freeze([
 ]);
 
 const bootSnapshotCache = new Map();
+const stalenessResultCache = new Map();
+const STALENESS_RESULT_TTL_MS = 1000;
 
 function getDefectLedgerPath() {
   const override = process.env.PLANNING_GUARD_DEFECT_LEDGER;
@@ -158,9 +160,65 @@ function normaliseDefectInput(item, opts = {}) {
   return null;
 }
 
+let sqliteDefectBridge = null;
+
+function registerSqliteDefectBridge(bridge) {
+  sqliteDefectBridge = (bridge && typeof bridge === 'object') ? bridge : null;
+}
+
+function hasExplicitLedgerOverride(opts = {}) {
+  if (opts && opts.ledgerPath && String(opts.ledgerPath).trim()) return true;
+  const envOverride = process.env.PLANNING_GUARD_DEFECT_LEDGER;
+  return Boolean(envOverride && String(envOverride).trim());
+}
+
+function shouldUseSqliteDefectStore(opts = {}) {
+  if (hasExplicitLedgerOverride(opts)) return false;
+  if (!sqliteDefectBridge) return false;
+  return typeof pgState.isSqliteOnlyMode === 'function' && pgState.isSqliteOnlyMode();
+}
+
 function recordDefects(defects, opts = {}) {
-  const ledgerPath = opts.ledgerPath || getDefectLedgerPath();
   const list = Array.isArray(defects) ? defects : (defects ? [defects] : []);
+  if (shouldUseSqliteDefectStore(opts) && typeof sqliteDefectBridge.recordDefects === 'function') {
+    if (list.length === 0) {
+      return { recorded: 0, entries: [], totalOpen: listOpenDefects(opts).length };
+    }
+    const existingOpen = listOpenDefects(opts);
+    const openKeys = new Set();
+    for (const rec of existingOpen) {
+      if (rec && rec.status === 'OPEN') {
+        openKeys.add(`${rec.workspace_hash || 'global'}|${String(rec.summary || '').toLowerCase()}`);
+      }
+    }
+    const toPersist = [];
+    for (const rawItem of list) {
+      const entry = normaliseDefectInput(rawItem, opts);
+      if (!entry) continue;
+      const key = `${entry.workspace_hash}|${entry.summary.toLowerCase()}`;
+      if (openKeys.has(key)) continue;
+      openKeys.add(key);
+      toPersist.push(entry);
+    }
+    if (toPersist.length > 0) {
+      const grouped = new Map();
+      for (const entry of toPersist) {
+        const wsKey = entry.workspace_root || opts.workspaceRoot || 'global';
+        if (!grouped.has(wsKey)) grouped.set(wsKey, []);
+        grouped.get(wsKey).push(entry);
+      }
+      for (const [wsRoot, groupEntries] of grouped.entries()) {
+        sqliteDefectBridge.recordDefects(wsRoot, groupEntries, opts);
+      }
+    }
+    const openAfter = listOpenDefects(opts);
+    return {
+      recorded: toPersist.length,
+      entries: toPersist,
+      totalOpen: openAfter.length
+    };
+  }
+  const ledgerPath = opts.ledgerPath || getDefectLedgerPath();
   if (!ledgerPath || list.length === 0) {
     return { recorded: 0, entries: [], totalOpen: listOpenDefects(opts).length };
   }
@@ -194,6 +252,9 @@ function recordDefects(defects, opts = {}) {
 }
 
 function listOpenDefects(opts = {}) {
+  if (shouldUseSqliteDefectStore(opts) && typeof sqliteDefectBridge.listOpenDefects === 'function') {
+    return sqliteDefectBridge.listOpenDefects(opts);
+  }
   const ledgerPath = opts.ledgerPath || getDefectLedgerPath();
   const records = readAllDefectRecords(ledgerPath);
   const filterWsHash = opts.workspaceHash || (opts.workspaceRoot ? computeWorkspaceHash(opts.workspaceRoot) : null);
@@ -207,8 +268,18 @@ function listOpenDefects(opts = {}) {
 }
 
 function resolveDefect(defectId, opts = {}) {
-  const ledgerPath = opts.ledgerPath || getDefectLedgerPath();
   const cleanId = String(defectId || '').trim();
+  if (shouldUseSqliteDefectStore(opts) && typeof sqliteDefectBridge.resolveDefect === 'function') {
+    if (!cleanId) return { resolved: false, id: cleanId, reason: 'MISSING_ID' };
+    const sqlRes = sqliteDefectBridge.resolveDefect(cleanId, opts);
+    return {
+      resolved: Boolean(sqlRes && sqlRes.resolved),
+      id: cleanId,
+      alreadyResolved: Boolean(sqlRes && sqlRes.alreadyResolved),
+      ...(sqlRes && sqlRes.reason ? { reason: sqlRes.reason } : {})
+    };
+  }
+  const ledgerPath = opts.ledgerPath || getDefectLedgerPath();
   if (!ledgerPath || !cleanId) {
     return { resolved: false, id: cleanId, reason: 'MISSING_ID_OR_LEDGER' };
   }
@@ -233,6 +304,10 @@ function resolveDefect(defectId, opts = {}) {
 }
 
 function resolveDefectsByWorkspace(workspaceRoot, resolution = 'XPLAN_PASS', opts = {}) {
+  if (shouldUseSqliteDefectStore(opts) && typeof sqliteDefectBridge.resolveDefectsByWorkspace === 'function') {
+    if (!workspaceRoot) return { resolvedCount: 0, ids: [] };
+    return sqliteDefectBridge.resolveDefectsByWorkspace(workspaceRoot, resolution, opts);
+  }
   const ledgerPath = opts.ledgerPath || getDefectLedgerPath();
   if (!ledgerPath || !workspaceRoot) {
     return { resolvedCount: 0, ids: [] };
@@ -304,6 +379,16 @@ function getBootSnapshot(baseDir, moduleFiles) {
 
 function checkMcpProcessStaleness(moduleFiles = DEFAULT_RUNTIME_MODULES, baseDir = __dirname) {
   const files = Array.isArray(moduleFiles) && moduleFiles.length > 0 ? moduleFiles : DEFAULT_RUNTIME_MODULES;
+  const cacheKey = `${path.resolve(baseDir)}|${files.join(',')}`;
+  const now = Date.now();
+  const cached = stalenessResultCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return {
+      stale: cached.result.stale,
+      driftedFiles: cached.result.driftedFiles.slice(),
+      checkedCount: cached.result.checkedCount
+    };
+  }
   const snap = getBootSnapshot(baseDir, files);
   const driftedFiles = [];
   for (const rel of files) {
@@ -328,15 +413,27 @@ function checkMcpProcessStaleness(moduleFiles = DEFAULT_RUNTIME_MODULES, baseDir
       }
     }
   }
-  return {
+  const result = {
     stale: driftedFiles.length > 0,
     driftedFiles,
     checkedCount: files.length
   };
+  stalenessResultCache.set(cacheKey, {
+    expiresAt: now + STALENESS_RESULT_TTL_MS,
+    result: {
+      stale: result.stale,
+      driftedFiles: result.driftedFiles.slice(),
+      checkedCount: result.checkedCount
+    }
+  });
+  return result;
 }
 
-function resetStalenessCache() {
-  bootSnapshotCache.clear();
+function resetStalenessCache(opts = {}) {
+  stalenessResultCache.clear();
+  if (opts && opts.resetBootSnapshot === true) {
+    bootSnapshotCache.clear();
+  }
 }
 
 // Capture boot baseline eagerly for live runtime directory
@@ -346,6 +443,7 @@ module.exports = {
   DEFAULT_RUNTIME_MODULES,
   getDefectLedgerPath,
   computeWorkspaceHash,
+  registerSqliteDefectBridge,
   recordDefects,
   listOpenDefects,
   resolveDefect,

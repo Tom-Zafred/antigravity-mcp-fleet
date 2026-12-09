@@ -14,10 +14,20 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const readline = require('node:readline');
-const { execSync } = require('node:child_process');
+const { execSync, execFileSync } = require('node:child_process');
 
 const SERVER_NAME = 'planning-guard';
 const FRIENDLY_NAME = 'Planning Guard';
+
+function isTargetDaemonCmd(cmdLine, serverDir) {
+  if (!cmdLine || !serverDir) return false;
+  const normCmd = String(cmdLine).replace(/\\/g, '/').toLowerCase();
+  const normDir = path.normalize(String(serverDir)).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  if (!normDir) return false;
+  if (normCmd.includes('install.js') || normCmd.includes('uninstall.js') || normCmd.includes('verify.js')) return false;
+  if (normCmd.includes('--version') || normCmd.includes('--status')) return false;
+  return normCmd.includes(`${normDir}/server.js`);
+}
 
 function askConfirmation(question, defaultYes = false) {
   return new Promise((resolve) => {
@@ -25,6 +35,9 @@ function askConfirmation(question, defaultYes = false) {
     let cleanup = () => {};
 
     if (!process.stdin.isTTY) {
+      if (process.env.AGY_FORCE_CONIN !== '1') {
+        return resolve(false);
+      }
       try {
         const ttyPath = process.platform === 'win32' ? '\\\\.\\CONIN$' : '/dev/tty';
         const fd = fs.openSync(ttyPath, 'r');
@@ -80,17 +93,13 @@ function terminateTargetProcesses(serverName, serverDir) {
 
           if (pid === process.pid) continue;
 
-          const isTarget = (cmdLine.includes(serverName.toLowerCase()) ||
-            (serverDir && cmdLine.includes(serverDir.toLowerCase()))) &&
-            cmdLine.includes('server.js') && !cmdLine.includes('--version') && !cmdLine.includes('--status');
-
-          if (isTarget) {
-            console.log(`  • Found active daemon process: PID ${pid}`);
+          if (isTargetDaemonCmd(cmdLine, serverDir)) {
+            console.log(`  \u2022 Found active daemon process: PID ${pid}`);
             try { process.kill(pid, 'SIGTERM'); } catch (_) {}
             try {
               execSync(`taskkill /F /PID ${pid}`, { stdio: 'ignore' });
               killedPids.push(pid);
-              console.log(`  ✓ Successfully terminated PID ${pid}`);
+              console.log(`  \u2713 Successfully terminated PID ${pid}`);
             } catch (_) {
               killedPids.push(pid);
             }
@@ -100,27 +109,27 @@ function terminateTargetProcesses(serverName, serverDir) {
     } catch (_) {}
   } else {
     try {
-      const pgrep = execSync(`pgrep -f "${serverName}"`, { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] });
-      const pids = pgrep.split(/\s+/).map(p => parseInt(p.trim(), 10)).filter(Boolean);
-      for (const pid of pids) {
-        if (pid === process.pid) continue;
-        console.log(`  • Found active daemon process: PID ${pid}`);
+      const psOut = execFileSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] });
+      for (const line of psOut.split(/\r?\n/)) {
+        const m = line.trim().match(/^(\d+)\s+(.+)$/);
+        if (!m) continue;
+        const pid = parseInt(m[1], 10);
+        const cmdLine = m[2];
+        if (!pid || pid === process.pid || !isTargetDaemonCmd(cmdLine, serverDir)) continue;
+        console.log(`  \u2022 Found active daemon process: PID ${pid}`);
         try {
           process.kill(pid, 'SIGTERM');
-          setTimeout(() => {
-            try { process.kill(pid, 'SIGKILL'); } catch (_) {}
-          }, 500);
           killedPids.push(pid);
-          console.log(`  ✓ Dispatched termination to PID ${pid}`);
+          console.log(`  \u2713 Dispatched termination to PID ${pid}`);
         } catch (_) {}
       }
     } catch (_) {}
   }
 
   if (killedPids.length === 0) {
-    console.log('  ✓ Zero lingering daemon processes detected in memory.');
+    console.log('  \u2713 Zero lingering daemon processes detected in memory.');
   } else {
-    console.log(`  ✓ Terminated ${killedPids.length} active daemon process(es).`);
+    console.log(`  \u2713 Terminated ${killedPids.length} active daemon process(es).`);
   }
   return killedPids;
 }
@@ -135,12 +144,12 @@ function unregisterMcpServer(serverName, configPaths) {
         if (mcpConfig.mcpServers && mcpConfig.mcpServers[serverName]) {
           delete mcpConfig.mcpServers[serverName];
           fs.writeFileSync(cfgPath, JSON.stringify(mcpConfig, null, 2), 'utf8');
-          console.log(`  ✓ Removed '${serverName}' registration from ${cfgPath}`);
+          console.log(`  \u2713 Removed '${serverName}' registration from ${cfgPath}`);
         } else {
           console.log(`  - No registration found in ${cfgPath}`);
         }
       } catch (err) {
-        console.warn(`  ⚠️ Could not parse ${cfgPath}: ${err.message}`);
+        console.warn(`  \u26A0\uFE0F Could not parse ${cfgPath}: ${err.message}`);
       }
     }
   }
@@ -152,9 +161,9 @@ function purgeDirectories(dirsToPurge) {
     if (fs.existsSync(d.path)) {
       try {
         fs.rmSync(d.path, { recursive: true, force: true });
-        console.log(`  ✓ Removed ${d.name} (${d.path})`);
+        console.log(`  \u2713 Removed ${d.name} (${d.path})`);
       } catch (err) {
-        console.warn(`  ⚠️ Could not delete ${d.path}: ${err.message}`);
+        console.warn(`  \u26A0\uFE0F Could not delete ${d.path}: ${err.message}`);
       }
     } else {
       console.log(`  - No ${d.name} directory found.`);
@@ -175,10 +184,10 @@ function cleanGlobalRules(homeDir) {
         const regex = new RegExp(`\\n*${startTag}[\\s\\S]*?${endTag}\\n*`, 'g');
         content = content.replace(regex, '\n\n').trim() + '\n';
         fs.writeFileSync(geminiMdPath, content, 'utf8');
-        console.log('  ✓ Cleaned planning-guard invariants from ~/.gemini/GEMINI.md');
+        console.log('  \u2713 Cleaned planning-guard invariants from ~/.gemini/GEMINI.md');
       }
     } catch (err) {
-      console.warn(`  ⚠️ Could not clean ${geminiMdPath}: ${err.message}`);
+      console.warn(`  \u26A0\uFE0F Could not clean ${geminiMdPath}: ${err.message}`);
     } finally {
       if (wasReadOnly) try { fs.chmodSync(geminiMdPath, 0o444); } catch (_) {}
     }
@@ -206,13 +215,15 @@ function verifyTeardownLegeArtis(homeDir, serverName, dirsToCheck, configPaths) 
           stdio: ['pipe', 'pipe', 'ignore']
         });
       }
+      const targetServerDir = (Array.isArray(dirsToCheck) && dirsToCheck.find(d => d && d.path && path.basename(d.path) === serverName)?.path) ||
+        path.join(homeDir, '.gemini', 'mcp-servers', serverName);
       const lines = output.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
       for (const line of lines) {
         const match = line.match(/^[^,]*,(.*),(\d+)$/);
         if (match) {
           const cmdLine = match[1].toLowerCase();
           const pid = parseInt(match[2], 10);
-          if (pid !== process.pid && cmdLine.includes(serverName.toLowerCase()) && cmdLine.includes('server.js')) {
+          if (pid !== process.pid && isTargetDaemonCmd(cmdLine, targetServerDir)) {
             zombieProcessCount++;
           }
         }
@@ -222,7 +233,7 @@ function verifyTeardownLegeArtis(homeDir, serverName, dirsToCheck, configPaths) 
   auditReport.push({
     category: 'Process Lifecycle',
     target: 'Active In-Memory Daemons',
-    status: zombieProcessCount === 0 ? '✅ 0 Active Processes' : `❌ ${zombieProcessCount} Zombie Processes`,
+    status: zombieProcessCount === 0 ? '\u2705 0 Active Processes' : `\u274C ${zombieProcessCount} Zombie Processes`,
     passed: zombieProcessCount === 0
   });
   if (zombieProcessCount > 0) isClean = false;
@@ -236,7 +247,7 @@ function verifyTeardownLegeArtis(homeDir, serverName, dirsToCheck, configPaths) 
         auditReport.push({
           category: 'MCP Configuration',
           target: path.basename(path.dirname(cfg)) + '/' + path.basename(cfg),
-          status: hasKey ? '❌ Registered' : '✅ Deregistered',
+          status: hasKey ? '\u274C Registered' : '\u2705 Deregistered',
           passed: !hasKey
         });
         if (hasKey) isClean = false;
@@ -250,7 +261,7 @@ function verifyTeardownLegeArtis(homeDir, serverName, dirsToCheck, configPaths) 
     auditReport.push({
       category: 'Filesystem Tree',
       target: d.name,
-      status: exists ? '❌ Still Present' : '✅ Cleanly Purged',
+      status: exists ? '\u274C Still Present' : '\u2705 Cleanly Purged',
       passed: !exists
     });
     if (exists) isClean = false;
@@ -287,14 +298,14 @@ async function main() {
       false
     );
     if (!confirmed) {
-      console.log('\n❌ Uninstallation cancelled by operator. Zero files modified.\n');
+      console.log('\n\u274C Uninstallation cancelled by operator. Zero files modified.\n');
       return;
     }
   }
 
   const home = process.env.USERPROFILE || process.env.HOME || '';
   if (!home) {
-    console.error('❌ Error: Unable to resolve user home directory.');
+    console.error('\u274C Error: Unable to resolve user home directory.');
     process.exit(1);
   }
 
@@ -328,12 +339,12 @@ async function main() {
 
   if (isAuditClean) {
     console.log('================================================================');
-    console.log(`  🎉 LEGE ARTIS VERIFICATION PASSED: ${SERVER_NAME.toUpperCase()} UNINSTALLED!`);
+    console.log(`  \u{1F389} LEGE ARTIS VERIFICATION PASSED: ${SERVER_NAME.toUpperCase()} UNINSTALLED!`);
     console.log('================================================================\n');
     process.exit(0);
   } else {
     console.error('================================================================');
-    console.error('  ⚠️ POST-FLIGHT AUDIT FAILED: RESIDUAL ARTEFACTS DETECTED!   ');
+    console.error('  \u26A0\uFE0F POST-FLIGHT AUDIT FAILED: RESIDUAL ARTEFACTS DETECTED!   ');
     console.error('================================================================\n');
     process.exit(1);
   }
@@ -342,7 +353,7 @@ async function main() {
 const isDirectExecution = require.main === module || !require.main || module.id === '[stdin]';
 if (isDirectExecution) {
   main().catch((err) => {
-    console.error('\n❌ Teardown Fatal Error:', err.message);
+    console.error('\n\u274C Teardown Fatal Error:', err.message);
     process.exit(1);
   });
 }

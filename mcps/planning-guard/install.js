@@ -205,6 +205,9 @@ function askConfirmation(question, defaultYes = false) {
     let cleanup = () => {};
 
     if (!process.stdin.isTTY) {
+      if (process.env.AGY_FORCE_CONIN !== '1') {
+        return resolve(false);
+      }
       try {
         const ttyPath = process.platform === 'win32' ? '\\\\.\\CONIN$' : '/dev/tty';
         const fd = fs.openSync(ttyPath, 'r');
@@ -314,7 +317,7 @@ async function main() {
   const _corpMail = 'https://biobanking.co.uk/contact';
   if (!isForceYes) {
     console.log('================================================================');
-    console.log('           ⚖️ LEGAL NOTICE & WARRANTY DISCLAIMER');
+    console.log('           \u2696\uFE0F LEGAL NOTICE & WARRANTY DISCLAIMER');
     console.log('================================================================');
     console.log('Author: Tom Zafred | Research Sponsor: Biomed Systems Limited (UK)');
     console.log('Licence: MIT Open-Source Licence (OSI-Standard)');
@@ -335,21 +338,22 @@ async function main() {
       `This operation will:\n` +
       `  1. Provision ${FRIENDLY_NAME} directory in ~/.gemini/mcp-servers/${SERVER_NAME}.\n` +
       `  2. Deploy two-stage discussion/execution state machine and uninstaller.\n` +
-      `  3. Initialise state.json in STAGE_1_DISCUSSION mode.\n` +
+      `  3. Purge legacy state.json (SQLite plans.db v5 is canonical) and deploy invariants.\n` +
       `  4. Introspect 13 tool schemas in ~/.gemini/antigravity/mcp/${SERVER_NAME}.\n` +
-      `  5. Register ${SERVER_NAME} in ~/.gemini/antigravity/mcp_config.json.\n\n` +
+      `  5. Register ${SERVER_NAME} in ~/.gemini/antigravity/mcp_config.json.\n` +
+      `  6. Execute autonomous post-install verification harness (verify.js).\n\n` +
       `Do you accept the licence terms and wish to proceed with installation? [y/N]: `,
       false
     );
     if (!confirmed) {
-      console.log('\n❌ Installation cancelled by operator. Zero files modified.\n');
+      console.log('\n\u274C Installation cancelled by operator. Zero files modified.\n');
       return;
     }
   }
 
   const home = process.env.USERPROFILE || process.env.HOME || '';
   if (!home) {
-    console.error('❌ Error: Unable to resolve user home directory.');
+    console.error('\u274C Error: Unable to resolve user home directory.');
     process.exit(1);
   }
 
@@ -361,15 +365,15 @@ async function main() {
   ];
 
   // 1. Initialise Directories
-  console.log(`[1/4] Initialising ${FRIENDLY_NAME} directories...`);
+  console.log(`[1/6] Initialising ${FRIENDLY_NAME} directories...`);
   fs.mkdirSync(mcpServerDir, { recursive: true });
   fs.mkdirSync(toolSchemaDir, { recursive: true });
 
   // 2. Deploy Full 16-File Package & Purge Orphans (LB-2, LB-3, BS-15, BS-19 Zero-Downtime 8-File Hot-Reload)
-  console.log('[2/5] Deploying full 16-file package (with 8-file in-process hot-reload)...');
+  console.log('[2/6] Deploying full 16-file package (with 8-file in-process hot-reload)...');
   if (args.includes('--recycle-daemon')) {
     const killedPre = terminateTargetProcesses();
-    if (killedPre > 0) console.log(`  ✓ Terminated ${killedPre} stale in-memory ${SERVER_NAME} daemon(s)`);
+    if (killedPre > 0) console.log(`  \u2713 Terminated ${killedPre} stale in-memory ${SERVER_NAME} daemon(s)`);
   }
 
   const localCandidates = [__dirname, process.cwd()];
@@ -392,31 +396,19 @@ async function main() {
     }
   }
 
-  // BS-15: Copy local package.json or synthesise v5.1.0 manifest (zero remote 404 risk)
+  // BS-15: Copy local package.json or synthesise v5.3.0 manifest (zero remote 404 risk)
   const localPkg = localCandidates.map(d => path.join(d, 'package.json')).find(p => fs.existsSync(p));
   const pkgContent = localPkg
     ? fs.readFileSync(localPkg, 'utf8')
-    : JSON.stringify({ name: SERVER_NAME, version: '5.1.0', description: 'Two-Stage Planning Gate, SQLite Relational Plan Engine (plans.db v4, file_hash_cache, planning_archive), ANIR-ISA v5.0 Plan VM, Step DAG & FTS5 Defect Memory MCP', main: 'server.js', license: 'MIT' }, null, 2) + '\n';
+    : JSON.stringify({ name: SERVER_NAME, version: '5.3.0', description: 'Two-Stage Planning Gate, SQLite Relational Plan Engine (plans.db v5, file_hash_cache, planning_archive, audit_chain), ANIR-ISA v5.0 Plan VM, Step DAG & FTS5 Defect Memory MCP', main: 'server.js', license: 'MIT' }, null, 2) + '\n';
   fs.writeFileSync(path.join(mcpServerDir, 'package.json'), pkgContent, 'utf8');
 
-  // LB-3: Purge legacy .bak and .py orphans from workstation directory
-  for (const orphan of ['server.js.bak', 'test_lifecycle.py', 'test_server.py']) {
+  // LB-3: Purge legacy .bak, .py, and state.json orphans from workstation directory (SQLite plans.db v5 is canonical)
+  for (const orphan of ['server.js.bak', 'test_lifecycle.py', 'test_server.py', 'state.json']) {
     const op = path.join(mcpServerDir, orphan);
     if (fs.existsSync(op)) {
-      try { fs.unlinkSync(op); console.log(`  ✓ Purged legacy orphan: ${orphan}`); } catch (_) {}
+      try { fs.unlinkSync(op); console.log(`  \u2713 Purged legacy orphan: ${orphan}`); } catch (unlinkErr) { void unlinkErr; }
     }
-  }
-
-  const statePath = path.join(mcpServerDir, 'state.json');
-  if (!fs.existsSync(statePath)) {
-    const initialState = {
-      stage: 'STAGE_1_DISCUSSION',
-      active_feature: null,
-      tradeoffs: null,
-      approval: null,
-      updated_at: new Date().toISOString()
-    };
-    fs.writeFileSync(statePath, JSON.stringify(initialState, null, 2), 'utf8');
   }
 
   function extractServerToolsViaStdio(serverPath, timeoutMs = 4000) {
@@ -443,7 +435,7 @@ async function main() {
   }
 
   // 3. Generate Tool Schema Manifests
-  console.log('[3/4] Generating lazy tool schema manifests...');
+  console.log('[3/6] Generating lazy tool schema manifests...');
   try {
     let tools = null;
     try {
@@ -474,14 +466,14 @@ async function main() {
   try {
     const instructionsContent = await getFileContent('instructions.md', localCandidates.map(d => path.join(d, 'instructions.md')));
     fs.writeFileSync(path.join(toolSchemaDir, 'instructions.md'), instructionsContent, 'utf8');
-    console.log(`  ✓ Deployed instructions.md in ~/.gemini/antigravity/mcp/${SERVER_NAME}/`);
+    console.log(`  \u2713 Deployed instructions.md in ~/.gemini/antigravity/mcp/${SERVER_NAME}/`);
   } catch (err) {
     if (err && /CHECKSUM_MISMATCH/.test(String(err.message))) throw err;
     console.log(`  Notice: Could not deploy instructions.md: ${err.message}`);
   }
 
   // 4. Register in mcp_config.json
-  console.log('[4/5] Registering in mcp_config.json...');
+  console.log('[4/6] Registering in mcp_config.json...');
   const serverEntryPath = path.join(mcpServerDir, 'server.js');
   for (const cfgPath of mcpConfigPaths) {
     let mcpConfig = { mcpServers: {} };
@@ -501,19 +493,20 @@ async function main() {
   }
 
   // 5. Ingest Protocol Invariants into ~/.gemini/GEMINI.md
-  console.log('[5/5] Ingesting planning-guard protocol invariants into ~/.gemini/GEMINI.md...');
+  console.log('[5/6] Ingesting planning-guard protocol invariants into ~/.gemini/GEMINI.md...');
   const geminiMdPath = path.join(home, '.gemini', 'GEMINI.md');
   const startTag = '<!-- BEGIN_PLANNING_GUARD_INVARIANTS -->';
   const endTag = '<!-- END_PLANNING_GUARD_INVARIANTS -->';
   const invariantSection = [
     '',
     startTag,
-    '# PLANNING GUARD INVARIANTS (RFC-003 v5.1.0 | ANIR-Plan v4.2/v5.0 | SQLite plans.db v4)',
-    '- [PLAN: cplan=Neon(High/XHigh)->PROFILE:HYDROGEN(<=50%NEON_HIGH) | nplan=NEON_HIGH(auto on replan/xplan<=3S/3F) | auto_ccplan->CCPLAN_PASSED(locked,inline blockers,!BOM/!EMDASH+CMD_FIREWALL+OPEN_DEFECTS,!AUTO_STAMP_GROUNDING) | disk-first plan_path+plan_view.md | !ASK_TO_PLAN !WAVE_BACKLOG_PUNTING(ALL_FOUND_DEFECTS_IN_PLAN) | <=8S/<=16KB+[WAVE_PROGRAM] | !EXECUTE_ON_CPLAN | RequestFeedback=false | Blind-Spot Countermeasures + <=3 code files/step]',
-    '- [ANIR_v4.2: ([STEP_k],[OP_k.m<=200L+ANCHOR/@sym|pipe-v4.2],[NO_COLLISION_k],[CONTRACT_k],[PROBE_k],[HYGIENE_k(!EMDASH/!NONASCII)],[SWEEP_k],[ASSERT_k],[VERIFY_k(60s,pwsh-safe)],[COMPLETE_k]) | <<<REPLACE+sentSliceHashes | planning_get_step(k) | shift-left(!jQuery,!EMDASH,debris,final .min.*/-mini.*,checksums.json auto-companion) | amend<=3/+3+Strike#1 SELF_HEAL_RETRY | defect_ledger(P0/P1/P2)+SQLite FK | [CONTEXT_RADAR](96KB cross/150KB/210KB) | !PROSE !OVERSIZED_OP]',
-    '- [MODELS: TURN0_WRONG_MODEL_HALT | Stage1=Neon(High)+MCP+<15_reads(!Hydrogen_Stage1 !research_clones) | Stage2=Neon(High) on NEON_HIGH, Hydrogen(High/XHigh) on HYDROGEN_* (!Neon_XHigh !retired !non-browser_subagents) | NEON_ANTI_EOF(<=2 edits/turn,<=3K out,120KB warn,H4 EOF escape) | SVN:!swarm_add/!worktree | /migrate>=160KB]',
-    '- [UNLOCK: "go", "go <N>", "go all", "sprint", "proceed" | fast_path:"db_error_log"(<=3F) | fast_path:"quick_fix"(--fix/qfix or anchored fix,no ?,0F or 1..5F,!DROP/TRUNCATE/rm-rf,1S lock) | !SYNTHETIC_HOOK]',
-    '- [DEPLOY: final step deploys(AGY_SKIP_MCP_REFRESH=1); [META: DEFER_GIST_SYNC]; Zero-Nit xplan(P0=P1=P2=0; ALL_FOUND_DEFECTS_IN_PLAN; pass>=3 escalate; archive+WAVE_NEXT+RUNNERS+post-job SQLite VACUUM); render NEXT_STEP_GUIDE([OPERATOR_OPTIONS]); !unsolicited_svn_commit !unsolicited_gist_sync]',
+    '# PLANNING GUARD INVARIANTS (RFC-003 v5.3.0 | ANIR v4.2/v5.0 | SQLite plans.db v5)',
+    '- [PLAN: cplan=Neon(High/XHigh)->HYDROGEN(<=50%NEON_HIGH)|nplan=NEON_HIGH|auto_ccplan->CCPLAN_PASSED(locked,!BOM/!EMDASH+CMD_FIREWALL+OPEN_DEFECTS)|DISK_FIRST(<ArtifactDir>/plan.md + plan_path->silent plans.db sync, edit_file retries, 1-read Stage2, !giant_ir_ops_JSON, !repo_.md_clutter)|2-TIER_OP(PATCH<=30L|SPEC>30L)|!ASK_TO_PLAN !WAVE_BACKLOG_PUNTING|<=8S/<=16KB+[WAVE_PROGRAM]|!EXECUTE_ON_CPLAN|RequestFeedback=false|Blind-Spot+<=3 code files/step]',
+    '- [ANIR_v4.2: ([STEP_k],[OP_k.m<=200L+@sym|pipe],[NO_COLLISION/CONTRACT/PROBE/HYGIENE(!EMDASH/!NONASCII)/SWEEP/ASSERT/VERIFY(60..140s)/COMPLETE])|<<<REPLACE+sentSliceHashes|planning_get_step(k)|update_steps|shift-left(!jQuery,!EMDASH,debris,final .min.*/-mini.*,checksums.json)|amend<=3/+3+Strike#1 SELF_HEAL|defect_ledger+SQLite FK|[CONTEXT_RADAR](96/150/210KB)|!PROSE !OVERSIZED_OP]',
+    '- [MODELS: TURN0_WRONG_MODEL_HALT|Stage1=Neon(High)+MCP+<15_reads(!Hydrogen_Stage1 !research_clones)|Stage2=Neon(High) on NEON_HIGH, Hydrogen(High/XHigh) on HYDROGEN_* (!Neon_XHigh !retired !non-browser_subagents)|NEON_ANTI_EOF(<=2 edits/turn,<=3K out,120KB warn,H4 EOF escape)|SVN:!swarm_add/!worktree|/migrate>=160KB|WIN_SHELL:!MULTILINE_NODE_E !PS_HEREDOC !ARROW_OR_PIPE_IN_NODE_E->scratch .js]',
+    '- [UNLOCK: "go", "go <N>", "go all", "sprint", "proceed"|fast_path:"db_error_log"(<=3F)|fast_path:"quick_fix"(--fix/qfix or anchored fix,no ?,0F/1..5F,!DROP/TRUNCATE/rm-rf,1S lock)|!SYNTHETIC_HOOK]',
+    '- [DEPLOY: final deploys(AGY_SKIP_MCP_REFRESH=1); [META: DEFER_GIST_SYNC]; Zero-Nit xplan(SQLite,P0=P1=P2=0; ALL_FOUND_DEFECTS_IN_PLAN; pass>=3 escalate; archive+WAVE_NEXT+RUNNERS+VACUUM); NEXT_STEP_GUIDE([OPERATOR_OPTIONS]); !unsolicited_svn_commit !unsolicited_gist_sync]',
+    '- [HONESTY: !SPECULATIVE_BLOAT | MVP_FIRST+HONEST_PUSHBACK | 2_PASS_CIRCUIT_BREAKER | BENCHMARK_BEFORE_EXPANDING]',
     endTag,
     ''
   ].join('\n');
@@ -536,14 +529,14 @@ async function main() {
     }
     fs.mkdirSync(path.dirname(geminiMdPath), { recursive: true });
     fs.writeFileSync(geminiMdPath, content, 'utf8');
-    console.log(`  ✓ Registered cplan invariants in ${geminiMdPath}`);
+    console.log(`  \u2713 Registered cplan invariants in ${geminiMdPath}`);
   } catch (err) {
-    console.warn(`  ⚠️ Could not update ${geminiMdPath}: ${err.message}`);
+    console.warn(`  \u26A0\uFE0F Could not update ${geminiMdPath}: ${err.message}`);
   } finally {
     if (wasReadOnly) try { fs.chmodSync(geminiMdPath, 0o444); } catch (_) {}
   }
 
-  // 5a. Idempotently upgrade BOTH ~/.gemini/config/skills/ccplan/SKILL.md and xplan/SKILL.md (v5.1.0 Zero-Nit, !WAVE_BACKLOG_PUNTING, !ASK_TO_PLAN & Turn-0 Halt)
+  // 5a. Idempotently upgrade BOTH ~/.gemini/config/skills/ccplan/SKILL.md and xplan/SKILL.md (v5.3.0 Zero-Nit, !WAVE_BACKLOG_PUNTING, !ASK_TO_PLAN & Turn-0 Halt)
   const ccplanSkillPath = path.join(home, '.gemini', 'config', 'skills', 'ccplan', 'SKILL.md');
   const ccplanSkillContent = [
     '---',
@@ -551,13 +544,13 @@ async function main() {
     'description: "[SKILL:CCPLAN|TRIG:ccplan,/ccplan|MODE:ZERO_ROUNDTRIP_MACHINE_AUDIT_AND_AUTO_PROMOTE|LOCK:PRESERVE]"',
     '---',
     '',
-    '# Blueprint Deterministic Audit & Zero-Roundtrip Auto-Promote (`ccplan` v5.1.0)',
-    '[CONTRACT:STRICT_EN_GB|!EM_DASH|!EDIT_REPO_CODE|!CALL_APPROVE_EXECUTION|!UNSOLICITED_SVN_COMMIT|!UNSOLICITED_GIST_SYNC|!SCAN_FULL_REPO|ALL_FOUND_DEFECTS_IN_PLAN|!WAVE_BACKLOG_PUNTING|!ASK_TO_PLAN|TURN0_WRONG_MODEL_HALT|MAX_READS:8|MAX_REPAIR_RETRIES:1|PRESERVE_GATE:AWAITING_APPROVAL]',
+    '# Blueprint Deterministic Audit & Zero-Roundtrip Auto-Promote (`ccplan` v5.3.0)',
+    '[CONTRACT:STRICT_EN_GB|!EM_DASH|!EDIT_REPO_CODE|!CALL_APPROVE_EXECUTION|!UNSOLICITED_SVN_COMMIT|!UNSOLICITED_GIST_SYNC|!SCAN_FULL_REPO|ALL_FOUND_DEFECTS_IN_PLAN|!WAVE_BACKLOG_PUNTING|!ASK_TO_PLAN|TURN0_WRONG_MODEL_HALT|DISK_FIRST_PLAN_MD_WITH_SQLITE_SYNC|MAX_READS:8|MAX_REPAIR_RETRIES:1|PRESERVE_GATE:AWAITING_APPROVAL]',
     '',
-    '1. `[TURN0_MODEL_GUARD+VERIFY:1_CALL]` Enforce Turn-0 wrong-model halt: verify active selector is `Gemini 4 Neon (High/XHigh)` before auditing (on wrong model, emit `[BLOCKED] **TURN0_WRONG_MODEL_HALT**` and stop). Call `mcp_planning-guard_planning_get_status(workspace_path, verify_blueprint: true)` (add `probe_baseline: true` when test baselines are unverified). Deterministic preflight checks full-file `!BOM` and `!EMDASH` across all non-deleted `[OP]` targets even when `[HYGIENE_k]` is omitted, `[CMD_k]` private-asset/root-write firewall (`private/`, `.env`, `secrets/`, `credentials`, unguarded root writes), manifest parity for new `pg_*.js` modules, and closure of all open defects (`BLOCKED_BY_UNADDRESSED_OPEN_DEFECTS`). If `Workflow Phase` is `AWAITING_XPLAN`, **HALT** immediately and render the **Next Step Guide** directing the operator to `/xplan`.',
-    '2. `[SEMANTIC_SANITY_CHECK]` Even when deterministic `verify_blueprint` reports `0` blockers, review the locked blueprint: verify `OPS > 0` (or valid `[CMD_k]` steps), check planned logic, edge cases, smoke-probe advisories, and companion `.min.*`/`-mini.*` / `checksums.json` coverage. `!WAVE_BACKLOG_PUNTING`: never punt discovered active defects or required fixes to `WAVE_BACKLOG` (`ALL_FOUND_DEFECTS_IN_PLAN`); only sequence distinct multi-wave roadmaps in `[WAVE_PROGRAM]` (`<= 8` steps / `<= 16 KB` per active wave). Treat any active-wave semantic defect or unaddressed open defect as a blocker and repair via Step 4.',
-    '3. `[PASS:0_BLOCKERS]` If both deterministic and semantic checks report `0` blockers, the server has already promoted the blueprint to `CCPLAN_PASSED`, synced SQLite `plans.db`, and rendered `plan_view.md` (still locked in `AWAITING_APPROVAL`). Emit `[CCPLAN:PASS]`, surface any `[WAVE_QUEUE]` / smoke-probe advisories, summarise readiness in concise British English (`!CALL:planning_cplan`, `!ASK_TO_PLAN`), and render the structured **Next Step Guide** (Project, `CCPLAN_PASSED`, target model + `sprint`/`go 1`, warning against premature `/xplan`).',
-    '4. `[AUTO_REPAIR_AND_PROMOTE]` If `>=1` deterministic or semantic blocker (inspect inline `blockersAnir` first): read only cited file slices via bounded `read_file`, rebuild the complete fixed ANIR-Plan v4.2 blueprint to `plan_path` on disk first without asking Stage-1 permission (`!ASK_TO_PLAN`; including explicit `[GROUNDING: VERIFIED <hash>]`, never relying on auto-stamping, and preserving `PROFILE: NEON_HIGH` if active or `<=3`-step/`<=3`-file `xplan_remediation`), and re-lock ONCE via `mcp_planning-guard_planning_cplan(feature, plan_path, steps, preserve_progress: true)` (omitting redundant `plan_content`; `auto_ccplan` defaults `true` and promotes straight to `CCPLAN_PASSED` when `0` blockers remain). Cap in-turn self-repair at `1` retry; never unlock execution. Cite every fix with `file://` anchors, render the structured **Next Step Guide** (`CCPLAN_PASSED`, `READY_CMD: sprint`), and **HALT** immediately (`AWAITING_APPROVAL`).'
+    '1. `[TURN0_MODEL_GUARD+VERIFY:1_CALL]` Enforce Turn-0 wrong-model halt: verify active selector is `Gemini 4 Neon (High/XHigh)` before auditing (on wrong model, emit `[BLOCKED] **TURN0_WRONG_MODEL_HALT**` and stop). Call `mcp_planning-guard_planning_get_status(workspace_path, verify_blueprint: true)` (add `probe_baseline: true` when test baselines are unverified). Deterministic preflight checks full-file `!BOM` and `!EMDASH` across all non-deleted `[OP]` targets even when `[HYGIENE_k]` is omitted, `[CMD_k]` private-asset/root-write firewall (`private/`, `.env`, `secrets/`, `credentials`, unguarded root writes), manifest parity for new `pg_*.js` modules, in-memory dry-run anchor validation, and closure of all open defects (`BLOCKED_BY_UNADDRESSED_OPEN_DEFECTS`). If `Workflow Phase` is `AWAITING_XPLAN`, **HALT** immediately and render the **Next Step Guide** directing the operator to `/xplan`.',
+    '2. `[SEMANTIC_SANITY_CHECK]` Even when deterministic `verify_blueprint` reports `0` blockers, review the disk-first `<ArtifactDir>/plan.md` and synced SQLite `plans.db` blueprint: verify `OPS > 0` (or valid `[CMD_k]` steps), check planned logic, edge cases, `workspace_defaults` inheritance, bounded verify timeouts (`60s..140s`), smoke-probe advisories, and companion `.min.*`/`-mini.*` / `checksums.json` coverage. `!WAVE_BACKLOG_PUNTING`: never punt discovered active defects or required fixes to `WAVE_BACKLOG` (`ALL_FOUND_DEFECTS_IN_PLAN`); only sequence distinct multi-wave roadmaps in `[WAVE_PROGRAM]` (`<= 8` steps / `<= 16 KB` per active wave). Treat any active-wave semantic defect or unaddressed open defect as a blocker and repair via Step 4.',
+    '3. `[PASS:0_BLOCKERS]` If both deterministic and semantic checks report `0` blockers, the server has already promoted the blueprint to `CCPLAN_PASSED` and synced it silently into SQLite `plans.db` (zero repo `.md` clutter; disk-first `<ArtifactDir>/plan.md` enables 1-read Stage-2 execution via `[PLAN_FILE:]`), while keeping `AWAITING_APPROVAL` locked. Emit `[CCPLAN:PASS]`, surface any `[WAVE_QUEUE]` / smoke-probe advisories, summarise readiness in concise British English (`!CALL:planning_cplan`, `!ASK_TO_PLAN`), and render the structured **Next Step Guide** (Project, `CCPLAN_PASSED`, target model + `sprint`/`go 1`, warning against premature `/xplan`; during Stage 2 execution maintain live plain-English `update_steps` progress with `1-2` concise sentences per completed step).',
+    '4. `[AUTO_REPAIR_AND_PROMOTE]` If `>=1` deterministic or semantic blocker (inspect inline `blockersAnir` first): read only cited file slices via bounded `read_file`, edit `<ArtifactDir>/plan.md` directly via `edit_file` (or `write_file` if missing, including `[GROUNDING: VERIFIED <hash>]` and preserving `PROFILE: NEON_HIGH` if active or `<=3`-step/`<=3`-file `xplan_remediation`), then re-lock via `mcp_planning-guard_planning_cplan(feature, plan_path, preserve_progress: true)` without asking Stage-1 permission (`!ASK_TO_PLAN`; zero giant `ir_ops` JSON payloads; silent `plans.db` sync + `auto_ccplan` promotes straight to `CCPLAN_PASSED` when `0` blockers remain). Cap in-turn self-repair at `1` retry; never unlock execution. Cite every fix with `file://` anchors, render the structured **Next Step Guide** (`CCPLAN_PASSED`, `READY_CMD: sprint`), and **HALT** immediately (`AWAITING_APPROVAL`).'
   ].join('\n') + '\n';
 
   const xplanSkillPath = path.join(home, '.gemini', 'config', 'skills', 'xplan', 'SKILL.md');
@@ -567,13 +560,13 @@ async function main() {
     'description: "[SKILL:XPLAN|TRIG:xplan,/xplan|MODE:ZERO_NIT_DIFF_AUDIT_AND_WAVE_REMEDIATION|LOCK:PRESERVE]"',
     '---',
     '',
-    '# Post-Sprint Zero-Nit Diff Audit & Wave Remediation (`xplan` v5.1.0)',
-    '[CONTRACT:STRICT_EN_GB|!EM_DASH|!EDIT_REPO_CODE|!CALL_APPROVE_EXECUTION|!UNSOLICITED_SVN_COMMIT|!UNSOLICITED_GIST_SYNC|DIFF_SCOPED_ONLY|ZERO_NIT_P0_P1_P2|ALL_FOUND_DEFECTS_IN_PLAN|!WAVE_BACKLOG_PUNTING|!ASK_TO_PLAN|TURN0_WRONG_MODEL_HALT|MAX_READS:8|PRESERVE_GATE:LOCKED]',
+    '# Post-Sprint Zero-Nit Diff Audit & Wave Remediation (`xplan` v5.3.0)',
+    '[CONTRACT:STRICT_EN_GB|!EM_DASH|!EDIT_REPO_CODE|!CALL_APPROVE_EXECUTION|!UNSOLICITED_SVN_COMMIT|!UNSOLICITED_GIST_SYNC|DIFF_SCOPED_ONLY|ZERO_NIT_P0_P1_P2|ALL_FOUND_DEFECTS_IN_PLAN|!WAVE_BACKLOG_PUNTING|!ASK_TO_PLAN|TURN0_WRONG_MODEL_HALT|SQLITE_NATIVE_PARITY|MAX_READS:8|PRESERVE_GATE:LOCKED]',
     '',
     '1. `[TURN0_MODEL_GUARD+UNCLOSED_GUARD]` Enforce Turn-0 wrong-model halt: verify active selector is `Gemini 4 Neon (High/XHigh)` before auditing (if Hydrogen or retired/weak model, emit `[BLOCKED] **TURN0_WRONG_MODEL_HALT**` and stop). Call `mcp_planning-guard_planning_get_status(workspace_path)` + `mcp_session-guard_session_get_health`. If `[UNCLOSED_EXECUTING_STEPS]` is flagged (active `STAGE_2_EXECUTION` step still unclosed) and the operator did NOT pass `--force`, **HALT** immediately and instruct the operator to close the in-flight step via `planning_step_complete` first. If `Workflow Phase` is `PLAN_LOCKED` or `CCPLAN_PASSED` (`0` steps executed) without `--force`, **HALT** and direct the operator to type `sprint` or `go 1`.',
-    '2. `[AUDIT:MACHINE+SEMANTIC_DIFF+ALL_WAVES]` Invoke `workbench_xplan_audit(workspace_path, sprint_manifest_path, plan_path, format: "anir")` (include cumulative `all_waves` scope when prior archived wave manifests exist in `manifests/waves/` so cross-wave regressions are audited on the final wave) to verify `PLAN_PARITY`, `DIFF_LINT`, `HYGIENE`, `.min.*`/`-mini.*` `FRESHNESS`, `TEST_DIFF`, and `UNVERSIONED` debris. Perform a mandatory semantic `svn diff` review across mutated files for logic defects, regex flaws, edge cases, and contract drift. `!WAVE_BACKLOG_PUNTING`: never punt any discovered defect, failing check, or missing requirement to `WAVE_BACKLOG` (`ALL_FOUND_DEFECTS_IN_PLAN`).',
+    '2. `[AUDIT:MACHINE+SEMANTIC_DIFF+ALL_WAVES]` Invoke `workbench_xplan_audit(workspace_path, format: "anir")` (read-only SQLite-native `PLAN_PARITY` checks `plans.db` `ops`/`steps` + `sprint_manifests` + `wave_manifests` directly with zero repo `.md` files required, synced seamlessly from `<ArtifactDir>/plan.md`; include `all_waves: true` when prior archived wave manifests exist so cross-wave regressions are audited on the final wave) to verify `PLAN_PARITY`, `DIFF_LINT`, `HYGIENE`, `.min.*`/`-mini.*` `FRESHNESS`, `TEST_DIFF`, and `UNVERSIONED` debris. Perform a mandatory semantic `svn diff` review across mutated files for logic defects, regex flaws, edge cases, and contract drift. `!WAVE_BACKLOG_PUNTING`: never punt any discovered defect, failing check, or missing requirement to `WAVE_BACKLOG` (`ALL_FOUND_DEFECTS_IN_PLAN`).',
     '3. `[VERDICT:ZERO_NIT_PASS]` Only when `P0 == 0 && P1 == 0 && P2 == 0` across both machine audit and semantic `svn diff` review (every discovered defect or `P2` nit is blocking, never waived or punted): call `mcp_planning-guard_planning_get_status(workspace_path, mark_xplan_verdict: "PASS")` (auto-resolving JSONL + SQLite defects, archiving the wave manifest as `XPLAN_PASSED`, surfacing `[WAVE_NEXT: W<k+1> | PENDING]` + `[RUNNERS: ...]`, and on the final wave emitting `[SQLITE_CLEANUP: PURGED_AND_VACUUMED | WAL_TRUNCATED=true]`). Confirm `[SQLITE_CLEANUP: PURGED_AND_VACUUMED]` on the final wave pass, emit `[XPLAN:PASS|P0:0|P1:0|P2:0]`, omit unsolicited `svn commit` / `sync_all_gists.js` suggestions, and present the structured **Next Step Guide**.',
-    '4. `[VERDICT:AUTO_REMEDIATE_OR_ESCALATE]` If `P0 > 0 || P1 > 0 || P2 > 0`: call `mcp_planning-guard_planning_get_status(workspace_path, mark_xplan_verdict: "FAIL", defects_observed: [...])` capturing ALL `P0`, `P1`, and `P2` items (`ALL_FOUND_DEFECTS_IN_PLAN`). If `[REMEDIATION_LOOP_ESCALATION]` fires (`pass >= 3`), **HALT** and escalate the loop to the human operator rather than auto-replanning again. Otherwise emit `[XPLAN:FAIL|P0:<n>|P1:<m>|P2:<p>]` with `file://` anchors, directly write and lock a rebuilt ANIR-Plan v4.2 remediation blueprint covering ALL found defects without asking Stage-1 permission (`!ASK_TO_PLAN`; using `PROFILE: NEON_HIGH` automatically when `<= 3` steps and `<= 3` unique non-minified source files, or preserving `NEON_HIGH` if active), and lock via `mcp_planning-guard_planning_cplan(feature, plan_path, steps, preserve_progress: false, xplan_remediation: true)`. Present the structured **Next Step Guide** (`READY_CMD: sprint`) and **HALT** immediately.'
+    '4. `[VERDICT:AUTO_REMEDIATE_OR_ESCALATE]` If `P0 > 0 || P1 > 0 || P2 > 0`: call `mcp_planning-guard_planning_get_status(workspace_path, mark_xplan_verdict: "FAIL", defects_observed: [...])` capturing ALL `P0`, `P1`, and `P2` items (`ALL_FOUND_DEFECTS_IN_PLAN`). If `[REMEDIATION_LOOP_ESCALATION]` fires (`pass >= 3`), **HALT** and escalate the loop to the human operator rather than auto-replanning again. Otherwise emit `[XPLAN:FAIL|P0:<n>|P1:<m>|P2:<p>]` with `file://` anchors, author the remediation ANIR blueprint directly in `<ArtifactDir>/plan.md` via `write_file` covering ALL found defects without asking Stage-1 permission (`!ASK_TO_PLAN`; using `PROFILE: NEON_HIGH` automatically when `<= 3` steps and `<= 3` unique non-minified source files, or preserving `NEON_HIGH` if active), and lock it via `mcp_planning-guard_planning_cplan(feature, plan_path, preserve_progress: false, xplan_remediation: true)` (silent `plans.db` sync, zero repo `.md` clutter, zero giant `ir_ops` JSON). Present the structured **Next Step Guide** (`READY_CMD: sprint`) and **HALT** immediately.'
   ].join('\n') + '\n';
 
   for (const [skillLabel, targetSkillPath, desiredSkillContent] of [
@@ -585,19 +578,19 @@ async function main() {
       const existing = fs.existsSync(targetSkillPath) ? fs.readFileSync(targetSkillPath, 'utf8') : null;
       if (existing !== desiredSkillContent) {
         fs.writeFileSync(targetSkillPath, desiredSkillContent, 'utf8');
-        console.log(`  ✓ Upgraded ${skillLabel} skill (${targetSkillPath}) to v5.1.0 Zero-Nit invariants`);
+        console.log(`  \u2713 Upgraded ${skillLabel} skill (${targetSkillPath}) to v5.3.0 Zero-Nit invariants`);
       }
     } catch (skillErr) {
-      console.warn(`  ⚠️ Could not upgrade ${skillLabel} skill (${targetSkillPath}): ${skillErr.message}`);
+      console.warn(`  \u26A0\uFE0F Could not upgrade ${skillLabel} skill (${targetSkillPath}): ${skillErr.message}`);
     }
   }
 
   // 5b. Live Antigravity Language Server Refresh (Loopback-Guarded + Timeout Socket Destroy)
   const refreshRes = await refreshMcpServers({ home, serverName: SERVER_NAME });
   if (refreshRes && refreshRes.refreshed) {
-    console.log(`  ✓ Notified live Antigravity Language Server (RefreshMcpServers HTTP ${refreshRes.statusCode})`);
+    console.log(`  \u2713 Notified live Antigravity Language Server (RefreshMcpServers HTTP ${refreshRes.statusCode})`);
   } else {
-    console.log(`  ℹ RefreshMcpServers fallback: ${(refreshRes && refreshRes.reason) || 'OFFLINE_FALLBACK'}`);
+    console.log(`  \u2139 RefreshMcpServers fallback: ${(refreshRes && refreshRes.reason) || 'OFFLINE_FALLBACK'}`);
   }
 
   // 6. Execute Post-Install Self-Verification Harness (verify.js)
@@ -605,38 +598,38 @@ async function main() {
   if (fs.existsSync(verifyScript) && !args.includes('--skip-verify') && process.env.AGY_SKIP_INSTALL_VERIFY !== '1') {
     try {
       console.log('\n[6/6] Running Autonomous Post-Install Verification Harness (verify.js)...');
-      const verifyTimeoutMs = Math.max(15000, Number(process.env.AGY_INSTALL_VERIFY_TIMEOUT_MS) || 60000);
+      const verifyTimeoutMs = Math.max(15000, Number(process.env.AGY_INSTALL_VERIFY_TIMEOUT_MS) || 150000);
       const verifyRes = spawnSync(process.execPath, [verifyScript], { stdio: 'inherit', timeout: verifyTimeoutMs, windowsHide: true });
       if (verifyRes.error) throw verifyRes.error;
       if (verifyRes.status !== 0) {
         throw new Error(`verify.js exited with code ${verifyRes.status}${verifyRes.signal ? ` (signal ${verifyRes.signal})` : ''}`);
       }
     } catch (e) {
-      console.warn(`  ⚠️ Post-install verification reported an issue: ${e.message}`);
+      console.warn(`  \u26A0\uFE0F Post-install verification reported an issue: ${e.message}`);
     }
   }
 
   console.log('\n================================================================');
-  console.log(`      🎉 ${FRIENDLY_NAME.toUpperCase()} INSTALLED & OPERATIONAL!`);
+  console.log(`      \u{1F389} ${FRIENDLY_NAME.toUpperCase()} INSTALLED & OPERATIONAL!`);
   console.log('================================================================');
   console.log('\nOperational Features:');
-  console.log('  • Stage 1 (Discussion Mode): Filesystem mutations mechanically locked.');
-  console.log('  • Stage 2 (Execution Mode): Single-Step ("go"), Bounded Sprint ("go <N>"), or Batch ("go all" / "sprint").');
-  console.log('  • Anti-Synthetic Tripwire: Blocks automated IDE stop hooks & review policies.');
-  console.log('  • Model-Tier & Blast-Radius Guard: Enforces pure-Google Neon/Hydrogen 3-tier governance & 3-tier file fence (anti-bloat delegated to RFC-002 session-guard).');
+  console.log('  \u2022 Stage 1 (Discussion Mode): Filesystem mutations mechanically locked.');
+  console.log('  \u2022 Stage 2 (Execution Mode): Single-Step ("go"), Bounded Sprint ("go <N>"), or Batch ("go all" / "sprint").');
+  console.log('  \u2022 Anti-Synthetic Tripwire: Blocks automated IDE stop hooks & review policies.');
+  console.log('  \u2022 Model-Tier & Blast-Radius Guard: Enforces pure-Google Neon/Hydrogen 3-tier governance & 3-tier file fence (anti-bloat delegated to RFC-002 session-guard).');
   console.log('\nVerify Installation:');
   console.log('  node "' + serverEntryPath + '" --version');
   console.log('\nTeardown / Uninstallation:');
   console.log(`  node "${path.join(mcpServerDir, 'uninstall.js')}"`);
   console.log(`  Or: curl -fsSL ${GIST_BASE}/uninstall.js | node`);
-  console.log('\nEnterprise Advisory & Custom MCP Engineering (Biomed Systems Limited · UK):');
+  console.log('\nEnterprise Advisory & Custom MCP Engineering (Biomed Systems Limited \u00B7 UK):');
   console.log(`  Contact: ${_corpMail} | https://gist.github.com/Tom-Zafred\n`);
 }
 
 const isDirectExecution = require.main === module || (!require.main && (!module.filename || module.filename === '[stdin]')) || module.id === '[stdin]';
 if (isDirectExecution) {
   main().catch(err => {
-    console.error(`\n❌ Installation Error: ${err.message}`);
+    console.error(`\n\u274C Installation Error: ${err.message}`);
     process.exit(1);
   });
 }

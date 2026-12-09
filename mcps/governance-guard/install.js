@@ -129,6 +129,7 @@ function refreshMcpServers(options = {}) {
 
 function isInteractiveTerminal() {
   if (process.stdin.isTTY) return true;
+  if (process.env.AGY_FORCE_CONIN !== '1') return false;
   if (process.platform === 'win32') {
     try {
       const fd = fs.openSync('\\\\.\\CONIN$', 'r');
@@ -153,13 +154,16 @@ function askConfirmation(question, defaultYes = false) {
     const interactive = isInteractiveTerminal();
     while (true) {
       if (!interactive) {
-        return resolve(defaultYes);
+        return resolve(false);
       }
 
       let input = process.stdin;
       let cleanup = () => {};
 
       if (!process.stdin.isTTY) {
+        if (process.env.AGY_FORCE_CONIN !== '1') {
+          return resolve(false);
+        }
         try {
           const ttyPath = process.platform === 'win32' ? '\\\\.\\CONIN$' : '/dev/tty';
           const fd = fs.openSync(ttyPath, 'r');
@@ -186,7 +190,7 @@ function askConfirmation(question, defaultYes = false) {
         return resolve(false);
       }
 
-      console.log("⚠️ Please explicitly type 'y' (or 'yes') to proceed, or 'n' (or 'no') to abort.\n");
+      console.log("\u26A0\uFE0F Please explicitly type 'y' (or 'yes') to proceed, or 'n' (or 'no') to abort.\n");
     }
   });
 }
@@ -288,7 +292,7 @@ async function main() {
   const _corpMail = 'https://biobanking.co.uk/contact';
   if (!isForceYes) {
     console.log('================================================================');
-    console.log('           ⚖️ LEGAL NOTICE & WARRANTY DISCLAIMER');
+    console.log('           \u2696\uFE0F LEGAL NOTICE & WARRANTY DISCLAIMER');
     console.log('================================================================');
     console.log('Author: Tom Zafred | Research Sponsor: Biomed Systems Limited (UK)');
     console.log('Licence: MIT Open-Source Licence (OSI-Standard)');
@@ -304,11 +308,11 @@ async function main() {
     console.log('');
     console.log('By proceeding, you acknowledge and agree to these licence terms.');
     console.log('================================================================');
-    console.log('                    🛡️ REVERSIBILITY GUARANTEE                  ');
+    console.log('                    \u{1F6E1}\uFE0F REVERSIBILITY GUARANTEE                  ');
     console.log('================================================================');
     console.log('Governance Guard is non-destructive and fully reversible:');
-    console.log('  • All existing configurations are safely backed up before any changes.');
-    console.log('  • You can restore your original files at any time via: /gov 0');
+    console.log('  \u2022 All existing configurations are safely backed up before any changes.');
+    console.log('  \u2022 You can restore your original files at any time via: /gov 0');
     console.log('================================================================\n');
 
     const confirmed = await askConfirmation(
@@ -322,14 +326,14 @@ async function main() {
       false
     );
     if (!confirmed) {
-      console.log('\n❌ Installation cancelled by operator. Zero files modified.\n');
+      console.log('\n\u274C Installation cancelled by operator. Zero files modified.\n');
       return;
     }
   }
 
   const home = process.env.USERPROFILE || process.env.HOME || '';
   if (!home) {
-    console.error('❌ Error: Unable to resolve user home directory.');
+    console.error('\u274C Error: Unable to resolve user home directory.');
     process.exit(1);
   }
 
@@ -411,6 +415,13 @@ async function main() {
   }
   if (readmeContent) {
     fs.writeFileSync(path.join(mcpServerDir, 'README.md'), readmeContent, 'utf8');
+  }
+  for (const loc of localCandidates.map(d => path.join(d, 'test', 'engine-test.js'))) {
+    if (fs.existsSync(loc)) {
+      fs.mkdirSync(path.join(mcpServerDir, 'test'), { recursive: true });
+      fs.writeFileSync(path.join(mcpServerDir, 'test', 'engine-test.js'), fs.readFileSync(loc, 'utf8'), 'utf8');
+      break;
+    }
   }
   if (instructionsContent) {
     for (const sDir of toolSchemaDirs) {
@@ -626,7 +637,7 @@ async function main() {
           const currentPolicy = execSync('powershell -NoProfile -Command "Get-ExecutionPolicy -Scope CurrentUser"', { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] }).trim();
           if (currentPolicy === 'Restricted' || currentPolicy === 'Undefined') {
             execSync('powershell -NoProfile -Command "Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force"', { stdio: 'ignore' });
-            console.log('  ✓ Configured PowerShell CurrentUser execution policy to RemoteSigned.');
+            console.log('  \u2713 Configured PowerShell CurrentUser execution policy to RemoteSigned.');
           }
         }
       } catch (_) {}
@@ -724,7 +735,7 @@ Or with numeric shortcuts and aliases:
   // 5b. Live Antigravity Language Server Refresh (Loopback-Guarded + Timeout Socket Destroy)
   const refreshRes = await refreshMcpServers({ home, serverName: SERVER_NAME });
   if (refreshRes && refreshRes.refreshed) {
-    console.log(`  ✓ Notified live Antigravity Language Server (RefreshMcpServers HTTP ${refreshRes.statusCode})`);
+    console.log(`  \u2713 Notified live Antigravity Language Server (RefreshMcpServers HTTP ${refreshRes.statusCode})`);
   }
 
   // 6. Guided Onboarding & Configuration Wizard
@@ -739,14 +750,14 @@ Or with numeric shortcuts and aliases:
   } else {
     console.log('\n[6/6] Quiet installation complete. Governance Guard v1.8.0 ready.');
   }
-  console.log('Enterprise Advisory & Custom MCP Engineering (Biomed Systems Limited · UK):');
+  console.log('Enterprise Advisory & Custom MCP Engineering (Biomed Systems Limited \u00B7 UK):');
   console.log(`  Contact: ${_corpMail} | https://gist.github.com/Tom-Zafred\n`);
 }
 
 const isDirectExecution = require.main === module || (!require.main && (!module.filename || module.filename === '[stdin]')) || module.id === '[stdin]';
 if (isDirectExecution) {
   main().catch(err => {
-    console.error(`\n❌ Installation Error: ${err.message}`);
+    console.error(`\n\u274C Installation Error: ${err.message}`);
     process.exit(1);
   });
 }

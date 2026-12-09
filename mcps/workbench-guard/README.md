@@ -1,6 +1,6 @@
 # RFC-001: Autonomous Developer Workbench & Performance Accelerators MCP (`workbench-guard`)
 **Document Identifier**: `RFC-AGY-2026-WORKBENCH-GUARD`  
-**Version**: `1.11.0`  
+**Version**: `1.12.0`  
 **Author**: Tom Zafred  
 **Originating Research Sponsor**: Biomed Systems Limited (UK)  
 **Status**: Implemented & Operational  
@@ -18,9 +18,9 @@ This component is part of the **Google Antigravity Enterprise Architecture Fleet
 | Component | Focus / Architecture | Version | Standalone Gist | Turnkey 1-Line Remote Bootstrap |
 | :--- | :--- | :---: | :---: | :--- |
 | **Universal Fleet Suite** | Full Fleet Orchestrator (`/agyfleet`) | `v2.5.0` | [`e8529ed3`](https://gist.github.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d/raw/install.js \| node` |
-| **RFC-001: workbench-guard** | Fast Toolchain, Diff-Scoped Gate & Multi-Wave XPLAN Audit | `v1.11.0` | [`770b1de8`](https://gist.github.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7/raw/install.js \| node` |
-| **RFC-002: session-guard** | Live Token Context Watchdog, SEP-1865 Cockpit, Wave Handoff & SQLite WAL Reader | `v2.10.0` | [`fd61ce85`](https://gist.github.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6/raw/install.js \| node` |
-| **RFC-003: planning-guard** | Flat 8-File SQLite `plans.db` v4 (`file_hash_cache`), ANIR-ISA v5.0 Plan VM, Named Archives, Invariants, UI Baselines & 13 Tools | `v5.1.0` | [`8b9baeb3`](https://gist.github.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e/raw/install.js \| node` |
+| **RFC-001: workbench-guard** | Fast Toolchain, Diff-Scoped Gate & Multi-Wave XPLAN Audit | `v1.12.0` | [`770b1de8`](https://gist.github.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7/raw/install.js \| node` |
+| **RFC-002: session-guard** | Live Token Context Watchdog, SEP-1865 Cockpit, Wave Handoff & SQLite WAL Reader | `v2.10.1` | [`fd61ce85`](https://gist.github.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6/raw/install.js \| node` |
+| **RFC-003: planning-guard** | Flat 8-File SQLite `plans.db` v5 (`file_hash_cache`), ANIR-ISA v5.0 Plan VM, Named Archives, Invariants, UI Baselines & 13 Tools | `v5.3.0` | [`8b9baeb3`](https://gist.github.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e/raw/install.js \| node` |
 | **RFC-004: governance-guard** | 3-Tier Enterprise ANIR Rule Engine | `v1.8.0` | [`7be8e3ef`](https://gist.github.com/Tom-Zafred/7be8e3efcf9b76d27945eaa3dc44ae49) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/7be8e3efcf9b76d27945eaa3dc44ae49/raw/install.js \| node` |
 
 ---
@@ -36,7 +36,7 @@ Autonomous coding agents frequently suffer from severe latency bottlenecks and t
 * **The Compilation Loop**: Invoking heavy, unbounded terminal build scripts generates gigabytes of noisy output that exhaust model context windows.
 * **Syntax & Lint Blind Spots**: Without deterministic pre-write validation, subtle JavaScript syntax regressions or lint errors go undetected until runtime.
 
-Operating as a **deterministic control plane wrapping a probabilistic LLM**, `workbench-guard` (`v1.11.0`) provides a high-throughput, native Model Context Protocol (MCP) server that wraps enterprise-grade developer toolchains (`ripgrep`, `fd-find`, `eslint`, `msbuild`), diff-scoped pre-commit hygiene (`diff_only: true` on tracked SVN/Git `M` files), BOM/CRLF-preserving asset minification (`preserve_bom`, `eol`), terse 2-line `compact_pass` test receipts, 1-call deterministic cumulative multi-wave post-sprint diff auditing (`workbench_xplan_audit` supporting `all_waves: true`, `wave_manifests_dir`, `CREATE` verb normalisation, full-file Markdown `.md` U+2014 em-dash and `SINGLE_BOM` hygiene across BOM and non-BOM repos while keeping `.md` exempt from `MISSING_BOM`, and unversioned 0-byte / shell-redirection root debris detection), closed-DB `node:sqlite` protobuf telemetry auditing (`<=15` DBs with 0-byte WAL/SHM guard & memoisation), Doctor `last_ls_exit_tail.log` + 7-day `LS Crashes (exit code 2)` + `Last Scheduled Purge` telemetry, `.old.*.tmp` plugin lock healing, Windows `v2.33.0` dual plugin shield, zero-archive storage purge (`purge`, `delete_cold_archive`, `include_brain` with NTFS deep-mtime & active-DB guard, `annotations.last_user_view_time` active-tab guard, orphan companion cleanup, `exclude_ids`, rotating `prune.log`, `--notify` Windows Action Centre toasts, and headless `--prune-conversations` / `--schedule-prune` / `--unschedule-prune` CLI), compact `alwaysLoad` schemas, and clean `stdin` EOF exit behind sub-millisecond JSON-RPC interfaces.
+Operating as a **deterministic control plane wrapping a probabilistic LLM**, `workbench-guard` (`v1.12.0`) provides a high-throughput, native Model Context Protocol (MCP) server that wraps enterprise-grade developer toolchains (`ripgrep`, `fd-find`, `eslint`, `msbuild`), diff-scoped pre-commit hygiene (`diff_only: true` on tracked SVN/Git `M` files), BOM/CRLF-preserving asset minification (`preserve_bom`, `eol`), terse 2-line `compact_pass` test receipts, 1-call deterministic cumulative multi-wave post-sprint diff auditing (`workbench_xplan_audit` supporting `all_waves: true`, `wave_manifests_dir`, read-only `{ readOnly: true }` SQLite WAL `plans.db` `sprint_manifests`/`wave_manifests`/`receipts` hydration with zero WAL side effects, `CREATE` verb normalisation, full-file Markdown `.md` U+2014 em-dash and `SINGLE_BOM` hygiene across BOM and non-BOM repos while keeping `.md` exempt from `MISSING_BOM`, and unversioned 0-byte / shell-redirection root debris detection), closed-DB `node:sqlite` protobuf telemetry auditing (`<=15` DBs with 0-byte WAL/SHM guard & memoisation), Doctor `last_ls_exit_tail.log` + 7-day `LS Crashes (exit code 2)` + `Last Scheduled Purge` telemetry, `.old.*.tmp` plugin lock healing, Windows `v2.33.0` dual plugin shield, zero-archive storage purge (`purge`, `delete_cold_archive`, `include_brain` with NTFS deep-mtime & active-DB guard, `annotations.last_user_view_time` active-tab guard, orphan companion cleanup, `exclude_ids`, rotating `prune.log`, `--notify` Windows Action Centre toasts, and headless `--prune-conversations` / `--schedule-prune` / `--unschedule-prune` CLI), compact `alwaysLoad` schemas, and clean `stdin` EOF exit behind sub-millisecond JSON-RPC interfaces.
 
 ### Threat Model & Security Boundaries
 
@@ -60,7 +60,7 @@ Operating as a **deterministic control plane wrapping a probabilistic LLM**, `wo
                                      JSON-RPC 2.0 (stdio)
                                                  v
 +----------------------------------------------------------------------------------------------------+
-|                      workbench-guard v1.11.0 (Autonomous Codebase Studio - 27 Tools)               |
+|                      workbench-guard v1.12.0 (Autonomous Codebase Studio - 27 Tools)               |
 |                                                                                                    |
 |  [CODEBASE STUDIO ENGINES]                     [HIGH-THROUGHPUT SEARCH ENGINE]                     |
 |  * workbench_extract_signatures (L...-L...)    * workbench_fast_search (Sub-0.5ms LRU Cache)       |
@@ -148,7 +148,7 @@ While `workbench-guard` falls back gracefully to standard commands, installing d
 
 ---
 
-## 5. Complete Tool Reference (v1.11.0 · 27 Tools)
+## 5. Complete Tool Reference (v1.12.0 · 27 Tools)
 
 | Tool Name | Parameters | Target Engine | Performance Profile |
 | :--- | :--- | :--- | :--- |
@@ -349,7 +349,7 @@ When deployed, schemas for all 27 tools are dynamically provisioned into `~/.gem
 
 ### 10.1 Peer Engineering Acknowledgements & Architectural Citations
 
-The architectural design of `workbench-guard` v1.6.0 through v1.11.0 directly incorporates the operational insights, failure analyses, and synthetic scar cataloguing conducted by **Randal L. Schwartz** ([`@RandalSchwartz`](https://github.com/RandalSchwartz) / [Google AI Developer Forum](https://discuss.ai.google.dev/u/randalschwartz)):
+The architectural design of `workbench-guard` v1.6.0 through v1.12.0 directly incorporates the operational insights, failure analyses, and synthetic scar cataloguing conducted by **Randal L. Schwartz** ([`@RandalSchwartz`](https://github.com/RandalSchwartz) / [Google AI Developer Forum](https://discuss.ai.google.dev/u/randalschwartz)):
 
 1. **Pre-Commit Hook Hygiene & Anti-Bypass Sentinel (`SCAR-GIT-01`)**:
    - *Originating Source*: Randal L. Schwartz, *Local Git Hook Hygiene & Clean PR Boundaries* ([DEV.to series/44156 Part 3.6](https://dev.to/gde/stuart-feldman-was-right-in-1976-why-your-ai-agent-needs-a-makefile-not-a-20-step-prompt-5bn2), `05_local_git_hook_hygiene.md`).

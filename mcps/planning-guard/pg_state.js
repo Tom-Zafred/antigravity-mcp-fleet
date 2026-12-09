@@ -1,5 +1,5 @@
 /**
- * planning-guard v5.1.0 - L0 State, Persistence, VCS & Cache Layer (pg_state.js)
+ * planning-guard v5.3.0 - L0 State, Persistence, VCS & Cache Layer (pg_state.js)
  * Architecture: Flat 8-File Acyclic DAG (L0: Node builtins only)
  * Author: Tom Zafred (Biomed Systems Limited)
  */
@@ -10,11 +10,13 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 
-const SERVER_VERSION = '5.1.0';
+const SERVER_VERSION = '5.3.0';
 
 const USER_HOME = process.env.USERPROFILE || process.env.HOME || '';
 
-const PLANNING_GUARD_HOME_DIR = USER_HOME ? path.join(USER_HOME, '.gemini', 'antigravity', 'planning-guard') : '';
+const PLANNING_GUARD_HOME_DIR = (process.env.PLANNING_GUARD_HOME_DIR && String(process.env.PLANNING_GUARD_HOME_DIR).trim())
+  ? path.resolve(String(process.env.PLANNING_GUARD_HOME_DIR).trim())
+  : (USER_HOME ? path.join(USER_HOME, '.gemini', 'antigravity', 'planning-guard') : '');
 
 const WORKSPACE_STATES_DIR = PLANNING_GUARD_HOME_DIR ? path.join(PLANNING_GUARD_HOME_DIR, 'workspaces') : '';
 
@@ -50,9 +52,9 @@ const BLUEPRINT_WARN_BYTES = 16 * 1024;
 
 const BLUEPRINT_WARN_STEPS = 8;
 
-const NEXT_STEP_CONTEXT_MAX_BYTES = 3584;
+const NEXT_STEP_CONTEXT_MAX_BYTES = 7168;
 
-const NEXT_STEP_CONTEXT_MAX_LINES = 30;
+const NEXT_STEP_CONTEXT_MAX_LINES = 60;
 
 const SYNTHETIC_HOOK_REGEX = /\b(?:auto-approved|review\s+policy|stop\s+hook|system(?:_message)?|automated|synthetic|undefined|policy|hook)\b/i;
 
@@ -147,7 +149,7 @@ function clearWorkspaceBackups(workspaceRoot) {
 function extractStepTargetRelPaths(stepOps = [], compiledPatches = [], stepNum = null) {
   const seen = new Set();
   const out = [];
-  const opCompactRx = /^\[OP_[0-9]+(?:\.[0-9a-z_-]+)*:(?:EDIT|WRITE|DELETE):([^|\]]+)/i;
+  const opCompactRx = /^\[OP_[0-9]+(?:\.[0-9a-z_-]+)*:\s*(?:EDIT|WRITE|DELETE)\s*:\s*([^|\]]+)/i;
   const opMarkdownRx = /^\[OP_[0-9]+(?:\.[0-9a-z_-]+)*:\s+(?:EDIT|WRITE|DELETE)\s+([^|\]]+)/i;
   const opPipeRx = /^\[OP_[0-9]+(?:\.[0-9a-z_-]+)*\|(?:EDIT|WRITE|DELETE)\|([^|\]]+)/i;
   const pushSplit = (rawVal) => {
@@ -176,9 +178,23 @@ function extractStepTargetRelPaths(stepOps = [], compiledPatches = [], stepNum =
 }
 
 function backupStepTargetFiles(workspaceRoot, stepNum, stepOpsOrFiles = [], compiledPatches = []) {
-  const backupDir = getStepBackupDir(workspaceRoot, stepNum);
-  if (!backupDir || !workspaceRoot) return { ok: false, backupDir: '', count: 0 };
+  if (!workspaceRoot) return { ok: false, backupDir: '', count: 0 };
   const relFiles = extractStepTargetRelPaths(stepOpsOrFiles, compiledPatches, stepNum);
+  if (isSqliteOnlyMode() && sqliteSnapshotBridge && typeof sqliteSnapshotBridge.capture === 'function') {
+    try {
+      const capRes = sqliteSnapshotBridge.capture(workspaceRoot, stepNum, relFiles);
+      if (capRes && capRes.ok) {
+        return {
+          ok: true,
+          backupDir: 'sqlite://op_snapshots',
+          count: Number(capRes.captured != null ? capRes.captured : relFiles.length),
+          sqliteOnly: true
+        };
+      }
+    } catch (_) {}
+  }
+  const backupDir = getStepBackupDir(workspaceRoot, stepNum);
+  if (!backupDir) return { ok: false, backupDir: '', count: 0 };
   try {
     if (fs.existsSync(backupDir)) fs.rmSync(backupDir, { recursive: true, force: true });
     const filesDir = path.join(backupDir, 'files');
@@ -204,11 +220,24 @@ function backupStepTargetFiles(workspaceRoot, stepNum, stepOpsOrFiles = [], comp
 }
 
 function hasStepBackup(workspaceRoot, stepNum) {
+  if (isSqliteOnlyMode() && sqliteSnapshotBridge && typeof sqliteSnapshotBridge.hasBackup === 'function') {
+    try {
+      if (sqliteSnapshotBridge.hasBackup(workspaceRoot, stepNum)) return true;
+    } catch (_) {}
+  }
   const backupDir = getStepBackupDir(workspaceRoot, stepNum);
   return Boolean(backupDir && fs.existsSync(path.join(backupDir, 'manifest.json')));
 }
 
 function restoreStepTargetFiles(workspaceRoot, stepNum) {
+  if (isSqliteOnlyMode() && sqliteSnapshotBridge && typeof sqliteSnapshotBridge.restore === 'function') {
+    try {
+      const sqlRes = sqliteSnapshotBridge.restore(workspaceRoot, stepNum);
+      if (sqlRes && (sqlRes.ok === false || sqlRes.hasSnapshots)) {
+        return sqlRes;
+      }
+    } catch (_) {}
+  }
   const backupDir = getStepBackupDir(workspaceRoot, stepNum);
   const manifestPath = backupDir ? path.join(backupDir, 'manifest.json') : '';
   if (!manifestPath || !fs.existsSync(manifestPath)) {
@@ -930,9 +959,33 @@ function resolveWorkspaceStateFile(argsOrPath) {
 }
 
 let sqliteStateHydrator = null;
+let sqliteStateSaver = null;
+let sqliteManifestBridge = null;
+let sqliteSnapshotBridge = null;
+
+function isSqliteOnlyMode() {
+  if (process.env.PLANNING_GUARD_LEGACY_JSON_MIRROR === '1') return false;
+  if (process.env.PLANNING_GUARD_SQLITE_ONLY === '1') return true;
+  return Boolean(
+    global.__PLANNING_GUARD_STDIO_ACTIVE__ === true &&
+    !global.__PLANNING_GUARD_TEST_CLIENT__
+  );
+}
 
 function registerSqliteStateLoader(fn) {
   sqliteStateHydrator = (typeof fn === 'function') ? fn : null;
+}
+
+function registerSqliteStateSaver(fn) {
+  sqliteStateSaver = (typeof fn === 'function') ? fn : null;
+}
+
+function registerSqliteManifestBridge(bridge) {
+  sqliteManifestBridge = (bridge && typeof bridge === 'object') ? bridge : null;
+}
+
+function registerSqliteSnapshotBridge(bridge) {
+  sqliteSnapshotBridge = (bridge && typeof bridge === 'object') ? bridge : null;
 }
 
 function getWorkspaceEntry(argsOrPath) {
@@ -944,12 +997,7 @@ function getWorkspaceEntry(argsOrPath) {
     const jsonExists = fs.existsSync(filePath);
     const preferSqliteAuthoritative = Boolean(
       !jsonExists ||
-      process.env.PLANNING_GUARD_SQLITE_ONLY === '1' ||
-      (
-        global.__PLANNING_GUARD_STDIO_ACTIVE__ === true &&
-        !global.__PLANNING_GUARD_TEST_CLIENT__ &&
-        process.env.PLANNING_GUARD_LEGACY_JSON_MIRROR !== '1'
-      )
+      isSqliteOnlyMode()
     );
     let jsonReadFailed = false;
     if (jsonExists) {
@@ -1063,6 +1111,18 @@ function saveWorkspaceState(entry) {
   entry.version++;
   entry.memoizedStatusCompact = null;
   entry.memoizedStatusVerbose = null;
+
+  let sqliteOk = false;
+  if (typeof sqliteStateSaver === 'function' && entry.workspaceRoot && entry.state) {
+    try {
+      const sqlRes = sqliteStateSaver(entry.workspaceRoot, entry.state);
+      sqliteOk = Boolean(sqlRes && sqlRes.ok);
+    } catch (_) {}
+  }
+
+  if (sqliteOk && isSqliteOnlyMode()) {
+    return;
+  }
 
   const uniqueSuffix = `${process.pid}.${(Math.random() * 1e6) | 0}.tmp`;
   const tmpPath = `${entry.filePath}.${uniqueSuffix}`;
@@ -1359,6 +1419,7 @@ function snapshotWorkspaceCodeStatus(workspaceRoot, precomputedVcsStatus = null)
           : execFileSync('git', ['status', '--porcelain'], execOpts).toString());
       hydrateFileHashCacheForWorkspace(scanRoot);
       const dirtyEntries = [];
+      const addedFiles = {};
       for (const rawLine of rawStatus.split(/\r?\n/)) {
         if (!rawLine || !rawLine.trim()) continue;
         if (isSvn ? /^\?\s+/.test(rawLine) : /^\?\?\s+/.test(rawLine)) continue;
@@ -1372,6 +1433,9 @@ function snapshotWorkspaceCodeStatus(workspaceRoot, precomputedVcsStatus = null)
           const st = fs.statSync(full);
           if (st.isFile()) {
             files[key] = computeCachedFileSha256(full, st, dirtyEntries);
+            if (/^A/.test(rawLine)) {
+              addedFiles[key] = true;
+            }
           }
         } else {
           files[key] = 'DELETED';
@@ -1380,7 +1444,7 @@ function snapshotWorkspaceCodeStatus(workspaceRoot, precomputedVcsStatus = null)
       if (dirtyEntries.length > 0) {
         persistFileHashCacheEntries(scanRoot, dirtyEntries);
       }
-      return { mode: 'vcs', scanRoot: scanRoot.replace(/\\/g, '/').toLowerCase(), files };
+      return { mode: 'vcs', scanRoot: scanRoot.replace(/\\/g, '/').toLowerCase(), files, addedFiles };
     } catch (vcsErr) {
       void vcsErr;
     }
@@ -1462,45 +1526,201 @@ function resolvePackageCompanionFiles(relPath) {
   return [`mcps/${pkgName}/checksums.json`];
 }
 
-function checkStepScopeBoundaryFence(workspaceRoot, stepNum, startSnap, stepOps = [], compiledPatches = [], stepBaseline = {}, precomputedVcsStatus = null, stepCmds = []) {
+function extractExplicitSvnAddTargets(stepCmds = [], workspaceRoot = '') {
+  const allowedAbs = new Set();
+  if (!workspaceRoot || !Array.isArray(stepCmds) || stepCmds.length === 0) return allowedAbs;
+  const wsAbs = path.resolve(workspaceRoot);
+  const splitCmdSegments = (cmdStr) => {
+    const segs = [];
+    let cur = '';
+    let inQuote = null;
+    for (let i = 0; i < cmdStr.length; i++) {
+      const ch = cmdStr[i];
+      const next = i + 1 < cmdStr.length ? cmdStr[i + 1] : '';
+      if (inQuote) {
+        cur += ch;
+        if (ch === '\\' && next) {
+          cur += next;
+          i++;
+          continue;
+        }
+        if (ch === inQuote) inQuote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        inQuote = ch;
+        cur += ch;
+        continue;
+      }
+      if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
+        if (cur.trim()) segs.push(cur.trim());
+        cur = '';
+        i++;
+        continue;
+      }
+      if (ch === ';' || ch === '|' || ch === '\r' || ch === '\n') {
+        if (cur.trim()) segs.push(cur.trim());
+        cur = '';
+        continue;
+      }
+      cur += ch;
+    }
+    if (cur.trim()) segs.push(cur.trim());
+    return segs;
+  };
+  const tokenizeArgs = (argStr) => {
+    const out = [];
+    let cur = '';
+    let inQuote = null;
+    let hasContent = false;
+    for (let i = 0; i < argStr.length; i++) {
+      const ch = argStr[i];
+      if (inQuote) {
+        if (ch === inQuote) {
+          inQuote = null;
+        } else {
+          cur += ch;
+          hasContent = true;
+        }
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        inQuote = ch;
+        hasContent = true;
+        continue;
+      }
+      if (/\s/.test(ch)) {
+        if (hasContent) {
+          out.push(cur);
+          cur = '';
+          hasContent = false;
+        }
+        continue;
+      }
+      cur += ch;
+      hasContent = true;
+    }
+    if (hasContent) out.push(cur);
+    return out;
+  };
+  const flagWithValue = new Set(['--depth', '--targets', '--changelist', '--cl', '--config-dir', '--encoding', '--username', '--password']);
+  for (const cmdItem of stepCmds) {
+    const cmdStr = typeof cmdItem === 'string' ? cmdItem : String((cmdItem && cmdItem.cmd) || '');
+    if (!cmdStr || !/\bsvn(?:\.exe)?\s+add\b/i.test(cmdStr)) continue;
+    for (const seg of splitCmdSegments(cmdStr)) {
+      const svnAddM = seg.match(/^(?:&\s*)?svn(?:\.exe)?\s+add(?:\s+([\s\S]*))?$/i);
+      if (!svnAddM || !svnAddM[1]) continue;
+      const tokens = tokenizeArgs(svnAddM[1]);
+      const segCandidates = [];
+      let hasWildcardOrUnsafe = false;
+      for (let i = 0; i < tokens.length; i++) {
+        const tok = String(tokens[i] || '').trim();
+        if (!tok) continue;
+        if (tok.startsWith('-')) {
+          if (flagWithValue.has(tok.toLowerCase())) i++;
+          continue;
+        }
+        if (/[*?\[\]]/.test(tok) || tok === '.' || tok === '..' || tok === '/' || tok === '\\' || /[\\/]$/.test(tok)) {
+          hasWildcardOrUnsafe = true;
+          break;
+        }
+        const absTarget = path.isAbsolute(tok) ? path.resolve(tok) : path.resolve(wsAbs, tok);
+        const relCheck = path.relative(wsAbs, absTarget);
+        if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
+          hasWildcardOrUnsafe = true;
+          break;
+        }
+        if (fs.existsSync(absTarget) && fs.statSync(absTarget).isDirectory()) {
+          hasWildcardOrUnsafe = true;
+          break;
+        }
+        segCandidates.push(absTarget.replace(/\\/g, '/').toLowerCase());
+      }
+      if (!hasWildcardOrUnsafe) {
+        for (const c of segCandidates) allowedAbs.add(c);
+      }
+    }
+  }
+  return allowedAbs;
+}
+
+function checkStepScopeBoundaryFence(workspaceRoot, stepNum, startSnap, stepOps = [], compiledPatches = [], stepBaseline = {}, precomputedVcsStatus = null, stepCmds = [], planOpsByStep = null) {
   if (!startSnap || startSnap.mode === 'none' || !workspaceRoot) return { ok: true, offenders: [] };
   const currSnap = snapshotWorkspaceCodeStatus(workspaceRoot, precomputedVcsStatus);
   if (currSnap.mode === 'none') return { ok: true, offenders: [] };
 
   const declaredAbs = new Set();
+  const allowedSvnAddAbs = extractExplicitSvnAddTargets(stepCmds, workspaceRoot);
   const addDeclaredRelOrAbs = (relOrAbs) => {
     const full = path.isAbsolute(relOrAbs) ? path.resolve(relOrAbs) : path.resolve(workspaceRoot, relOrAbs);
     declaredAbs.add(full.replace(/\\/g, '/').toLowerCase());
   };
-  let allowAnyPackageChecksums = false;
-  for (const rel of extractStepTargetRelPaths(stepOps, compiledPatches, stepNum)) {
-    addDeclaredRelOrAbs(rel);
+  const addAllowedSvnAddRel = (relOrAbs) => {
+    const full = path.isAbsolute(relOrAbs) ? path.resolve(relOrAbs) : path.resolve(workspaceRoot, relOrAbs);
+    const relCheck = path.relative(path.resolve(workspaceRoot), full);
+    if (relCheck && !relCheck.startsWith('..') && !path.isAbsolute(relCheck)) {
+      allowedSvnAddAbs.add(full.replace(/\\/g, '/').toLowerCase());
+    }
+  };
+  const addPackageCompanionsForRel = (rel) => {
     const relForPkg = path.isAbsolute(rel)
       ? path.relative(workspaceRoot, rel).replace(/\\/g, '/')
       : rel;
+    for (const pkgComp of resolvePackageCompanionFiles(relForPkg)) {
+      addDeclaredRelOrAbs(pkgComp);
+    }
+  };
+  let allowAnyPackageChecksums = false;
+  for (const rel of extractStepTargetRelPaths(stepOps, compiledPatches, stepNum)) {
+    addDeclaredRelOrAbs(rel);
     if (!QUICK_FIX_MINIFIED_FILE_REGEX.test(rel)) {
       for (const sibRel of resolveCompanionBundleSiblings(rel)) {
         if (!QUICK_FIX_MINIFIED_FILE_REGEX.test(sibRel)) continue;
         addDeclaredRelOrAbs(sibRel);
       }
     }
-    for (const pkgComp of resolvePackageCompanionFiles(relForPkg)) {
-      addDeclaredRelOrAbs(pkgComp);
+    addPackageCompanionsForRel(rel);
+  }
+  const writeCreateCompactRx = /^\[OP_[0-9]+(?:\.[0-9a-z_-]+)*:(?:WRITE|CREATE):([^|\]]+)/i;
+  const writeCreateMarkdownRx = /^\[OP_[0-9]+(?:\.[0-9a-z_-]+)*:\s+(?:WRITE|CREATE)\s+([^|\]]+)/i;
+  const writeCreatePipeRx = /^\[OP_[0-9]+(?:\.[0-9a-z_-]+)*\|(?:WRITE|CREATE)\|([^|\]]+)/i;
+  if (planOpsByStep && typeof planOpsByStep === 'object') {
+    const maxStep = Math.max(1, parseInt(stepNum, 10) || 1);
+    for (let s = 1; s <= maxStep; s++) {
+      const sOps = planOpsByStep instanceof Map
+        ? (planOpsByStep.get(s) || planOpsByStep.get(String(s)) || [])
+        : (planOpsByStep[s] || planOpsByStep[String(s)] || []);
+      const sOpsArr = Array.isArray(sOps) ? sOps : [];
+      for (const rel of extractStepTargetRelPaths(sOpsArr, compiledPatches, s)) {
+        addPackageCompanionsForRel(rel);
+      }
+      for (const opItem of sOpsArr) {
+        if (opItem && typeof opItem === 'object') {
+          const v = String(opItem.verb || '').toUpperCase();
+          if (v === 'WRITE' || v === 'CREATE') {
+            const rf = String(opItem.file || opItem.targetFile || opItem.target_file || '').trim().replace(/\\/g, '/');
+            if (rf) addAllowedSvnAddRel(rf);
+          }
+          continue;
+        }
+        const opStr = String(opItem || '').trim();
+        const wm = opStr.match(writeCreateCompactRx) || opStr.match(writeCreateMarkdownRx) || opStr.match(writeCreatePipeRx);
+        if (wm && wm[1]) {
+          const cleanRel = wm[1].trim().replace(/(?::|\s+)#L\d+(?:-L?\d+)?.*$/i, '').replace(/^['"`]+|['"`]+$/g, '').trim().replace(/\\/g, '/');
+          if (cleanRel) addAllowedSvnAddRel(cleanRel);
+        }
+      }
     }
   }
   for (const rel of Object.keys(stepBaseline || {})) {
     addDeclaredRelOrAbs(rel);
-    const relForPkg = path.isAbsolute(rel)
-      ? path.relative(workspaceRoot, rel).replace(/\\/g, '/')
-      : rel;
-    for (const pkgComp of resolvePackageCompanionFiles(relForPkg)) {
-      addDeclaredRelOrAbs(pkgComp);
-    }
+    addPackageCompanionsForRel(rel);
   }
   for (const cmdItem of (Array.isArray(stepCmds) ? stepCmds : [])) {
     const cmdStr = typeof cmdItem === 'string' ? cmdItem : String((cmdItem && cmdItem.cmd) || '');
     if (!cmdStr) continue;
-    if (/refreshStandaloneChecksums|checksums\.json/i.test(cmdStr)) {
+    const isAlignRefreshChecksums = /\balign_fleet_versions(?:\.js)?\b/i.test(cmdStr) && /--refresh-checksums\b/i.test(cmdStr);
+    if (/refreshStandaloneChecksums|checksums\.json/i.test(cmdStr) || isAlignRefreshChecksums) {
       let matchedPkg = false;
       for (const m of cmdStr.matchAll(/mcps[\\\/]+([^\\\/\s"'`]+)[\\\/]+/gi)) {
         addDeclaredRelOrAbs(`mcps/${m[1]}/checksums.json`);
@@ -1510,7 +1730,7 @@ function checkStepScopeBoundaryFence(workspaceRoot, stepNum, startSnap, stepOps 
         addDeclaredRelOrAbs(m[1].replace(/\\+/g, '/').replace(/^[(\[{,;]+/, ''));
         matchedPkg = true;
       }
-      if (!matchedPkg && /refreshStandaloneChecksums/i.test(cmdStr)) {
+      if (isAlignRefreshChecksums || (!matchedPkg && /refreshStandaloneChecksums/i.test(cmdStr))) {
         allowAnyPackageChecksums = true;
       }
     }
@@ -1529,7 +1749,18 @@ function checkStepScopeBoundaryFence(workspaceRoot, stepNum, startSnap, stepOps 
     for (const [absKey, currHash] of Object.entries(currSnap.files || {})) {
       const oldHash = Object.prototype.hasOwnProperty.call(startSnap.files || {}, absKey) ? startSnap.files[absKey] : undefined;
       const rel = path.relative(workspaceRoot, absKey).replace(/\\/g, '/');
-      if (currHash !== oldHash && !declaredAbs.has(absKey) && !(allowAnyPackageChecksums && /^mcps\/[^\/]+\/checksums\.json$/i.test(rel))) {
+      const isPromotedSvnAdd = Boolean(
+        oldHash === undefined &&
+        currSnap.addedFiles &&
+        currSnap.addedFiles[absKey] === true &&
+        allowedSvnAddAbs.has(absKey)
+      );
+      if (
+        currHash !== oldHash &&
+        !declaredAbs.has(absKey) &&
+        !isPromotedSvnAdd &&
+        !(allowAnyPackageChecksums && /^mcps\/[^\/]+\/checksums\.json$/i.test(rel))
+      ) {
         offenders.push(rel && !rel.startsWith('..') ? rel : absKey);
       }
     }
@@ -1579,26 +1810,60 @@ function getSprintManifestPath(workspaceRoot) {
 
 function readSprintManifest(workspaceRoot) {
   const fp = getSprintManifestPath(workspaceRoot);
-  if (!fp || !fs.existsSync(fp)) return null;
-  try {
-    return JSON.parse(fs.readFileSync(fp, 'utf8'));
-  } catch (_) {
-    return null;
+  const preferSqlite = isSqliteOnlyMode();
+  if (preferSqlite && sqliteManifestBridge && typeof sqliteManifestBridge.readSprintManifest === 'function') {
+    try {
+      const sqlRes = sqliteManifestBridge.readSprintManifest(workspaceRoot);
+      if (sqlRes && sqlRes.ok && sqlRes.found && sqlRes.manifest && typeof sqlRes.manifest === 'object') {
+        return sqlRes.manifest;
+      }
+    } catch (_) {}
   }
+  if (fp && fs.existsSync(fp)) {
+    try {
+      return JSON.parse(fs.readFileSync(fp, 'utf8'));
+    } catch (_) {
+      return null;
+    }
+  }
+  if (!preferSqlite && sqliteManifestBridge && typeof sqliteManifestBridge.readSprintManifest === 'function') {
+    try {
+      const sqlRes = sqliteManifestBridge.readSprintManifest(workspaceRoot);
+      if (sqlRes && sqlRes.ok && sqlRes.found && sqlRes.manifest && typeof sqlRes.manifest === 'object') {
+        return sqlRes.manifest;
+      }
+    } catch (_) {}
+  }
+  return null;
 }
 
 function writeSprintManifest(workspaceRoot, manifest) {
+  if (!manifest || typeof manifest !== 'object') return '';
+  manifest.updated_at = new Date().toISOString();
+  let sqliteOk = false;
+  let sqlitePath = '';
+  if (sqliteManifestBridge && typeof sqliteManifestBridge.saveSprintManifest === 'function') {
+    try {
+      const sqlRes = sqliteManifestBridge.saveSprintManifest(workspaceRoot, manifest);
+      if (sqlRes && sqlRes.ok) {
+        sqliteOk = true;
+        sqlitePath = String(sqlRes.path || `sqlite://sprint_manifests/${computeWorkspaceHash(workspaceRoot)}`);
+      }
+    } catch (_) {}
+  }
+  if (sqliteOk && isSqliteOnlyMode()) {
+    return sqlitePath;
+  }
   const fp = getSprintManifestPath(workspaceRoot);
-  if (!fp) return '';
+  if (!fp) return sqlitePath || '';
   try {
     fs.mkdirSync(path.dirname(fp), { recursive: true });
-    manifest.updated_at = new Date().toISOString();
     const tmp = `${fp}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(manifest, null, 2), 'utf8');
     fs.renameSync(tmp, fp);
     return fp;
   } catch (_) {
-    try { fs.writeFileSync(fp, JSON.stringify(manifest, null, 2), 'utf8'); return fp; } catch (_e) { return ''; }
+    try { fs.writeFileSync(fp, JSON.stringify(manifest, null, 2), 'utf8'); return fp; } catch (_e) { return sqlitePath || ''; }
   }
 }
 
@@ -1707,9 +1972,8 @@ function getWaveManifestDir(workspaceRoot) {
 
 function archiveWaveManifest(workspaceRoot, manifestOrMeta = {}) {
   const dir = getWaveManifestDir(workspaceRoot);
-  if (!dir) return '';
+  if (!dir && !(sqliteManifestBridge && typeof sqliteManifestBridge.saveWaveManifest === 'function')) return '';
   try {
-    fs.mkdirSync(dir, { recursive: true });
     const srcManifest = (manifestOrMeta && manifestOrMeta.manifest && typeof manifestOrMeta.manifest === 'object')
       ? manifestOrMeta.manifest
       : (readSprintManifest(workspaceRoot) || {});
@@ -1717,10 +1981,26 @@ function archiveWaveManifest(workspaceRoot, manifestOrMeta = {}) {
       ?? srcManifest.wave_num
       ?? 1;
     const waveNum = Math.max(1, parseInt(rawWave, 10) || 1);
-    const filePath = path.join(dir, `wave-${waveNum}.json`);
+    const filePath = dir ? path.join(dir, `wave-${waveNum}.json`) : '';
     let existing = null;
-    if (fs.existsSync(filePath)) {
+    if (isSqliteOnlyMode() && sqliteManifestBridge && typeof sqliteManifestBridge.listWaveManifests === 'function') {
+      try {
+        const sqlList = sqliteManifestBridge.listWaveManifests(workspaceRoot);
+        if (sqlList && sqlList.ok && Array.isArray(sqlList.manifests)) {
+          existing = sqlList.manifests.find(w => w && Number(w.wave_num) === waveNum) || null;
+        }
+      } catch (_) {}
+    }
+    if (!existing && filePath && fs.existsSync(filePath)) {
       try { existing = JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch (_) { existing = null; }
+    }
+    if (!existing && !isSqliteOnlyMode() && sqliteManifestBridge && typeof sqliteManifestBridge.listWaveManifests === 'function') {
+      try {
+        const sqlList = sqliteManifestBridge.listWaveManifests(workspaceRoot);
+        if (sqlList && sqlList.ok && Array.isArray(sqlList.manifests)) {
+          existing = sqlList.manifests.find(w => w && Number(w.wave_num) === waveNum) || null;
+        }
+      } catch (_) {}
     }
     const reqNonce = (manifestOrMeta && manifestOrMeta.plan_nonce) || srcManifest.plan_nonce || null;
     const sameArchivePlan = existing && (!reqNonce || !existing.plan_nonce || existing.plan_nonce === reqNonce);
@@ -1754,6 +2034,23 @@ function archiveWaveManifest(workspaceRoot, manifestOrMeta = {}) {
     merged.xplan_verdict = (manifestOrMeta && manifestOrMeta.xplan_verdict) || baseSrc.xplan_verdict || (sameArchivePlan && existing && existing.xplan_verdict) || null;
     merged.archived_at = new Date().toISOString();
 
+    let sqliteOk = false;
+    let sqlitePath = '';
+    if (sqliteManifestBridge && typeof sqliteManifestBridge.saveWaveManifest === 'function') {
+      try {
+        const sqlSave = sqliteManifestBridge.saveWaveManifest(workspaceRoot, merged);
+        if (sqlSave && sqlSave.ok) {
+          sqliteOk = true;
+          sqlitePath = String(sqlSave.path || `sqlite://wave_manifests/${computeWorkspaceHash(workspaceRoot)}/wave-${waveNum}`);
+        }
+      } catch (_) {}
+    }
+    if (sqliteOk && isSqliteOnlyMode()) {
+      return sqlitePath;
+    }
+
+    if (!filePath) return sqlitePath || '';
+    fs.mkdirSync(dir, { recursive: true });
     const tmp = `${filePath}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(merged, null, 2), 'utf8');
     fs.renameSync(tmp, filePath);
@@ -1765,7 +2062,27 @@ function archiveWaveManifest(workspaceRoot, manifestOrMeta = {}) {
 
 function listWaveManifests(workspaceRoot) {
   const dir = getWaveManifestDir(workspaceRoot);
-  if (!dir || !fs.existsSync(dir)) return [];
+  if (isSqliteOnlyMode() && sqliteManifestBridge && typeof sqliteManifestBridge.listWaveManifests === 'function') {
+    try {
+      const sqlList = sqliteManifestBridge.listWaveManifests(workspaceRoot);
+      if (sqlList && sqlList.ok && Array.isArray(sqlList.manifests)) {
+        if (sqlList.manifests.length > 0 || !dir || !fs.existsSync(dir)) {
+          return sqlList.manifests;
+        }
+      }
+    } catch (_) {}
+  }
+  if (!dir || !fs.existsSync(dir)) {
+    if (sqliteManifestBridge && typeof sqliteManifestBridge.listWaveManifests === 'function') {
+      try {
+        const sqlList = sqliteManifestBridge.listWaveManifests(workspaceRoot);
+        if (sqlList && sqlList.ok && Array.isArray(sqlList.manifests)) {
+          return sqlList.manifests;
+        }
+      } catch (_) {}
+    }
+    return [];
+  }
   const out = [];
   try {
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -1779,6 +2096,14 @@ function listWaveManifests(workspaceRoot) {
       } catch (_) {}
     }
   } catch (_) {}
+  if (out.length === 0 && sqliteManifestBridge && typeof sqliteManifestBridge.listWaveManifests === 'function') {
+    try {
+      const sqlList = sqliteManifestBridge.listWaveManifests(workspaceRoot);
+      if (sqlList && sqlList.ok && Array.isArray(sqlList.manifests) && sqlList.manifests.length > 0) {
+        return sqlList.manifests;
+      }
+    } catch (_) {}
+  }
   return out.sort((a, b) => (Number(a.wave_num) || 0) - (Number(b.wave_num) || 0));
 }
 
@@ -2029,7 +2354,11 @@ module.exports = {
   resolveDefaultWorkspaceRoot,
   resolveWorkspaceStateFile,
   getWorkspaceEntry,
+  isSqliteOnlyMode,
   registerSqliteStateLoader,
+  registerSqliteStateSaver,
+  registerSqliteManifestBridge,
+  registerSqliteSnapshotBridge,
   saveWorkspaceState,
   harvestBlastRadiusFiles,
   syncPlanMarkdownStep,

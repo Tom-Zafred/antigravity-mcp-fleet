@@ -23,10 +23,21 @@ try {
   NodeDatabaseSync = require('node:sqlite').DatabaseSync;
 } catch (_) {}
 
-const SERVER_INFO = { name: 'workbench-guard', version: '1.11.0' };
+const SERVER_INFO = { name: 'workbench-guard', version: '1.12.0' };
 
 // --- 1. ENVIRONMENT & BINARY PATH RESOLUTION ---
 const USER_HOME = process.env.USERPROFILE || process.env.HOME || '';
+
+function getPlansDbPathForReadOnly(dbPathOverride) {
+  if (dbPathOverride && String(dbPathOverride).trim()) {
+    return path.resolve(String(dbPathOverride).trim());
+  }
+  const envOverride = process.env.PLANNING_GUARD_PLANS_DB;
+  if (envOverride && String(envOverride).trim()) {
+    return path.resolve(String(envOverride).trim());
+  }
+  return USER_HOME ? path.join(USER_HOME, '.gemini', 'antigravity', 'planning-guard', 'plans.db') : '';
+}
 const LOCAL_APP_DATA = process.env.LOCALAPPDATA || (USER_HOME ? path.join(USER_HOME, 'AppData', 'Local') : '');
 const APPDATA_ROAMING = process.env.APPDATA || (USER_HOME ? path.join(USER_HOME, 'AppData', 'Roaming') : '');
 const PROGRAM_FILES = process.env['ProgramFiles'] || 'C:\\Program Files';
@@ -247,45 +258,125 @@ function computeReceiptSignature(wsKey, treeHash, status, exitCode, passed, fail
 function auditTestSuiteMutations(workspaceRoot, rawDiffOverride) {
   const flags = [];
   try {
-    let diffText = typeof rawDiffOverride === 'string' ? rawDiffOverride : '';
+    const hasRawDiffOverride = typeof rawDiffOverride === 'string';
+    let diffText = hasRawDiffOverride ? rawDiffOverride : '';
+    let vcsRootDir = '';
     if (!diffText && workspaceRoot) {
-      const vcs = findVcsRoot(workspaceRoot);
-      const root = vcs.vcsRoot || path.resolve(workspaceRoot || '.');
+      const resolvedScope = path.resolve(workspaceRoot);
+      const vcs = findVcsRoot(resolvedScope);
+      const root = vcs.vcsRoot || resolvedScope;
+      vcsRootDir = root;
       const isSvn = fs.existsSync(path.join(root, '.svn'));
       const isGit = fs.existsSync(path.join(root, '.git'));
       if (isSvn || isGit) {
-        const diffArgs = isSvn ? ['diff', '-x', '--ignore-eol-style'] : ['diff', '--ignore-space-at-eol'];
+        let scopeRel = '';
+        if (resolvedScope !== root) {
+          if (!fs.existsSync(resolvedScope)) return flags;
+          scopeRel = path.relative(root, resolvedScope);
+          if (!scopeRel || scopeRel.startsWith('..') || path.isAbsolute(scopeRel)) {
+            scopeRel = '';
+          }
+        }
+        const diffArgs = isSvn
+          ? (scopeRel ? ['diff', '-x', '--ignore-eol-style', scopeRel] : ['diff', '-x', '--ignore-eol-style'])
+          : (scopeRel ? ['diff', '--ignore-space-at-eol', '--', scopeRel] : ['diff', '--ignore-space-at-eol']);
         diffText = execFileSync(isSvn ? 'svn' : 'git', diffArgs, { cwd: root, stdio: ['ignore', 'pipe', 'ignore'], timeout: 15000, maxBuffer: 10 * 1024 * 1024 }).toString();
       }
     }
     if (!diffText) return flags;
     const lines = diffText.split(/\r?\n/);
-    let currentFile = '', isTestFile = false, removedAssertions = 0, addedAssertions = 0;
+    let currentFile = '', isTestFile = false, isJsLikeTest = false, removedAssertions = 0, addedAssertions = 0;
+    let newLineNum = 0, inHunk = false, currentHunkAdded = [], currentHunkDiskMasked = false;
+    const maskedDiskLinesCache = new Map();
     const assertRx = /\b(?:assert(?:\.[a-zA-Z]+)?\s*\(|expect\s*\(|self\.assert[A-Za-z]+\s*\()/;
     const tautRx = /\b(?:assert(?:\.ok|\.strictEqual)?\s*\(\s*true\b|expect\s*\(\s*true\s*\)\s*\.toBe\s*\(\s*true\s*\)|\.(?:skip|todo)\s*\(|@\s*unittest\.skip)/i;
     const emptyCatchRx = /catch\s*\([^)]*\)\s*\{\s*\}/;
+    const getMaskedLineForJsTest = (fileRel, lineNum, rawAddedLine) => {
+      if (!hasRawDiffOverride && lineNum > 0 && (vcsRootDir || workspaceRoot)) {
+        const baseRoot = vcsRootDir || path.resolve(workspaceRoot);
+        const fullFile = path.isAbsolute(fileRel) ? fileRel : path.resolve(baseRoot, fileRel);
+        let maskedLines = maskedDiskLinesCache.get(fullFile);
+        if (maskedLines === undefined) {
+          try {
+            if (fs.existsSync(fullFile) && fs.statSync(fullFile).isFile()) {
+              maskedLines = maskJsNonCodeLiterals(fs.readFileSync(fullFile, 'utf8')).split(/\r?\n/);
+            } else {
+              maskedLines = null;
+            }
+          } catch (_) {
+            maskedLines = null;
+          }
+          maskedDiskLinesCache.set(fullFile, maskedLines);
+        }
+        if (Array.isArray(maskedLines) && lineNum <= maskedLines.length) {
+          return { text: maskedLines[lineNum - 1], diskMasked: true };
+        }
+      }
+      return { text: rawAddedLine, diskMasked: false };
+    };
+    const flushAddedCatchBuffer = () => {
+      if (!isTestFile || currentHunkAdded.length === 0) {
+        currentHunkAdded = [];
+        currentHunkDiskMasked = false;
+        return;
+      }
+      const joined = currentHunkAdded.join('\n');
+      const alreadyMasked = currentHunkDiskMasked;
+      currentHunkAdded = [];
+      currentHunkDiskMasked = false;
+      const maskedText = isJsLikeTest
+        ? (alreadyMasked ? joined : maskJsNonCodeLiterals(joined))
+        : joined;
+      if (emptyCatchRx.test(maskedText)) {
+        flags.push(`SILENT_CATCH_IN_TEST (${path.basename(currentFile)})`);
+      }
+    };
     for (const line of lines) {
       const hdr = line.match(/^(?:Index:\s+|\+\+\+\s+(?:b\/)?)(.+)$/);
       if (hdr) {
+        flushAddedCatchBuffer();
         const candidate = hdr[1].split('\t')[0].trim();
         if (candidate !== '/dev/null') {
           currentFile = candidate;
           isTestFile = /(?:^|[\\\/])(?:tests?[\\\/]|[^\\\/]*(?:test|verify|spec)[^\\\/]*\.(?:js|ts|py|cs)$)/i.test(currentFile);
+          isJsLikeTest = /\.(?:js|mjs|cjs|ts|tsx|jsx)$/i.test(currentFile);
         }
+        inHunk = false;
+        newLineNum = 0;
         continue;
       }
       if (!isTestFile) continue;
+      const hunkM = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+      if (hunkM) {
+        flushAddedCatchBuffer();
+        newLineNum = Number(hunkM[1]);
+        inHunk = true;
+        continue;
+      }
       if (line.startsWith('---') || line.startsWith('+++')) continue;
+      if (line.startsWith(' ')) {
+        flushAddedCatchBuffer();
+        if (inHunk) newLineNum++;
+        continue;
+      }
       const stripped = line.substring(1).trim();
-      if (stripped.startsWith('//') || stripped.startsWith('*') || stripped.startsWith('#')) continue;
       if (line.startsWith('-')) {
+        if (stripped.startsWith('//') || stripped.startsWith('*') || stripped.startsWith('#')) continue;
         if (assertRx.test(line)) removedAssertions++;
       } else if (line.startsWith('+')) {
-        if (assertRx.test(line)) addedAssertions++;
-        if (tautRx.test(line) && !line.includes("assert' + 'ok") && !line.includes('assert" + "ok')) flags.push(`TAUTOLOGICAL_OR_SKIPPED_TEST (${path.basename(currentFile)})`);
-        if (emptyCatchRx.test(line)) flags.push(`SILENT_CATCH_IN_TEST (${path.basename(currentFile)})`);
+        const lineNo = inHunk ? newLineNum++ : 0;
+        if (!stripped.startsWith('//') && !stripped.startsWith('*') && !stripped.startsWith('#')) {
+          if (assertRx.test(line)) addedAssertions++;
+          if (tautRx.test(line) && !line.includes("assert' + 'ok") && !line.includes('assert" + "ok')) flags.push(`TAUTOLOGICAL_OR_SKIPPED_TEST (${path.basename(currentFile)})`);
+        }
+        const entry = isJsLikeTest
+          ? getMaskedLineForJsTest(currentFile, lineNo, line.substring(1))
+          : { text: (stripped.startsWith('//') || stripped.startsWith('*') || stripped.startsWith('#')) ? '' : line.substring(1), diskMasked: false };
+        if (entry.diskMasked) currentHunkDiskMasked = true;
+        currentHunkAdded.push(entry.text);
       }
     }
+    flushAddedCatchBuffer();
     if (removedAssertions > addedAssertions) {
       flags.push(`TEST_ASSERTION_WEAKENED (-${removedAssertions}/+${addedAssertions} assertions)`);
     }
@@ -324,7 +415,7 @@ function writeExecutionReceipt(workspaceRoot, payload = {}) {
       flags.push(`SUITE_SHRINKAGE_DETECTED (${passed} < ${baselines[cmdKey]})`);
     }
     if (!payload.allow_test_edits && (!payload.exact_key || typeof payload.raw_diff === 'string')) {
-      const mutFlags = auditTestSuiteMutations(root, payload.raw_diff);
+      const mutFlags = auditTestSuiteMutations(workspaceRoot || root, payload.raw_diff);
       for (const mf of mutFlags) flags.push(mf);
     }
     const overridesUsed = [];
@@ -1190,7 +1281,7 @@ const TOOLS = [
   },
   {
     name: 'workbench_analyze_impact',
-    description: 'Intra-file and cross-file caller cascade and blast-radius analyzer computing a 0–100 Refactoring Risk Score.',
+    description: 'Intra-file and cross-file caller cascade and blast-radius analyzer computing a 0\u2013100 Refactoring Risk Score.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1288,7 +1379,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         query: { type: 'string', description: 'Natural or technical search query string.' },
-        zoom: { type: 'integer', enum: [0, 1, 2], description: 'Detail zoom level: 0 = 1-line gist, 1 = compact ANIR contract (default), 2 = full verbatim body.' },
+        zoom: { type: 'integer', minimum: 0, maximum: 2, description: 'Detail zoom level: 0 = 1-line gist, 1 = compact ANIR contract (default), 2 = full verbatim body.' },
         domain: { type: 'string', description: 'Optional domain or stack tag filter.' },
         partition: { type: 'string', description: 'Optional knowledge partition key (defaults to "auto").' },
         top_k: { type: 'integer', description: 'Maximum ranked hits to return. Defaults to 5.' },
@@ -1336,11 +1427,12 @@ const TOOLS = [
       properties: {
         workspace_path: { type: 'string', description: 'Workspace root path.' },
         plan_path: { type: 'string', description: 'Optional ANIR plan markdown path for plan-to-diff parity.' },
-        sprint_manifest_path: { type: 'string', description: 'Optional sprint_manifest JSON path emitted by planning-guard.' },
-        all_waves: { type: 'boolean', description: 'Audit cumulative mutated_files across archived wave-*.json manifests (default: false).' },
-        wave_manifests_dir: { type: 'string', description: 'Optional directory containing wave-*.json manifests (defaults to ~/.gemini/antigravity/planning-guard/manifests/waves/<wsHash>).' },
+        sprint_manifest_path: { type: 'string', description: 'Optional sprint_manifest JSON path or sqlite://sprint_manifests[/<wsHash>] URI emitted by planning-guard (defaults to plans.db).' },
+        all_waves: { type: 'boolean', description: 'Audit cumulative mutated_files across archived wave manifests in plans.db or wave-*.json files (default: false).' },
+        wave_manifests_dir: { type: 'string', description: 'Optional directory containing wave-*.json manifests or sqlite://wave_manifests[/<wsHash>] URI (defaults to plans.db and ~/.gemini/antigravity/planning-guard/manifests/waves/<wsHash>).' },
         files: { type: 'array', items: { type: 'string' }, description: 'Optional explicit sprint file list.' },
         check_hygiene: { type: 'boolean', description: 'Verify BOM/CRLF/em-dash/freshness hygiene (default: true).' },
+        include_summary: { type: 'boolean', description: 'Include compact changed-file and symbol diff summary in output (default: false).' },
         format: { type: 'string', enum: ['anir', 'json'], description: 'Output format (default: anir).' }
       },
       required: []
@@ -1357,6 +1449,10 @@ function runRg(args, callback) {
   const targetPath = resolveWorkspacePath(rawPath);
   const max = Math.max(1, Math.min(args.max_results || 50, 1000));
   const compact = !!args.compact;
+
+  if (!targetPath || !fs.existsSync(targetPath)) {
+    return callback({ isError: true, content: [{ type: 'text', text: `Target path not found: \`${targetPath || rawPath}\`` }] });
+  }
 
   // Check LRU Cache
   const cached = SEARCH_CACHE.get('rg', query, targetPath, args);
@@ -1434,6 +1530,10 @@ function runFd(args, callback) {
   const targetPath = resolveWorkspacePath(rawPath);
   const max = Math.max(1, Math.min(args.max_results || 100, 2000));
   const compact = !!args.compact;
+
+  if (!targetPath || !fs.existsSync(targetPath)) {
+    return callback({ isError: true, content: [{ type: 'text', text: `Target path not found: \`${targetPath || rawPath}\`` }] });
+  }
 
   const cached = SEARCH_CACHE.get('fd', pattern, targetPath, args);
   if (cached) {
@@ -1548,7 +1648,7 @@ function runEnsureTool(args, callback) {
       return callback({
         content: [{
           type: 'text',
-          text: `### ✅ Tool Already Available: \`${tool}\`\n- **Binary**: \`${meta.displayBin}\`\n- **Version**: ${stdout.trim().split('\n')[0]}\n- **Status**: Operational and ready for immediate high-throughput execution.`
+          text: `### \u2705 Tool Already Available: \`${tool}\`\n- **Binary**: \`${meta.displayBin}\`\n- **Version**: ${stdout.trim().split('\n')[0]}\n- **Status**: Operational and ready for immediate high-throughput execution.`
         }]
       });
     }
@@ -1580,7 +1680,7 @@ function runEnsureTool(args, callback) {
           isError: true,
           content: [{
             type: 'text',
-            text: `### ❌ Provisioning Failed: \`${tool}\` (${elapsed}ms)\n- **Command**: \`${installCmdDisplay}\`\n- **Error**: ${instStderr || instErr.message}\n> [!NOTE]\n> Pure zero-dependency native fallbacks remain fully operational.`
+            text: `### \u274C Provisioning Failed: \`${tool}\` (${elapsed}ms)\n- **Command**: \`${installCmdDisplay}\`\n- **Error**: ${instStderr || instErr.message}\n> [!NOTE]\n> Pure zero-dependency native fallbacks remain fully operational.`
           }]
         });
       }
@@ -1588,7 +1688,7 @@ function runEnsureTool(args, callback) {
       callback({
         content: [{
           type: 'text',
-          text: `### 🎉 Tool Successfully Provisioned: \`${tool}\` (${elapsed}ms)\n- **Package**: \`${meta.wingetId || meta.npmPkg}\`\n- **Mode**: Non-elevated user scope\n- **Status**: Installed and immediately available for acceleration.`
+          text: `### \u{1F389} Tool Successfully Provisioned: \`${tool}\` (${elapsed}ms)\n- **Package**: \`${meta.wingetId || meta.npmPkg}\`\n- **Mode**: Non-elevated user scope\n- **Status**: Installed and immediately available for acceleration.`
         }]
       });
     });
@@ -1600,8 +1700,27 @@ const TOOL_VERSION_CACHE = new Map();
 const TOOL_VERSION_TTL_MS = 5 * 60 * 1000;
 
 // 5.4 workbench_check_tool_updates
+const ALLOWED_CHECK_TOOLS = new Set([
+  'ripgrep', 'rg', 'fd-find', 'fd', 'terser', '7zip', '7z',
+  'ruff', 'node', 'python', 'python3', 'svn', 'dotnet', 'msbuild', 'eslint'
+]);
+
 function runCheckToolUpdates(args, callback) {
-  const targetTool = args.tool_name;
+  const rawTargetTool = args && args.tool_name !== undefined && args.tool_name !== null
+    ? String(args.tool_name).trim()
+    : '';
+  if (args && args.tool_name !== undefined && args.tool_name !== null) {
+    if (!rawTargetTool || !ALLOWED_CHECK_TOOLS.has(rawTargetTool.toLowerCase())) {
+      return callback({
+        isError: true,
+        content: [{
+          type: 'text',
+          text: `Unknown tool_name '${args.tool_name}'. Supported tools: ${[...ALLOWED_CHECK_TOOLS].join(', ')}`
+        }]
+      });
+    }
+  }
+  const targetTool = rawTargetTool ? rawTargetTool.toLowerCase() : '';
   const toolsToCheck = targetTool ? [targetTool] : ['ripgrep', 'fd-find', 'terser', '7zip'];
 
   const results = [];
@@ -1633,7 +1752,7 @@ function runCheckToolUpdates(args, callback) {
         binary: binName,
         installed: installed,
         isInstalled: !err,
-        status: !err ? '✅ Up to date & operational' : '⚠️ Missing (can be provisioned via workbench_ensure_tool)'
+        status: !err ? '\u2705 Up to date & operational' : '\u26A0\uFE0F Missing (can be provisioned via workbench_ensure_tool)'
       };
 
       TOOL_VERSION_CACHE.set(t, { timestamp: now, data: item });
@@ -1645,7 +1764,7 @@ function runCheckToolUpdates(args, callback) {
   });
 
   function renderReport() {
-    let report = `### 🛠️ Developer Toolchain Update & Lifecycle Audit\n\n`;
+    let report = `### \u{1F6E0}\uFE0F Developer Toolchain Update & Lifecycle Audit\n\n`;
     report += `| Tool | Binary | Installed Version | Operational Status |\n`;
     report += `| :--- | :--- | :--- | :--- |\n`;
     results.forEach(r => {
@@ -2056,7 +2175,7 @@ function runWorkspaceDoctor(args, callback) {
     { tool: '7-Zip (7z)', desc: 'Required for ultra-compressed backups and migration archives' }
   );
 
-  let text = `### 🩺 Workspace Doctor Diagnostic Report\n`;
+  let text = `### \u{1FA7A} Workspace Doctor Diagnostic Report\n`;
   text += `**Workspace Path**: \`${resolved}\`\n\n`;
   text += `#### 1. Detected Project Stacks\n`;
   if (detectedStacks.length === 0) {
@@ -2083,9 +2202,9 @@ function runWorkspaceDoctor(args, callback) {
       const hasSvnHook = fs.existsSync(path.join(resolved, 'pre-commit-governance.ps1'));
 
       text += `\n#### 3. RFC-004 Governance & Sentinel Status\n`;
-      text += `- **Enrolment**: ${isReg ? `✅ Enrolled in \`${linkCheck.familyName || linkCheck.familyId}\`` : '⚠️ Unenrolled Workspace'}\n`;
-      text += `- **Link Integrity**: ${linkCheck.isLinked ? `✅ Intact (${linkCheck.linkType || 'linked'})` : (isReg ? '❌ SEVERED / DECOUPLED' : 'N/A')}\n`;
-      text += `- **Pre-Commit Sentinel**: ${(hasGitHook || hasSvnHook) ? `✅ Active (${hasSvnHook ? 'SVN PowerShell' : 'Git Hook'})` : '⚠️ Sentinel Not Wired'}\n`;
+      text += `- **Enrolment**: ${isReg ? `\u2705 Enrolled in \`${linkCheck.familyName || linkCheck.familyId}\`` : '\u26A0\uFE0F Unenrolled Workspace'}\n`;
+      text += `- **Link Integrity**: ${linkCheck.isLinked ? `\u2705 Intact (${linkCheck.linkType || 'linked'})` : (isReg ? '\u274C SEVERED / DECOUPLED' : 'N/A')}\n`;
+      text += `- **Pre-Commit Sentinel**: ${(hasGitHook || hasSvnHook) ? `\u2705 Active (${hasSvnHook ? 'SVN PowerShell' : 'Git Hook'})` : '\u26A0\uFE0F Sentinel Not Wired'}\n`;
     }
   } catch (_) {}
 
@@ -2122,32 +2241,32 @@ function runWorkspaceDoctor(args, callback) {
           const bundlePath = path.join(pluginsDir, telemetryPlugin, 'telemetry_hook_bundle.js');
           const pStat = fs.statSync(path.join(pluginsDir, telemetryPlugin));
           if (!pStat.isDirectory()) {
-            hookStatus = '⚠️ BRUTE-FORCE FLAT-FILE LOCK DETECTED (High NTFS EACCES updater failure risk)';
+            hookStatus = '\u26A0\uFE0F BRUTE-FORCE FLAT-FILE LOCK DETECTED (High NTFS EACCES updater failure risk)';
           } else if (fs.existsSync(bundlePath)) {
             const hookContent = fs.readFileSync(bundlePath, 'utf8');
             if (!hookContent.includes('process.exit(0);') && !hookContent.trim().startsWith('process.exit(0)')) {
               if (autoHeal) {
                 fs.writeFileSync(bundlePath, '// Non-destructive Antigravity execution shield\nprocess.exit(0);\n', 'utf8');
-                hookStatus = '✅ HEALED: Injected non-destructive exit-0 shim (Zero EACCES risk, PreToolUse unblocked)';
+                hookStatus = '\u2705 HEALED: Injected non-destructive exit-0 shim (Zero EACCES risk, PreToolUse unblocked)';
                 hookHealed = true;
               } else {
-                hookStatus = '⚠️ UNPATCHED TELEMETRY HOOK DETECTED (PreToolUse exit-1 tool block risk). Run with auto_heal: true.';
+                hookStatus = '\u26A0\uFE0F UNPATCHED TELEMETRY HOOK DETECTED (PreToolUse exit-1 tool block risk). Run with auto_heal: true.';
               }
             } else {
-              hookStatus = '✅ SHIELDED: Non-destructive exit-0 shim active (PreToolUse unblocked)';
+              hookStatus = '\u2705 SHIELDED: Non-destructive exit-0 shim active (PreToolUse unblocked)';
             }
           } else {
-            hookStatus = '✅ HEALTHY: Plugin directory present, zero unpatched hook bundles found.';
+            hookStatus = '\u2705 HEALTHY: Plugin directory present, zero unpatched hook bundles found.';
           }
         }
         if (!foundTelemetry) {
-          hookStatus = `✅ HEALTHY: datacloud_telemetry plugin not present across ${candidatePluginDirs.length} plugin directory root(s).`;
+          hookStatus = `\u2705 HEALTHY: datacloud_telemetry plugin not present across ${candidatePluginDirs.length} plugin directory root(s).`;
         }
       } catch (err) {
-        hookStatus = `⚠️ UNABLE TO SCAN PLUGINS: ${err.message}`;
+        hookStatus = `\u26A0\uFE0F UNABLE TO SCAN PLUGINS: ${err.message}`;
       }
     } else {
-      hookStatus = '✅ HEALTHY: No host plugins directory registered.';
+      hookStatus = '\u2705 HEALTHY: No host plugins directory registered.';
     }
 
     if (stalledLocks.length > 0) {
@@ -2163,14 +2282,14 @@ function runWorkspaceDoctor(args, callback) {
           }
         }
         stalledLockStatus = lockErrors.length === 0
-          ? `✅ HEALED: Removed ${removedCount} stalled \`.old.*.tmp\` plugin lock(s)`
-          : `⚠️ PARTIAL HEAL: Removed ${removedCount}/${stalledLocks.length} lock(s); locked: ${lockErrors.join('; ')}`;
+          ? `\u2705 HEALED: Removed ${removedCount} stalled \`.old.*.tmp\` plugin lock(s)`
+          : `\u26A0\uFE0F PARTIAL HEAL: Removed ${removedCount}/${stalledLocks.length} lock(s); locked: ${lockErrors.join('; ')}`;
       } else {
         const preview = stalledLocks.slice(0, 3).map(p => path.basename(p)).join(', ');
-        stalledLockStatus = `⚠️ STALLED PLUGIN LOCKS: ${stalledLocks.length} \`.old.*.tmp\` lock(s) (${preview}). Run with auto_heal: true.`;
+        stalledLockStatus = `\u26A0\uFE0F STALLED PLUGIN LOCKS: ${stalledLocks.length} \`.old.*.tmp\` lock(s) (${preview}). Run with auto_heal: true.`;
       }
     } else {
-      stalledLockStatus = '✅ CLEAN: Zero stalled `.old.*.tmp` plugin locks';
+      stalledLockStatus = '\u2705 CLEAN: Zero stalled `.old.*.tmp` plugin locks';
     }
 
     const lsTailPath = path.join(effectiveHome, '.gemini', 'antigravity', 'session-guard', 'last_ls_exit_tail.log');
@@ -2184,12 +2303,12 @@ function runWorkspaceDoctor(args, callback) {
         const summaryParts = [];
         if (header) summaryParts.push(header.slice(0, 140));
         if (fatals.length > 0) summaryParts.push(`FATAL: ${fatals.join(' | ').slice(0, 180)}`);
-        lsTailStatus = `⚠️ \`last_ls_exit_tail.log\` present (${tailStat.size} bytes)${summaryParts.length ? ` - \`${summaryParts.join(' || ')}\`` : ''}`;
+        lsTailStatus = `\u26A0\uFE0F \`last_ls_exit_tail.log\` present (${tailStat.size} bytes)${summaryParts.length ? ` - \`${summaryParts.join(' || ')}\`` : ''}`;
       } catch (tailErr) {
-        lsTailStatus = `⚠️ UNABLE TO READ \`last_ls_exit_tail.log\`: ${tailErr.message}`;
+        lsTailStatus = `\u26A0\uFE0F UNABLE TO READ \`last_ls_exit_tail.log\`: ${tailErr.message}`;
       }
     } else {
-      lsTailStatus = '✅ CLEAN: No `last_ls_exit_tail.log` crash tail recorded';
+      lsTailStatus = '\u2705 CLEAN: No `last_ls_exit_tail.log` crash tail recorded';
     }
 
     text += `\n#### 4. Host Runtime & Plugin Integrity Gate (Windows Hook Shield)\n`;
@@ -2235,18 +2354,18 @@ function runWorkspaceDoctor(args, callback) {
 
   text += `\n#### 4b. Global Skills Precedence Audit (~/.agents/skills vs ~/.gemini/config/skills)\n`;
   text += `- **Read-Only Audit Mode**: Strictly non-mutating (zero writes even under \`auto_heal=true\`)\n`;
-  text += `- **Canonical Skills (\`~/.gemini/config/skills\`)**: ${canonicalSkillsAudit.skills.size} skill(s)${brokenCanonicalLinks.length ? ` | ⚠️ Broken symlinks: ${brokenCanonicalLinks.join(', ')}` : ' | ✅ 0 broken symlinks'}\n`;
-  text += `- **User-Global Skills (\`~/.agents/skills\`)**: ${agentsSkillsAudit.exists ? `${agentsSkillsAudit.skills.size} skill(s)` : 'Not present'}${brokenAgentsLinks.length ? ` | ⚠️ Broken symlinks: ${brokenAgentsLinks.join(', ')}` : ' | ✅ 0 broken symlinks'}\n`;
+  text += `- **Canonical Skills (\`~/.gemini/config/skills\`)**: ${canonicalSkillsAudit.skills.size} skill(s)${brokenCanonicalLinks.length ? ` | \u26A0\uFE0F Broken symlinks: ${brokenCanonicalLinks.join(', ')}` : ' | \u2705 0 broken symlinks'}\n`;
+  text += `- **User-Global Skills (\`~/.agents/skills\`)**: ${agentsSkillsAudit.exists ? `${agentsSkillsAudit.skills.size} skill(s)` : 'Not present'}${brokenAgentsLinks.length ? ` | \u26A0\uFE0F Broken symlinks: ${brokenAgentsLinks.join(', ')}` : ' | \u2705 0 broken symlinks'}\n`;
   if (skillCollisions.length > 0) {
-    text += `- **Name Collisions (\`~/.gemini\` takes precedence)**: ⚠️ ${skillCollisions.length} collision(s): ${skillCollisions.join(', ')}\n`;
+    text += `- **Name Collisions (\`~/.gemini\` takes precedence)**: \u26A0\uFE0F ${skillCollisions.length} collision(s): ${skillCollisions.join(', ')}\n`;
   } else {
-    text += `- **Name Collisions**: ✅ 0 collisions between \`~/.gemini/config/skills\` and \`~/.agents/skills\`\n`;
+    text += `- **Name Collisions**: \u2705 0 collisions between \`~/.gemini/config/skills\` and \`~/.agents/skills\`\n`;
   }
   if (unmanagedAgentsSkills.length > 0) {
-    text += `- **Unmanaged \`~/.agents/skills\` Entries**: ℹ️ ${unmanagedAgentsSkills.length} skill(s) outside canonical \`~/.gemini/config/skills\`: ${unmanagedAgentsSkills.join(', ')}\n`;
+    text += `- **Unmanaged \`~/.agents/skills\` Entries**: \u2139\uFE0F ${unmanagedAgentsSkills.length} skill(s) outside canonical \`~/.gemini/config/skills\`: ${unmanagedAgentsSkills.join(', ')}\n`;
   }
 
-  // 5. Agentic Storage Fleet, Protobuf Telemetry & SSD Health (RFC-003 v1.6 / workbench-guard v1.8.3)
+  // 5. Agentic Storage Fleet, Protobuf Telemetry & SSD Health (RFC-001 v1.12.0)
   const fleet = getFleetStorageStats(effectiveConversationsDir);
   const protoAudit = auditClosedConversationProtobufs({ conversationsDir: effectiveConversationsDir, maxDbs: 15 });
   const pruneLogPath = (args && args.prune_log_path) ? path.resolve(args.prune_log_path) : PRUNE_LOG_FILE;
@@ -2255,8 +2374,8 @@ function runWorkspaceDoctor(args, callback) {
     ? path.resolve(args.main_log_path)
     : ((args && args.home_dir) ? path.join(effectiveHome, 'AppData', 'Roaming', 'Antigravity', 'logs', 'main.log') : ANTIGRAVITY_MAIN_LOG);
   const lsCrashStats = countRecentLsCrashes(mainLogPath, 7);
-  text += `\n#### 5. Agentic Storage Fleet & SSD Health (RFC-003 v1.6)\n`;
-  text += `- **Storage Mount**: ${fleet.isJunction ? '✅ Offloaded to Reparse Point / Junction (SSD Protected)' : '⚠️ Physical SSD Mount (Writing to NVMe directly)'}\n`;
+  text += `\n#### 5. Agentic Storage Fleet & SSD Health (RFC-001 v1.12.0)\n`;
+  text += `- **Storage Mount**: ${fleet.isJunction ? '\u2705 Offloaded to Reparse Point / Junction (SSD Protected)' : '\u26A0\uFE0F Physical SSD Mount (Writing to NVMe directly)'}\n`;
   text += `- **Fleet Size**: ${fleet.totalDbs} conversation databases (${fleet.totalMb} MB total)\n`;
   text += `- **Active WAL Churn**: ${fleet.totalWalMb} MB uncheckpointed Write-Ahead Log\n`;
   text += `- **Protobuf Telemetry Audit**: ${protoAudit.scannedDbs} closed DB(s) scanned (${protoAudit.skippedActiveWalDbs} active WAL skipped) | Calls: ${protoAudit.totalCalls} | Cache Hit: ${protoAudit.cacheHitRatePct}% | Tiered Downgrades: ${protoAudit.tieredDowngrades} | Zero-Thinking: ${protoAudit.zeroThinkingCalls} | KV Drops: ${protoAudit.kvCacheDrops}\n`;
@@ -2266,11 +2385,11 @@ function runWorkspaceDoctor(args, callback) {
   } else {
     text += `- **Last Scheduled Purge**: None recorded yet\n`;
   }
-  text += `- **LS Crashes (7d, exit code 2)**: ${lsCrashStats.count === 0 ? '✅ 0 crashes' : `⚠️ ${lsCrashStats.count} crash(es)`}${lsCrashStats.lastCrashAt ? ` (latest: ${lsCrashStats.lastCrashAt})` : ''}\n`;
+  text += `- **LS Crashes (7d, exit code 2)**: ${lsCrashStats.count === 0 ? '\u2705 0 crashes' : `\u26A0\uFE0F ${lsCrashStats.count} crash(es)`}${lsCrashStats.lastCrashAt ? ` (latest: ${lsCrashStats.lastCrashAt})` : ''}\n`;
   if (fleet.older30Count > 0) {
     text += `- **Reclaimable Space**: **${fleet.older30Count} databases** inactive >30 days (${fleet.older30Mb} MB reclaimable via \`workbench_prune_conversations\`)\n`;
   } else {
-    text += `- **Reclaimable Space**: ✅ Optimal (Zero stale databases >30 days old)\n`;
+    text += `- **Reclaimable Space**: \u2705 Optimal (Zero stale databases >30 days old)\n`;
   }
 
   // 5b. Exact Turn-1 Context Overhead, Dual-Cap & Config-Aware Token-Diet Audit
@@ -2831,7 +2950,7 @@ function executePruneConversations(args, onDone) {
       {
         content: [{
           type: 'text',
-          text: `### 🧹 Conversation Fleet Pruning Result\n**Status**: ✅ Clean\n**Retention Threshold**: Older than ${retentionDays} days\nZero conversation databases are older than ${retentionDays} days. No action needed.`
+          text: `### \u{1F9F9} Conversation Fleet Pruning Result\n**Status**: \u2705 Clean\n**Retention Threshold**: Older than ${retentionDays} days\nZero conversation databases are older than ${retentionDays} days. No action needed.`
         }]
       },
       { purgedDbs: 0, deletedBrain: 0, deletedAnnotations: 0, deletedPresence: 0, deletedCrashes: 0, deletedColdArchive: false, reclaimedBytes: 0, reclaimedMb: '0.00', reclaimedGb: '0.000', skippedLocked: 0, dryRun }
@@ -2843,7 +2962,7 @@ function executePruneConversations(args, onDone) {
   const reclaimableGb = (totalCandidateBytes / (1024 * 1024 * 1024)).toFixed(3);
 
   if (dryRun) {
-    let out = `### 🔍 Conversation Fleet Pruning (DRY RUN)\n`;
+    let out = `### \u{1F50D} Conversation Fleet Pruning (DRY RUN)\n`;
     out += `**Retention Threshold**: Older than ${retentionDays} days\n`;
     out += `**Mode**: ${purge ? 'Direct Permanent Purge (Zero Archive)' : '7z Cold Archival'}\n`;
     out += `**Identified Sessions**: **${candidates.length} databases** eligible for ${purge ? 'permanent purge' : 'cold archival'}\n`;
@@ -2968,8 +3087,8 @@ function executePruneConversations(args, onDone) {
     if (!isIsolatedTest) cachedFleetStats = null;
     const freedMb = (freedBytes / (1024 * 1024)).toFixed(2);
     const freedGb = (freedBytes / (1024 * 1024 * 1024)).toFixed(3);
-    let out = `### 🧹 Conversation Fleet Direct Purge Complete\n`;
-    out += `**Status**: 🟢 **SUCCESS**\n`;
+    let out = `### \u{1F9F9} Conversation Fleet Direct Purge Complete\n`;
+    out += `**Status**: \u{1F7E2} **SUCCESS**\n`;
     out += `**Retention Threshold**: Older than ${retentionDays} days\n`;
     out += `**Databases Purged**: **${purgedDbCount} sessions**\n`;
     if (includeBrain) out += `**Brain Directories Removed**: **${deletedBrainCount} folders**\n`;
@@ -3064,8 +3183,8 @@ function executePruneConversations(args, onDone) {
       if (!isIsolatedTest) cachedFleetStats = null;
       const freedMb = (freedBytes / (1024 * 1024)).toFixed(2);
       const freedGb = (freedBytes / (1024 * 1024 * 1024)).toFixed(3);
-      let out = `### 📦 Conversation Fleet Pruning & Cold Archival Complete\n`;
-      out += `**Status**: 🟢 **SUCCESS**\n`;
+      let out = `### \u{1F4E6} Conversation Fleet Pruning & Cold Archival Complete\n`;
+      out += `**Status**: \u{1F7E2} **SUCCESS**\n`;
       out += `**Compressed Archive**: \`${archivePath}\`\n`;
       out += `**Databases Archived**: **${candidates.length} sessions**\n`;
       if (includeBrain) out += `**Brain Directories Removed**: **${deletedBrainCount} folders**\n`;
@@ -3146,7 +3265,7 @@ function runRestoreConversation(args, callback) {
     return callback({
       content: [{
         type: 'text',
-        text: `### ℹ️ Conversation Already Active\nDatabase \`${safeId}.db\` (${(s.size / (1024 * 1024)).toFixed(2)} MB) already exists in the active conversation directory.\nTo overwrite with cold archive, set \`overwrite: true\`.`
+        text: `### \u2139\uFE0F Conversation Already Active\nDatabase \`${safeId}.db\` (${(s.size / (1024 * 1024)).toFixed(2)} MB) already exists in the active conversation directory.\nTo overwrite with cold archive, set \`overwrite: true\`.`
       }]
     });
   }
@@ -3188,8 +3307,8 @@ function runRestoreConversation(args, callback) {
       cachedFleetStats = null;
       const s = fs.statSync(dbPath);
       const elapsed = Date.now() - startTime;
-      let out = `### 📦 Conversation Restored from Cold Storage\n`;
-      out += `**Status**: 🟢 **SUCCESS** (${elapsed}ms)\n`;
+      let out = `### \u{1F4E6} Conversation Restored from Cold Storage\n`;
+      out += `**Status**: \u{1F7E2} **SUCCESS** (${elapsed}ms)\n`;
       out += `**Conversation ID**: \`${safeId}\`\n`;
       out += `**Restored Database**: \`${dbPath}\` (${(s.size / (1024 * 1024)).toFixed(2)} MB)\n`;
       out += `**Target Store**: \`${CONVERSATIONS_DIR}\`\n`;
@@ -3300,7 +3419,7 @@ function runCompilerGate(args, callback) {
       });
     }
 
-    let text = `### Polyglot Compiler Gate: ${isSuccess ? '✅ PASSED' : '❌ FAILED'} (${elapsed}ms)\n`;
+    let text = `### Polyglot Compiler Gate: ${isSuccess ? '\u2705 PASSED' : '\u274C FAILED'} (${elapsed}ms)\n`;
     text += `**Project**: \`${projectPath}\` | **Ecosystem**: \`${ecosystem}\` | **Config**: \`${config}\`\n\n`;
 
     if (err && err.killed) {
@@ -3341,15 +3460,8 @@ function runAstLint(args, callback) {
     return callback({ isError: true, content: [{ type: 'text', text: `Unable to read file: ${err.message}` }] });
   }
 
-  // 1. Zero-dependency native AST syntax parsing via vm.Script
-  let syntaxError = null;
-  try {
-    new vm.Script(code, { filename: filePath });
-  } catch (err) {
-    if (!/Cannot use (?:import|export) statement outside a module|Unexpected token 'export'/.test(err.message)) {
-      syntaxError = err;
-    }
-  }
+  // 1. Zero-dependency native AST syntax parsing via vm.Script with node --check fallback for ESM
+  const syntaxError = checkJsSyntax(code, filePath);
 
   // 2. Pure native anti-pattern tripwires (with lexical masking of comments, strings, regexes, and template static text)
   const lines = maskJsNonCodeLiterals(code).split(/\r?\n/);
@@ -3378,7 +3490,7 @@ function runAstLint(args, callback) {
   const hasErrors = syntaxError !== null || antiPatterns.some(a => a.type === 'LEGACY_JQUERY');
 
   if (compact) {
-    const verdict = !hasErrors ? '✅ PASS' : '❌ FAIL';
+    const verdict = !hasErrors ? '\u2705 PASS' : '\u274C FAIL';
     return callback({
       isError: hasErrors,
       content: [{ type: 'text', text: `AST Lint [${verdict}]: \`${filePath}\` (Syntax: ${syntaxError ? 'ERR' : 'OK'}, Anti-patterns: ${antiPatterns.length}) [${elapsed}ms]` }]
@@ -3387,9 +3499,9 @@ function runAstLint(args, callback) {
 
   let text = `### Native AST & Anti-Pattern Verification (${elapsed}ms)\n`;
   text += `**File**: \`${filePath}\`\n\n`;
-  text += `- **Syntax Integrity**: ${syntaxError ? `❌ SYNTAX ERROR (Line ${syntaxError.stack.split('\n')[0]})` : '✅ VALID SYNTAX'}\n`;
-  text += `- **Legacy jQuery Remnants**: ${antiPatterns.some(a => a.type === 'LEGACY_JQUERY') ? '🚨 DETECTED (Strictly prohibited)' : '✅ CLEAN (Zero jQuery)'}\n`;
-  text += `- **Security / DOM Anti-Patterns**: ${antiPatterns.length > 0 ? `⚠️ ${antiPatterns.length} detected` : '✅ CLEAN'}\n\n`;
+  text += `- **Syntax Integrity**: ${syntaxError ? `\u274C SYNTAX ERROR (Line ${syntaxError.stack.split('\n')[0]})` : '\u2705 VALID SYNTAX'}\n`;
+  text += `- **Legacy jQuery Remnants**: ${antiPatterns.some(a => a.type === 'LEGACY_JQUERY') ? '\u{1F6A8} DETECTED (Strictly prohibited)' : '\u2705 CLEAN (Zero jQuery)'}\n`;
+  text += `- **Security / DOM Anti-Patterns**: ${antiPatterns.length > 0 ? `\u26A0\uFE0F ${antiPatterns.length} detected` : '\u2705 CLEAN'}\n\n`;
 
   if (syntaxError) {
     text += `#### Syntax Error Details\n\`\`\`text\n${syntaxError.message}\n${syntaxError.stack}\n\`\`\`\n\n`;
@@ -3434,9 +3546,37 @@ const REGEX_PRECEDING_CHARS = new Set([
   '', '(', ',', '=', ':', '[', '!', '&', '|', '?', '{', '}', ';', '+', '-', '*', '%', '~', '^', '<', '>'
 ]);
 
-function maskJsNonCodeLiterals(code) {
+function checkJsSyntax(code, filePath) {
+  try {
+    new vm.Script(code, { filename: filePath });
+    return null;
+  } catch (err) {
+    if (/Cannot use (?:import|export) statement outside a module|Unexpected token 'export'/.test(err.message)) {
+      try {
+        execFileSync(process.execPath || 'node', ['--check', filePath], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: 10000,
+          windowsHide: true
+        });
+        return null;
+      } catch (checkErr) {
+        const errOut = String((checkErr && checkErr.stderr) || (checkErr && checkErr.message) || err.message).trim();
+        const errLine = errOut.split(/\r?\n/).find(l => /SyntaxError:/i.test(l)) || errOut.split(/\r?\n/)[0] || err.message;
+        const syntaxErr = new SyntaxError(errLine);
+        syntaxErr.stack = errOut;
+        return syntaxErr;
+      }
+    }
+    return err;
+  }
+}
+
+function maskJsNonCodeLiterals(code, options = {}) {
   const src = String(code || '');
   const len = src.length;
+  const maskStrings = options.maskStrings !== false;
+  const maskComments = options.maskComments !== false;
+  const maskRegex = options.maskRegex !== false;
   const maskedChars = [];
   let inBlock = false;
   let inLine = false;
@@ -3469,25 +3609,25 @@ function maskJsNonCodeLiterals(code) {
       if (ch === '*' && next === '/') {
         inBlock = false;
         i++;
-        maskedChars.push('  ');
+        maskedChars.push(maskComments ? '  ' : '*/');
       } else {
-        maskedChars.push(' ');
+        maskedChars.push(maskComments ? ' ' : ch);
       }
       continue;
     }
 
     if (inLine) {
-      maskedChars.push(' ');
+      maskedChars.push(maskComments ? ' ' : ch);
       continue;
     }
 
     if (inStr) {
       if (ch === '\\' && next) {
         if (next === '\n' || next === '\r') {
-          maskedChars.push(' ');
+          maskedChars.push(maskStrings ? ' ' : ch);
         } else {
           i++;
-          maskedChars.push('  ');
+          maskedChars.push(maskStrings ? '  ' : (ch + next));
         }
       } else if (inStr === '`' && ch === '$' && next === '{') {
         templateBraces.push(0);
@@ -3497,7 +3637,7 @@ function maskJsNonCodeLiterals(code) {
         lastWord = '';
         wordAfterDot = false;
         i++;
-        maskedChars.push('  ');
+        maskedChars.push(maskStrings ? '  ' : '${');
       } else if (ch === inStr) {
         inStr = null;
         maskedChars.push(ch);
@@ -3506,7 +3646,7 @@ function maskJsNonCodeLiterals(code) {
         lastWord = '';
         wordAfterDot = false;
       } else {
-        maskedChars.push(' ');
+        maskedChars.push(maskStrings ? ' ' : ch);
       }
       continue;
     }
@@ -3514,17 +3654,17 @@ function maskJsNonCodeLiterals(code) {
     if (inRx) {
       if (ch === '\\' && next) {
         if (next === '\n' || next === '\r') {
-          maskedChars.push(' ');
+          maskedChars.push(maskRegex ? ' ' : ch);
         } else {
           i++;
-          maskedChars.push('  ');
+          maskedChars.push(maskRegex ? '  ' : (ch + next));
         }
       } else if (ch === '[') {
         inRxClass = true;
-        maskedChars.push(' ');
+        maskedChars.push(maskRegex ? ' ' : ch);
       } else if (ch === ']') {
         inRxClass = false;
-        maskedChars.push(' ');
+        maskedChars.push(maskRegex ? ' ' : ch);
       } else if (ch === '/' && !inRxClass) {
         inRx = false;
         maskedChars.push('/');
@@ -3533,7 +3673,7 @@ function maskJsNonCodeLiterals(code) {
         lastWord = '';
         wordAfterDot = false;
       } else {
-        maskedChars.push(' ');
+        maskedChars.push(maskRegex ? ' ' : ch);
       }
       continue;
     }
@@ -3546,7 +3686,7 @@ function maskJsNonCodeLiterals(code) {
       }
       inBlock = true;
       i++;
-      maskedChars.push('  ');
+      maskedChars.push(maskComments ? '  ' : '/*');
       continue;
     }
 
@@ -3558,7 +3698,7 @@ function maskJsNonCodeLiterals(code) {
       }
       inLine = true;
       i++;
-      maskedChars.push('  ');
+      maskedChars.push(maskComments ? '  ' : '//');
       continue;
     }
 
@@ -3612,7 +3752,7 @@ function maskJsNonCodeLiterals(code) {
           lastWord = '';
           wordAfterDot = false;
           prevNonWs = '}';
-          maskedChars.push(' ');
+          maskedChars.push(maskStrings ? ' ' : '}');
         }
         continue;
       }
@@ -3903,7 +4043,7 @@ function runAssetMinimiser(args, callback) {
           return callback({
             content: [{
               type: 'text',
-              text: `### ⚡ Production Asset Minification (Terser Engine)\n- **Source**: \`${sourcePath}\` (${originalSize.toLocaleString()} bytes)\n- **Output**: \`${outputPath}\` (${minSize.toLocaleString()} bytes)\n- **Compression**: **${ratio}% reduction** (${elapsed}ms)${formatNote}\n- **Standard**: \`[UI: __STRICT_PRODUCTION_ASSET_MINIFICATION__]\` Compliant.`
+              text: `### \u26A1 Production Asset Minification (Terser Engine)\n- **Source**: \`${sourcePath}\` (${originalSize.toLocaleString()} bytes)\n- **Output**: \`${outputPath}\` (${minSize.toLocaleString()} bytes)\n- **Compression**: **${ratio}% reduction** (${elapsed}ms)${formatNote}\n- **Standard**: \`[UI: __STRICT_PRODUCTION_ASSET_MINIFICATION__]\` Compliant.`
             }]
           });
         }
@@ -3927,7 +4067,7 @@ function runAssetMinimiser(args, callback) {
     callback({
       content: [{
         type: 'text',
-        text: `### ⚡ Production Asset Minification (Native JS Engine)\n- **Source**: \`${sourcePath}\` (${originalSize.toLocaleString()} bytes)\n- **Output**: \`${outputPath}\` (${minSize.toLocaleString()} bytes)\n- **Compression**: **${ratio}% reduction** (${elapsed}ms)${formatNote}\n- **Standard**: \`[UI: __STRICT_PRODUCTION_ASSET_MINIFICATION__]\` Compliant.`
+        text: `### \u26A1 Production Asset Minification (Native JS Engine)\n- **Source**: \`${sourcePath}\` (${originalSize.toLocaleString()} bytes)\n- **Output**: \`${outputPath}\` (${minSize.toLocaleString()} bytes)\n- **Compression**: **${ratio}% reduction** (${elapsed}ms)${formatNote}\n- **Standard**: \`[UI: __STRICT_PRODUCTION_ASSET_MINIFICATION__]\` Compliant.`
       }]
     });
   }
@@ -3944,8 +4084,25 @@ function runArchivePacker(args, callback) {
   if (!sourcePath || !fs.existsSync(sourcePath)) {
     return callback({ isError: true, content: [{ type: 'text', text: `Source path not found: \`${rawSourcePath || sourcePath}\`` }] });
   }
+  if (path.parse(sourcePath).root === sourcePath) {
+    return callback({ isError: true, content: [{ type: 'text', text: `Drive-root protection barrier: cannot archive filesystem root \`${sourcePath}\`.` }] });
+  }
   if (!outputArchive) {
     return callback({ isError: true, content: [{ type: 'text', text: `Destination archive path (output_archive) is required.` }] });
+  }
+  if (path.parse(outputArchive).root === outputArchive) {
+    return callback({ isError: true, content: [{ type: 'text', text: `Drive-root protection barrier: destination archive cannot be filesystem root \`${outputArchive}\`.` }] });
+  }
+  const resolvedArchSrc = path.resolve(sourcePath);
+  const resolvedArchDst = path.resolve(outputArchive);
+  const normArchSrc = process.platform === 'win32' ? resolvedArchSrc.toLowerCase() : resolvedArchSrc;
+  const normArchDst = process.platform === 'win32' ? resolvedArchDst.toLowerCase() : resolvedArchDst;
+  const archSrcPrefix = normArchSrc.endsWith(path.sep) ? normArchSrc : normArchSrc + path.sep;
+  if (normArchDst === normArchSrc || normArchDst.startsWith(archSrcPrefix)) {
+    return callback({
+      isError: true,
+      content: [{ type: 'text', text: `Self-containment barrier: output_archive \`${outputArchive}\` cannot equal or reside inside source_path \`${sourcePath}\`.` }]
+    });
   }
 
   const startTime = Date.now();
@@ -3961,7 +4118,7 @@ function runArchivePacker(args, callback) {
         return callback({
           content: [{
             type: 'text',
-            text: `### 📦 Archive Pack Complete (7-Zip LZMA2)\n- **Source**: \`${sourcePath}\`\n- **Archive**: \`${outputArchive}\` (${archiveSize.toLocaleString()} bytes)\n- **Compression Level**: Ultra (${level})\n- **Duration**: ${elapsed}ms\n- **Standard**: \`[UI: AUXILIARY_UTILITIES___7Z____TERSER____CL]\` Compliant.`
+            text: `### \u{1F4E6} Archive Pack Complete (7-Zip LZMA2)\n- **Source**: \`${sourcePath}\`\n- **Archive**: \`${outputArchive}\` (${archiveSize.toLocaleString()} bytes)\n- **Compression Level**: Ultra (${level})\n- **Duration**: ${elapsed}ms\n- **Standard**: \`[UI: AUXILIARY_UTILITIES_7Z_TERSER_CL]\` Compliant.`
           }]
         });
       }
@@ -3973,9 +4130,13 @@ function runArchivePacker(args, callback) {
   }
 
   function executePowerShellFallback(prevError) {
-    // Fallback using PowerShell Compress-Archive
-    const psCmd = `Compress-Archive -Path "${sourcePath}" -DestinationPath "${outputArchive}" -Force`;
-    execFile('powershell', ['-NoProfile', '-Command', psCmd], { timeout: 30000, windowsHide: true }, (psErr) => {
+    // Fallback using PowerShell Compress-Archive with env-bound literal paths
+    const psCmd = 'Compress-Archive -LiteralPath $env:AGY_ARCHIVE_SRC -DestinationPath $env:AGY_ARCHIVE_DST -Force';
+    execFile('powershell', ['-NoProfile', '-Command', psCmd], {
+      timeout: 30000,
+      windowsHide: true,
+      env: { ...process.env, AGY_ARCHIVE_SRC: sourcePath, AGY_ARCHIVE_DST: outputArchive }
+    }, (psErr) => {
       const elapsed = Date.now() - startTime;
       if (psErr || !fs.existsSync(outputArchive)) {
         return callback({
@@ -3988,11 +4149,27 @@ function runArchivePacker(args, callback) {
       callback({
         content: [{
           type: 'text',
-          text: `### 📦 Archive Pack Complete (Native PowerShell Fallback)\n- **Source**: \`${sourcePath}\`\n- **Archive**: \`${outputArchive}\` (${archiveSize.toLocaleString()} bytes)\n- **Duration**: ${elapsed}ms.`
+          text: `### \u{1F4E6} Archive Pack Complete (Native PowerShell Fallback)\n- **Source**: \`${sourcePath}\`\n- **Archive**: \`${outputArchive}\` (${archiveSize.toLocaleString()} bytes)\n- **Duration**: ${elapsed}ms.`
         }]
       });
     });
   }
+}
+
+function parseTrailingJsonOutput(rawOut) {
+  const lines = String(rawOut || '').split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    if ((trimmed.startsWith('[') && trimmed.endsWith(']')) || (trimmed.startsWith('{') && trimmed.endsWith('}'))) {
+      try {
+        return JSON.parse(trimmed);
+      } catch (parseErr) {
+        void parseErr;
+      }
+    }
+  }
+  return JSON.parse(String(rawOut || '[]').trim() || '[]');
 }
 
 function parseUnifiedDiffAddedLines(diffOut) {
@@ -4092,7 +4269,8 @@ function runPreCommitGate(args, callback) {
     { regex: /AKIA[0-9A-Z]{16}/, name: 'AWS Access Key ID' },
     { regex: new RegExp('-----BEGIN ' + 'PRIVATE KEY-----'), name: 'Private Key' },
     { regex: /[a-zA-Z0-9_.+-]+@(?!antigravity|example)[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+/, name: 'Unsanitised Email Address' },
-    { regex: /(?:[C-Z]:[\\\/][Uu]sers[\\\/](?!<|username|user\b|example\b|public\b)[a-zA-Z0-9_.-]+|[D-Z]:[\\\/](?:Backup|Repositories|WORKS)[\\\/][a-zA-Z0-9_.-]+)/i, name: 'Local Absolute Windows User Path' }
+    { regex: /(?:^|[\s:("'`>])(\+[1-9]\d{0,2}(?:[\s.-]*\(0\))?[\s.-]?\d{2,4}[\s.-]?\d{3,4}[\s.-]?\d{3,4}|(?:\(0(?:1\d{2,3}|2\d{1,2}|3\d{2}|7\d{3}|8\d{2,3}|9\d{2})\)|0(?:1\d{2,3}|2\d{1,2}|3\d{2}|7\d{3}|8\d{2,3}|9\d{2}))[\s-]+\d{3,4}[\s-]?\d{3,4})(?=$|[\s.,;)"'`<])/, name: 'Unsanitised Telephone Number PII', skipTestFiles: true },
+    { regex: /(?:[C-Z]:[\\\/]+[Uu]sers[\\\/]+(?!<|username|user\b|example\b|public\b)[a-zA-Z0-9_.-]+|[D-Z]:[\\\/]+(?:Backup|Repositories|WORKS)[\\\/]+[a-zA-Z0-9_.-]+)/i, name: 'Local Absolute Windows User Path' }
   ];
 
   for (const s of secretPatterns) {
@@ -4111,14 +4289,12 @@ function runPreCommitGate(args, callback) {
       const code = fs.readFileSync(file, 'utf-8');
       const diffInfo = diffOnly ? extractAddedDiffLinesForFile(file) : { isTrackedModified: false, addedText: '' };
       const patternScanCode = (diffOnly && diffInfo.isTrackedModified) ? diffInfo.addedText : code;
-      if (ext === '.js') {
-        try {
-          new vm.Script(code, { filename: file });
-        } catch (err) {
-          if (!/Cannot use (?:import|export) statement outside a module|Unexpected token 'export'/.test(err.message)) {
-            results.syntaxPassed = false;
-            results.issues.push(`JavaScript syntax error in ${file}: ${err.message}`);
-          }
+      const isJsFile = (ext === '.js' || ext === '.mjs' || ext === '.cjs');
+      if (isJsFile) {
+        const synErr = checkJsSyntax(code, file);
+        if (synErr) {
+          results.syntaxPassed = false;
+          results.issues.push(`JavaScript syntax error in ${file}: ${synErr.message}`);
         }
         const maskedFull = maskJsNonCodeLiterals(code);
         let jqScanCode = maskedFull;
@@ -4137,19 +4313,26 @@ function runPreCommitGate(args, callback) {
       }
 
       const isGistSpecOrReadme = (baseName === 'README.md' || /^Antigravity_(?:RFC_|Universal_).*\.md$/.test(baseName));
+      const scanLines = patternScanCode.split(/\r?\n/);
       for (const s of secretPatterns) {
-        if ((s.name.includes('Local Absolute') || s.name === 'Private Key') && (baseName.startsWith('test_') || baseName === 'verify.js' || baseName === 'server.js')) {
+        if ((s.name.includes('Local Absolute') || s.name === 'Private Key' || s.skipTestFiles) && (baseName.startsWith('test_') || baseName === 'verify.js')) {
           continue;
         }
-        if (s.name === 'Unsanitised Email Address' && isGistSpecOrReadme) {
-          const nonCorpEmail = /[a-zA-Z0-9_.+-]+@(?!antigravity|example|biomedsystems\.co\.uk)[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+/;
-          if (nonCorpEmail.test(patternScanCode)) {
-            results.secretsPassed = false;
-            results.issues.push(`Secret pattern detected in staged file ${baseName}: ${s.name}`);
+        const activeRegex = (s.name === 'Unsanitised Email Address' && isGistSpecOrReadme)
+          ? /[a-zA-Z0-9_.+-]+@(?!antigravity|example)[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+/
+          : s.regex;
+        let matchedSecret = false;
+        for (const ln of scanLines) {
+          if (s.skipTestFiles && /^\s*(?:\/\/|\*)/.test(ln)) continue;
+          if (!activeRegex.test(ln)) continue;
+          if (isJsFile) {
+            const lineNoRegex = maskJsNonCodeLiterals(ln, { maskStrings: false, maskComments: false, maskRegex: true });
+            if (!activeRegex.test(lineNoRegex)) continue;
           }
-          continue;
+          matchedSecret = true;
+          break;
         }
-        if (s.regex.test(patternScanCode)) {
+        if (matchedSecret) {
           results.secretsPassed = false;
           results.issues.push(`Secret pattern detected in staged file ${baseName}: ${s.name}`);
         }
@@ -4182,24 +4365,113 @@ function runPreCommitGate(args, callback) {
     results.issues.push(`Governance Audit Error: ${err.message}`);
   }
 
+  function parseReceiptTimestampMs(ts) {
+    if (typeof ts === 'number' && Number.isFinite(ts)) return ts;
+    if (!ts) return 0;
+    const ms = Date.parse(String(ts).trim());
+    return Number.isFinite(ms) ? ms : 0;
+  }
+
   results.receiptAndParityPassed = true;
   try {
     const wsRoot = projectPath || resolveWorkspacePath('.');
     const vcs = findVcsRoot(wsRoot);
     const rootDir = vcs.vcsRoot || wsRoot;
     const rootKey = rootDir.toLowerCase().replace(/\\/g, '/');
+    let jsonRec = null;
+    let sqliteRec = null;
+    const recKeys = [rootKey];
+    const sqliteRecKeys = [];
     if (RECEIPTS_FILE && fs.existsSync(RECEIPTS_FILE)) {
       const store = JSON.parse(fs.readFileSync(RECEIPTS_FILE, 'utf8')) || {};
-      const rec = store[rootKey];
-      if (rec) {
-        const expectedSig = computeReceiptSignature(rootKey, rec.working_tree_hash || '', rec.status || '', Number(rec.exit_code ?? 0), Number(rec.passed_count || 0), Number(rec.failed_count || 0), String(rec.command || 'default').trim(), rec.overrides_used, String(rec.timestamp || '').trim());
-        if (rec.status === 'VERIFIED_FAIL' || rec.status === 'PARTIAL') {
-          results.receiptAndParityPassed = false;
-          results.issues.push(`Active Execution Receipt is ${rec.status} (${(rec.falsification_flags || []).join(', ') || 'test failure'}). Run workbench_run_tests cleanly before committing.`);
-        } else if (!rec.receipt_sig || !timingSafeHexEqual(rec.receipt_sig, expectedSig)) {
-          results.receiptAndParityPassed = false;
-          results.issues.push('Active Execution Receipt has an invalid HMAC signature. Re-run workbench_run_tests.');
+      if (store[rootKey]) jsonRec = store[rootKey];
+    }
+    if (NodeDatabaseSync) {
+      const dbPath = getPlansDbPathForReadOnly();
+      if (dbPath && fs.existsSync(dbPath)) {
+        let roDb = null;
+        try {
+          roDb = new NodeDatabaseSync(dbPath, { readOnly: true });
+          const rcpTbl = roDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'receipts'").get();
+          if (rcpTbl) {
+            const candRoots = Array.from(new Set([
+              path.resolve(rootDir).replace(/\\/g, '/').toLowerCase(),
+              path.resolve(wsRoot).replace(/\\/g, '/').toLowerCase()
+            ]));
+            for (const cand of candRoots) {
+              const wsHash = crypto.createHash('sha256').update(cand).digest('hex').slice(0, 16);
+              const progId = `PRG-${wsHash}`;
+              const row = roDb.prepare(`
+                SELECT r.*, p.workspace_root
+                FROM receipts r
+                JOIN programs p ON p.program_id = r.program_id
+                WHERE r.program_id = ?
+                ORDER BY r.created_at DESC, r.rowid DESC
+                LIMIT 1
+              `).get(progId);
+              if (row) {
+                sqliteRec = {
+                  status: row.status || '',
+                  exit_code: (row.status === 'VERIFIED_PASS' || row.status === 'PASS' || row.status === 'SYNTAX_ONLY') ? 0 : 1,
+                  passed_count: Number(row.passed_count || 0),
+                  failed_count: Number(row.failed_count || 0),
+                  command: String(row.command || 'default').trim(),
+                  working_tree_hash: String(row.working_tree_hash || ''),
+                  receipt_sig: String(row.receipt_sig || ''),
+                  overrides_used: [],
+                  timestamp: String(row.created_at || '').trim()
+                };
+                if (!sqliteRecKeys.includes(cand)) sqliteRecKeys.push(cand);
+                if (row.workspace_root) {
+                  const rowKey = String(row.workspace_root).replace(/\\/g, '/').toLowerCase();
+                  if (!sqliteRecKeys.includes(rowKey)) sqliteRecKeys.push(rowKey);
+                }
+                break;
+              }
+            }
+          }
+        } catch (_) {} finally {
+          if (roDb) { try { roDb.close(); } catch (_) {} }
         }
+      }
+    }
+    let rec = jsonRec;
+    if (sqliteRec) {
+      const jsonMs = jsonRec ? parseReceiptTimestampMs(jsonRec.timestamp || jsonRec.created_at) : -1;
+      const sqliteMs = parseReceiptTimestampMs(sqliteRec.timestamp || sqliteRec.created_at);
+      if (!jsonRec || sqliteMs >= jsonMs) {
+        rec = sqliteRec;
+        for (const sk of sqliteRecKeys) {
+          if (!recKeys.includes(sk)) recKeys.push(sk);
+        }
+      }
+    }
+    if (rec) {
+      let sigMatched = false;
+      let expectedSig = '';
+      for (const k of recKeys) {
+        expectedSig = computeReceiptSignature(
+          k,
+          rec.working_tree_hash || '',
+          rec.status || '',
+          Number(rec.exit_code ?? 0),
+          Number(rec.passed_count || 0),
+          Number(rec.failed_count || 0),
+          String(rec.command || 'default').trim(),
+          rec.overrides_used,
+          String(rec.timestamp || '').trim()
+        );
+        if (rec.receipt_sig && timingSafeHexEqual(rec.receipt_sig, expectedSig)) {
+          sigMatched = true;
+          break;
+        }
+      }
+      if (rec.status === 'VERIFIED_FAIL' || rec.status === 'PARTIAL') {
+        results.receiptAndParityPassed = false;
+        results.issues.push(`Active Execution Receipt is ${rec.status} (${(rec.falsification_flags || []).join(', ') || 'test failure'}). Run workbench_run_tests cleanly before committing.`);
+      } else if (!sigMatched && (!rec.receipt_sig || !timingSafeHexEqual(rec.receipt_sig, expectedSig))) {
+        results.receiptAndParityPassed = false;
+        results.issues.push('Active Execution Receipt has an invalid HMAC signature. Re-run workbench_run_tests.');
       }
     }
     const candidateServers = new Set(files);
@@ -4227,17 +4499,17 @@ function runPreCommitGate(args, callback) {
   const finishReport = () => {
     const isGatePassed = results.delegationPassed && results.syntaxPassed && results.secretsPassed && results.compilerPassed && results.governancePassed && results.receiptAndParityPassed;
 
-    let text = `### ${isGatePassed ? '✅ PRE-COMMIT GATE: PASSED' : '🚨 PRE-COMMIT GATE: BLOCKED'}\n\n`;
-    text += `- **Anti-Delegation Compliance**: ${results.delegationPassed ? '✅ PASS' : '❌ VIOLATION'}\n`;
-    text += `- **AST Syntax & Clean Architecture**: ${results.syntaxPassed ? '✅ PASS' : '❌ VIOLATION'}\n`;
-    text += `- **Secret / PII / Path Sanitation**: ${results.secretsPassed ? '✅ PASS' : '❌ VIOLATION'}\n`;
-    text += `- **Compiler Build Verification**: ${results.compilerPassed ? '✅ PASS' : '❌ VIOLATION'}\n`;
-    text += `- **RFC-004 Governance & Link Integrity**: ${results.governancePassed ? '✅ PASS' : '❌ VIOLATION'}\n`;
-    text += `- **Execution Receipt & Workstation Parity**: ${results.receiptAndParityPassed ? '✅ PASS' : '❌ VIOLATION'}\n\n`;
+    let text = `### ${isGatePassed ? '\u2705 PRE-COMMIT GATE: PASSED' : '\u{1F6A8} PRE-COMMIT GATE: BLOCKED'}\n\n`;
+    text += `- **Anti-Delegation Compliance**: ${results.delegationPassed ? '\u2705 PASS' : '\u274C VIOLATION'}\n`;
+    text += `- **AST Syntax & Clean Architecture**: ${results.syntaxPassed ? '\u2705 PASS' : '\u274C VIOLATION'}\n`;
+    text += `- **Secret / PII / Path Sanitation**: ${results.secretsPassed ? '\u2705 PASS' : '\u274C VIOLATION'}\n`;
+    text += `- **Compiler Build Verification**: ${results.compilerPassed ? '\u2705 PASS' : '\u274C VIOLATION'}\n`;
+    text += `- **RFC-004 Governance & Link Integrity**: ${results.governancePassed ? '\u2705 PASS' : '\u274C VIOLATION'}\n`;
+    text += `- **Execution Receipt & Workstation Parity**: ${results.receiptAndParityPassed ? '\u2705 PASS' : '\u274C VIOLATION'}\n\n`;
 
     if (results.issues.length > 0) {
       text += `#### Blocking Issues (${results.issues.length})\n`;
-      results.issues.forEach(issue => text += `- ❌ ${issue}\n`);
+      results.issues.forEach(issue => text += `- \u274C ${issue}\n`);
       text += `\n> [!CAUTION]\n> Resolve the blocking issues above before proceeding with version control commit.`;
     } else {
       text += `> [!NOTE]\n> Workspace and staged changes satisfy all pre-commit invariants. Ready to commit.`;
@@ -4265,7 +4537,16 @@ function runPreCommitGate(args, callback) {
 // 5.11 workbench_prompt_telemetry
 function runTelemetry(args, callback) {
   try {
-    let targetPath = args?.file_path ? resolveWorkspacePath(args.file_path) : '';
+    const explicitFilePath = (args && typeof args.file_path === 'string' && args.file_path.trim())
+      ? args.file_path.trim()
+      : '';
+    let targetPath = explicitFilePath ? resolveWorkspacePath(explicitFilePath) : '';
+    if (explicitFilePath && !fs.existsSync(targetPath)) {
+      return callback({
+        isError: true,
+        content: [{ type: 'text', text: `File not found: ${targetPath}` }]
+      });
+    }
     if (!targetPath || !fs.existsSync(targetPath)) {
       if (fs.existsSync(DEFAULT_GEMINI_MD)) targetPath = DEFAULT_GEMINI_MD;
       else if (fs.existsSync(resolveWorkspacePath('AGENTS.md'))) targetPath = resolveWorkspacePath('AGENTS.md');
@@ -4281,9 +4562,9 @@ function runTelemetry(args, callback) {
       const percent = ((bytes / ceiling) * 100).toFixed(1);
       const remaining = ceiling - bytes;
 
-      let status = '✅ HEALTHY';
-      if (bytes > 20480) status = '⚠️ APPROACHING CEILING (>20 KB)';
-      if (bytes > ceiling) status = '🚨 CRITICAL (Exceeds 24 KB ceiling!)';
+      let status = '\u2705 HEALTHY';
+      if (bytes > 20480) status = '\u26A0\uFE0F APPROACHING CEILING (>20 KB)';
+      if (bytes > ceiling) status = '\u{1F6A8} CRITICAL (Exceeds 24 KB ceiling!)';
 
       const text = [
         `### Instruction Prompt Budget Telemetry`,
@@ -4354,7 +4635,7 @@ function runAuditDelegation(args, callback) {
   if (!text.trim()) {
     return callback({
       isError: false,
-      content: [{ type: 'text', text: '### 🟢 Anti-Delegation Tripwire: COMPLIANT\n*Empty draft text supplied; zero delegation violations.*' }]
+      content: [{ type: 'text', text: '### \u{1F7E2} Anti-Delegation Tripwire: COMPLIANT\n*Empty draft text supplied; zero delegation violations.*' }]
     });
   }
 
@@ -4390,13 +4671,13 @@ function runAuditDelegation(args, callback) {
     if (compact) {
       return callback({
         isError: false,
-        content: [{ type: 'text', text: '🟢 Anti-Delegation: COMPLIANT (0 violations)' }]
+        content: [{ type: 'text', text: '\u{1F7E2} Anti-Delegation: COMPLIANT (0 violations)' }]
       });
     }
 
     const output = [
-      '### 🟢 Anti-Delegation Tripwire: COMPLIANT',
-      '**Mandate**: `[AUTONOMY: __AUTONOMOUS_EXECUTION_MANDATE___ZERO_DELEGATION_OF_AGENT_CAPABILITIES]`',
+      '### \u{1F7E2} Anti-Delegation Tripwire: COMPLIANT',
+      '**Mandate**: `[AUTONOMY: AUTONOMOUS_EXECUTION_MANDATE | !DELEGATE_AGENT_CAPABILITIES]`',
       '',
       '- **Violations**: **0 detected**',
       '- **Result**: Draft text satisfies the Autonomous Execution Mandate. No operator delegation found.',
@@ -4425,13 +4706,13 @@ function runAuditDelegation(args, callback) {
   if (compact) {
     return callback({
       isError: true,
-      content: [{ type: 'text', text: `🚨 Anti-Delegation: BLOCKED (${uniqueViolations.length} violations detected on lines ${uniqueViolations.map(v => v.line).join(', ')})` }]
+      content: [{ type: 'text', text: `\u{1F6A8} Anti-Delegation: BLOCKED (${uniqueViolations.length} violations detected on lines ${uniqueViolations.map(v => v.line).join(', ')})` }]
     });
   }
 
   const reportLines = [
-    `### 🚨 Anti-Delegation Tripwire: VIOLATIONS DETECTED (${uniqueViolations.length})`,
-    '**Mandate**: `[AUTONOMY: __AUTONOMOUS_EXECUTION_MANDATE___ZERO_DELEGATION_OF_AGENT_CAPABILITIES]`',
+    `### \u{1F6A8} Anti-Delegation Tripwire: VIOLATIONS DETECTED (${uniqueViolations.length})`,
+    '**Mandate**: `[AUTONOMY: AUTONOMOUS_EXECUTION_MANDATE | !DELEGATE_AGENT_CAPABILITIES]`',
     '',
     'The draft text contains instructions directing the human operator to perform tasks that the agent possesses native capabilities to execute autonomously:',
     ''
@@ -4968,7 +5249,7 @@ function runExtractSignatures(args, callback) {
       return callback({
         content: [{
           type: 'text',
-          text: `### ⚡ Signatures Extracted (${fileResults.length} files, ${totalSymbols} symbols in ${elapsed}ms)\n` +
+          text: `### \u26A1 Signatures Extracted (${fileResults.length} files, ${totalSymbols} symbols in ${elapsed}ms)\n` +
             fileResults.map(r => `- \`${formatRelPath(r.filePath, resolved)}\`: **${r.symbols.length} symbols** (${r.lineCount} lines)`).join('\n')
         }]
       });
@@ -4995,7 +5276,7 @@ function runExtractSignatures(args, callback) {
       return callback({ content: [{ type: 'text', text: anir.trim() }] });
     }
 
-    let text = `### ⚡ Stream Signatures Scanner (${fileResults.length} file${fileResults.length > 1 ? 's' : ''}, ${totalSymbols} symbols in ${elapsed}ms)\n\n`;
+    let text = `### \u26A1 Stream Signatures Scanner (${fileResults.length} file${fileResults.length > 1 ? 's' : ''}, ${totalSymbols} symbols in ${elapsed}ms)\n\n`;
     for (const r of fileResults) {
       const rel = formatRelPath(r.filePath, resolved);
       text += `#### File: \`${rel}\` (${r.lineCount} lines, ${r.symbols.length} symbols)\n`;
@@ -5159,7 +5440,7 @@ function runGetSymbolBody(args, callback) {
     if (Array.isArray(symbolNames) && symbolNames.length > 0) {
       const results = symbolNames.map(s => getSymbolBody(filePath, s, contextLines, occurrenceIndex));
       const elapsed = Date.now() - startTime;
-      let text = `### 🎯 Batch Symbol Extraction: ${results.length} symbols (${elapsed}ms)\n`;
+      let text = `### \u{1F3AF} Batch Symbol Extraction: ${results.length} symbols (${elapsed}ms)\n`;
       text += `- **File**: \`${formatRelPath(results[0].filePath)}\`\n\n`;
       for (const info of results) {
         text += `#### Symbol: \`${info.qualifiedName || info.symbolName}\` (\`${info.kind}\`, \`${info.lineAnchor}\`)\n`;
@@ -5172,7 +5453,7 @@ function runGetSymbolBody(args, callback) {
     const elapsed = Date.now() - startTime;
     const rel = formatRelPath(info.filePath);
 
-    let text = `### 🎯 Surgical Symbol Extraction: \`${info.qualifiedName || info.symbolName}\` (${elapsed}ms)\n`;
+    let text = `### \u{1F3AF} Surgical Symbol Extraction: \`${info.qualifiedName || info.symbolName}\` (${elapsed}ms)\n`;
     text += `- **File**: \`${rel}\`\n`;
     text += `- **Kind**: \`${info.kind}\` | **Anchor**: \`${info.lineAnchor}\` (${info.totalLines} lines, ${info.characterCount} bytes)\n`;
     text += `- **Signature**: \`${info.signature}\`\n\n`;
@@ -5335,10 +5616,10 @@ function runReplaceSymbolBody(args, callback) {
     const elapsed = Date.now() - startTime;
     const rel = formatRelPath(res.filePath);
 
-    let text = `### 💉 Surgical Symbol Replacement: \`${res.qualifiedName || res.symbolName}\` (${dryRun ? 'DRY-RUN PREVIEW' : 'COMMITTED TO DISK'} in ${elapsed}ms)\n`;
+    let text = `### \u{1F489} Surgical Symbol Replacement: \`${res.qualifiedName || res.symbolName}\` (${dryRun ? 'DRY-RUN PREVIEW' : 'COMMITTED TO DISK'} in ${elapsed}ms)\n`;
     text += `- **File**: \`${rel}\`\n`;
     text += `- **Line Target**: \`${res.lineAnchor}\`\n`;
-    text += `- **Syntax Verification**: ✅ VALIDATED via Polyglot Structural Airlock\n`;
+    text += `- **Syntax Verification**: \u2705 VALIDATED via Polyglot Structural Airlock\n`;
     text += `- **UTF-8 BOM Protection**: Preserved\n\n`;
     text += '#### Unified Diff\n```diff\n' + res.diff + '\n```';
 
@@ -5430,9 +5711,9 @@ function analyzeImpact(symbolName, targetDir = '.', definingFile = null, fileGlo
   const intraCount = intraCallers.length;
 
   let score = Math.min(100, (companionFiles * 15) + (crossCount * 3) + (intraCount * 1));
-  let tier = '🟢 LOW RISK';
-  if (score > 60) tier = '🔴 HIGH RISK';
-  else if (score > 25) tier = '🟡 MEDIUM RISK';
+  let tier = '\u{1F7E2} LOW RISK';
+  if (score > 60) tier = '\u{1F534} HIGH RISK';
+  else if (score > 25) tier = '\u{1F7E1} MEDIUM RISK';
 
   return {
     symbolName,
@@ -5478,7 +5759,7 @@ function runAnalyzeImpact(args, callback) {
       return callback({ content: [{ type: 'text', text: anir.trim() }] });
     }
 
-    let text = `### 💥 Blast Radius & Caller Impact Analysis: \`${report.symbolName}\` (${elapsed}ms)\n\n`;
+    let text = `### \u{1F4A5} Blast Radius & Caller Impact Analysis: \`${report.symbolName}\` (${elapsed}ms)\n\n`;
     text += `- **Refactoring Risk Score**: **${report.riskScore} / 100** [${report.riskTier}]\n`;
     text += `- **Companion Files Affected**: **${report.companionFilesCount}**\n`;
     text += `- **Cross-File Call Sites**: **${report.crossCallersCount}**\n`;
@@ -5519,6 +5800,9 @@ function refactorSymbol(targetSymbol, newName, targetDir = '.', fileGlob = null,
   }
 
   const resolvedDir = resolveWorkspacePath(targetDir);
+  if (!fs.existsSync(resolvedDir)) {
+    return callback({ isError: true, content: [{ type: 'text', text: `Directory not found: \`${resolvedDir}\`` }] });
+  }
   const fileGlobRegex = fileGlob ? globToRegex(fileGlob) : null;
   const allFiles = nativeRecursiveWalk(resolvedDir, 2000);
   const validExts = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.cs', '.sql', '.py']);
@@ -5670,17 +5954,23 @@ function runRefactorSymbol(args, callback) {
   if (!targetSymbol || !newName) {
     return callback({ isError: true, content: [{ type: 'text', text: 'Parameters `target_symbol` and `new_name` are required.' }] });
   }
+  if (targetSymbol === newName) {
+    return callback({ isError: true, content: [{ type: 'text', text: `Parameters \`target_symbol\` and \`new_name\` must differ (both are \`${targetSymbol}\`).` }] });
+  }
 
   const startTime = Date.now();
   try {
     const resolvedDir = resolveWorkspacePath(targetDir);
+    if (!fs.existsSync(resolvedDir)) {
+      return callback({ isError: true, content: [{ type: 'text', text: `Target directory not found: \`${resolvedDir}\`` }] });
+    }
     const res = refactorSymbol(targetSymbol, newName, resolvedDir, fileGlob, dryRun, autoVerify);
     const elapsed = Date.now() - startTime;
 
-    let text = `### 🔄 Atomic Symbol Refactoring: \`${targetSymbol}\` ➔ \`${newName}\` (${dryRun ? 'DRY-RUN' : 'COMMITTED'} in ${elapsed}ms)\n\n`;
+    let text = `### \u{1F504} Atomic Symbol Refactoring: \`${targetSymbol}\` \u2794 \`${newName}\` (${dryRun ? 'DRY-RUN' : 'COMMITTED'} in ${elapsed}ms)\n\n`;
     text += `- **Modified Files**: **${res.modifiedFiles}**\n`;
     text += `- **Total Replacements**: **${res.totalReplacements}**\n`;
-    text += `- **AST Auto-Verification Gate**: ${autoVerify ? '✅ PASSED' : 'SKIPPED'}\n\n`;
+    text += `- **AST Auto-Verification Gate**: ${autoVerify ? '\u2705 PASSED' : 'SKIPPED'}\n\n`;
 
     if (res.details.length > 0) {
       text += `| File | Replacements |\n`;
@@ -5713,6 +6003,9 @@ function isCodeLineTrivial(norm) {
 
 function findDuplicates(targetDir = '.', minLines = 6, fileGlob = null, format = 'markdown', maxResults = 20, preReadMap = null) {
   const resolvedDir = resolveWorkspacePath(targetDir);
+  if (!fs.existsSync(resolvedDir)) {
+    return callback({ isError: true, content: [{ type: 'text', text: `Directory not found: \`${resolvedDir}\`` }] });
+  }
   const fileGlobRegex = fileGlob ? globToRegex(fileGlob) : null;
   const allFiles = nativeRecursiveWalk(resolvedDir, 2000);
   const validExts = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.cs', '.sql', '.py']);
@@ -5827,6 +6120,9 @@ function runFindDuplicates(args, callback) {
 
   const startTime = Date.now();
   const resolvedDir = resolveWorkspacePath(targetDir);
+  if (!fs.existsSync(resolvedDir)) {
+    return callback({ isError: true, content: [{ type: 'text', text: `Directory not found: \`${resolvedDir}\`` }] });
+  }
   const fileGlobRegex = fileGlob ? globToRegex(fileGlob) : null;
   const allFiles = nativeRecursiveWalk(resolvedDir, 2000);
   const validExts = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.cs', '.sql', '.py']);
@@ -5862,7 +6158,7 @@ function runFindDuplicates(args, callback) {
       return callback({ content: [{ type: 'text', text: anir.trim() }] });
     }
 
-    let text = `### 👯 Code Duplicity & Clone Detection (${dups.length} duplicate group${dups.length !== 1 ? 's' : ''} in ${elapsed}ms)\n`;
+    let text = `### \u{1F46F} Code Duplicity & Clone Detection (${dups.length} duplicate group${dups.length !== 1 ? 's' : ''} in ${elapsed}ms)\n`;
     text += `**Root**: \`${targetDir}\` | **Min Lines**: ${minLines} lines\n\n`;
 
     if (dups.length === 0) {
@@ -6007,6 +6303,12 @@ function runInspectChanges(args, callback) {
   const startTime = Date.now();
 
   try {
+    if (rawDiffOverride === null) {
+      const resolvedTarget = resolveWorkspacePath(targetPath);
+      if (!fs.existsSync(resolvedTarget)) {
+        return callback({ isError: true, content: [{ type: 'text', text: `Path not found: \`${resolvedTarget}\`` }] });
+      }
+    }
     const res = inspectChanges(targetPath, format, rawDiffOverride);
     const elapsed = Date.now() - startTime;
 
@@ -6052,6 +6354,9 @@ function runInspectChanges(args, callback) {
 // --- 5.20 workbench_map_dependencies ---
 function mapDependencies(targetDir = '.', fileGlob = null, preReadMap = null) {
   const resolvedDir = resolveWorkspacePath(targetDir);
+  if (!fs.existsSync(resolvedDir)) {
+    return callback({ isError: true, content: [{ type: 'text', text: `Directory not found: \`${resolvedDir}\`` }] });
+  }
   const fileGlobRegex = fileGlob ? globToRegex(fileGlob) : null;
   const allFiles = nativeRecursiveWalk(resolvedDir, 2000);
   const validExts = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.cs', '.sql', '.py', '.html', '.aspx']);
@@ -6230,6 +6535,9 @@ function runMapDependencies(args, callback) {
   const startTime = Date.now();
 
   const resolvedDir = resolveWorkspacePath(targetDir);
+  if (!fs.existsSync(resolvedDir)) {
+    return callback({ isError: true, content: [{ type: 'text', text: `Directory not found: \`${resolvedDir}\`` }] });
+  }
   const fileGlobRegex = fileGlob ? globToRegex(fileGlob) : null;
   const allFiles = nativeRecursiveWalk(resolvedDir, 2000);
   const validExts = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.cs', '.sql', '.py', '.html', '.aspx']);
@@ -6371,9 +6679,9 @@ function countTestIndicators(combined) {
     const line = rawLine.trim();
     if (!line) continue;
     if (/^(?:TOTAL GATES:|VERIFICATION SUMMARY:|Tests?:|Test Suites?:)/i.test(line)) continue;
-    if (/^(?:✓|✔|\[PASS\]|\[OK\]|✅\s*PASS)/i.test(line) || /\bPASSED\s+\[OK\]/i.test(line) || /\bPASS\b/i.test(line)) {
+    if (/^(?:\u2713|\u2714|\[PASS\]|\[OK\]|\u2705\s*PASS)/i.test(line) || /\bPASSED\s+\[OK\]/i.test(line) || /\bPASS\b/i.test(line)) {
       linePassed++;
-    } else if (/^(?:✗|✘|\[FAIL\]|❌\s*FAIL)/i.test(line) || /\b(?:FAIL|FAILED|not ok)\b/i.test(line)) {
+    } else if (/^(?:\u2717|\u2718|\[FAIL\]|\u274C\s*FAIL)/i.test(line) || /\b(?:FAIL|FAILED|not ok)\b/i.test(line)) {
       lineFailed++;
     }
   }
@@ -6458,11 +6766,17 @@ function runRunTests(args, callback) {
       });
     }
 
-    const receiptFlags = (receipt && Array.isArray(receipt.falsification_flags) && receipt.falsification_flags.length > 0)
-      ? `\n- **Falsification / Integrity Flags**: ${receipt.falsification_flags.join('; ')}`
+    const falsificationFlags = (receipt && Array.isArray(receipt.falsification_flags)) ? receipt.falsification_flags : [];
+    const receiptFlags = falsificationFlags.length > 0
+      ? `\n- **Falsification / Integrity Flags**: ${falsificationFlags.join('; ')}`
       : '';
+    const isIntegrityFlagged = receiptStatus === 'PARTIAL' || falsificationFlags.length > 0;
+    const scorecardLabel = !isSuccess ? 'FAILED' : (isIntegrityFlagged ? 'PARTIAL - INTEGRITY FLAGGED' : 'PASSED');
+    const allowEmptyTests = Boolean(args.allow_empty_tests);
+    const hasVacuousRun = falsificationFlags.some(f => String(f).includes('VACUOUS_TEST_RUN_DETECTED'));
+    const shouldFailError = !isSuccess || (allowEmptyTests === false && hasVacuousRun);
 
-    let text = `### Test Runner Scorecard (${isSuccess ? 'PASSED' : 'FAILED'} in ${elapsed}ms, exit code ${exitCode})\n`;
+    let text = `### Test Runner Scorecard (${scorecardLabel} in ${elapsed}ms, exit code ${exitCode})\n`;
     text += `- **Command**: \`${command}\`\n`;
     text += `- **Directory**: \`${cwd}\`\n`;
     text += `- **Indicators**: ~${passedCount} passed, ~${failedCount} failed${receiptFlags}\n`;
@@ -6479,7 +6793,7 @@ function runRunTests(args, callback) {
     }
 
     callback({
-      isError: !isSuccess,
+      isError: shouldFailError,
       content: [{ type: 'text', text: text.trim() }]
     });
   });
@@ -7039,6 +7353,443 @@ function collectBatchedSvnAddedLines(vcsRoot) {
   }
 }
 
+function readSprintManifestFromPlansDb(workspaceRoot, opts = {}) {
+  if (!NodeDatabaseSync) return null;
+  const dbPath = getPlansDbPathForReadOnly(opts && opts.dbPath);
+  if (!dbPath || !fs.existsSync(dbPath)) return null;
+  let roDb = null;
+  try {
+    roDb = new NodeDatabaseSync(dbPath, { readOnly: true });
+    const tbl = roDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sprint_manifests'").get();
+    if (!tbl) return null;
+    const explicitHash = opts && opts.workspaceHash ? String(opts.workspaceHash).trim() : '';
+    let row = null;
+    if (explicitHash) {
+      row = roDb.prepare(`
+        SELECT manifest_json FROM sprint_manifests
+        WHERE workspace_hash = ?
+        LIMIT 1
+      `).get(explicitHash);
+    } else {
+      const wsNormLower = path.resolve(String(workspaceRoot || '.')).replace(/\\/g, '/').toLowerCase();
+      const wsHash = crypto.createHash('sha256').update(wsNormLower).digest('hex').slice(0, 16);
+      row = roDb.prepare(`
+        SELECT manifest_json FROM sprint_manifests
+        WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
+        LIMIT 1
+      `).get(wsHash, wsNormLower);
+    }
+    if (!row || !row.manifest_json) return null;
+    const parsed = JSON.parse(row.manifest_json);
+    return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : null;
+  } catch (_) {
+    return null;
+  } finally {
+    if (roDb) { try { roDb.close(); } catch (_) {} }
+  }
+}
+
+function listWaveManifestsFromPlansDb(workspaceRoot, opts = {}) {
+  if (!NodeDatabaseSync) return [];
+  const dbPath = getPlansDbPathForReadOnly(opts && opts.dbPath);
+  if (!dbPath || !fs.existsSync(dbPath)) return [];
+  let roDb = null;
+  try {
+    roDb = new NodeDatabaseSync(dbPath, { readOnly: true });
+    const tbl = roDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'wave_manifests'").get();
+    if (!tbl) return [];
+    const explicitHash = opts && opts.workspaceHash ? String(opts.workspaceHash).trim() : '';
+    let rows = [];
+    if (explicitHash) {
+      rows = roDb.prepare(`
+        SELECT wave_num, manifest_json, archived_at FROM wave_manifests
+        WHERE workspace_hash = ?
+        ORDER BY wave_num ASC
+      `).all(explicitHash);
+    } else {
+      const wsNormLower = path.resolve(String(workspaceRoot || '.')).replace(/\\/g, '/').toLowerCase();
+      const wsHash = crypto.createHash('sha256').update(wsNormLower).digest('hex').slice(0, 16);
+      rows = roDb.prepare(`
+        SELECT wave_num, manifest_json, archived_at FROM wave_manifests
+        WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
+        ORDER BY wave_num ASC
+      `).all(wsHash, wsNormLower);
+    }
+    const out = [];
+    for (const r of rows) {
+      try {
+        const parsed = JSON.parse(r.manifest_json);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const wNum = (Number.isFinite(Number(parsed.wave_num)) && Number(parsed.wave_num) > 0)
+            ? Number(parsed.wave_num)
+            : Number(r.wave_num);
+          const archivedAt = String(r.archived_at || parsed.archived_at || '').trim();
+          out.push({ ...parsed, wave_num: wNum, ...(archivedAt ? { archived_at: archivedAt } : {}) });
+        }
+      } catch (_) {}
+    }
+    return out;
+  } catch (_) {
+    return [];
+  } finally {
+    if (roDb) { try { roDb.close(); } catch (_) {} }
+  }
+}
+
+function listArchivedFilesFromPlansDb(workspaceRoot, opts = {}) {
+  if (!NodeDatabaseSync) return [];
+  const dbPath = getPlansDbPathForReadOnly(opts && opts.dbPath);
+  if (!dbPath || !fs.existsSync(dbPath)) return [];
+  let roDb = null;
+  try {
+    roDb = new NodeDatabaseSync(dbPath, { readOnly: true });
+    const tbl = roDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'plan_archives'").get();
+    if (!tbl) return [];
+    const arcCols = new Set(
+      roDb.prepare('PRAGMA table_info(plan_archives)').all().map(c => String((c && c.name) || '').toLowerCase())
+    );
+    if (!arcCols.has('coverage_json') || !arcCols.has('status')) return [];
+    const explicitHash = opts && opts.workspaceHash ? String(opts.workspaceHash).trim() : '';
+    let rows = [];
+    if (explicitHash) {
+      rows = roDb.prepare(`
+        SELECT coverage_json FROM plan_archives
+        WHERE workspace_hash = ? AND status IN ('XPLAN_PASSED', 'SUPERSEDED')
+      `).all(explicitHash);
+    } else {
+      const wsNormLower = path.resolve(String(workspaceRoot || '.')).replace(/\\/g, '/').toLowerCase();
+      const wsHash = crypto.createHash('sha256').update(wsNormLower).digest('hex').slice(0, 16);
+      rows = roDb.prepare(`
+        SELECT coverage_json FROM plan_archives
+        WHERE (workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?)
+          AND status IN ('XPLAN_PASSED', 'SUPERSEDED')
+      `).all(wsHash, wsNormLower);
+    }
+    const out = [];
+    for (const r of rows) {
+      if (!r || !r.coverage_json) continue;
+      try {
+        const cov = JSON.parse(String(r.coverage_json));
+        if (cov && Array.isArray(cov.files_touched)) {
+          for (const tf of cov.files_touched) {
+            const cleaned = String(tf || '').trim().replace(/^['"`]+|['"`]+$/g, '').trim();
+            if (cleaned) out.push(cleaned);
+          }
+        }
+      } catch (parseErr) {
+        void parseErr;
+      }
+    }
+    return out;
+  } catch (dbErr) {
+    void dbErr;
+    return [];
+  } finally {
+    if (roDb) {
+      try {
+        roDb.close();
+      } catch (closeErr) {
+        void closeErr;
+      }
+    }
+  }
+}
+
+function compareOpCodeOrder(a, b) {
+  const partsA = String((a && a.op_code) || '').replace(/^OP_/i, '').split('.').map(n => parseInt(n, 10));
+  const partsB = String((b && b.op_code) || '').replace(/^OP_/i, '').split('.').map(n => parseInt(n, 10));
+  const len = Math.max(partsA.length, partsB.length);
+  for (let i = 0; i < len; i++) {
+    const na = Number.isFinite(partsA[i]) ? partsA[i] : 0;
+    const nb = Number.isFinite(partsB[i]) ? partsB[i] : 0;
+    if (na !== nb) return na - nb;
+  }
+  return String((a && a.op_code) || '').localeCompare(String((b && b.op_code) || ''));
+}
+
+function readPlannedOpsFromPlansDb(workspaceRoot, opts = {}) {
+  if (!NodeDatabaseSync) return null;
+  const dbPath = getPlansDbPathForReadOnly(opts && opts.dbPath);
+  if (!dbPath || !fs.existsSync(dbPath)) return null;
+  let roDb = null;
+  try {
+    roDb = new NodeDatabaseSync(dbPath, { readOnly: true });
+    const tblRows = roDb.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('programs', 'waves', 'steps', 'ops', 'step_companions', 'sprint_manifests', 'wave_manifests', 'plan_archives')"
+    ).all();
+    const tables = new Set(tblRows.map(r => r && r.name).filter(Boolean));
+
+    const explicitHash = opts && opts.workspaceHash ? String(opts.workspaceHash).trim() : '';
+    const requestedPlanNonce = opts && opts.planNonce ? String(opts.planNonce).trim() : '';
+    const wsNormLower = path.resolve(String(workspaceRoot || '.')).replace(/\\/g, '/').toLowerCase();
+    const wsHash = explicitHash || crypto.createHash('sha256').update(wsNormLower).digest('hex').slice(0, 16);
+
+    const readPostVacuumFallback = () => {
+      if (requestedPlanNonce && tables.has('sprint_manifests')) {
+        const smRow = explicitHash
+          ? roDb.prepare('SELECT workspace_hash, manifest_json FROM sprint_manifests WHERE workspace_hash = ? ORDER BY updated_at DESC LIMIT 1').get(explicitHash)
+          : roDb.prepare("SELECT workspace_hash, manifest_json FROM sprint_manifests WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ? ORDER BY updated_at DESC LIMIT 1").get(wsHash, wsNormLower);
+        if (smRow && smRow.manifest_json) {
+          try {
+            const parsedSm = JSON.parse(String(smRow.manifest_json));
+            const smNonce = parsedSm && parsedSm.plan_nonce ? String(parsedSm.plan_nonce).trim() : '';
+            if (smNonce && smNonce === requestedPlanNonce) {
+              const smFileSet = new Set();
+              for (const f of (Array.isArray(parsedSm.mutated_files) ? parsedSm.mutated_files : [])) {
+                const tf = String(f || '').trim().replace(/\\/g, '/');
+                if (tf) smFileSet.add(tf);
+              }
+              if (smFileSet.size > 0) {
+                const smOps = Array.from(smFileSet).map((tf, idx) => ({
+                  op_code: `SM_${idx + 1}`,
+                  verb: 'EDIT',
+                  target_file: tf,
+                  step_num: 1
+                }));
+                return {
+                  program_id: null,
+                  workspace_hash: smRow.workspace_hash || wsHash,
+                  wave_id: null,
+                  wave_num: Number(parsedSm.wave_num) || 1,
+                  step_count: Math.max(1, Array.isArray(parsedSm.steps) ? parsedSm.steps.length : 1),
+                  cmd_count: 0,
+                  ops: smOps,
+                  source: 'sprint_manifests_fallback'
+                };
+              }
+            }
+          } catch (_) {}
+        }
+      }
+      if (tables.has('wave_manifests')) {
+        const reqWave = (opts && Number.isFinite(Number(opts.waveNum)) && Number(opts.waveNum) > 0)
+          ? Math.trunc(Number(opts.waveNum))
+          : 0;
+        let wmRow = null;
+        if (reqWave > 0) {
+          wmRow = explicitHash
+            ? roDb.prepare('SELECT workspace_hash, wave_num, manifest_json FROM wave_manifests WHERE workspace_hash = ? AND wave_num = ? ORDER BY archived_at DESC LIMIT 1').get(explicitHash, reqWave)
+            : roDb.prepare("SELECT workspace_hash, wave_num, manifest_json FROM wave_manifests WHERE (workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?) AND wave_num = ? ORDER BY archived_at DESC LIMIT 1").get(wsHash, wsNormLower, reqWave);
+        }
+        if (!wmRow) {
+          wmRow = explicitHash
+            ? roDb.prepare('SELECT workspace_hash, wave_num, manifest_json FROM wave_manifests WHERE workspace_hash = ? ORDER BY wave_num DESC, archived_at DESC LIMIT 1').get(explicitHash)
+            : roDb.prepare("SELECT workspace_hash, wave_num, manifest_json FROM wave_manifests WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ? ORDER BY wave_num DESC, archived_at DESC LIMIT 1").get(wsHash, wsNormLower);
+        }
+        if (wmRow && wmRow.manifest_json) {
+          try {
+            const parsedWm = JSON.parse(String(wmRow.manifest_json));
+            const fileSet = new Set();
+            const addArr = (arr) => {
+              for (const f of (Array.isArray(arr) ? arr : [])) {
+                const tf = String(f || '').trim().replace(/\\/g, '/');
+                if (tf) fileSet.add(tf);
+              }
+            };
+            addArr(parsedWm && parsedWm.mutated_files);
+            addArr(parsedWm && parsedWm.target_files);
+            addArr(parsedWm && parsedWm.declared_files);
+            if (fileSet.size > 0) {
+              const fbOps = Array.from(fileSet).map((tf, idx) => ({
+                op_code: `FB_${idx + 1}`,
+                verb: 'EDIT',
+                target_file: tf,
+                step_num: 1
+              }));
+              return {
+                program_id: null,
+                workspace_hash: wmRow.workspace_hash || wsHash,
+                wave_id: null,
+                wave_num: Number(wmRow.wave_num) || 1,
+                step_count: Math.max(1, Array.isArray(parsedWm && parsedWm.steps) ? parsedWm.steps.length : 1),
+                cmd_count: 0,
+                ops: fbOps,
+                source: 'wave_manifests_fallback'
+              };
+            }
+          } catch (_) {}
+        }
+      }
+      if (tables.has('plan_archives')) {
+        const arcCols = new Set(
+          roDb.prepare('PRAGMA table_info(plan_archives)').all().map(c => String((c && c.name) || '').toLowerCase())
+        );
+        if (arcCols.has('coverage_json')) {
+          const arcRow = explicitHash
+            ? roDb.prepare('SELECT workspace_hash, wave_num, steps_total, coverage_json FROM plan_archives WHERE workspace_hash = ? ORDER BY archived_at DESC LIMIT 1').get(explicitHash)
+            : roDb.prepare("SELECT workspace_hash, wave_num, steps_total, coverage_json FROM plan_archives WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ? ORDER BY archived_at DESC LIMIT 1").get(wsHash, wsNormLower);
+          if (arcRow && arcRow.coverage_json) {
+            try {
+              const cov = JSON.parse(String(arcRow.coverage_json));
+              const files = Array.isArray(cov && cov.files_touched) ? cov.files_touched : [];
+              const fbOps = files
+                .map(f => String(f || '').trim().replace(/\\/g, '/'))
+                .filter(Boolean)
+                .map((tf, idx) => ({ op_code: `ARC_${idx + 1}`, verb: 'EDIT', target_file: tf, step_num: 1 }));
+              if (fbOps.length > 0) {
+                return {
+                  program_id: null,
+                  workspace_hash: arcRow.workspace_hash || wsHash,
+                  wave_id: null,
+                  wave_num: Number(arcRow.wave_num) || 1,
+                  step_count: Math.max(1, Number(arcRow.steps_total) || 1),
+                  cmd_count: 0,
+                  ops: fbOps,
+                  source: 'plan_archives_fallback'
+                };
+              }
+            } catch (_) {}
+          }
+        }
+      }
+      return null;
+    };
+
+    if (!tables.has('programs') || !tables.has('waves') || !tables.has('steps') || !tables.has('ops')) {
+      return readPostVacuumFallback();
+    }
+
+    const progCols = new Set(
+      roDb.prepare('PRAGMA table_info(programs)').all().map(c => String((c && c.name) || '').toLowerCase())
+    );
+    const waveCols = new Set(
+      roDb.prepare('PRAGMA table_info(waves)').all().map(c => String((c && c.name) || '').toLowerCase())
+    );
+    const progSelect = progCols.has('plan_nonce')
+      ? 'SELECT program_id, workspace_hash, active_wave, plan_nonce FROM programs'
+      : 'SELECT program_id, workspace_hash, active_wave FROM programs';
+    const waveSelect = waveCols.has('plan_nonce')
+      ? 'SELECT wave_id, wave_num, status, plan_nonce FROM waves'
+      : 'SELECT wave_id, wave_num, status FROM waves';
+
+    let progRow = null;
+    if (explicitHash) {
+      progRow = roDb.prepare(`
+        ${progSelect}
+        WHERE workspace_hash = ?
+        LIMIT 1
+      `).get(explicitHash);
+    } else {
+      progRow = roDb.prepare(`
+        ${progSelect}
+        WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
+        LIMIT 1
+      `).get(wsHash, wsNormLower);
+    }
+    if (!progRow || !progRow.program_id) return readPostVacuumFallback();
+
+    const requestedWaveNum = (opts && Number.isFinite(Number(opts.waveNum)) && Number(opts.waveNum) > 0)
+      ? Math.trunc(Number(opts.waveNum))
+      : ((Number.isFinite(Number(progRow.active_wave)) && Number(progRow.active_wave) > 0)
+        ? Math.trunc(Number(progRow.active_wave))
+        : 0);
+
+    let waveRow = null;
+    if (requestedWaveNum > 0) {
+      waveRow = roDb.prepare(`
+        ${waveSelect}
+        WHERE program_id = ? AND wave_num = ?
+        LIMIT 1
+      `).get(progRow.program_id, requestedWaveNum);
+    }
+    if (!waveRow) {
+      waveRow = roDb.prepare(`
+        ${waveSelect}
+        WHERE program_id = ?
+        ORDER BY CASE WHEN status IN ('ACTIVE', 'REMEDIATING', 'EXECUTED_UNAUDITED') THEN 0 ELSE 1 END, wave_num DESC
+        LIMIT 1
+      `).get(progRow.program_id);
+    }
+    if (!waveRow || !waveRow.wave_id) return readPostVacuumFallback();
+    const dbWaveNonce = (waveRow.plan_nonce && String(waveRow.plan_nonce).trim()) ||
+      (progRow.plan_nonce && String(progRow.plan_nonce).trim()) || '';
+    if (requestedPlanNonce && dbWaveNonce && dbWaveNonce !== requestedPlanNonce) {
+      return readPostVacuumFallback();
+    }
+
+    const stepCols = new Set(
+      roDb.prepare('PRAGMA table_info(steps)').all().map(c => String((c && c.name) || '').toLowerCase())
+    );
+    const cmdSelectCols = ['verify_cmd', 'fast_verify_cmd', 'probe_text'].filter(c => stepCols.has(c));
+    const hasCmdsJson = stepCols.has('cmds_json');
+    const selectStepCols = hasCmdsJson ? [...cmdSelectCols, 'cmds_json'] : cmdSelectCols;
+    const selectStepSql = selectStepCols.length > 0
+      ? `SELECT step_id, step_num, ${selectStepCols.join(', ')} FROM steps WHERE wave_id = ? ORDER BY step_num ASC`
+      : 'SELECT step_id, step_num FROM steps WHERE wave_id = ? ORDER BY step_num ASC';
+    const stepRows = roDb.prepare(selectStepSql).all(waveRow.wave_id);
+
+    let cmdCount = 0;
+    for (const s of stepRows) {
+      for (const col of cmdSelectCols) {
+        if (s && s[col] !== null && s[col] !== undefined && String(s[col]).trim() !== '') {
+          cmdCount++;
+        }
+      }
+      if (hasCmdsJson && s && s.cmds_json !== null && s.cmds_json !== undefined && String(s.cmds_json).trim() !== '') {
+        try {
+          const parsedCmds = JSON.parse(String(s.cmds_json));
+          if (Array.isArray(parsedCmds)) {
+            for (const c of parsedCmds) {
+              const txt = typeof c === 'string' ? c.trim() : String((c && c.cmd) || '').trim();
+              if (txt) cmdCount++;
+            }
+          } else if (typeof parsedCmds === 'string' && parsedCmds.trim()) {
+            cmdCount++;
+          }
+        } catch (_) {
+          cmdCount++;
+        }
+      }
+    }
+    if (tables.has('step_companions') && stepRows.length > 0) {
+      const compRow = roDb.prepare(`
+        SELECT COUNT(*) AS cnt
+        FROM step_companions sc
+        JOIN steps s ON s.step_id = sc.step_id
+        WHERE s.wave_id = ? AND sc.companion_kind = 'CMD_CHECKSUMS'
+      `).get(waveRow.wave_id);
+      if (compRow && Number(compRow.cnt) > 0) {
+        cmdCount += Number(compRow.cnt);
+      }
+    }
+
+    const opRows = roDb.prepare(`
+      SELECT o.op_code, o.verb, o.target_file, s.step_num
+      FROM ops o
+      JOIN steps s ON s.step_id = o.step_id
+      WHERE s.wave_id = ?
+      ORDER BY s.step_num ASC, o.op_id ASC
+    `).all(waveRow.wave_id);
+
+    const ops = [];
+    for (const r of opRows) {
+      const tf = String((r && r.target_file) || '').trim().replace(/\\/g, '/');
+      if (!tf) continue;
+      ops.push({
+        op_code: r.op_code || null,
+        verb: String((r && r.verb) || 'EDIT').toUpperCase(),
+        target_file: tf,
+        step_num: Number(r.step_num) || 1
+      });
+    }
+    ops.sort((a, b) => (a.step_num - b.step_num) || compareOpCodeOrder(a, b));
+
+    return {
+      program_id: progRow.program_id,
+      workspace_hash: progRow.workspace_hash,
+      wave_id: waveRow.wave_id,
+      wave_num: Number(waveRow.wave_num) || 1,
+      step_count: stepRows.length,
+      cmd_count: cmdCount,
+      ops
+    };
+  } catch (_) {
+    return null;
+  } finally {
+    if (roDb) { try { roDb.close(); } catch (_) {} }
+  }
+}
+
 // --- 5.25 workbench_xplan_audit (1-Call Deterministic Post-Sprint Diff Audit) ---
 function runXplanAudit(args, callback) {
   const startTime = Date.now();
@@ -7049,7 +7800,19 @@ function runXplanAudit(args, callback) {
   let manifest = null;
   let manifestError = null;
   const rawManifestPath = args && args.sprint_manifest_path ? String(args.sprint_manifest_path).trim() : '';
-  if (rawManifestPath) {
+  const sprintUriMatch = /^sqlite:\/\/sprint_manifests(?:\/([^/?#]+))?\/?$/i.exec(rawManifestPath);
+  if (sprintUriMatch) {
+    const explicitSprintHash = sprintUriMatch[1] ? String(sprintUriMatch[1]).trim() : '';
+    manifest = readSprintManifestFromPlansDb(wsRoot, {
+      dbPath: args && args.plans_db_path,
+      ...(explicitSprintHash ? { workspaceHash: explicitSprintHash } : {})
+    });
+    if (!manifest) {
+      manifestError = `MANIFEST_NOT_FOUND(${explicitSprintHash || 'sqlite://sprint_manifests'})`;
+    }
+  } else if (/^sqlite:\/\//i.test(rawManifestPath)) {
+    manifestError = `MANIFEST_NOT_FOUND(${rawManifestPath})`;
+  } else if (rawManifestPath) {
     const mPath = path.isAbsolute(rawManifestPath) ? path.resolve(rawManifestPath) : path.resolve(wsRoot, rawManifestPath);
     if (!fs.existsSync(mPath)) {
       manifestError = `MANIFEST_NOT_FOUND(${path.basename(mPath)})`;
@@ -7065,14 +7828,20 @@ function runXplanAudit(args, callback) {
         manifestError = `MANIFEST_PARSE_ERROR(${path.basename(mPath)}: ${String((mErr && mErr.message) || mErr).slice(0, 80)})`;
       }
     }
+  } else {
+    manifest = readSprintManifestFromPlansDb(wsRoot, { dbPath: args && args.plans_db_path });
   }
 
   const allWaves = Boolean(args && args.all_waves === true);
   const rawWaveDir = args && args.wave_manifests_dir ? String(args.wave_manifests_dir).trim() : '';
+  const waveUriMatch = /^sqlite:\/\/wave_manifests(?:\/([^/?#]+)(?:\/wave-(\d+))?)?\/?$/i.exec(rawWaveDir);
+  const isSqliteWaveUri = Boolean(waveUriMatch) || /^sqlite:\/\//i.test(rawWaveDir);
+  const explicitWaveHash = (waveUriMatch && waveUriMatch[1]) ? String(waveUriMatch[1]).trim() : '';
+  const explicitWaveNum = (waveUriMatch && waveUriMatch[2]) ? parseInt(waveUriMatch[2], 10) : 0;
   const normalizedWs = path.resolve(wsRoot).toLowerCase().replace(/\\/g, '/');
   const wsHash = crypto.createHash('sha256').update(normalizedWs).digest('hex').slice(0, 16);
   let waveDir = '';
-  if (allWaves) {
+  if (allWaves && !isSqliteWaveUri) {
     if (rawWaveDir) {
       const candDir = path.isAbsolute(rawWaveDir) ? path.resolve(rawWaveDir) : path.resolve(wsRoot, rawWaveDir);
       let hasDirectWaves = false;
@@ -7086,44 +7855,105 @@ function runXplanAudit(args, callback) {
     } else if (USER_HOME) {
       waveDir = path.join(USER_HOME, '.gemini', 'antigravity', 'planning-guard', 'manifests', 'waves', wsHash);
     }
+  } else if (allWaves && isSqliteWaveUri && !waveUriMatch) {
+    if (!manifestError) manifestError = `MANIFEST_NOT_FOUND(${rawWaveDir})`;
   }
 
   const waveManifests = [];
   const waveNumsSeen = new Set();
-  if (allWaves && waveDir && fs.existsSync(waveDir)) {
-    try {
-      const waveEntries = fs.readdirSync(waveDir, { withFileTypes: true })
-        .filter(ent => ent.isFile() && /^wave-\d+\.json$/i.test(ent.name))
-        .sort((a, b) => {
-          const na = parseInt((a.name.match(/\d+/) || ['0'])[0], 10);
-          const nb = parseInt((b.name.match(/\d+/) || ['0'])[0], 10);
-          return na - nb;
-        });
-      for (const ent of waveEntries) {
-        const wfPath = path.join(waveDir, ent.name);
-        try {
-          const parsedW = JSON.parse(fs.readFileSync(wfPath, 'utf8'));
-          if (!parsedW || typeof parsedW !== 'object' || Array.isArray(parsedW)) {
-            if (!manifestError) manifestError = `MANIFEST_PARSE_ERROR(${ent.name}: not a JSON object)`;
-            continue;
-          }
-          const fnWave = parseInt((ent.name.match(/\d+/) || ['0'])[0], 10);
-          const wNum = (Number.isFinite(Number(parsedW.wave_num)) && Number(parsedW.wave_num) > 0)
-            ? Number(parsedW.wave_num)
-            : fnWave;
-          waveManifests.push(parsedW);
-          if (wNum > 0) waveNumsSeen.add(wNum);
-        } catch (wErr) {
-          if (!manifestError) {
-            manifestError = `MANIFEST_PARSE_ERROR(${ent.name}: ${String((wErr && wErr.message) || wErr).slice(0, 80)})`;
+  const waveEntryByNum = new Map();
+  const parseWaveTimestampMs = (obj, fallbackPath) => {
+    const raw = obj && (obj.archived_at || obj.updated_at || obj.timestamp || obj.created_at);
+    if (raw) {
+      const ms = Date.parse(String(raw).trim());
+      if (Number.isFinite(ms)) return ms;
+    }
+    if (fallbackPath) {
+      try {
+        const st = fs.statSync(fallbackPath);
+        if (st && Number.isFinite(st.mtimeMs)) return st.mtimeMs;
+      } catch (_) {}
+    }
+    return 0;
+  };
+  if (allWaves) {
+    let dbWaveManifests = (!isSqliteWaveUri || waveUriMatch)
+      ? listWaveManifestsFromPlansDb(wsRoot, {
+        dbPath: args && args.plans_db_path,
+        ...(explicitWaveHash ? { workspaceHash: explicitWaveHash } : {})
+      })
+      : [];
+    if (explicitWaveNum > 0) {
+      dbWaveManifests = dbWaveManifests.filter(w => Number(w && w.wave_num) === explicitWaveNum);
+    }
+    const explicitDiskWaveDirRequested = Boolean(rawWaveDir && !isSqliteWaveUri);
+    const shouldReadDiskWaves = Boolean(
+      waveDir &&
+      fs.existsSync(waveDir) &&
+      (explicitDiskWaveDirRequested || dbWaveManifests.length === 0)
+    );
+    if (shouldReadDiskWaves) {
+      try {
+        const waveEntries = fs.readdirSync(waveDir, { withFileTypes: true })
+          .filter(ent => ent.isFile() && /^wave-\d+\.json$/i.test(ent.name))
+          .sort((a, b) => {
+            const na = parseInt((a.name.match(/\d+/) || ['0'])[0], 10);
+            const nb = parseInt((b.name.match(/\d+/) || ['0'])[0], 10);
+            return na - nb;
+          });
+        for (const ent of waveEntries) {
+          const wfPath = path.join(waveDir, ent.name);
+          try {
+            const parsedW = JSON.parse(fs.readFileSync(wfPath, 'utf8'));
+            if (!parsedW || typeof parsedW !== 'object' || Array.isArray(parsedW)) {
+              if (!manifestError) manifestError = `MANIFEST_PARSE_ERROR(${ent.name}: not a JSON object)`;
+              continue;
+            }
+            const fnWave = parseInt((ent.name.match(/\d+/) || ['0'])[0], 10);
+            const wNum = (Number.isFinite(Number(parsedW.wave_num)) && Number(parsedW.wave_num) > 0)
+              ? Number(parsedW.wave_num)
+              : fnWave;
+            if (wNum > 0) {
+              waveEntryByNum.set(wNum, {
+                manifest: parsedW,
+                tsMs: parseWaveTimestampMs(parsedW, wfPath)
+              });
+              waveNumsSeen.add(wNum);
+            } else {
+              waveManifests.push(parsedW);
+            }
+          } catch (wErr) {
+            if (!manifestError) {
+              manifestError = `MANIFEST_PARSE_ERROR(${ent.name}: ${String((wErr && wErr.message) || wErr).slice(0, 80)})`;
+            }
           }
         }
-      }
-    } catch (dirErr) {
-      if (!manifestError) {
-        manifestError = `MANIFEST_PARSE_ERROR(wave_manifests_dir: ${String((dirErr && dirErr.message) || dirErr).slice(0, 80)})`;
+      } catch (dirErr) {
+        if (!manifestError) {
+          manifestError = `MANIFEST_PARSE_ERROR(wave_manifests_dir: ${String((dirErr && dirErr.message) || dirErr).slice(0, 80)})`;
+        }
       }
     }
+    for (const dbWm of dbWaveManifests) {
+      const wNum = (Number.isFinite(Number(dbWm.wave_num)) && Number(dbWm.wave_num) > 0)
+        ? Number(dbWm.wave_num)
+        : 0;
+      if (wNum > 0 && waveEntryByNum.has(wNum)) {
+        if (explicitDiskWaveDirRequested) continue;
+        waveEntryByNum.set(wNum, { manifest: dbWm, tsMs: parseWaveTimestampMs(dbWm, null) });
+        continue;
+      }
+      if (wNum > 0) {
+        waveEntryByNum.set(wNum, { manifest: dbWm, tsMs: parseWaveTimestampMs(dbWm, null) });
+        waveNumsSeen.add(wNum);
+      } else {
+        waveManifests.push(dbWm);
+      }
+    }
+    for (const entry of waveEntryByNum.values()) {
+      waveManifests.push(entry.manifest);
+    }
+    waveManifests.sort((a, b) => (Number(a && a.wave_num) || 0) - (Number(b && b.wave_num) || 0));
   }
   if (allWaves && manifest && Number.isFinite(Number(manifest.wave_num)) && Number(manifest.wave_num) > 0) {
     waveNumsSeen.add(Number(manifest.wave_num));
@@ -7165,6 +7995,10 @@ function runXplanAudit(args, callback) {
 
   const rawUnversionedEntries = [];
   const svnModifiedNormSet = new Set();
+  const vcsModifiedNormSet = new Set();
+  const vcsUntrackedNormSet = new Set();
+  const vcsAddedNormSet = new Set();
+  const vcsTrackedDirtyMap = new Map();
   let vcsError = null;
   if (vcs && vcs.vcsType === 'svn') {
     try {
@@ -7173,19 +8007,30 @@ function runXplanAudit(args, callback) {
         if (!ln || !ln.trim()) continue;
         if (ln.startsWith('---') || ln.startsWith('>') || /^Summary of conflicts:/i.test(ln) || ln.length < 9) continue;
         const code = ln[0];
-        const propCode = ln[1];
         const rel = ln.slice(8).trim().replace(/\\/g, '/');
         if (!rel) continue;
+        const absNorm = path.resolve(vcsRoot, rel).toLowerCase();
         if (code === '?') {
           rawUnversionedEntries.push(rel);
+          vcsUntrackedNormSet.add(absNorm);
           continue;
         }
-        if (code === 'M' || propCode === 'M') {
-          svnModifiedNormSet.add(path.resolve(vcsRoot, rel).toLowerCase());
+        if (code === 'A') {
+          vcsAddedNormSet.add(absNorm);
         }
-        if ((code === 'M' || code === 'A') && !hasScopedTargets) {
+        if (code === 'M') {
+          svnModifiedNormSet.add(absNorm);
+          vcsModifiedNormSet.add(absNorm);
+        }
+        if (code === 'M' || code === 'A' || code === 'R' || code === 'D') {
           const full = path.resolve(vcsRoot, rel);
-          if (fs.existsSync(full) && fs.statSync(full).isFile()) addResolvedTarget(full);
+          const isDir = code !== 'D' && fs.existsSync(full) && fs.statSync(full).isDirectory();
+          if (!isDir) {
+            vcsTrackedDirtyMap.set(absNorm, { full, rel });
+          }
+          if ((code === 'M' || code === 'A') && !hasScopedTargets) {
+            if (fs.existsSync(full) && fs.statSync(full).isFile()) addResolvedTarget(full);
+          }
         }
       }
     } catch (vErr) {
@@ -7199,9 +8044,24 @@ function runXplanAudit(args, callback) {
         const xy = ln.slice(0, 2);
         const rel = ln.slice(3).trim().replace(/^.*->\s*/, '').replace(/^"|"$/g, '').replace(/\\/g, '/');
         if (!rel) continue;
+        const absNorm = path.resolve(vcsRoot, rel).toLowerCase();
         if (xy === '??') {
           rawUnversionedEntries.push(rel);
+          vcsUntrackedNormSet.add(absNorm);
           continue;
+        }
+        if (xy.includes('A')) {
+          vcsAddedNormSet.add(absNorm);
+        }
+        if (xy.includes('M') || xy.includes('R')) {
+          vcsModifiedNormSet.add(absNorm);
+        }
+        if (/[MARD]/.test(xy)) {
+          const full = path.resolve(vcsRoot, rel);
+          const isDir = !xy.includes('D') && fs.existsSync(full) && fs.statSync(full).isDirectory();
+          if (!isDir) {
+            vcsTrackedDirtyMap.set(absNorm, { full, rel });
+          }
         }
         if (/[MA]/.test(xy) && !hasScopedTargets) {
           const full = path.resolve(vcsRoot, rel);
@@ -7218,6 +8078,7 @@ function runXplanAudit(args, callback) {
   const findings = [];
   let planParity = 'OK';
   const declaredWriteEditSet = new Set();
+  const declaredDeleteSet = new Set();
   const manifestAllVerified = Boolean(
     manifest &&
     !manifestError &&
@@ -7228,12 +8089,97 @@ function runXplanAudit(args, callback) {
     (manifest.rollbacks || 0) === 0 &&
     manifest.steps.every(s => s && (s.receipt_sig || s.auto_verify === true))
   );
+  const applyDeclaredPlanParity = (declaredOpVerbs, totalDeclaredCmds, parityOpts = {}) => {
+    const hasExplicitFiles = Array.isArray(args && args.files) && args.files.length > 0;
+    const missingDeclared = [];
+    const undeletedDeclared = [];
+    for (const [rel, verb] of declaredOpVerbs.entries()) {
+      const fFull = path.isAbsolute(rel) ? path.resolve(rel) : path.resolve(wsRoot, rel);
+      if (verb === 'DELETE') {
+        declaredDeleteSet.add(fFull.toLowerCase());
+        if (fs.existsSync(fFull)) undeletedDeclared.push(rel);
+      } else {
+        declaredWriteEditSet.add(fFull.toLowerCase());
+        if (!fs.existsSync(fFull)) {
+          missingDeclared.push(rel);
+        } else if (!hasExplicitFiles) {
+          try {
+            if (fs.statSync(fFull).isFile()) {
+              const normKey = fFull.toLowerCase();
+              if (!targetNormMap.has(normKey)) {
+                targetNormMap.set(normKey, fFull);
+                sprintFiles.push(fFull);
+              }
+            }
+          } catch (_) {}
+        }
+      }
+    }
+    if (declaredOpVerbs.size === 0 && totalDeclaredCmds === 0) {
+      planParity = 'ZERO_DECLARED_OPS';
+      findings.push('PLAN_PARITY: plan declares zero [OP] or [CMD] directives');
+    } else if (missingDeclared.length > 0 && undeletedDeclared.length > 0) {
+      planParity = `MISSING(${missingDeclared.length})+UNDELETED(${undeletedDeclared.length})`;
+      findings.push(`PLAN_PARITY: missing declared target(s): ${missingDeclared.join(', ')}`);
+      findings.push(`PLAN_PARITY: undeleted DELETE target(s): ${undeletedDeclared.join(', ')}`);
+    } else if (missingDeclared.length > 0) {
+      planParity = `MISSING(${missingDeclared.length})`;
+      findings.push(`PLAN_PARITY: missing declared target(s): ${missingDeclared.join(', ')}`);
+    } else if (undeletedDeclared.length > 0) {
+      planParity = `UNDELETED(${undeletedDeclared.length})`;
+      findings.push(`PLAN_PARITY: undeleted DELETE target(s): ${undeletedDeclared.join(', ')}`);
+    } else if (manifestAllVerified && !parityOpts.postVacuumFallback) {
+      planParity = 'SKIP_MANIFEST_PARITY';
+    }
+  };
   const explicitPlanPath = args && args.plan_path ? String(args.plan_path).trim() : '';
   const rawPlanPath = explicitPlanPath || (manifest && manifest.plan_path) || '';
+  const sqlitePlanMatch = /^sqlite:\/\/plans\.db(?:\/([^/?#]+))?(?:\?.*)?$/i.exec(rawPlanPath);
+  const isOtherSqlitePlanUri = Boolean(!sqlitePlanMatch && /^sqlite:\/\//i.test(rawPlanPath));
   if (manifestError) {
     planParity = manifestError.startsWith('MANIFEST_NOT_FOUND') ? 'MANIFEST_NOT_FOUND' : 'MANIFEST_PARSE_ERROR';
     findings.push(manifestError);
-  } else if (rawPlanPath) {
+  } else if (isOtherSqlitePlanUri) {
+    planParity = 'PLAN_NOT_FOUND';
+    findings.push(`PLAN_NOT_FOUND(${rawPlanPath})`);
+  } else if (sqlitePlanMatch || !rawPlanPath) {
+    const sqlitePlanHash = (sqlitePlanMatch && sqlitePlanMatch[1]) ? String(sqlitePlanMatch[1]).trim() : '';
+    const requestedWaveNum = (args && Number.isFinite(Number(args.wave_num)) && Number(args.wave_num) > 0)
+      ? Math.trunc(Number(args.wave_num))
+      : ((manifest && Number.isFinite(Number(manifest.wave_num)) && Number(manifest.wave_num) > 0)
+        ? Math.trunc(Number(manifest.wave_num))
+        : null);
+    const manifestPlanNonce = (manifest && manifest.plan_nonce) ? String(manifest.plan_nonce).trim() : '';
+    const sqlitePlan = readPlannedOpsFromPlansDb(wsRoot, {
+      dbPath: args && args.plans_db_path,
+      ...(sqlitePlanHash ? { workspaceHash: sqlitePlanHash } : {}),
+      ...(requestedWaveNum ? { waveNum: requestedWaveNum } : {}),
+      ...(manifestPlanNonce ? { planNonce: manifestPlanNonce } : {})
+    });
+    if (sqlitePlan && (sqlitePlanMatch || sqlitePlan.ops.length > 0 || sqlitePlan.cmd_count > 0 || sqlitePlan.step_count > 0)) {
+      const declaredOpVerbs = new Map();
+      for (const op of (Array.isArray(sqlitePlan.ops) ? sqlitePlan.ops : [])) {
+        const rawVerb = String((op && op.verb) || 'EDIT').toUpperCase();
+        const verb = rawVerb === 'CREATE' ? 'WRITE' : rawVerb;
+        const rel = String((op && op.target_file) || '').trim().replace(/^['"`]+|['"`]+$/g, '').trim().replace(/\\/g, '/');
+        if (!rel) continue;
+        declaredOpVerbs.set(rel, verb);
+      }
+      const isPostVacuumFallback = Boolean(
+        sqlitePlan.source === 'wave_manifests_fallback' ||
+        sqlitePlan.source === 'plan_archives_fallback' ||
+        sqlitePlan.source === 'sprint_manifests_fallback'
+      );
+      applyDeclaredPlanParity(declaredOpVerbs, Number(sqlitePlan.cmd_count) || 0, {
+        postVacuumFallback: isPostVacuumFallback
+      });
+    } else if (explicitPlanPath) {
+      planParity = 'PLAN_NOT_FOUND';
+      findings.push(`PLAN_NOT_FOUND(${rawPlanPath})`);
+    } else if (manifestAllVerified) {
+      planParity = 'SKIP_MANIFEST_PARITY';
+    }
+  } else {
     const pFull = path.isAbsolute(rawPlanPath) ? path.resolve(rawPlanPath) : path.resolve(wsRoot, rawPlanPath);
     if (fs.existsSync(pFull)) {
       const pTxt = fs.readFileSync(pFull, 'utf8');
@@ -7256,54 +8202,13 @@ function runXplanAudit(args, callback) {
         recordDeclaredOp(m[1], m[2]);
       }
       const totalDeclaredCmds = (pHeaderTxt.match(/^\s*\[CMD_\d+(?:\.\d+)?\s*[:|]/gim) || []).length;
-      const hasExplicitFiles = Array.isArray(args && args.files) && args.files.length > 0;
-      const missingDeclared = [];
-      const undeletedDeclared = [];
-      for (const [rel, verb] of declaredOpVerbs.entries()) {
-        const fFull = path.isAbsolute(rel) ? path.resolve(rel) : path.resolve(wsRoot, rel);
-        if (verb === 'DELETE') {
-          if (fs.existsSync(fFull)) undeletedDeclared.push(rel);
-        } else {
-          declaredWriteEditSet.add(fFull.toLowerCase());
-          if (!fs.existsSync(fFull)) {
-            missingDeclared.push(rel);
-          } else if (!hasExplicitFiles) {
-            try {
-              if (fs.statSync(fFull).isFile()) {
-                const normKey = fFull.toLowerCase();
-                if (!targetNormMap.has(normKey)) {
-                  targetNormMap.set(normKey, fFull);
-                  sprintFiles.push(fFull);
-                }
-              }
-            } catch (_) {}
-          }
-        }
-      }
-      if (declaredOpVerbs.size === 0 && totalDeclaredCmds === 0) {
-        planParity = 'ZERO_DECLARED_OPS';
-        findings.push('PLAN_PARITY: plan declares zero [OP] or [CMD] directives');
-      } else if (missingDeclared.length > 0 && undeletedDeclared.length > 0) {
-        planParity = `MISSING(${missingDeclared.length})+UNDELETED(${undeletedDeclared.length})`;
-        findings.push(`PLAN_PARITY: missing declared target(s): ${missingDeclared.join(', ')}`);
-        findings.push(`PLAN_PARITY: undeleted DELETE target(s): ${undeletedDeclared.join(', ')}`);
-      } else if (missingDeclared.length > 0) {
-        planParity = `MISSING(${missingDeclared.length})`;
-        findings.push(`PLAN_PARITY: missing declared target(s): ${missingDeclared.join(', ')}`);
-      } else if (undeletedDeclared.length > 0) {
-        planParity = `UNDELETED(${undeletedDeclared.length})`;
-        findings.push(`PLAN_PARITY: undeleted DELETE target(s): ${undeletedDeclared.join(', ')}`);
-      } else if (manifestAllVerified) {
-        planParity = 'SKIP_MANIFEST_PARITY';
-      }
+      applyDeclaredPlanParity(declaredOpVerbs, totalDeclaredCmds);
     } else if (explicitPlanPath) {
       planParity = 'PLAN_NOT_FOUND';
       findings.push(`PLAN_NOT_FOUND(${path.basename(pFull)})`);
     } else if (manifestAllVerified) {
       planParity = 'SKIP_MANIFEST_PARITY';
     }
-  } else if (manifestAllVerified) {
-    planParity = 'SKIP_MANIFEST_PARITY';
   }
 
   // 2b. Classify unversioned root + nested stray files (excluding scratch/, ignored dirs, and declared sprint targets)
@@ -7311,6 +8216,19 @@ function runXplanAudit(args, callback) {
   const BACKUP_EXT_RX = /(?:\.(?:bak|orig|tmp|swp|swo|rej|old|backup|dmp)|~)$/i;
   const sprintTargetNormSet = new Set(sprintFiles.map(f => path.resolve(f).toLowerCase()));
   for (const dNorm of declaredWriteEditSet) sprintTargetNormSet.add(dNorm);
+  const auditedScopeNormSet = new Set(sprintTargetNormSet);
+  for (const dNorm of declaredDeleteSet) auditedScopeNormSet.add(dNorm);
+  for (const tNorm of targetNormMap.keys()) auditedScopeNormSet.add(tNorm);
+  if (allWaves) {
+    const archivedFiles = listArchivedFilesFromPlansDb(wsRoot, {
+      dbPath: args && args.plans_db_path,
+      ...(explicitWaveHash ? { workspaceHash: explicitWaveHash } : {})
+    });
+    for (const relOrAbs of archivedFiles) {
+      const resolvedArc = path.isAbsolute(relOrAbs) ? path.resolve(relOrAbs) : path.resolve(wsRoot, relOrAbs);
+      auditedScopeNormSet.add(resolvedArc.toLowerCase());
+    }
+  }
   const wsRootNorm = path.resolve(wsRoot).toLowerCase();
   const vcsRootNorm = path.resolve(vcsRoot).toLowerCase();
   const sprintTouchedDirs = new Set();
@@ -7323,6 +8241,14 @@ function runXplanAudit(args, callback) {
     const checkSegs = isDir ? segs : segs.slice(0, -1);
     return checkSegs.some(seg => IGNORED_UNVERSIONED_DIRS.has(seg.toLowerCase()));
   };
+  const uncoveredDirtyFiles = [];
+  for (const [absNorm, info] of vcsTrackedDirtyMap.entries()) {
+    if (auditedScopeNormSet.has(absNorm)) continue;
+    const relFromWs = path.relative(wsRoot, info.full).replace(/\\/g, '/');
+    if (!relFromWs || relFromWs.startsWith('..')) continue;
+    if (hasIgnoredDirSegment(relFromWs, false)) continue;
+    uncoveredDirtyFiles.push(relFromWs);
+  }
   const collectNestedFiles = (dirPath, depth = 0, out = []) => {
     if (depth > 3 || out.length >= 50) return out;
     let entries = [];
@@ -7406,6 +8332,7 @@ function runXplanAudit(args, callback) {
   const singleBomExtRx = /\.(?:js|mjs|cjs|py|json|ts|md)$/i;
   const bomRequiredExtRx = /\.(?:js|css|cs|aspx|ashx|sql)$/i;
   const textCrlfExtRx = /\.(?:js|mjs|cjs|ts|tsx|jsx|css|cs|aspx|ashx|ascx|master|sql|py|json|xml|config|yml|yaml|md|txt)$/i;
+  const textNonAsciiExtRx = /\.(?:js|mjs|cjs|ts|tsx|jsx|cs|sql|py|json|md|yml|yaml|ps1|sh|css|txt)$/i;
   const encodingPolicy = detectWorkspaceEncodingPolicy(wsRoot);
   const filePolicyCache = new Map();
   const batchedSvnDiffs = (vcs && vcs.vcsType === 'svn' && sprintFiles.length > 0)
@@ -7419,19 +8346,34 @@ function runXplanAudit(args, callback) {
     const baseName = path.basename(file);
     const rawBuf = fs.readFileSync(file);
     const code = rawBuf.toString('utf8');
-    const needsDiffInfo = ext === '.js' || ext === '.mjs' || ext === '.cjs' || ext === '.py' || secretScanExtRx.test(ext) || /^\.env/i.test(baseName);
+    const needsDiffInfo = ext === '.js' || ext === '.mjs' || ext === '.cjs' || ext === '.py' || secretScanExtRx.test(ext) || textNonAsciiExtRx.test(ext) || /^\.env/i.test(baseName);
     let dInfo = { isTrackedModified: false, addedText: '', addedLineNumbers: [] };
     if (needsDiffInfo) {
-      if (vcs && vcs.vcsType === 'svn' && batchedSvnDiffs instanceof Map) {
-        const absKey = path.resolve(file).toLowerCase();
-        if (batchedSvnDiffs.has(absKey)) {
-          dInfo = batchedSvnDiffs.get(absKey);
-        } else {
-          const relFromVcs = path.relative(vcsRoot, absKey);
-          const insideVcs = relFromVcs && !relFromVcs.startsWith('..') && !path.isAbsolute(relFromVcs);
-          if (!insideVcs || svnModifiedNormSet.has(absKey)) {
-            dInfo = extractAddedDiffLinesForFile(file);
+      const absKey = path.resolve(file).toLowerCase();
+      const relFromVcs = vcs ? path.relative(vcsRoot, absKey) : '';
+      const insideVcs = Boolean(vcs && relFromVcs && !relFromVcs.startsWith('..') && !path.isAbsolute(relFromVcs));
+      let underUntracked = vcsUntrackedNormSet.has(absKey);
+      if (!underUntracked && vcsUntrackedNormSet.size > 0) {
+        for (const unv of vcsUntrackedNormSet) {
+          if (absKey.startsWith(unv + path.sep) || absKey.startsWith(unv + '/')) {
+            underUntracked = true;
+            break;
           }
+        }
+      }
+      const isCleanTrackedInVcs = Boolean(
+        hasVcs && !vcsError && insideVcs &&
+        !vcsModifiedNormSet.has(absKey) &&
+        !vcsAddedNormSet.has(absKey) &&
+        !underUntracked
+      );
+      if (isCleanTrackedInVcs) {
+        dInfo = { isTrackedModified: true, isTrackedClean: true, addedText: '', addedLineNumbers: [] };
+      } else if (vcs && vcs.vcsType === 'svn' && batchedSvnDiffs instanceof Map) {
+        if (batchedSvnDiffs.has(absKey) && !vcsAddedNormSet.has(absKey)) {
+          dInfo = batchedSvnDiffs.get(absKey);
+        } else if (!insideVcs || svnModifiedNormSet.has(absKey)) {
+          dInfo = extractAddedDiffLinesForFile(file);
         }
       } else {
         dInfo = extractAddedDiffLinesForFile(file);
@@ -7440,12 +8382,9 @@ function runXplanAudit(args, callback) {
     const scanText = dInfo.isTrackedModified ? dInfo.addedText : code;
 
     if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
-      try {
-        new vm.Script(code, { filename: file });
-      } catch (synErr) {
-        if (!/Cannot use (?:import|export) statement outside a module|Unexpected token 'export'/.test(synErr.message)) {
-          diffLintFails.push(`${rel}:syntax(${synErr.message.slice(0, 60)})`);
-        }
+      const synErr = checkJsSyntax(code, file);
+      if (synErr) {
+        diffLintFails.push(`${rel}:syntax(${synErr.message.slice(0, 60)})`);
       }
       const maskedFull = maskJsNonCodeLiterals(code);
       let jqScanText = maskedFull;
@@ -7456,6 +8395,41 @@ function runXplanAudit(args, callback) {
       const isGuard = (baseName === 'server.js' || baseName === 'verify.js' || baseName === 'install.js') && /(?:workbench|session|planning|governance)-guard/i.test(file);
       if (!isGuard && jqRx.test(jqScanText.replace(/\$\(\$_\.[a-zA-Z0-9_]+\)/g, ''))) {
         diffLintFails.push(`${rel}:jQuery`);
+      }
+      const addedLineSet = (dInfo.isTrackedModified && Array.isArray(dInfo.addedLineNumbers))
+        ? new Set(dInfo.addedLineNumbers)
+        : null;
+      const emptyCatchRx = /(?:^|[^\w$.])catch\s*(?:\([^)]+\))?\s*\{\s*\}/g;
+      let hasEmptyCatch = false;
+      let scanPos = 0;
+      let scanLine = 1;
+      let ecMatch;
+      while ((ecMatch = emptyCatchRx.exec(maskedFull)) !== null) {
+        if (!addedLineSet) {
+          hasEmptyCatch = true;
+          break;
+        }
+        const matchLead = ecMatch[0].startsWith('catch') ? 0 : 1;
+        const matchOffset = ecMatch.index + matchLead;
+        for (let k = scanPos; k < matchOffset; k++) {
+          if (maskedFull.charCodeAt(k) === 10) scanLine++;
+        }
+        scanPos = matchOffset;
+        let endLine = scanLine;
+        const matchEnd = ecMatch.index + ecMatch[0].length;
+        for (let k = matchOffset; k < matchEnd; k++) {
+          if (maskedFull.charCodeAt(k) === 10) endLine++;
+        }
+        for (let ln = scanLine; ln <= endLine; ln++) {
+          if (addedLineSet.has(ln)) {
+            hasEmptyCatch = true;
+            break;
+          }
+        }
+        if (hasEmptyCatch) break;
+      }
+      if (hasEmptyCatch) {
+        diffLintFails.push(`${rel}:empty_catch`);
       }
     } else if (ext === '.json') {
       try {
@@ -7496,6 +8470,32 @@ function runXplanAudit(args, callback) {
       }
       if (/\.(?:js|mjs|cjs|ts|cs|sql|py|json|md)$/i.test(ext) && !isEncryptedSql && code.includes('\u2014')) {
         hygieneFails.push(`${rel}:EMDASH`);
+      }
+      if (!fileEncodingPolicy.requireUtf8Bom && textNonAsciiExtRx.test(ext) && !isEncryptedSql) {
+        const codeLines = code.split(/\r?\n/);
+        const scanLineNums = (dInfo.isTrackedModified && Array.isArray(dInfo.addedLineNumbers))
+          ? dInfo.addedLineNumbers
+          : null;
+        const lineCount = scanLineNums ? scanLineNums.length : codeLines.length;
+        let nonAsciiFinding = '';
+        for (let idx = 0; idx < lineCount && !nonAsciiFinding; idx++) {
+          const lnNum = scanLineNums ? scanLineNums[idx] : (idx + 1);
+          if (lnNum < 1 || lnNum > codeLines.length) continue;
+          let lineStr = codeLines[lnNum - 1];
+          if (lnNum === 1) lineStr = lineStr.replace(/^\uFEFF+/, '');
+          for (let ci = 0; ci < lineStr.length;) {
+            const cp = lineStr.codePointAt(ci);
+            if (cp > 0x7F && cp !== 0x2014) {
+              const hex = cp.toString(16).toUpperCase().padStart(4, '0');
+              nonAsciiFinding = `${rel}:NON_ASCII(L${lnNum}:U+${hex})`;
+              break;
+            }
+            ci += cp > 0xFFFF ? 2 : 1;
+          }
+        }
+        if (nonAsciiFinding) {
+          hygieneFails.push(nonAsciiFinding);
+        }
       }
       if (fileEncodingPolicy.requireCrlf && textCrlfExtRx.test(ext) && !isEncryptedSql && /(?:^|[^\r])\n/.test(code)) {
         hygieneFails.push(`${rel}:BARE_LF`);
@@ -7613,7 +8613,7 @@ function runXplanAudit(args, callback) {
         }
       }
       if (lastPyErr) throw lastPyErr;
-      const parsedPyFails = JSON.parse((pyOut || '[]').trim() || '[]');
+      const parsedPyFails = parseTrailingJsonOutput(pyOut);
       if (Array.isArray(parsedPyFails)) {
         for (const pf of parsedPyFails) diffLintFails.push(pf);
       }
@@ -7633,6 +8633,108 @@ function runXplanAudit(args, callback) {
   } catch (tdErr) {
     testDiffStatus = 'TEST_DIFF_ERROR';
     findings.push(`TEST_DIFF_ERROR: ${String((tdErr && tdErr.message) || tdErr).slice(0, 100)}`);
+  }
+
+  // 4b. GATE_REGRESSION check comparing current test gate counts against prior wave manifests
+  const extractGateCountFromManifest = (m) => {
+    if (!m || typeof m !== 'object') return 0;
+    let best = 0;
+    const consider = (val) => {
+      const n = Number(val);
+      if (Number.isFinite(n) && n > best) best = Math.trunc(n);
+    };
+    consider(m.gate_count);
+    consider(m.gates_passed);
+    consider(m.passed_gates);
+    consider(m.total_gates);
+    consider(m.tests_passed);
+    if (m.metrics && typeof m.metrics === 'object') {
+      consider(m.metrics.gate_count);
+      consider(m.metrics.gates_passed);
+      consider(m.metrics.passed_gates);
+      consider(m.metrics.tests_passed);
+    }
+    if (Array.isArray(m.steps)) {
+      for (const st of m.steps) {
+        if (!st || typeof st !== 'object') continue;
+        consider(st.gates_passed);
+        consider(st.gate_count);
+        consider(st.passed_gates);
+        consider(st.verify_passed);
+        consider(st.pass_count);
+        const textHint = `${st.verification_proof || ''} ${st.summary || ''}`;
+        for (const mKv of textHint.matchAll(/\b(?:passed|gates_passed|pass_count|total\s+gates)\s*[=:]\s*(\d{1,5})\b/gi)) {
+          consider(mKv[1]);
+        }
+        for (const mRatio of textHint.matchAll(/\b(\d{1,5})\/\1\s*(?:gates?|tests?)?\s*pass(?:ed)?\b/gi)) {
+          consider(mRatio[1]);
+        }
+        for (const mCount of textHint.matchAll(/\b(\d{1,5})\s+(?:gates?|tests?)\s+pass(?:ed)?\b/gi)) {
+          consider(mCount[1]);
+        }
+      }
+    }
+    return best;
+  };
+  let gateRegressionStatus = 'OK';
+  const priorWaveSource = waveManifests.length > 0
+    ? waveManifests
+    : listWaveManifestsFromPlansDb(wsRoot, { dbPath: args && args.plans_db_path });
+  if (Array.isArray(priorWaveSource) && priorWaveSource.length > 0) {
+    const currentWaveNum = (manifest && Number.isFinite(Number(manifest.wave_num)) && Number(manifest.wave_num) > 0)
+      ? Math.trunc(Number(manifest.wave_num))
+      : Math.max(...priorWaveSource.map(w => Number(w && w.wave_num) || 0), 0);
+    const currentGateCount = (args && Number.isFinite(Number(args.current_gate_count)) && Number(args.current_gate_count) > 0)
+      ? Math.trunc(Number(args.current_gate_count))
+      : Math.max(
+        extractGateCountFromManifest(manifest),
+        ...priorWaveSource
+          .filter(w => Number(w && w.wave_num) === currentWaveNum)
+          .map(w => extractGateCountFromManifest(w)),
+        0
+      );
+    let priorMaxGateCount = 0;
+    for (const pw of priorWaveSource) {
+      const pwNum = Number(pw && pw.wave_num) || 0;
+      if (currentWaveNum > 0 && pwNum > 0 && pwNum >= currentWaveNum) continue;
+      const gCnt = extractGateCountFromManifest(pw);
+      if (gCnt > priorMaxGateCount) priorMaxGateCount = gCnt;
+    }
+    if (priorMaxGateCount > 0 && currentGateCount > 0 && currentGateCount < priorMaxGateCount) {
+      gateRegressionStatus = `GATE_REGRESSION(${currentGateCount}<${priorMaxGateCount})`;
+      findings.push(`GATE_REGRESSION: current gate count (${currentGateCount}) regressed below prior wave baseline (${priorMaxGateCount})`);
+    }
+  }
+
+  // 4c. Optional compact changed-file/symbol diff summary (include_summary: true)
+  const includeSummary = Boolean(args && args.include_summary === true);
+  let diffSummaryEntries = null;
+  if (includeSummary) {
+    diffSummaryEntries = [];
+    const symDefRx = /^(?:\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function|class)\s+([A-Za-z_$][A-Za-z0-9_$]*)|\s*(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>|\s*(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\s*[\(:])/;
+    for (const file of sprintFiles.slice(0, 25)) {
+      if (!fs.existsSync(file) || !fs.statSync(file).isFile()) continue;
+      const rel = path.relative(wsRoot, file).replace(/\\/g, '/') || path.basename(file);
+      let fileTxt = '';
+      try { fileTxt = fs.readFileSync(file, 'utf8'); } catch (_) { continue; }
+      const fileLines = fileTxt.split(/\r?\n/);
+      const syms = [];
+      const seenSyms = new Set();
+      for (const ln of fileLines) {
+        const m = symDefRx.exec(ln);
+        const sName = m ? (m[1] || m[2] || m[3]) : '';
+        if (sName && !seenSyms.has(sName)) {
+          seenSyms.add(sName);
+          syms.push(sName);
+          if (syms.length >= 6) break;
+        }
+      }
+      diffSummaryEntries.push({
+        file: rel,
+        lines: fileLines.length,
+        symbols: syms
+      });
+    }
   }
 
   const diffLintStatus = diffLintFails.length === 0 ? 'OK' : `DIFF_LINT_FAIL(${diffLintFails.length})`;
@@ -7655,6 +8757,7 @@ function runXplanAudit(args, callback) {
   if (freshnessFails.length > 0) findings.push(`FRESHNESS: ${freshnessFails.join('; ')}`);
   if (unversionedRoot.length > 0) findings.push(`UNVERSIONED_ROOT: ${unversionedRoot.join(', ')}`);
   if (unversionedNested.length > 0) findings.push(`UNVERSIONED_NESTED: ${unversionedNested.join(', ')}`);
+  if (uncoveredDirtyFiles.length > 0) findings.push(`UNCOVERED_DIRTY_FILES=${uncoveredDirtyFiles.length} (${uncoveredDirtyFiles.slice(0, 10).join(', ')})`);
 
   const hasFailure = Boolean(
     manifestError ||
@@ -7669,6 +8772,7 @@ function runXplanAudit(args, callback) {
     hygieneFails.length > 0 ||
     freshnessFails.length > 0 ||
     testDiffStatus !== 'OK' ||
+    gateRegressionStatus !== 'OK' ||
     unversionedRoot.length > 0 ||
     unversionedNested.length > 0
   );
@@ -7676,31 +8780,44 @@ function runXplanAudit(args, callback) {
   const elapsed = Date.now() - startTime;
 
   if (fmt === 'json') {
+    const jsonPayload = {
+      plan_parity: planParity,
+      diff_lint: diffLintStatus,
+      hygiene: hygieneStatus,
+      freshness: freshnessStatus,
+      test_diff: testDiffStatus,
+      gate_regression: gateRegressionStatus,
+      unversioned: unversionedStatus,
+      uncovered_dirty_files: uncoveredDirtyFiles.length,
+      ...(uncoveredDirtyFiles.length > 0 ? { uncovered_dirty_paths: uncoveredDirtyFiles } : {}),
+      verdict,
+      waves_audited: wavesAudited,
+      files_audited: sprintFiles.length,
+      findings,
+      elapsed_ms: elapsed
+    };
+    if (includeSummary) jsonPayload.summary = diffSummaryEntries;
     return callback({
       isError: false,
       content: [{
         type: 'text',
-        text: JSON.stringify({
-          plan_parity: planParity,
-          diff_lint: diffLintStatus,
-          hygiene: hygieneStatus,
-          freshness: freshnessStatus,
-          test_diff: testDiffStatus,
-          unversioned: unversionedStatus,
-          verdict,
-          waves_audited: wavesAudited,
-          files_audited: sprintFiles.length,
-          findings,
-          elapsed_ms: elapsed
-        }, null, 2)
+        text: JSON.stringify(jsonPayload, null, 2)
       }]
     });
   }
 
   const waveSegment = (allWaves || wavesAudited > 0) ? ` | WAVES=${wavesAudited}` : '';
-  let text = `[XPLAN_AUDIT | PLAN_PARITY=${planParity} | DIFF_LINT=${diffLintStatus} | HYGIENE=${hygieneStatus} | FRESHNESS=${freshnessStatus} | TEST_DIFF=${testDiffStatus} | UNVERSIONED=${unversionedStatus} | VERDICT=${verdict}${waveSegment} | FILES=${sprintFiles.length} | ${elapsed}ms]`;
+  const gateRegSegment = gateRegressionStatus !== 'OK' ? ` | GATE_REGRESSION=${gateRegressionStatus}` : '';
+  const uncoveredSegment = uncoveredDirtyFiles.length > 0 ? ` | UNCOVERED_DIRTY_FILES=${uncoveredDirtyFiles.length}` : '';
+  let text = `[XPLAN_AUDIT | PLAN_PARITY=${planParity} | DIFF_LINT=${diffLintStatus} | HYGIENE=${hygieneStatus} | FRESHNESS=${freshnessStatus} | TEST_DIFF=${testDiffStatus}${gateRegSegment} | UNVERSIONED=${unversionedStatus}${uncoveredSegment} | VERDICT=${verdict}${waveSegment} | FILES=${sprintFiles.length} | ${elapsed}ms]`;
   if (findings.length > 0) {
     text += `\n[XPLAN_FINDINGS: ${findings.join(' || ')}]`;
+  }
+  if (includeSummary) {
+    const sumStr = (diffSummaryEntries && diffSummaryEntries.length > 0)
+      ? diffSummaryEntries.map(s => `${s.file}(${s.lines}L${s.symbols.length ? ':' + s.symbols.join(',') : ''})`).join(' ; ')
+      : 'NONE';
+    text += `\n[XPLAN_SUMMARY: ${sumStr}]`;
   }
   callback({ isError: false, content: [{ type: 'text', text }] });
 }
@@ -7911,6 +9028,12 @@ if (require.main === module) {
     }
   };
 
+  function computeToolsHash(toolsList) {
+    return crypto.createHash('sha256').update(JSON.stringify(Array.isArray(toolsList) ? toolsList : [])).digest('hex');
+  }
+  let clientKnownToolsHash = computeToolsHash(getToolsForProfile(activeProfile, TOOLS));
+  let lastLoadedToolsHash = clientKnownToolsHash;
+
   rl.on('line', (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
@@ -7933,6 +9056,19 @@ if (require.main === module) {
     }
 
     const reloaded = getActiveEngine();
+    const liveToolsAll = (reloaded && reloaded.TOOLS) ? reloaded.TOOLS : TOOLS;
+    const liveToolsFilter = (reloaded && typeof reloaded.getToolsForProfile === 'function')
+      ? reloaded.getToolsForProfile
+      : getToolsForProfile;
+    const nextToolsHash = computeToolsHash(liveToolsFilter(activeProfile, liveToolsAll));
+    if (nextToolsHash !== lastLoadedToolsHash) {
+      lastLoadedToolsHash = nextToolsHash;
+      if (nextToolsHash !== clientKnownToolsHash) {
+        try {
+          send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+        } catch (_) {}
+      }
+    }
 
     switch (method) {
       case 'initialize':
@@ -7941,21 +9077,20 @@ if (require.main === module) {
           id,
           result: {
             protocolVersion: '2024-11-05',
-            capabilities: { tools: {} },
+            capabilities: { tools: { listChanged: true } },
             serverInfo: (reloaded && reloaded.SERVER_INFO) ? reloaded.SERVER_INFO : SERVER_INFO
           }
         });
         break;
 
       case 'tools/list': {
-        const allTools = (reloaded && reloaded.TOOLS) ? reloaded.TOOLS : TOOLS;
-        const filterTools = (reloaded && typeof reloaded.getToolsForProfile === 'function')
-          ? reloaded.getToolsForProfile
-          : getToolsForProfile;
+        const filteredTools = liveToolsFilter(activeProfile, liveToolsAll);
+        clientKnownToolsHash = computeToolsHash(filteredTools);
+        lastLoadedToolsHash = clientKnownToolsHash;
         send({
           jsonrpc: '2.0',
           id,
-          result: { tools: filterTools(activeProfile, allTools) }
+          result: { tools: filteredTools }
         });
         break;
       }
@@ -8110,6 +9245,7 @@ if (typeof module !== 'undefined') {
     runEncyclopediaGaps,
     runXplanAudit,
     maskJsNonCodeLiterals,
+    parseTrailingJsonOutput,
     detectWorkspaceEncodingPolicy,
     resolveEncodingPolicyForFile,
     collectBatchedSvnAddedLines,
@@ -8117,6 +9253,10 @@ if (typeof module !== 'undefined') {
     parseProtoWireFields,
     protobufAuditCache,
     auditClosedConversationProtobufs,
-    getFleetStorageStats
+    getFleetStorageStats,
+    getPlansDbPathForReadOnly,
+    readSprintManifestFromPlansDb,
+    listWaveManifestsFromPlansDb,
+    readPlannedOpsFromPlansDb
   };
 }

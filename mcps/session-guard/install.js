@@ -205,6 +205,9 @@ function askConfirmation(question, defaultYes = false) {
     let cleanup = () => {};
 
     if (!process.stdin.isTTY) {
+      if (process.env.AGY_FORCE_CONIN !== '1') {
+        return resolve(false);
+      }
       try {
         const ttyPath = process.platform === 'win32' ? '\\\\.\\CONIN$' : '/dev/tty';
         const fd = fs.openSync(ttyPath, 'r');
@@ -405,7 +408,7 @@ async function main() {
   const localPkg = localCandidates.map(d => path.join(d, 'package.json')).find(p => fs.existsSync(p));
   const pkgContent = localPkg
     ? fs.readFileSync(localPkg, 'utf8')
-    : JSON.stringify({ name: SERVER_NAME, version: '2.10.0', description: 'Session Lifecycle & Context Watchdog MCP (Cockpit Plans & Archives WAL Bridge)', main: 'server.js', license: 'MIT' }, null, 2) + '\n';
+    : JSON.stringify({ name: SERVER_NAME, version: '2.10.1', description: 'Session Lifecycle & Context Watchdog MCP (Cockpit Plans & Archives WAL Bridge)', main: 'server.js', license: 'MIT' }, null, 2) + '\n';
   fs.writeFileSync(path.join(mcpServerDir, 'package.json'), pkgContent, 'utf8');
 
   function extractServerToolsViaStdio(serverPath, timeoutMs = 4000) {
@@ -472,7 +475,7 @@ async function main() {
     console.log(`  Registered in ${cfgPath}`);
   }
 
-  // 5. Deploy deterministic <=25-line ANIR /migrate & /resume chat-migrate skill (v2.10.0)
+  // 5. Deploy deterministic <=25-line ANIR /migrate & /resume chat-migrate skill (v2.10.1)
   console.log('[5/5] Deploying deterministic chat-migrate skill...');
   const skillFile = path.join(skillDir, 'SKILL.md');
   const bareSkillContent = buildChatMigrateSkillContent();
@@ -499,7 +502,7 @@ async function main() {
   console.log('================================================================');
   console.log('\nOperational Features:');
   console.log('  • Real-Time Watchdog: Single-pass PLANNER_RESPONSE.model + byte-0 cursor (<5ms delta).');
-  console.log('  • Live Token Budgets (v2.10.0): N4H (22T/180k), N4X (14T/160k), H4H (44T/230k), H4X (36T/220k), SEP-1865 Cockpit Plans & Archives WAL Bridge, TTL-Pause Attribution, Rolling-Median ETR, EST:$, V_OUT, ACT:MIGRATE_CACHE_RESET, M:RET, Anti-Zombie Resume, Read-Only SQLite plans.db WAL State & Defect Reader, Wave Queue & Unclosed-Step Handoff, Unified NEXT_DROPDOWN, Turn-0 Wrong-Model Halt, AWAITING_XPLAN Neon Routing & STALE_MCP.');
+  console.log('  • Live Token Budgets (v2.10.1): N4H (22T/180k), N4X (14T/160k), H4H (44T/230k), H4X (36T/220k), SEP-1865 Cockpit Plans & Archives WAL Bridge, TTL-Pause Attribution, Rolling-Median ETR, EST:$, V_OUT, ACT:MIGRATE_CACHE_RESET, M:RET, Anti-Zombie Resume, Read-Only SQLite plans.db WAL State & Defect Reader, Wave Queue & Unclosed-Step Handoff, Unified NEXT_DROPDOWN, Turn-0 Wrong-Model Halt, AWAITING_XPLAN Neon Routing & STALE_MCP.');
   console.log('  • Turnkey Sprint Baton Pass: 1-call Eager /resume with embedded [PG_GATE], stage-aware routing & <=25-line ANIR SKILL.md.');
   console.log('  • Crash-Amplifier Defence: Zero WAL locks, dead-PPID MCP reaper, EPERM-retried atomic writes, BOM/ledger self-heal & 64 KB + F-fatal LS tail trap.');
   console.log('  • Conversation DAG Lineage: Multi-session parent-child tree reconstruction.');
@@ -519,7 +522,7 @@ function buildChatMigrateSkillContent() {
     'description: "[SKILL:CHAT_MIGRATE] Trigger: /migrate or /resume. Zero-bloat ANIR session handoff."',
     '---',
     '',
-    '# Session Handoff (`/migrate` & `/resume` - `session-guard v2.10.0`)',
+    '# Session Handoff (`/migrate` & `/resume` - `session-guard v2.10.1`)',
     '[CONTRACT:HOST_RULES_IN_USER_RULES|EAGER:session_get_health,session_export_state|LAZY_FALLBACK:session_resume_state|!LEGACY_DISK_POLLING|!READ_GEMINI_INSTRUCTIONS|!ASK_TO_PLAN|TURN0_WRONG_MODEL_HALT]',
     '',
     '## `/migrate` (On `ST:WARN` / `UP:MIGRATE` / `ACT:MIGRATE_CACHE_RESET`)',

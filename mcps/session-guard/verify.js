@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Standalone Zero-Dependency Verification Harness for RFC-002 (session-guard v2.10.0)
+ * Standalone Zero-Dependency Verification Harness for RFC-002 (session-guard v2.10.1)
  * Author: Tom Zafred (Biomed Systems Limited)
  * Standard: British English (en-GB) | Pure 7-Bit ASCII Output
  */
@@ -17,7 +17,7 @@ const SANDBOX_CONFIG_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'sg_verify_cfg_
 process.env.SESSION_GUARD_CONFIG_DIR = SANDBOX_CONFIG_DIR;
 
 console.log('================================================================================');
-console.log('       STANDALONE VERIFICATION HARNESS: RFC-002 session-guard v2.10.0          ');
+console.log('       STANDALONE VERIFICATION HARNESS: RFC-002 session-guard v2.10.1          ');
 console.log('================================================================================\n');
 
 const SERVER_PATH = path.join(__dirname, 'server.js');
@@ -50,7 +50,7 @@ async function runGate(name, fn) {
   // Gate 2: Server Version, 7-Tool Manifest Parity (5 Model + 2 App-Only) & Stdio JSON-RPC Introspection
   await runGate('1.2 Server Metadata, 7-Tool Manifest Parity (5 Model + 2 App-Only) & Stdio tools/list Parity', () => {
     const content = fs.readFileSync(SERVER_PATH, 'utf8');
-    assert.ok(content.includes('SERVER_VERSION = "2.10.0"'), 'Expected SERVER_VERSION "2.10.0" in server.js');
+    assert.ok(content.includes('SERVER_VERSION = "2.10.1"'), 'Expected SERVER_VERSION "2.10.1" in server.js');
     assert.ok(content.includes('version: SERVER_VERSION'), 'Expected initialize serverInfo.version bound to SERVER_VERSION');
     assert.ok(!content.includes('HEAVY_FLASH_PREFIX_BYTES'), 'Expected legacy HEAVY_FLASH_PREFIX_BYTES removed from server.js');
     assert.ok(!content.includes('PROMO_CUTOFF_MS'), 'Expected obsolete PROMO_CUTOFF_MS removed from server.js');
@@ -251,7 +251,8 @@ async function runGate(name, fn) {
           conversation_id: 'gate7-test-conv',
           workspace_path: mockWs,
           module_name: 'TruthGate',
-          completed_milestones: ['Completed core feature', 'All 15/15 gates passed']
+          completed_milestones: ['Completed core feature', 'All 15/15 gates passed'],
+          pending_tasks: []
         }, (res) => {
           if (res && res.isError) return reject(new Error(res.content[0].text));
           resolve(res.content[0].text);
@@ -298,7 +299,7 @@ async function runGate(name, fn) {
   // Gate 8: ANIR-SG2 Pure Neon/Hydrogen Tiers, Carbon RET Tripwire, 160 KB UP:MIGRATE & Delta Cache Parity (v2.5.0)
   await runGate('1.8 Pure Neon/Hydrogen Tiers, Carbon RET Tripwire, Live Token Tiers & Delta Cache Parity', async () => {
     const srv = require(SERVER_PATH);
-    assert.strictEqual(srv.SERVER_VERSION, '2.10.0');
+    assert.strictEqual(srv.SERVER_VERSION, '2.10.1');
     assert.strictEqual(srv.PROMO_CUTOFF_MS, undefined, 'Obsolete PROMO_CUTOFF_MS must be removed from exports');
     assert.strictEqual(srv.HEAVY_CONTEXT_MIGRATE_BYTES, 160 * 1024, 'Must export HEAVY_CONTEXT_MIGRATE_BYTES = 160 KB');
     assert.strictEqual(srv.HEAVY_HYDROGEN_UPSHIFT_BYTES, 160 * 1024, 'Must export HEAVY_HYDROGEN_UPSHIFT_BYTES alias = 160 KB');
@@ -495,7 +496,11 @@ async function runGate(name, fn) {
       });
       assert.ok(!baselineAnir.includes('[MODEL_ROUTING:'), 'Baseline packet without model_routing must omit [MODEL_ROUTING] to stay compact');
       assert.strictEqual(srv.resolveNextDropdownGuidance([]), 'Gemini 4 Neon (High)');
-      assert.strictEqual(srv.resolveNextDropdownGuidance(['Step 2']), 'Gemini 4 Hydrogen (XHigh / High)');
+      assert.strictEqual(srv.resolveNextDropdownGuidance(['Step 2']), 'Gemini 4 Neon (High)');
+      assert.strictEqual(
+        srv.resolveNextDropdownGuidance(['Step 2'], { pgState: { stage: 'STAGE_2_EXECUTION', next_step_model: 'HYDROGEN_HIGH', plan: { steps: ['S1', 'S2'] } } }),
+        'Gemini 4 Hydrogen (High)'
+      );
       assert.strictEqual(
         srv.resolveNextDropdownGuidance(['Step 1'], { pgState: { stage: 'AWAITING_APPROVAL', next_step_model: 'NEON_HIGH', plan: { steps: ['S1'] } } }),
         'Gemini 4 Neon (High)'
@@ -515,7 +520,7 @@ async function runGate(name, fn) {
       const initReq = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n';
       const initOut = cp.execFileSync(process.execPath, [SERVER_PATH], { input: initReq, encoding: 'utf8', timeout: 15000 });
       const initResp = JSON.parse(initOut.trim().split(/\r?\n/)[0]);
-      assert.strictEqual(initResp.result.serverInfo.version, '2.10.0', 'MCP initialize must report serverInfo.version === 2.10.0');
+      assert.strictEqual(initResp.result.serverInfo.version, '2.10.1', 'MCP initialize must report serverInfo.version === 2.10.1');
     } finally {
       for (const cid of convIds) {
         try { fs.rmSync(path.join(userHome, '.gemini', 'antigravity', 'brain', cid), { recursive: true, force: true }); } catch (_e) { /* ignore mock brain cleanup error */ }
@@ -1304,12 +1309,12 @@ async function runGate(name, fn) {
       });
       assert.strictEqual(closeRes.status, 0, 'require.main rl.on("close") must exit cleanly with status 0');
 
-      // 13g. install.js <=25-line ANIR v2.10.0 SKILL.md + workstation .tmp & mock lineage_ledger self-heal
+      // 13g. install.js <=25-line ANIR v2.10.1 SKILL.md + workstation .tmp & mock lineage_ledger self-heal
       const skillText = installer.buildChatMigrateSkillContent();
       const skillLines = skillText.trim().split(/\r?\n/);
       assert.ok(skillLines.length <= 25, `SKILL.md must stay <= 25 lines, got ${skillLines.length}`);
       assert.ok(
-        skillText.includes('v2.10.0') &&
+        skillText.includes('v2.10.1') &&
         skillText.includes('!ASK_TO_PLAN') &&
         skillText.includes('TURN0_WRONG_MODEL_HALT') &&
         skillText.includes('Gemini 4 Neon (High)') &&
@@ -1318,7 +1323,7 @@ async function runGate(name, fn) {
         skillText.includes('[WAVE_QUEUE]') &&
         skillText.includes('[UNCLOSED_STEP_WARNING]') &&
         !skillText.includes('Carbon'),
-        'install.js chat-migrate SKILL.md must reflect v2.10.0 Neon/Hydrogen ANIR template'
+        'install.js chat-migrate SKILL.md must reflect v2.10.1 Neon/Hydrogen ANIR template'
       );
       assert.strictEqual(
         skillText.includes(String.fromCharCode(0x2014)),
@@ -1724,7 +1729,7 @@ async function runGate(name, fn) {
 
       // 1. initialize capabilities + version parity
       const initRes = await rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'verify-g16', version: '1.0.0' } });
-      assert.strictEqual(initRes.result.serverInfo.version, '2.10.0', 'Expected serverInfo.version 2.10.0');
+      assert.strictEqual(initRes.result.serverInfo.version, '2.10.1', 'Expected serverInfo.version 2.10.1');
       assert.strictEqual(initRes.result.capabilities.tools.listChanged, true, 'Expected capabilities.tools.listChanged=true');
       assert.strictEqual(initRes.result.capabilities.resources.listChanged, true, 'Expected capabilities.resources.listChanged=true');
 
@@ -2260,7 +2265,7 @@ async function runGate(name, fn) {
         }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
       });
 
-      assert.ok(exportCard.includes('SESSION HAND-OFF PACKET EXPORTED (v2.10.0 ANIR)'), `Expected v2.10.0 ANIR export header, got:\n${exportCard}`);
+      assert.ok(exportCard.includes('SESSION HAND-OFF PACKET EXPORTED (v2.10.1 ANIR)'), `Expected v2.10.1 ANIR export header, got:\n${exportCard}`);
       assert.ok(!exportCard.includes('================================================================================'), 'Lean ANIR export card must omit 80-char divider bars');
       assert.ok(exportCard.includes('[WAVE_QUEUE: active=W2'), `Export card must include [WAVE_QUEUE: active=W2], got:\n${exportCard}`);
       assert.ok(exportCard.includes('[UNCLOSED_STEP_WARNING:'), `Export card must surface [UNCLOSED_STEP_WARNING], got:\n${exportCard}`);
@@ -2281,7 +2286,7 @@ async function runGate(name, fn) {
           format: 'anir'
         }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
       });
-      assert.ok(resumeCard.includes('TURN 1 CONTEXT REHYDRATION: ANIR HIGH-DENSITY (v2.10.0)'), `Expected v2.10.0 ANIR resume header, got:\n${resumeCard}`);
+      assert.ok(resumeCard.includes('TURN 1 CONTEXT REHYDRATION: ANIR HIGH-DENSITY (v2.10.1)'), `Expected v2.10.1 ANIR resume header, got:\n${resumeCard}`);
       assert.ok(!resumeCard.includes('================================================================================'), 'Lean ANIR resume card must omit 80-char divider bars');
       assert.ok(resumeCard.includes('[WAVE_QUEUE: active=W2') && resumeCard.includes('[UNCLOSED_STEP_WARNING:'), `Resume card must surface [WAVE_QUEUE] and [UNCLOSED_STEP_WARNING], got:\n${resumeCard}`);
       assert.strictEqual((resumeCard.match(/\[WAVE_QUEUE:/g) || []).length, 1, `Resume card must emit [WAVE_QUEUE: exactly once with zero stale duplicates, got:\n${resumeCard}`);
@@ -2513,7 +2518,7 @@ async function runGate(name, fn) {
         }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
       });
       assert.ok(!passOutput.includes('TURN0_WRONG_MODEL_HALT'), `Matching H4X on Stage 2 Hydrogen must not emit TURN0_WRONG_MODEL_HALT:\n${passOutput}`);
-      assert.ok(passOutput.includes('TURN 1 CONTEXT REHYDRATION: ANIR HIGH-DENSITY (v2.10.0)'), `Expected v2.10.0 resume card:\n${passOutput}`);
+      assert.ok(passOutput.includes('TURN 1 CONTEXT REHYDRATION: ANIR HIGH-DENSITY (v2.10.1)'), `Expected v2.10.1 resume card:\n${passOutput}`);
     } finally {
       if (prevCfg21 === undefined) delete process.env.SESSION_GUARD_CONFIG_DIR;
       else process.env.SESSION_GUARD_CONFIG_DIR = prevCfg21;
@@ -2769,7 +2774,7 @@ async function runGate(name, fn) {
           format: 'anir'
         }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
       });
-      assert.ok(exportWalCard.includes('SESSION HAND-OFF PACKET EXPORTED (v2.10.0 ANIR)'), `Expected v2.10.0 ANIR export header:\n${exportWalCard}`);
+      assert.ok(exportWalCard.includes('SESSION HAND-OFF PACKET EXPORTED (v2.10.1 ANIR)'), `Expected v2.10.1 ANIR export header:\n${exportWalCard}`);
       assert.ok(exportWalCard.includes('DEFECT_DEF_SQL_OPEN'), `Export must surface OPEN P0 defect token from WAL plans.db:\n${exportWalCard}`);
       const pktWal = JSON.parse(fs.readFileSync(path.join(tmpCfg22, 'latest.json'), 'utf8'));
       assert.ok(Array.isArray(pktWal.pending_tasks) && pktWal.pending_tasks[0].includes('DEFECT:DEF-SQL-OPEN-1|P0'), `Export packet must prepend full OPEN P0 defect from WAL plans.db:\n${JSON.stringify(pktWal.pending_tasks)}`);
@@ -2791,7 +2796,7 @@ async function runGate(name, fn) {
           format: 'anir'
         }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
       });
-      assert.ok(resumeWalCard.includes('TURN 1 CONTEXT REHYDRATION: ANIR HIGH-DENSITY (v2.10.0)'), `Expected v2.10.0 ANIR resume header:\n${resumeWalCard}`);
+      assert.ok(resumeWalCard.includes('TURN 1 CONTEXT REHYDRATION: ANIR HIGH-DENSITY (v2.10.1)'), `Expected v2.10.1 ANIR resume header:\n${resumeWalCard}`);
       assert.ok(resumeWalCard.includes('STEP := 3/4'), `Resume [PG_GATE]/[SPRINT_READY] must reflect live WAL step 3/4:\n${resumeWalCard}`);
       assert.ok(!resumeWalCard.includes('[ARCHIVE_HINT:'), `Resume must omit [ARCHIVE_HINT] when plan_archives is absent:\n${resumeWalCard}`);
       assert.strictEqual(srv.readArchiveSummaryFromSqlite(ws22, { plansDbPath: dbPath22 }), null, 'readArchiveSummaryFromSqlite must return null when plan_archives table is absent');
@@ -3103,6 +3108,18 @@ async function runGate(name, fn) {
         INSERT INTO file_risk_stats (workspace_hash, target_file, touch_count, retry_count, rollback_count, defect_count, last_defect_severity, last_event_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `).run(ws23Hash, 'mcps/session-guard/server.js', 5, 1, 0, 1, 'P1', nowIso23);
+      writerDb.prepare(`
+        INSERT INTO file_risk_stats (workspace_hash, target_file, touch_count, retry_count, rollback_count, defect_count, last_defect_severity, last_event_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(ws23Hash, 'mcps/session-guard/checksums.json', 20, 4, 1, 5, 'P0', nowIso23);
+      writerDb.prepare(`
+        INSERT INTO file_risk_stats (workspace_hash, target_file, touch_count, retry_count, rollback_count, defect_count, last_defect_severity, last_event_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(ws23Hash, 'mcps/session-guard/server.min.js', 15, 3, 1, 4, 'P0', nowIso23);
+      writerDb.prepare(`
+        INSERT INTO file_risk_stats (workspace_hash, target_file, touch_count, retry_count, rollback_count, defect_count, last_defect_severity, last_event_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(ws23Hash, 'mcps/session-guard/server-mini.js', 12, 2, 1, 3, 'P0', nowIso23);
 
       writerDb.prepare('INSERT INTO module_invariants (invariant_id, workspace_hash, workspace_root, active) VALUES (?, ?, ?, ?)').run(
         'INV-G23-ACT', ws23Hash, ws23Norm, 1
@@ -3151,7 +3168,7 @@ async function runGate(name, fn) {
 
       const snap1 = srv.buildCockpitSnapshot({ conversation_id: convId23, workspace_path: ws23, plansDbPath: dbPath23 });
       assert.strictEqual(snap1.unchanged, false);
-      assert.strictEqual(snap1.serverVersion, '2.10.0');
+      assert.strictEqual(snap1.serverVersion, '2.10.1');
       assert.ok(snap1.plansAndArchives && snap1.plansAndArchives.available === true);
       assert.strictEqual(snap1.plansAndArchives.openDefects.length, 1);
       assert.strictEqual(snap1.anonymisedDiagnostic.plansDbAvailable, true);
@@ -3191,12 +3208,12 @@ async function runGate(name, fn) {
       assert.strictEqual(snapAfterWal.plansAndArchives.openDefects.length, 2);
       assert.strictEqual(snapAfterWal.anonymisedDiagnostic.openDefectsCount, 2);
 
-      // 4. cockpit.html Plans & Archives tab + v2.10.0 parity
+      // 4. cockpit.html Plans & Archives tab + v2.10.1 parity
       const cockpitHtml = srv.readCockpitHtml();
       assert.ok(cockpitHtml.includes('Plans & Archives'), 'cockpit.html must include Plans & Archives tab label');
       assert.ok(cockpitHtml.includes('panelPlansArchives'), 'cockpit.html must include #panelPlansArchives');
       assert.ok(cockpitHtml.includes('plansAndArchives'), 'cockpit.html must bind plansAndArchives');
-      assert.ok(cockpitHtml.includes('v2.10.0'), 'cockpit.html must display v2.10.0');
+      assert.ok(cockpitHtml.includes('v2.10.1'), 'cockpit.html must display v2.10.1');
       assert.ok(cockpitHtml.includes('role="tablist"'), 'cockpit.html must expose accessible role="tablist"');
       assert.strictEqual(cockpitHtml.includes('innerHTML'), false, 'cockpit.html must avoid innerHTML');
       assert.strictEqual(cockpitHtml.includes(String.fromCharCode(0x2014)), false, 'cockpit.html must not contain em-dash characters');
@@ -3231,6 +3248,458 @@ async function runGate(name, fn) {
       } catch (rmErr) {
         console.warn(`[Gate 23 cleanup] failed to remove temp dir: ${rmErr.message}`);
       }
+    }
+  });
+
+  await runGate('24. Schema v5 Zero-Parse GENERATED HUD Reader & Pre-v5 Fallback', async () => {
+    const srv = require(SERVER_PATH);
+    const nodeCrypto = require('node:crypto');
+    const { DatabaseSync } = require('node:sqlite');
+    const tmpDir24 = fs.mkdtempSync(path.join(os.tmpdir(), 'sg-gate24-'));
+    const ws24 = path.join(tmpDir24, 'ws24');
+    const ws24Fallback = path.join(tmpDir24, 'ws24_Fallback');
+    fs.mkdirSync(ws24, { recursive: true });
+    fs.mkdirSync(ws24Fallback, { recursive: true });
+    const ws24Norm = path.resolve(ws24).toLowerCase().replace(/\\/g, '/');
+    const ws24Hash = nodeCrypto.createHash('sha256').update(ws24Norm).digest('hex').slice(0, 16);
+    const v5DbPath = path.join(tmpDir24, 'plans_v5.db');
+    const v5CleanDbPath = path.join(tmpDir24, 'plans_v5_clean.db');
+    const preV5DbPath = path.join(tmpDir24, 'plans_prev5.db');
+    const cfgDir24 = path.join(tmpDir24, 'cfg24');
+    const prevCfg24 = process.env.SESSION_GUARD_CONFIG_DIR;
+    const prevPlansDb24 = process.env.PLANNING_GUARD_PLANS_DB;
+    let v5Db = null;
+    let cleanDb = null;
+    let preDb = null;
+    const origJsonParse = JSON.parse;
+    try {
+      v5Db = new DatabaseSync(v5DbPath);
+      v5Db.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE workspace_state (
+          workspace_hash TEXT PRIMARY KEY,
+          workspace_root TEXT NOT NULL,
+          next_step_model TEXT,
+          execution_mode TEXT,
+          working_tree_hash TEXT,
+          state_json TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          stage TEXT GENERATED ALWAYS AS (COALESCE(CAST(json_extract(state_json, '$.stage') AS TEXT), 'STAGE_1_DISCUSSION')) VIRTUAL,
+          workflow_phase TEXT GENERATED ALWAYS AS (COALESCE(CAST(json_extract(state_json, '$.workflow_phase') AS TEXT), 'DISCUSSION')) VIRTUAL,
+          active_feature TEXT GENERATED ALWAYS AS (CAST(json_extract(state_json, '$.active_feature') AS TEXT)) VIRTUAL,
+          plan_nonce TEXT GENERATED ALWAYS AS (CAST(json_extract(state_json, '$.plan_nonce') AS TEXT)) VIRTUAL,
+          next_step INTEGER GENERATED ALWAYS AS (CASE WHEN typeof(json_extract(state_json, '$.next_step')) = 'integer' THEN json_extract(state_json, '$.next_step') ELSE NULL END) VIRTUAL,
+          total_steps INTEGER GENERATED ALWAYS AS (CASE WHEN json_type(state_json, '$.plan.steps') = 'array' THEN json_array_length(state_json, '$.plan.steps') ELSE 0 END) VIRTUAL,
+          completed_steps_count INTEGER GENERATED ALWAYS AS (CASE WHEN json_type(state_json, '$.completed_steps') = 'array' THEN json_array_length(state_json, '$.completed_steps') ELSE 0 END) VIRTUAL
+        ) STRICT, WITHOUT ROWID;
+      `);
+      v5Db.prepare('INSERT INTO workspace_state (workspace_hash, workspace_root, next_step_model, execution_mode, working_tree_hash, state_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(ws24Hash, ws24Norm, 'HYDROGEN_XHIGH', 'BATCH_EXECUTION', 'tree24v5', JSON.stringify({
+          stage: 'STAGE_2_EXECUTION',
+          workflow_phase: 'EXECUTING',
+          active_feature: 'Zero Parse HUD Test',
+          plan_nonce: 'nonce24v5',
+          next_step: 4,
+          plan: { steps: ['S1', 'S2', 'S3', 'S4', 'S5'] },
+          completed_steps: [{ step: 1 }, { step: 2 }, { step: 3 }]
+        }), '2026-12-07T10:00:00.000Z');
+      // Fallback row with mismatched hash and mixed-case backslash workspace_root
+      v5Db.prepare('INSERT INTO workspace_state (workspace_hash, workspace_root, next_step_model, execution_mode, working_tree_hash, state_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run('legacy_mismatch_24', path.resolve(ws24Fallback).replace(/\//g, '\\').toUpperCase(), 'HYDROGEN_HIGH', 'BATCH_EXECUTION', 'tree24fb', JSON.stringify({
+          stage: 'STAGE_2_EXECUTION',
+          workflow_phase: 'EXECUTING',
+          active_feature: 'Normalised Root Fallback',
+          plan_nonce: 'nonce24fb',
+          next_step: 2,
+          plan: { steps: ['S1', 'S2', 'S3'] },
+          completed_steps: [{ step: 1 }]
+        }), '2026-12-07T10:01:00.000Z');
+
+      let parseCalls = 0;
+      JSON.parse = function (...a) {
+        parseCalls++;
+        return origJsonParse.apply(this, a);
+      };
+      const hudRes = srv.readPlanningHudFromSqlite(ws24, { plansDbPath: v5DbPath });
+      const polledHud = srv.loadPlanningGuardWorkspaceState(ws24, { plansDbPath: v5DbPath, preferHud: true });
+      const fallbackHud = srv.readPlanningHudFromSqlite(ws24Fallback, { plansDbPath: v5DbPath });
+      JSON.parse = origJsonParse;
+
+      assert.strictEqual(parseCalls, 0, `readPlanningHudFromSqlite & preferHud polling must perform 0 JSON.parse calls (got ${parseCalls})`);
+      assert.ok(hudRes && hudRes.source === 'sqlite_hud' && hudRes.state, 'Must report source=sqlite_hud');
+      assert.strictEqual(hudRes.state.stage, 'STAGE_2_EXECUTION');
+      assert.strictEqual(hudRes.state.workflow_phase, 'EXECUTING');
+      assert.strictEqual(hudRes.state.active_feature, 'Zero Parse HUD Test');
+      assert.strictEqual(hudRes.state.plan_nonce, 'nonce24v5');
+      assert.strictEqual(hudRes.state.next_step, 4);
+      assert.strictEqual(hudRes.state.total_steps, 5, 'HUD must project total_steps=5');
+      assert.strictEqual(hudRes.state.completed_steps_count, 3, 'HUD must project completed_steps_count=3');
+      assert.ok(polledHud && polledHud.next_step === 4 && polledHud.plan_nonce === 'nonce24v5' && polledHud.total_steps === 5, 'preferHud polling must return GENERATED HUD state');
+      const gateTag24 = srv.buildPgGateTag(polledHud);
+      assert.ok(gateTag24.includes('STEP := 3/5') && gateTag24.includes('NEXT := 4'), `buildPgGateTag must render generated step counts (got: ${gateTag24})`);
+      assert.ok(fallbackHud && fallbackHud.source === 'sqlite_hud' && fallbackHud.state && fallbackHud.state.active_feature === 'Normalised Root Fallback', 'PK miss must fall back to normalised workspace_root lookup');
+      assert.strictEqual(fallbackHud.state.total_steps, 3);
+      assert.strictEqual(fallbackHud.state.completed_steps_count, 1);
+
+      // Closed DELETE-journal DB: cached schema probe + zero WAL/SHM creation + preferHud handleResumeState path
+      cleanDb = new DatabaseSync(v5CleanDbPath);
+      cleanDb.exec(`
+        PRAGMA journal_mode = DELETE;
+        CREATE TABLE workspace_state (
+          workspace_hash TEXT PRIMARY KEY,
+          workspace_root TEXT NOT NULL,
+          next_step_model TEXT,
+          execution_mode TEXT,
+          working_tree_hash TEXT,
+          state_json TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          stage TEXT GENERATED ALWAYS AS (COALESCE(CAST(json_extract(state_json, '$.stage') AS TEXT), 'STAGE_1_DISCUSSION')) VIRTUAL,
+          workflow_phase TEXT GENERATED ALWAYS AS (COALESCE(CAST(json_extract(state_json, '$.workflow_phase') AS TEXT), 'DISCUSSION')) VIRTUAL,
+          active_feature TEXT GENERATED ALWAYS AS (CAST(json_extract(state_json, '$.active_feature') AS TEXT)) VIRTUAL,
+          plan_nonce TEXT GENERATED ALWAYS AS (CAST(json_extract(state_json, '$.plan_nonce') AS TEXT)) VIRTUAL,
+          next_step INTEGER GENERATED ALWAYS AS (CASE WHEN typeof(json_extract(state_json, '$.next_step')) = 'integer' THEN json_extract(state_json, '$.next_step') ELSE NULL END) VIRTUAL,
+          total_steps INTEGER GENERATED ALWAYS AS (CASE WHEN json_type(state_json, '$.plan.steps') = 'array' THEN json_array_length(state_json, '$.plan.steps') ELSE 0 END) VIRTUAL,
+          completed_steps_count INTEGER GENERATED ALWAYS AS (
+            CASE
+              WHEN typeof(json_extract(state_json, '$.completed_steps_count')) = 'integer' THEN json_extract(state_json, '$.completed_steps_count')
+              WHEN json_type(state_json, '$.completed_steps') = 'array' THEN json_array_length(state_json, '$.completed_steps')
+              ELSE 0
+            END
+          ) VIRTUAL
+        ) STRICT, WITHOUT ROWID;
+        CREATE TABLE programs (
+          program_id TEXT PRIMARY KEY,
+          workspace_hash TEXT NOT NULL UNIQUE,
+          workspace_root TEXT NOT NULL,
+          feature TEXT NOT NULL,
+          active_wave INTEGER DEFAULT 1,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE waves (
+          wave_id TEXT PRIMARY KEY,
+          program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE,
+          wave_num INTEGER NOT NULL,
+          label TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'PENDING',
+          remediation_pass_count INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL,
+          UNIQUE(program_id, wave_num)
+        ) STRICT;
+      `);
+      cleanDb.prepare('INSERT INTO workspace_state (workspace_hash, workspace_root, next_step_model, execution_mode, working_tree_hash, state_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(ws24Hash, ws24Norm, 'HYDROGEN_XHIGH', 'BATCH_EXECUTION', 'tree24clean', JSON.stringify({
+          stage: 'STAGE_2_EXECUTION',
+          workflow_phase: 'EXECUTING',
+          active_feature: 'Clean RO Probe',
+          plan_nonce: 'nonce24clean',
+          next_step: 4,
+          completed_steps_count: 3,
+          plan: { steps: ['S1', 'S2', 'S3', 'S4', 'S5'] },
+          completed_steps: [
+            { step: 1, status: 'COMPLETED' },
+            { step: 2, status: 'COMPLETED' },
+            { step: 3, status: 'COMPLETED' },
+            { step: 4, status: 'FAILED' }
+          ]
+        }), '2026-12-07T10:02:00.000Z');
+      cleanDb.prepare('INSERT INTO programs (program_id, workspace_hash, workspace_root, feature, active_wave, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run('prog24', ws24Hash, ws24Norm, 'Clean RO Probe', 1, '2026-12-07T10:00:00.000Z', '2026-12-07T10:02:00.000Z');
+      cleanDb.prepare('INSERT INTO waves (wave_id, program_id, wave_num, label, status, remediation_pass_count, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run('w24_1', 'prog24', 1, 'Live SQLite Wave 1', 'ACTIVE', 2, '2026-12-07T10:02:00.000Z');
+      cleanDb.prepare('INSERT INTO waves (wave_id, program_id, wave_num, label, status, remediation_pass_count, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run('w24_2', 'prog24', 2, 'Live SQLite Wave 2', 'PENDING', 0, '2026-12-07T10:02:00.000Z');
+      cleanDb.close();
+      cleanDb = null;
+
+      let cleanParseCalls = 0;
+      JSON.parse = function (...a) {
+        cleanParseCalls++;
+        return origJsonParse.apply(this, a);
+      };
+      const cleanProbe1 = srv.readPlanningHudFromSqlite(ws24, { plansDbPath: v5CleanDbPath });
+      const cleanProbe2 = srv.readPlanningHudFromSqlite(ws24, { plansDbPath: v5CleanDbPath });
+      JSON.parse = origJsonParse;
+      assert.strictEqual(cleanParseCalls, 0, `Wave-enabled readPlanningHudFromSqlite must perform 0 JSON.parse calls (got ${cleanParseCalls})`);
+      assert.ok(cleanProbe1 && cleanProbe1.state && cleanProbe2 && cleanProbe2.state && cleanProbe2.state.total_steps === 5, 'Cached schema probe must succeed cleanly');
+      assert.strictEqual(cleanProbe1.state.completed_steps_count, 3, 'HUD completed_steps_count must reflect non-FAILED progress (3, excluding FAILED step 4)');
+      assert.ok(cleanProbe1.state.wave_program && cleanProbe1.state.wave_program.active_wave === 1 && cleanProbe1.state.wave_program.waves.length === 2, 'HUD must attach live wave_program from programs+waves tables');
+      assert.ok(srv.buildPgGateTag(cleanProbe1.state).includes('STEP := 3/5 | NEXT := 4'), 'buildPgGateTag must reflect non-FAILED completed_steps_count');
+      assert.strictEqual(srv.resolveUnifiedNextDropdown([], { pgState: cleanProbe1.state }), 'Gemini 4 Hydrogen (XHigh)', 'resolveUnifiedNextDropdown must keep executor dropdown while non-FAILED count < total_steps');
+      assert.ok(srv.detectUnclosedStepWarning(cleanProbe1.state).includes('unclosed step 4/5 (3 completed)'), 'detectUnclosedStepWarning must report unclosed step 4/5 from non-FAILED count');
+      assert.strictEqual(fs.existsSync(`${v5CleanDbPath}-wal`), false, 'Read-only HUD probe must NOT create -wal file');
+      assert.strictEqual(fs.existsSync(`${v5CleanDbPath}-shm`), false, 'Read-only HUD probe must NOT create -shm file');
+
+      fs.mkdirSync(path.join(cfgDir24, 'workspaces'), { recursive: true });
+      const pkt24 = {
+        parent_conversation_id: 'parent-gate24-hud',
+        deep_link: 'conversation://parent-gate24-hud',
+        module_name: 'HUD_FASTPATH',
+        workspace_path: ws24,
+        completed_milestones: ['Step 3 done'],
+        pending_tasks: ['Execute Step 4'],
+        wave_program: {
+          active_wave: 1,
+          waves: [{ wave_num: 1, label: 'Stale Packet Wave 1', status: 'PENDING', remediation_pass_count: 0 }]
+        },
+        sprint_ready: {
+          active_feature: 'Clean RO Probe',
+          stage: 'STAGE_2_EXECUTION',
+          next_step: 4,
+          total_steps: 5,
+          recommended_dropdown: 'Gemini 4 Hydrogen (XHigh)',
+          plan_path: 'plan.md',
+          working_tree_hash: 'untracked',
+          plan_nonce: 'nonce24clean'
+        },
+        consumed: false
+      };
+      fs.writeFileSync(path.join(cfgDir24, 'workspaces', `${ws24Hash}.json`), JSON.stringify(pkt24), 'utf8');
+      process.env.SESSION_GUARD_CONFIG_DIR = cfgDir24;
+      process.env.PLANNING_GUARD_PLANS_DB = v5CleanDbPath;
+      const resumeHudCard = await new Promise((resolve, reject) => {
+        srv.handleResumeState({
+          workspace_path: ws24,
+          resuming_conversation_id: 'child-gate24-hud',
+          format: 'anir'
+        }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+      assert.ok(resumeHudCard.includes('[PG_GATE: STAGE := STAGE_2_EXECUTION | LOCK := UNLOCKED | STEP := 3/5 | NEXT := 4'), `preferHud production resume path must emit 3/5 PG_GATE:\n${resumeHudCard}`);
+      assert.ok(resumeHudCard.includes('[WAVE_QUEUE: active=W1 | W1=ACTIVE(Live SQLite Wave 1,pass=2) | W2=PENDING(Live SQLite Wave 2)]'), `preferHud production resume must emit live SQLite [WAVE_QUEUE]:\n${resumeHudCard}`);
+      assert.strictEqual(resumeHudCard.includes('Stale Packet Wave 1'), false, 'preferHud production resume must NOT emit stale packet wave_program when live SQLite waves exist');
+      assert.strictEqual(fs.existsSync(`${v5CleanDbPath}-wal`), false, 'preferHud resume must NOT create -wal file');
+      assert.strictEqual(fs.existsSync(`${v5CleanDbPath}-shm`), false, 'preferHud resume must NOT create -shm file');
+
+      preDb = new DatabaseSync(preV5DbPath);
+      preDb.exec('CREATE TABLE workspace_state (workspace_hash TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, state_json TEXT NOT NULL, updated_at TEXT NOT NULL) STRICT;');
+      preDb.prepare('INSERT INTO workspace_state (workspace_hash, workspace_root, state_json, updated_at) VALUES (?, ?, ?, ?)')
+        .run(ws24Hash, ws24Norm, JSON.stringify({ stage: 'AWAITING_APPROVAL', workflow_phase: 'CCPLAN_PASSED', active_feature: 'Legacy Pre-v5', plan_nonce: 'nonce24pre', next_step: 1 }), '2026-12-07T09:00:00.000Z');
+      preDb.close();
+      preDb = null;
+
+      const preRes = srv.readPlanningHudFromSqlite(ws24, { plansDbPath: preV5DbPath });
+      assert.ok(preRes && preRes.source === 'pre_v5_fallback' && preRes.state, 'Pre-v5 minimal table must trigger pre_v5_fallback');
+      assert.strictEqual(preRes.state.active_feature, 'Legacy Pre-v5');
+      assert.strictEqual(preRes.state.plan_nonce, 'nonce24pre');
+
+      // I3: resolveCockpitQuickFiles guards sqlite://plans.db virtual plan_path and surfaces plan_view_path or plans.db
+      const i3ViewFile = path.join(tmpDir24, 'plan_view.md');
+      fs.writeFileSync(i3ViewFile, '# Rendered View\n', 'utf8');
+      const i3DbPath = path.join(tmpDir24, 'i3_plans.db');
+      const i3Db = new DatabaseSync(i3DbPath);
+      try {
+        i3Db.exec('CREATE TABLE workspace_state (workspace_hash TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, state_json TEXT NOT NULL, updated_at TEXT NOT NULL) STRICT;');
+        i3Db.prepare('INSERT INTO workspace_state (workspace_hash, workspace_root, state_json, updated_at) VALUES (?, ?, ?, ?)')
+          .run(ws24Hash, ws24Norm, JSON.stringify({
+            stage: 'AWAITING_APPROVAL',
+            plan: { plan_path: 'sqlite://plans.db', plan_view_path: i3ViewFile }
+          }), '2026-12-07T10:00:00.000Z');
+      } finally {
+        i3Db.close();
+      }
+      process.env.PLANNING_GUARD_PLANS_DB = i3DbPath;
+      const snapWithView = srv.buildCockpitSnapshot({ workspace_path: ws24 });
+      assert.ok(Array.isArray(snapWithView.quickFiles), 'I3 buildCockpitSnapshot must return quickFiles array');
+      assert.ok(snapWithView.quickFiles.every(f => !String(f.uri || '').toLowerCase().includes('sqlite:')), `I3 quickFiles must never contain resolved sqlite: URI (got: ${JSON.stringify(snapWithView.quickFiles)})`);
+      assert.ok(snapWithView.quickFiles.some(f => f.label === 'Active Plan View'), `I3 quickFiles must surface Active Plan View when plan_view_path exists (got: ${JSON.stringify(snapWithView.quickFiles)})`);
+
+      const i3DbNoView = new DatabaseSync(i3DbPath);
+      try {
+        i3DbNoView.prepare('UPDATE workspace_state SET state_json = ? WHERE workspace_hash = ?')
+          .run(JSON.stringify({ stage: 'AWAITING_APPROVAL', plan: { plan_path: 'sqlite://plans.db' } }), ws24Hash);
+      } finally {
+        i3DbNoView.close();
+      }
+      const snapNoView = srv.buildCockpitSnapshot({ workspace_path: ws24 });
+      assert.ok(snapNoView.quickFiles.some(f => f.label === 'Active Plan (plans.db)'), `I3 quickFiles must fall back to Active Plan (plans.db) when plan_view_path is absent (got: ${JSON.stringify(snapNoView.quickFiles)})`);
+
+      // DEF #6a (P2/I3): stale plan_view_path missing on disk must fall back to Active Plan (plans.db)
+      const i3DbStaleView = new DatabaseSync(i3DbPath);
+      try {
+        const staleViewFile = path.join(tmpDir24, 'deleted_plan_view_stale.md');
+        i3DbStaleView.prepare('UPDATE workspace_state SET state_json = ? WHERE workspace_hash = ?')
+          .run(JSON.stringify({ stage: 'AWAITING_APPROVAL', plan: { plan_path: 'sqlite://plans.db', plan_view_path: staleViewFile } }), ws24Hash);
+      } finally {
+        i3DbStaleView.close();
+      }
+      const snapStaleView = srv.buildCockpitSnapshot({ workspace_path: ws24 });
+      assert.ok(snapStaleView.quickFiles.some(f => f.label === 'Active Plan (plans.db)'), `DEF #6a quickFiles must fall back to Active Plan (plans.db) when plan_view_path does not exist on disk (got: ${JSON.stringify(snapStaleView.quickFiles)})`);
+
+      // B7 + Gap 1: session-guard install.js and uninstall.js non-TTY askConfirmation fail closed without CONIN$ hang
+      const sgInstSrc = fs.readFileSync(path.join(__dirname, 'install.js'), 'utf8');
+      assert.ok(sgInstSrc.includes("process.env.AGY_FORCE_CONIN !== '1'"), 'B7 session-guard/install.js must fail closed on non-TTY unless AGY_FORCE_CONIN=1');
+      const { spawnSync: spawnSync24 } = require('child_process');
+      const sgInstRes = spawnSync24(process.execPath, [path.join(__dirname, 'install.js')], {
+        input: '',
+        encoding: 'utf8',
+        timeout: 8000,
+        windowsHide: true,
+        env: { ...process.env, AGY_FORCE_CONIN: '', HOME: tmpDir24, USERPROFILE: tmpDir24 }
+      });
+      assert.ok(!sgInstRes.error && sgInstRes.status === 0, `B7 non-TTY session-guard/install.js must abort cleanly without hanging (err=${sgInstRes.error && sgInstRes.error.message}, status=${sgInstRes.status})`);
+
+      const sgUninstSrc = fs.readFileSync(path.join(__dirname, 'uninstall.js'), 'utf8');
+      assert.ok(sgUninstSrc.includes("process.env.AGY_FORCE_CONIN !== '1'"), 'Gap1 session-guard/uninstall.js must fail closed on non-TTY unless AGY_FORCE_CONIN=1');
+      const sgUninstRes = spawnSync24(process.execPath, [path.join(__dirname, 'uninstall.js')], {
+        input: '',
+        encoding: 'utf8',
+        timeout: 8000,
+        windowsHide: true,
+        env: { ...process.env, AGY_FORCE_CONIN: '', HOME: tmpDir24, USERPROFILE: tmpDir24 }
+      });
+      assert.ok(!sgUninstRes.error && sgUninstRes.status === 0, `Gap1 non-TTY session-guard/uninstall.js must abort cleanly without hanging (err=${sgUninstRes.error && sgUninstRes.error.message}, status=${sgUninstRes.status})`);
+    } finally {
+      JSON.parse = origJsonParse;
+      if (prevCfg24 === undefined) delete process.env.SESSION_GUARD_CONFIG_DIR;
+      else process.env.SESSION_GUARD_CONFIG_DIR = prevCfg24;
+      if (prevPlansDb24 === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+      else process.env.PLANNING_GUARD_PLANS_DB = prevPlansDb24;
+      if (v5Db) { try { v5Db.close(); } catch (closeErr) { console.warn(`[Gate 24 cleanup] v5Db close: ${closeErr.message}`); } }
+      if (cleanDb) { try { cleanDb.close(); } catch (closeErr) { console.warn(`[Gate 24 cleanup] cleanDb close: ${closeErr.message}`); } }
+      if (preDb) { try { preDb.close(); } catch (closeErr) { console.warn(`[Gate 24 cleanup] preDb close: ${closeErr.message}`); } }
+      try { fs.rmSync(tmpDir24, { recursive: true, force: true }); } catch (rmErr) { console.warn(`[Gate 24 cleanup] rmSync: ${rmErr.message}`); }
+    }
+  });
+
+  await runGate('1.25 Audit Remediation: Cold-Start Neon Routing (DEF-B1), Cockpit Transcript Guard, v2.10.1 Reanchor, Lineage & Compact RSS (DEF-B6)', async () => {
+    const srv25 = require(SERVER_PATH);
+    const tmp25 = fs.mkdtempSync(path.join(os.tmpdir(), 'sg_gate25_'));
+    const prevCfg25 = process.env.SESSION_GUARD_CONFIG_DIR;
+    const prevBrain25 = process.env.ANTIGRAVITY_BRAIN_DIR;
+    const userHome25 = process.env.USERPROFILE || process.env.HOME || '';
+    const conv25 = `gate25-conv-${Date.now()}`;
+    const convTx25 = path.join(userHome25, '.gemini', 'antigravity', 'brain', conv25, '.system_generated', 'logs', 'transcript.jsonl');
+    const cfg25 = path.join(tmp25, 'cfg');
+    try {
+      // 1. DEF-B1: cold-start / no-active-plan / STAGE_1_DISCUSSION / AWAITING_APPROVAL default to Gemini 4 Neon (High); Stage 2 HYDROGEN_* preserves Hydrogen
+      assert.strictEqual(srv25.resolveNextDropdownGuidance([]), 'Gemini 4 Neon (High)', 'DEF-B1: empty task list must route to Neon High');
+      assert.strictEqual(srv25.resolveNextDropdownGuidance(['Implement feature step']), 'Gemini 4 Neon (High)', 'DEF-B1: generic pending task without Stage-2 Hydrogen plan must route to Neon High');
+      assert.strictEqual(srv25.resolveStageAwarePhaseDropdown({ stage: 'AWAITING_APPROVAL', plan: { steps: ['S1'] } }), 'Gemini 4 Neon (High)', 'DEF-B1: resolveStageAwarePhaseDropdown fallback must be Neon High');
+      assert.strictEqual(srv25.resolveUnifiedNextDropdown(['Execute'], { pgState: { stage: 'STAGE_2_EXECUTION', plan: { steps: ['S1', 'S2'] }, completed_steps: [] } }), 'Gemini 4 Neon (High)', 'DEF-B1: Stage-2 plan without Hydrogen model must fall back to Neon High');
+      assert.strictEqual(srv25.resolveUnifiedNextDropdown(['Execute'], { pgState: { stage: 'STAGE_2_EXECUTION', next_step_model: 'HYDROGEN_XHIGH', plan: { steps: ['S1', 'S2'] }, completed_steps: [] } }), 'Gemini 4 Hydrogen (XHigh)', 'DEF-B1: active Stage-2 HYDROGEN_XHIGH step must keep Hydrogen (XHigh)');
+      assert.ok(srv25.buildPgGateTag({ stage: 'STAGE_1_DISCUSSION', plan: { steps: ['S1'] } }).includes('MODEL := Gemini 4 Neon (High)'), 'DEF-B1: buildPgGateTag fallback must route to Neon High');
+
+      // 2. DEF-B6: handleReanchorConstraints banner bumped to RFC-002 v2.10.1
+      fs.mkdirSync(path.dirname(convTx25), { recursive: true });
+      fs.writeFileSync(convTx25, [
+        JSON.stringify({ step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).\nFirst turn' }),
+        JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', model: 'Gemini 4 Neon (High)', tokenUsage: { inputTokens: 12000, cacheReadTokens: 8000, outputTokens: 300 } }),
+        JSON.stringify({ step_index: 3, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Second turn' })
+      ].join('\n') + '\n', 'utf8');
+      const reanchorOut25 = await new Promise((resolve) => {
+        srv25.handleReanchorConstraints({ conversation_id: conv25, workspace_path: process.cwd() }, (res) => {
+          resolve((res && res.content && res.content[0] && res.content[0].text) || '');
+        });
+      });
+      assert.ok(reanchorOut25.includes('RFC-002 v2.10.1'), `DEF-B6: expected RFC-002 v2.10.1 banner in reanchor output, got: ${reanchorOut25}`);
+
+      // 3. DEF-B6: handleOpenCockpit and handleRefreshCockpit return isError: true on missing/invalid transcript.jsonl
+      const missingCid25 = 'nonexistent-cockpit-conv-25';
+      const openErr25 = await new Promise((resolve) => srv25.handleOpenCockpit({ conversation_id: missingCid25 }, resolve));
+      assert.ok(openErr25 && openErr25.isError === true && openErr25.content[0].text.includes('Unable to locate transcript.jsonl'), `DEF-B6: handleOpenCockpit must return isError:true on missing transcript, got: ${JSON.stringify(openErr25)}`);
+      const refErr25 = await new Promise((resolve) => srv25.handleRefreshCockpit({ conversation_id: missingCid25, last_revision: 'deadbeef12345678' }, resolve));
+      assert.ok(refErr25 && refErr25.isError === true && refErr25.content[0].text.includes('Unable to locate transcript.jsonl'), `DEF-B6: handleRefreshCockpit must return isError:true on missing transcript, got: ${JSON.stringify(refErr25)}`);
+      const invalidErr25 = await new Promise((resolve) => srv25.handleOpenCockpit({ conversation_id: '../../etc/passwd' }, resolve));
+      assert.ok(invalidErr25 && invalidErr25.isError === true && invalidErr25.content[0].text.includes('Invalid conversation_id'), `DEF-B6: handleOpenCockpit must reject traversal conversation_id with isError:true`);
+
+      // 4. DEF-B6: session_inspect_lineage reconstructs EXPORT -> RESUME DAG from lineage_ledger.jsonl
+      fs.mkdirSync(cfg25, { recursive: true });
+      process.env.SESSION_GUARD_CONFIG_DIR = cfg25;
+      fs.writeFileSync(path.join(cfg25, 'lineage_ledger.jsonl'), [
+        JSON.stringify({ event: 'EXPORT', timestamp: '2026-12-09T01:00:00Z', conversation_id: 'parent25-aaaa-bbbb-cccc-000000000001', module_name: 'Gate25Mod', pending_count: 2 }),
+        JSON.stringify({ event: 'RESUME', timestamp: '2026-12-09T01:05:00Z', parent_conversation_id: 'parent25-aaaa-bbbb-cccc-000000000001', resuming_conversation_id: 'child25-aaaa-bbbb-cccc-000000000002', module_name: 'Gate25Mod' })
+      ].join('\n') + '\n', 'utf8');
+      const lineageOut25 = await new Promise((resolve) => {
+        srv25.handleInspectLineage({ max_entries: 5 }, (res) => {
+          resolve((res && res.content && res.content[0] && res.content[0].text) || '');
+        });
+      });
+      assert.ok(lineageOut25.includes('CONVERSATION LINEAGE DAG LEDGER') && lineageOut25.includes('Total Recorded Lifecycle Transitions: 2') && lineageOut25.includes('Gate25Mod'), `DEF-B6: handleInspectLineage must render EXPORT/RESUME ledger entries, got: ${lineageOut25}`);
+
+      // 5. DEF-B6: compact:true RSS sampling on cached turns > 1 populates memory synchronously from cold state
+      delete require.cache[require.resolve(SERVER_PATH)];
+      const coldSrv25 = require(SERVER_PATH);
+      await new Promise((resolve) => coldSrv25.handleGetHealth({ conversation_id: conv25, format: 'anir' }, resolve));
+      const compactTurn2Res25 = await new Promise((resolve) => {
+        coldSrv25.handleGetHealth({ conversation_id: conv25, compact: true }, (res) => resolve(res && res.content && res.content[0] && res.content[0].text));
+      });
+      assert.ok(compactTurn2Res25 && compactTurn2Res25.startsWith('[HEALTH:'), `Expected [HEALTH: ...] compact output, got: ${compactTurn2Res25}`);
+      assert.ok(compactTurn2Res25.includes('(cache-hit)'), `Expected cached turn cache-hit status, got: ${compactTurn2Res25}`);
+      const sampledMem25 = coldSrv25.getHostProcessMemory({ skipRefresh: true });
+      assert.ok(sampledMem25.timestamp > 0, 'DEF-B6: compact:true on cached turns > 1 must synchronously populate host memory timestamp from cold cache');
+      if (sampledMem25.totalBytes > 0) {
+        assert.ok(!compactTurn2Res25.includes(`RSS: 0 B (Host: 0 B | LSP: 0 B)`), `DEF-B6: compact:true RSS must emit real sampled Host/LSP RSS instead of 0 B, got: ${compactTurn2Res25}`);
+      }
+    } finally {
+      if (prevCfg25 === undefined) delete process.env.SESSION_GUARD_CONFIG_DIR;
+      else process.env.SESSION_GUARD_CONFIG_DIR = prevCfg25;
+      if (prevBrain25 === undefined) delete process.env.ANTIGRAVITY_BRAIN_DIR;
+      else process.env.ANTIGRAVITY_BRAIN_DIR = prevBrain25;
+      try { fs.rmSync(path.join(userHome25, '.gemini', 'antigravity', 'brain', conv25), { recursive: true, force: true }); } catch (cleanErr) { void cleanErr; }
+      try { fs.rmSync(tmp25, { recursive: true, force: true }); } catch (cleanErr) { void cleanErr; }
+    }
+  });
+
+  await runGate('1.26 Audit Remediation: Export Validation, Null-Hash Isolation, Negative Lineage Clamping, Invariant Stripping & Scoped Uninstaller', async () => {
+    const srv26 = require(SERVER_PATH);
+    const tmp26 = fs.mkdtempSync(path.join(os.tmpdir(), 'sg_gate26_'));
+    const prevCfg26 = process.env.SESSION_GUARD_CONFIG_DIR;
+    const cfg26 = path.join(tmp26, 'cfg');
+    try {
+      fs.mkdirSync(cfg26, { recursive: true });
+      process.env.SESSION_GUARD_CONFIG_DIR = cfg26;
+
+      // 1. P2-3a: handleExportState rejects missing required fields with isError:true
+      const badExp26 = await new Promise((resolve) => srv26.handleExportState({}, resolve));
+      assert.strictEqual(badExp26.isError, true, `Empty handleExportState must return isError:true, got: ${JSON.stringify(badExp26)}`);
+      assert.ok(badExp26.content[0].text.includes('conversation_id') && badExp26.content[0].text.includes('pending_tasks'), `Expected missing required field names, got: ${badExp26.content[0].text}`);
+
+      // 2. P1-3 / P2-3b: resolveResumeCandidateFile blocks cross-workspace null-hash bleed
+      const ws26A = path.join(tmp26, 'ws_26_alpha');
+      const ws26B = path.join(tmp26, 'ws_26_beta');
+      fs.mkdirSync(ws26A, { recursive: true });
+      fs.mkdirSync(ws26B, { recursive: true });
+      fs.writeFileSync(path.join(cfg26, 'latest.json'), JSON.stringify({
+        status: 'PENDING_RESUMPTION',
+        timestamp: '2026-12-09T02:00:00Z',
+        module_name: 'NullHashPacket'
+      }), 'utf8');
+      const resolved26B = srv26.resolveResumeCandidateFile({ workspace_path: ws26B });
+      assert.ok(!resolved26B || !resolved26B.endsWith('latest.json'), `Null-hash latest.json must not match unrelated workspace_path, got: ${resolved26B}`);
+
+      // 3. P3-1: handleInspectLineage clamps negative max_entries to >= 1 instead of empty slice
+      fs.writeFileSync(path.join(cfg26, 'lineage_ledger.jsonl'), [
+        JSON.stringify({ event: 'EXPORT', timestamp: '2026-12-09T01:00:00Z', conversation_id: 'c26-1', module_name: 'Mod26A', pending_count: 1 }),
+        JSON.stringify({ event: 'EXPORT', timestamp: '2026-12-09T02:00:00Z', conversation_id: 'c26-2', module_name: 'Mod26B', pending_count: 1 })
+      ].join('\n') + '\n', 'utf8');
+      const linNeg26 = await new Promise((resolve) => {
+        srv26.handleInspectLineage({ max_entries: -3 }, (res) => resolve((res && res.content && res.content[0] && res.content[0].text) || ''));
+      });
+      assert.ok(linNeg26.includes('Mod26B'), `Negative max_entries must clamp to >= 1 and include latest entry Mod26B, got: ${linNeg26}`);
+
+      // 4. P3-4: harvestWorkspaceConstraints strips PLANNING_GUARD_INVARIANTS, keeps >35-char tokens, and omits cwd AGENTS.md when wsPath is explicit
+      const longTok26 = '!LONG_CUSTOM_CONSTRAINT_NAME_OVER_THIRTY_FIVE_CHARS_VALID_99';
+      fs.writeFileSync(path.join(ws26A, 'AGENTS.md'), [
+        '# WS26A',
+        '<!-- BEGIN_PLANNING_GUARD_INVARIANTS -->',
+        '!STRIPPED_INTERNAL_PG_INVARIANT',
+        '<!-- END_PLANNING_GUARD_INVARIANTS -->',
+        longTok26
+      ].join('\n'), 'utf8');
+      const harvested26 = srv26.harvestWorkspaceConstraints(ws26A);
+      assert.ok(!harvested26.includes('!STRIPPED_INTERNAL_PG_INVARIANT'), 'harvestWorkspaceConstraints must strip PLANNING_GUARD_INVARIANTS block');
+      assert.ok(harvested26.includes(longTok26), `harvestWorkspaceConstraints must preserve >35-char tokens: ${JSON.stringify(harvested26)}`);
+      assert.ok(!harvested26.includes('!DRIVE_ROOT_PROTECTION_BARRIER'), 'harvestWorkspaceConstraints must not bleed cwd AGENTS.md when wsPath is explicit');
+
+      // 5. P1-3: uninstall.js scopes process kill strictly to serverDir and avoids pgrep
+      const uninstSrc26 = fs.readFileSync(path.join(__dirname, 'uninstall.js'), 'utf8');
+      assert.ok(!/\bpgrep\b/.test(uninstSrc26), 'session-guard/uninstall.js must have zero pgrep references');
+      assert.ok(!uninstSrc26.includes('cmdLine.includes(serverName.toLowerCase())'), 'session-guard/uninstall.js must not match broad serverName');
+      assert.ok(uninstSrc26.includes('isTargetDaemonCmd(cmdLine, targetServerDir)'), 'session-guard/uninstall.js must scope audit to targetServerDir');
+    } finally {
+      if (prevCfg26 === undefined) delete process.env.SESSION_GUARD_CONFIG_DIR;
+      else process.env.SESSION_GUARD_CONFIG_DIR = prevCfg26;
+      try { fs.rmSync(tmp26, { recursive: true, force: true }); } catch (cleanErr) { void cleanErr; }
     }
   });
 

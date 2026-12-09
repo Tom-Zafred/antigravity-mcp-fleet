@@ -145,7 +145,7 @@ const FLEET_MANIFEST = {
   'workbench-guard': {
     name: 'workbench-guard',
     rfc: 'RFC-001',
-    version: '1.11.0',
+    version: '1.12.0',
     gistId: '770b1de81b74670f778be1375a3322a7',
     description: 'Sub-ms Search Caching, Codebase Studio, Diff-Scoped Pre-Commit Gate, BOM/CRLF Minimiser, Terse Test Receipts, Full-File Markdown Em-Dash/BOM XPLAN Audit & 3-Zoom SQLite Encyclopaedia',
     serverFile: 'server.js',
@@ -155,7 +155,7 @@ const FLEET_MANIFEST = {
   'session-guard': {
     name: 'session-guard',
     rfc: 'RFC-002',
-    version: '2.10.0',
+    version: '2.10.1',
     gistId: 'fd61ce85b081e43de5c3d36fb976e5c6',
     description: 'Pure-Google Neon/Hydrogen Live Prompt-Token Watchdog, SEP-1865 Session Cockpit (Plans & Archives WAL Bridge), Read-Only SQLite plans.db WAL State & Defect Reader, Unified NEXT_DROPDOWN & Turn-0 Wrong-Model Halt, Wave Queue & Unclosed-Step Handoff, Anti-Zombie Channel Resurrection Guard, Boot-Hash STALE_MCP Sentinel & Eager /resume',
     serverFile: 'server.js',
@@ -165,9 +165,9 @@ const FLEET_MANIFEST = {
   'planning-guard': {
     name: 'planning-guard',
     rfc: 'RFC-003',
-    version: '5.1.0',
+    version: '5.3.0',
     gistId: '8b9baeb32cb2451c2c4d115a4e49ae8e',
-    description: 'Flat 8-File SQLite plans.db v4 (file_hash_cache, plan_archives, module_invariants, ui_baselines) & ANIR-ISA v5.0 Plan VM, 13 Tools (planning_get_step, planning_archive), Turn-0 Model Halt, Auto-Companion Scope, Deterministic Blueprint Verifier, Zero-Nit P0/P1/P2 Gate, Wave Queue/Ledger, Adaptive 96KB Routing, Shift-Left Engine, Bounded planning_amend_step (<=3/+3), ANIR-Plan v4.1/v4.2/v5.0 & Quick-Fix Fast-Path',
+    description: 'Flat 8-File SQLite plans.db v5 (file_hash_cache, plan_archives, module_invariants, ui_baselines) & ANIR-ISA v5.0 Plan VM, 13 Tools (planning_get_step, planning_archive), Turn-0 Model Halt, Auto-Companion Scope, Deterministic Blueprint Verifier, Zero-Nit P0/P1/P2 Gate, Wave Queue/Ledger, Adaptive 96KB Routing, Shift-Left Engine, Bounded planning_amend_step (<=3/+3), ANIR-Plan v4.1/v4.2/v5.0 & Quick-Fix Fast-Path',
     serverFile: 'server.js',
     toolCount: 13,
     files: ['pg_db.js', 'pg_state.js', 'pg_telemetry.js', 'pg_defects.js', 'pg_verifier.js', 'pg_compiler.js', 'pg_handlers.js', 'server.js', 'verify.js', 'package.json', 'install.js', 'uninstall.js', 'instructions.md', 'README.md', 'NOTICE', 'LICENSE']
@@ -250,7 +250,9 @@ function createTerminalReader() {
 
   try {
     if (!process.stdin.isTTY) {
-      if (IS_WINDOWS) {
+      if (process.env.AGY_FORCE_CONIN !== '1') {
+        inputSource = process.stdin;
+      } else if (IS_WINDOWS) {
         const fd = fs.openSync('CONIN$', 'r+');
         inputSource = new fs.ReadStream(null, { fd });
         closeFd = fd;

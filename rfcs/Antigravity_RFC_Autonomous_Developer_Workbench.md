@@ -1,6 +1,6 @@
 # RFC-001: Autonomous Developer Workbench & Toolchain Lifecycle Studio (`workbench-guard`)
 **Document Identifier**: `RFC-AGY-2026-WORKBENCH-GUARD`  
-**Version**: `1.11.0`  
+**Version**: `1.12.0`  
 **Author**: Tom Zafred  
 **Originating Research Sponsor**: Biomed Systems Limited (UK)  
 **Status**: Implemented & Operational  
@@ -16,9 +16,9 @@ This component is part of the **Google Antigravity Enterprise Architecture Fleet
 | Component | Focus / Architecture | Version | Standalone Gist | Turnkey 1-Line Remote Bootstrap |
 | :--- | :--- | :---: | :---: | :--- |
 | **Universal Fleet Suite** | Full Fleet Orchestrator (`/agyfleet`) | `v2.5.0` | [`e8529ed3`](https://gist.github.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d/raw/install.js \| node` |
-| **RFC-001: workbench-guard** | Fast Toolchain, Diff-Scoped Gate & Multi-Wave XPLAN Audit | `v1.11.0` | [`770b1de8`](https://gist.github.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7/raw/install.js \| node` |
-| **RFC-002: session-guard** | Live Token Context Watchdog, SEP-1865 Cockpit Plans & Archives, Wave Handoff & SQLite WAL Bridge | `v2.10.0` | [`fd61ce85`](https://gist.github.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6/raw/install.js \| node` |
-| **RFC-003: planning-guard** | Flat 8-File SQLite `plans.db` v4 (`file_hash_cache`), ANIR-ISA v5.0 Plan VM, Named Archives, Invariants, UI Baselines & 13 Tools | `v5.1.0` | [`8b9baeb3`](https://gist.github.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e/raw/install.js \| node` |
+| **RFC-001: workbench-guard** | Fast Toolchain, Diff-Scoped Gate & Multi-Wave XPLAN Audit | `v1.12.0` | [`770b1de8`](https://gist.github.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7/raw/install.js \| node` |
+| **RFC-002: session-guard** | Live Token Context Watchdog, SEP-1865 Cockpit Plans & Archives, Wave Handoff & SQLite WAL Bridge | `v2.10.1` | [`fd61ce85`](https://gist.github.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6/raw/install.js \| node` |
+| **RFC-003: planning-guard** | Flat 8-File SQLite `plans.db` v5 (`file_hash_cache`), ANIR-ISA v5.0 Plan VM, Named Archives, Invariants, UI Baselines & 13 Tools | `v5.3.0` | [`8b9baeb3`](https://gist.github.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e/raw/install.js \| node` |
 | **RFC-004: governance-guard** | 3-Tier Enterprise ANIR Rule Engine | `v1.8.0` | [`7be8e3ef`](https://gist.github.com/Tom-Zafred/7be8e3efcf9b76d27945eaa3dc44ae49) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/7be8e3efcf9b76d27945eaa3dc44ae49/raw/install.js \| node` |
 
 ---
@@ -35,7 +35,7 @@ Autonomous coding agents frequently suffer from latency bottlenecks, fragile ext
 * **Token Saturation**: Reading 5,000-line monolithic files consumes up to 80% of an agent's available context window just to inspect or edit one function.
 * **Line-Drift & Edit Failures**: Modifying large files via standard multi-line string matching frequently fails due to line drift or whitespace mismatches.
 
-Operating as a **deterministic control plane wrapping a probabilistic LLM**, `workbench-guard` `v1.11.0` provides a hardened high-throughput Codebase Studio (27 tools total, zero external dependencies) combining heuristic/structural signature extraction (AST-lite), surgical symbol replacement, cross-file impact analysis, duplicate detection, compiler gating, diff-scoped pre-commit hygiene (`diff_only: true` on tracked SVN/Git `M` files), BOM/CRLF-preserving asset minification (`preserve_bom`, `eol`), terse 2-line `compact_pass` test receipts, 1-call deterministic cumulative multi-wave post-sprint diff auditing (`workbench_xplan_audit` with `all_waves: true`, `wave_manifests_dir`, `CREATE` verb normalisation, full-file Markdown `.md` U+2014 em-dash and `SINGLE_BOM` hygiene across BOM and non-BOM repos while keeping `.md` exempt from `MISSING_BOM`, and unversioned 0-byte / shell-redirection root debris detection), air-gapped 3-Zoom `node:sqlite` FTS5 knowledge retrieval, bounded `<=15` closed-DB protobuf telemetry auditing (`node:sqlite` 0-byte WAL/SHM guard + memoisation), Doctor `last_ls_exit_tail.log` + 7-day `LS Crashes (exit code 2)` + `Last Scheduled Purge` + `.old.*.tmp` plugin lock healing, zero-archive direct storage purge (`purge`, `delete_cold_archive`, `include_brain` with NTFS deep-mtime & active-DB guard, `annotations.last_user_view_time` active-tab guard, orphan companion sweep, `exclude_ids`, rotating 100-entry `prune.log`, `--notify` Windows Action Centre toasts, and headless `--prune-conversations` / `--schedule-prune` / `--unschedule-prune` CLI), Windows `v2.33.0` dual plugin shield (`config/plugins` + `builtin/plugins`), loopback-guarded `RefreshMcpServers`, compact `alwaysLoad` schemas, and pre-commit hygiene.
+Operating as a **deterministic control plane wrapping a probabilistic LLM**, `workbench-guard` `v1.12.0` provides a hardened high-throughput Codebase Studio (27 tools total, zero external dependencies) combining heuristic/structural signature extraction (AST-lite), surgical symbol replacement, cross-file impact analysis, duplicate detection, compiler gating, diff-scoped pre-commit hygiene (`diff_only: true` on tracked SVN/Git `M` files), read-only SQLite `plans.db` WAL manifest and receipt hydration (`readSprintManifestFromPlansDb`, `listWaveManifestsFromPlansDb`, fresher SQLite precedence over stale legacy JSON with zero WAL side effects), BOM/CRLF-preserving asset minification (`preserve_bom`, `eol`), terse 2-line `compact_pass` test receipts, 1-call deterministic cumulative multi-wave post-sprint diff auditing (`workbench_xplan_audit` with `all_waves: true`, `wave_manifests_dir`, `CREATE` verb normalisation, full-file Markdown `.md` U+2014 em-dash and `SINGLE_BOM` hygiene across BOM and non-BOM repos while keeping `.md` exempt from `MISSING_BOM`, and unversioned 0-byte / shell-redirection root debris detection), air-gapped 3-Zoom `node:sqlite` FTS5 knowledge retrieval, bounded `<=15` closed-DB protobuf telemetry auditing (`node:sqlite` 0-byte WAL/SHM guard + memoisation), Doctor `last_ls_exit_tail.log` + 7-day `LS Crashes (exit code 2)` + `Last Scheduled Purge` + `.old.*.tmp` plugin lock healing, zero-archive direct storage purge (`purge`, `delete_cold_archive`, `include_brain` with NTFS deep-mtime & active-DB guard, `annotations.last_user_view_time` active-tab guard, orphan companion sweep, `exclude_ids`, rotating 100-entry `prune.log`, `--notify` Windows Action Centre toasts, and headless `--prune-conversations` / `--schedule-prune` / `--unschedule-prune` CLI), Windows `v2.33.0` dual plugin shield (`config/plugins` + `builtin/plugins`), loopback-guarded `RefreshMcpServers`, compact `alwaysLoad` schemas, and pre-commit hygiene.
 
 ### Threat Model & Security Boundaries
 
@@ -59,7 +59,7 @@ Operating as a **deterministic control plane wrapping a probabilistic LLM**, `wo
                                      JSON-RPC 2.0 (stdio)
                                                  v
 +----------------------------------------------------------------------------------------------------+
-|                      workbench-guard v1.11.0 (Autonomous Codebase Studio - 27 Tools)               |
+|                      workbench-guard v1.12.0 (Autonomous Codebase Studio - 27 Tools)               |
 |                                                                                                    |
 |  [CODEBASE STUDIO ENGINES]                     [HIGH-THROUGHPUT SEARCH ENGINE]                     |
 |  * workbench_extract_signatures (L...-L...)    * workbench_fast_search (Sub-0.5ms LRU Cache)       |
@@ -90,7 +90,7 @@ Operating as a **deterministic control plane wrapping a probabilistic LLM**, `wo
 
 ---
 
-## 3. Tool Specifications (v1.11.0 · 27 Tools)
+## 3. Tool Specifications (v1.12.0 · 27 Tools)
 
 | Tool Name | Parameters | Target Engine | Performance Profile & Resilience |
 | :--- | :--- | :--- | :--- |
@@ -166,7 +166,7 @@ In autonomous coding systems, agents frequently succumb to "epistemic drift"--fa
 4. **Anti-Washout Guard & `SYNTAX_ONLY` Status**: Syntax-only commands (e.g. `node -c`, `py_compile`) emit `SYNTAX_ONLY` receipts with 0 assertions and are forbidden from overwriting prior `VERIFIED_FAIL` or `PARTIAL` receipts.
 5. **Anti-Vacuous Trap**: Commands such as `exit 0` or `echo ok` are intercepted as trivial spoofs (`VACUOUS_TEST_RUN_DETECTED`).
 6. **Workstation Parity Gate (Pillar 6)**: Before commits are permitted, `workbench_verify_pre_commit_gate` asserts that live MCP server binaries match repository source files byte-for-byte and verifies an authentic passing receipt.
-7. **Cumulative Multi-Wave XPLAN Audit (`v1.10.0-v1.11.0`)**: When `all_waves: true` is passed to `workbench_xplan_audit`, `mutated_files` across all archived `wave-*.json` manifests in `wave_manifests_dir` (default `~/.gemini/antigravity/planning-guard/manifests/waves/<sha256(wsRoot).slice(0,16)>`) are merged so earlier-wave regressions are caught automatically with `WAVES=<n>` emitted in the ANIR packet, `CREATE` directives normalised alongside `EDIT|WRITE|DELETE` in `PLAN_PARITY`, full-file Markdown `.md` U+2014 em-dash and `SINGLE_BOM` hygiene verified across BOM and non-BOM repos (while keeping `.md` exempt from `MISSING_BOM`), and unversioned 0-byte or shell-redirection root debris files rejected before commit.
+7. **Cumulative Multi-Wave XPLAN Audit & Read-Only SQLite WAL Hydration (`v1.10.0-v1.12.0`)**: When `all_waves: true` is passed to `workbench_xplan_audit`, `mutated_files` across all archived `wave-*.json` manifests and `plans.db` `wave_manifests` rows (with fresher SQLite rows superseding stale default-dir JSON while explicit disk `wave_manifests_dir` paths keep JSON precedence) are merged so earlier-wave regressions are caught automatically with `WAVES=<n>` emitted in the ANIR packet; explicit `sqlite://sprint_manifests[/<wsHash>]` and `sqlite://wave_manifests[/<wsHash>]` URIs emitted by `planning-guard` resolve read-only against `plans.db` with zero WAL mutation (emitting `MANIFEST_NOT_FOUND(<hash>)` when an explicit sprint manifest row is absent and skipping disk `waveDir` scanning for `sqlite://wave_manifests` URIs), `CREATE` directives are normalised alongside `EDIT|WRITE|DELETE` in `PLAN_PARITY`, full-file Markdown `.md` U+2014 em-dash and `SINGLE_BOM` hygiene are verified across BOM and non-BOM repos (while keeping `.md` exempt from `MISSING_BOM`), and unversioned 0-byte or shell-redirection root debris files are rejected before commit.
 
 ---
 
@@ -181,7 +181,7 @@ In autonomous coding systems, agents frequently succumb to "epistemic drift"--fa
 
 ### 6.1 Peer Engineering Acknowledgements & Architectural Citations
 
-The architectural design of `workbench-guard` v1.6.0 through v1.11.0 directly incorporates the operational insights, failure analyses, and synthetic scar cataloguing conducted by **Randal L. Schwartz** ([`@RandalSchwartz`](https://github.com/RandalSchwartz) / [Google AI Developer Forum](https://discuss.ai.google.dev/u/randalschwartz)):
+The architectural design of `workbench-guard` v1.6.0 through v1.12.0 directly incorporates the operational insights, failure analyses, and synthetic scar cataloguing conducted by **Randal L. Schwartz** ([`@RandalSchwartz`](https://github.com/RandalSchwartz) / [Google AI Developer Forum](https://discuss.ai.google.dev/u/randalschwartz)):
 
 1. **Pre-Commit Hook Hygiene & Anti-Bypass Sentinel (`SCAR-GIT-01`)**:
    - *Originating Source*: Randal L. Schwartz, *Local Git Hook Hygiene & Clean PR Boundaries* ([DEV.to series/44156 Part 3.6](https://dev.to/gde/stuart-feldman-was-right-in-1976-why-your-ai-agent-needs-a-makefile-not-a-20-step-prompt-5bn2), `05_local_git_hook_hygiene.md`).

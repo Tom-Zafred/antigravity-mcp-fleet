@@ -1,6 +1,6 @@
 {
   "name": "workbench-guard",
-  "version": "1.11.0",
+  "version": "1.12.0",
   "description": "Autonomous Developer Workbench, Diff-Scoped Pre-Commit Gate, BOM/CRLF Asset Minimiser, Terse Test Receipts & Full-File Markdown Em-Dash/BOM XPLAN Audit MCP Server",
   "main": "server.js",
   "scripts": {

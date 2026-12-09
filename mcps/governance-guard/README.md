@@ -18,9 +18,9 @@ This component is part of the **Google Antigravity Enterprise Architecture Fleet
 | Component | Focus / Architecture | Version | Standalone Gist | Turnkey 1-Line Remote Bootstrap |
 | :--- | :--- | :---: | :---: | :--- |
 | **Universal Fleet Suite** | Full Fleet Orchestrator (`/agyfleet`) | `v2.5.0` | [`e8529ed3`](https://gist.github.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d/raw/install.js \| node` |
-| **RFC-001: workbench-guard** | Fast Toolchain, Diff-Scoped Gate & Multi-Wave XPLAN Audit | `v1.11.0` | [`770b1de8`](https://gist.github.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7/raw/install.js \| node` |
-| **RFC-002: session-guard** | Live Token Context Watchdog, SEP-1865 Cockpit, Wave Handoff & SQLite WAL Reader | `v2.10.0` | [`fd61ce85`](https://gist.github.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6/raw/install.js \| node` |
-| **RFC-003: planning-guard** | Flat 8-File SQLite `plans.db` v4 (`file_hash_cache`), ANIR-ISA v5.0 Plan VM, Named Archives, Invariants, UI Baselines & 13 Tools | `v5.1.0` | [`8b9baeb3`](https://gist.github.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e/raw/install.js \| node` |
+| **RFC-001: workbench-guard** | Fast Toolchain, Diff-Scoped Gate & Multi-Wave XPLAN Audit | `v1.12.0` | [`770b1de8`](https://gist.github.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7/raw/install.js \| node` |
+| **RFC-002: session-guard** | Live Token Context Watchdog, SEP-1865 Cockpit, Wave Handoff & SQLite WAL Reader | `v2.10.1` | [`fd61ce85`](https://gist.github.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6/raw/install.js \| node` |
+| **RFC-003: planning-guard** | Flat 8-File SQLite `plans.db` v5 (`file_hash_cache`), ANIR-ISA v5.0 Plan VM, Named Archives, Invariants, UI Baselines & 13 Tools | `v5.3.0` | [`8b9baeb3`](https://gist.github.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e/raw/install.js \| node` |
 | **RFC-004: governance-guard** | 3-Tier Enterprise ANIR Rule Engine | `v1.8.0` | [`7be8e3ef`](https://gist.github.com/Tom-Zafred/7be8e3efcf9b76d27945eaa3dc44ae49) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/7be8e3efcf9b76d27945eaa3dc44ae49/raw/install.js \| node` |
 
 ---
@@ -739,9 +739,9 @@ Codified globally under `[TEST: BE_STRUCTURED_AS_HIGH-CONTRAST_TABULAR_SCORECARD
 - **Clean Stdio-EOF Named-Pipe Release (`v1.7.1`)**: Tracks active IPC client sockets, supports `GOVERNANCE_GUARD_IPC_PIPE` override, and triggers `cleanupIpcServer()` + `cleanServerPid()` + `process.exit(0)` on `rl.on('close')`, preventing Windows named-pipe zombie processes across Language Server restarts.
 - **Loopback-Guarded `RefreshMcpServers` & `1:1` Bundle Parity**: Enforces strict loopback regex verification + timeout `req.destroy()` socket hardening in `install.js` and maintains exact byte-for-byte SHA-256 parity between `mcps/governance-guard/` and `bundle/`.
 
-#### Step 30: Pure-Google Neon/Hydrogen Model Sentry & RFC-003 `v3.3.0` ANIR Compilation (`v1.8.0`)
+#### Step 30: Pure-Google Neon/Hydrogen Model Sentry & RFC-003 `v5.3.0` ANIR Compilation (`v1.8.0`)
 - **Pure-Google 3-Tier Compliance (`auditModelCompliance`)**: Validates transcripts strictly against active **Gemini 4 Neon (`High` / `XHigh`)** planning and **Gemini 4 Neon (`High`) + Hydrogen (`High` / `XHigh`)** execution dropdowns (`N4H`/`N4X` on Stage 1; `H4H`/`H4X` and targeted `NEON_HIGH` steps on Stage 2), rejecting retired `Carbon`, `Claude Opus`, `Claude Sonnet`, `Flash`, `Argon`, `Pro`, `Ultra`, and `(Low)`/`(Medium)` selections via `BLOCKED_BY_RETIRED_OR_WEAK_MODEL`.
-- **`RFC-003 v3.3.0` ANIR Invariant Compression**: Updates `compressPlanningGuardInvariants()` to emit `[PLAN: CPLAN_AUTHOR_GEMINI_4_NEON_HIGH_OR_OPTIN_NEON_XHIGH...]` and `[EXEC: THREE_TIER_ROUTER (NEON_HIGH | HYDROGEN_XHIGH | HYDROGEN_HIGH)...]` bytecode with zero legacy vendor references, alongside refreshed `/gov` CLI telemetry banners.
+- **`RFC-003 v5.3.0` ANIR Invariant Compression**: Updates `compressPlanningGuardInvariants()` to emit `[PLAN: CPLAN_AUTHOR_GEMINI_4_NEON_HIGH_OR_OPTIN_NEON_XHIGH...]` and `[EXEC: THREE_TIER_ROUTER (NEON_HIGH | HYDROGEN_XHIGH | HYDROGEN_HIGH)...]` bytecode with zero legacy vendor references, alongside refreshed `/gov` CLI telemetry banners.
 
 ---
 

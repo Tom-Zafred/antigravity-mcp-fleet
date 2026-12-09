@@ -232,9 +232,38 @@ function getOptionalRootReadmePaths() {
   return present;
 }
 
+function assertGeminiSchemaCompliance(node, ctxPath) {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    node.forEach((el, idx) => assertGeminiSchemaCompliance(el, `${ctxPath}[${idx}]`));
+    return;
+  }
+  if (node.type === 'array') {
+    assert.ok(
+      node.items && typeof node.items === 'object' && !Array.isArray(node.items),
+      `Gemini-API schema violation at ${ctxPath}: type:'array' must define an explicit object items schema`
+    );
+    assertGeminiSchemaCompliance(node.items, `${ctxPath}.items`);
+  }
+  if (node.properties && typeof node.properties === 'object') {
+    for (const [propName, propSchema] of Object.entries(node.properties)) {
+      assertGeminiSchemaCompliance(propSchema, `${ctxPath}.properties.${propName}`);
+    }
+  }
+  if (node.additionalProperties && typeof node.additionalProperties === 'object') {
+    assertGeminiSchemaCompliance(node.additionalProperties, `${ctxPath}.additionalProperties`);
+  }
+  for (const key of ['anyOf', 'oneOf', 'allOf']) {
+    if (Array.isArray(node[key])) {
+      assertGeminiSchemaCompliance(node[key], `${ctxPath}.${key}`);
+    }
+  }
+}
+
 function gate1LiveToolCountsVsDocs() {
   let totalTools = 0;
   let coreCount = 0;
+  let schemaToolsChecked = 0;
   for (const spec of SERVER_SPECS) {
     const serverFull = path.join(ROOT_DIR, spec.serverRel);
     const tools = queryToolsViaStdio(serverFull);
@@ -243,6 +272,10 @@ function gate1LiveToolCountsVsDocs() {
       spec.expectedTools,
       `${spec.name} live stdio tools/list returned ${tools.length}, expected ${spec.expectedTools}`
     );
+    for (const tool of tools) {
+      assertGeminiSchemaCompliance(tool.inputSchema, `${spec.name}.${tool.name}.inputSchema`);
+      schemaToolsChecked++;
+    }
     totalTools += tools.length;
 
     if (typeof spec.coreExpectedTools === 'number') {
@@ -252,6 +285,9 @@ function gate1LiveToolCountsVsDocs() {
         spec.coreExpectedTools,
         `${spec.name} --profile=core returned ${coreTools.length}, expected ${spec.coreExpectedTools}`
       );
+      for (const tool of coreTools) {
+        assertGeminiSchemaCompliance(tool.inputSchema, `${spec.name}(core).${tool.name}.inputSchema`);
+      }
       coreCount = coreTools.length;
     }
 
@@ -277,7 +313,7 @@ function gate1LiveToolCountsVsDocs() {
       );
     }
   }
-  return `69 live stdio tools (27/7/13/22) + workbench-guard --profile=core (${coreCount} tools) verified`;
+  return `69 live stdio tools (27/7/13/22), workbench-guard --profile=core (${coreCount} tools), and ${schemaToolsChecked}/69 Gemini-API array-items schemas verified`;
 }
 
 function gate2ZeroEvalCalls() {
@@ -446,6 +482,87 @@ function gate9CiWorkflowMatrixCheck() {
   return `3-OS CI workflow matrix verified (${present.join(', ')})`;
 }
 
+function gate10NonTtyConinGuardParity() {
+  const requiredGuardedFiles = [
+    'mcps/workbench-guard/install.js',
+    'mcps/workbench-guard/uninstall.js',
+    'mcps/session-guard/install.js',
+    'mcps/session-guard/uninstall.js',
+    'mcps/planning-guard/install.js',
+    'mcps/planning-guard/uninstall.js',
+    'mcps/governance-guard/install.js',
+    'mcps/governance-guard/uninstall.js',
+    'mcps/governance-guard/cli.js',
+    'mcps/governance-guard/governance-engine.js',
+    'bundle/install.js',
+    'bundle/uninstall.js'
+  ];
+
+  for (const rel of requiredGuardedFiles) {
+    const full = path.join(ROOT_DIR, rel);
+    assert.ok(fs.existsSync(full), `Missing expected CONIN$/tty target script: ${rel}`);
+    const src = fs.readFileSync(full, 'utf8');
+    assert.ok(
+      src.includes("process.env.AGY_FORCE_CONIN !== '1'"),
+      `${rel} must guard non-TTY console fallback with process.env.AGY_FORCE_CONIN !== '1'`
+    );
+  }
+
+  const scanRoots = [
+    path.join(ROOT_DIR, 'mcps'),
+    path.join(ROOT_DIR, 'bundle'),
+    path.join(ROOT_DIR, 'scripts')
+  ];
+  const unguarded = [];
+  let guardedSites = 0;
+
+  for (const root of scanRoots) {
+    for (const filePath of walkJsFiles(root)) {
+      const rel = path.relative(ROOT_DIR, filePath).replace(/\\/g, '/');
+      const base = path.basename(filePath);
+      if (base === 'verify.js' || rel === 'scripts/verify_public_fleet.js') continue;
+      const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const trimmed = line.trim();
+        if (trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) continue;
+        if (line.includes('CONIN$') || line.includes('/dev/tty')) {
+          let foundGuard = false;
+          const windowStart = Math.max(0, i - 16);
+          for (let j = i; j >= windowStart; j--) {
+            if (lines[j].includes('AGY_FORCE_CONIN')) {
+              foundGuard = true;
+              break;
+            }
+            if (j < i && /^(?:async\s+)?function\b/.test(lines[j])) {
+              break;
+            }
+          }
+          if (!foundGuard) {
+            unguarded.push(`${rel}:${i + 1}`);
+          } else {
+            guardedSites++;
+          }
+        }
+      }
+    }
+  }
+
+  assert.strictEqual(
+    unguarded.length,
+    0,
+    `Found unguarded non-TTY CONIN$/dev/tty reference(s): ${unguarded.join(', ')}`
+  );
+
+  const bundleUninstallSrc = fs.readFileSync(path.join(ROOT_DIR, 'bundle/uninstall.js'), 'utf8');
+  assert.ok(
+    bundleUninstallSrc.includes('terminal: Boolean(inputSource.isTTY)') || bundleUninstallSrc.includes('terminal: inputSource.isTTY'),
+    'bundle/uninstall.js createTerminalReader must not hardcode terminal: true on non-TTY stdin'
+  );
+
+  return `${requiredGuardedFiles.length}/${requiredGuardedFiles.length} fleet/bundle files and ${guardedSites} console device site(s) guarded by AGY_FORCE_CONIN`;
+}
+
 function runPublicFleetVerification() {
   const gates = [
     ['Gate 1 (Live MCP Tool Counts & Core Profile)', gate1LiveToolCountsVsDocs],
@@ -456,7 +573,8 @@ function runPublicFleetVerification() {
     ['Gate 6 (Fixture Ephemeral CSPRNG Secret Hygiene)', gate6FixtureSecretHygiene],
     ['Gate 7 (4/4 Checksums & 1-Byte Tamper Rejection)', gate7StandaloneChecksumsAndTamperRejection],
     ['Gate 8 (Exact 112 Planning-Guard Exports)', gate8PlanningGuardExact112Exports],
-    ['Gate 9 (3-OS CI Workflow Matrix)', gate9CiWorkflowMatrixCheck]
+    ['Gate 9 (3-OS CI Workflow Matrix)', gate9CiWorkflowMatrixCheck],
+    ['Gate 10 (Non-TTY CONIN$ Guard Parity)', gate10NonTtyConinGuardParity]
   ];
 
   console.log('================================================================');
@@ -491,5 +609,6 @@ module.exports = {
   gate7StandaloneChecksumsAndTamperRejection,
   gate8PlanningGuardExact112Exports,
   gate8PlanningGuardExact103Exports,
-  gate9CiWorkflowMatrixCheck
+  gate9CiWorkflowMatrixCheck,
+  gate10NonTtyConinGuardParity
 };

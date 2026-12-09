@@ -27,7 +27,7 @@ const readline = require("readline");
 const crypto = require("crypto");
 const { pathToFileURL } = require("url");
 
-const SERVER_VERSION = "2.10.0";
+const SERVER_VERSION = "2.10.1";
 const PARENT_PID_AT_BOOT = process.ppid;
 const HOST_MEMORY_TTL_MS = 60000;
 const HEAVY_CONTEXT_MIGRATE_BYTES = 160 * 1024;
@@ -668,8 +668,9 @@ function harvestWorkspaceConstraints(wsPath) {
     if (parentDir && parentDir !== wsPath) {
       candidates.push(path.join(parentDir, "AGENTS.md"));
     }
+  } else {
+    candidates.push(path.join(process.cwd(), "AGENTS.md"));
   }
-  candidates.push(path.join(process.cwd(), "AGENTS.md"));
   if (USER_HOME) {
     candidates.push(path.join(USER_HOME, ".gemini", "GEMINI.md"));
   }
@@ -677,8 +678,9 @@ function harvestWorkspaceConstraints(wsPath) {
   for (const cPath of candidates) {
     if (fs.existsSync(cPath)) {
       try {
-        const text = fs.readFileSync(cPath, "utf8");
-        const matches = text.match(/!([A-Z0-9_-]{3,35})/g);
+        const rawText = fs.readFileSync(cPath, "utf8");
+        const text = rawText.replace(/<!--\s*BEGIN_PLANNING_GUARD_INVARIANTS\s*-->[\s\S]*?<!--\s*END_PLANNING_GUARD_INVARIANTS\s*-->/gi, "");
+        const matches = text.match(/!([A-Z0-9_-]{3,80})/g);
         if (matches) {
           for (const m of matches) {
             constraints.add(m.toUpperCase());
@@ -688,7 +690,7 @@ function harvestWorkspaceConstraints(wsPath) {
         const directiveMatches = text.match(/\b(?:NEVER|PROHIBIT)_[A-Z0-9_]+\b/g);
         if (directiveMatches) {
           for (const dm of directiveMatches) {
-            const token = `!${dm.toUpperCase()}`.slice(0, 35);
+            const token = `!${dm.toUpperCase()}`.slice(0, 80);
             constraints.add(token);
           }
         }
@@ -1009,6 +1011,95 @@ function parseTasklistCsvMemory(csvStdout, imageName) {
   return { count, bytes: totalBytes };
 }
 
+function buildHostMemorySnapshot(ideBytes, ideCount, lspBytes, lspCount, nowTs = Date.now()) {
+  const totalBytes = ideBytes + lspBytes;
+
+  let lspStatus = "Healthy";
+  if (lspBytes >= 2.5 * 1024 * 1024 * 1024) lspStatus = "CRITICAL_HEAP";
+  else if (lspBytes >= 1.5 * 1024 * 1024 * 1024) lspStatus = "WARN_ELEVATED";
+
+  let ideStatus = "Healthy";
+  if (ideBytes >= 3.0 * 1024 * 1024 * 1024) ideStatus = "CRITICAL_HEAP";
+  else if (ideBytes >= 2.0 * 1024 * 1024 * 1024) ideStatus = "WARN_ELEVATED";
+
+  let combinedStatus = "Healthy";
+  if (totalBytes >= 3.5 * 1024 * 1024 * 1024 || lspStatus === "CRITICAL_HEAP" || ideStatus === "CRITICAL_HEAP") combinedStatus = "CRITICAL_HEAP";
+  else if (totalBytes >= 2.5 * 1024 * 1024 * 1024 || lspStatus === "WARN_ELEVATED" || ideStatus === "WARN_ELEVATED") combinedStatus = "WARN_ELEVATED";
+
+  return {
+    ideBytes,
+    ideFormatted: formatBytes(ideBytes),
+    ideCount,
+    ideStatus,
+    lspBytes,
+    lspFormatted: formatBytes(lspBytes),
+    lspCount,
+    lspStatus,
+    totalBytes,
+    totalFormatted: formatBytes(totalBytes),
+    rssBytes: totalBytes,
+    rssFormatted: formatBytes(totalBytes),
+    status: lspStatus,
+    combinedStatus,
+    isTier1: (combinedStatus === "WARN_ELEVATED"),
+    isTier2: (combinedStatus === "CRITICAL_HEAP"),
+    timestamp: nowTs
+  };
+}
+
+function parsePosixPsMemory(psStdout) {
+  let ideBytes = 0;
+  let ideCount = 0;
+  let lspBytes = 0;
+  let lspCount = 0;
+  for (const line of String(psStdout || "").trim().split(/\r?\n/).filter(Boolean)) {
+    const match = line.trim().match(/^(\d+)\s+(.+)$/);
+    if (!match) continue;
+    const kb = parseInt(match[1], 10);
+    if (isNaN(kb)) continue;
+    const comm = match[2].toLowerCase();
+    if (comm.includes("antigravity") || comm.includes("electron")) {
+      ideBytes += kb * 1024;
+      ideCount++;
+    } else if (comm.includes("language_server")) {
+      lspBytes += kb * 1024;
+      lspCount++;
+    }
+  }
+  return { ideBytes, ideCount, lspBytes, lspCount };
+}
+
+function refreshHostProcessMemorySync() {
+  try {
+    if (process.platform === "win32") {
+      const res = spawnSync("tasklist", ["/FI", "SESSIONNAME ne Services", "/FO", "CSV", "/NH"], {
+        encoding: "utf8",
+        timeout: 2500,
+        windowsHide: true
+      });
+      if (!res.error && res.stdout) {
+        const ideParsed = parseTasklistCsvMemory(res.stdout, WIN32_IDE_IMAGES);
+        const lspParsed = parseTasklistCsvMemory(res.stdout, WIN32_LSP_IMAGES);
+        cachedProcessMemory = buildHostMemorySnapshot(ideParsed.bytes, ideParsed.count, lspParsed.bytes, lspParsed.count);
+        return;
+      }
+    } else {
+      const res = spawnSync("ps", ["-A", "-o", "rss,comm"], {
+        encoding: "utf8",
+        timeout: 2500
+      });
+      if (!res.error && res.stdout) {
+        const parsed = parsePosixPsMemory(res.stdout);
+        cachedProcessMemory = buildHostMemorySnapshot(parsed.ideBytes, parsed.ideCount, parsed.lspBytes, parsed.lspCount);
+        return;
+      }
+    }
+  } catch (memErr) {
+    void memErr;
+  }
+  cachedProcessMemory.timestamp = Date.now();
+}
+
 function refreshHostProcessMemoryAsync() {
   const now = Date.now();
   if (memoryRefreshInProgress || (now - cachedProcessMemory.timestamp < HOST_MEMORY_TTL_MS)) return;
@@ -1031,39 +1122,7 @@ function refreshHostProcessMemoryAsync() {
       const ideCount = ideList.reduce((acc, r) => acc + r.count, 0);
       const lspBytes = lspList.reduce((acc, r) => acc + r.bytes, 0);
       const lspCount = lspList.reduce((acc, r) => acc + r.count, 0);
-      const totalBytes = ideBytes + lspBytes;
-
-      let lspStatus = "Healthy";
-      if (lspBytes >= 2.5 * 1024 * 1024 * 1024) lspStatus = "CRITICAL_HEAP";
-      else if (lspBytes >= 1.5 * 1024 * 1024 * 1024) lspStatus = "WARN_ELEVATED";
-
-      let ideStatus = "Healthy";
-      if (ideBytes >= 3.0 * 1024 * 1024 * 1024) ideStatus = "CRITICAL_HEAP";
-      else if (ideBytes >= 2.0 * 1024 * 1024 * 1024) ideStatus = "WARN_ELEVATED";
-
-      let combinedStatus = "Healthy";
-      if (totalBytes >= 3.5 * 1024 * 1024 * 1024 || lspStatus === "CRITICAL_HEAP" || ideStatus === "CRITICAL_HEAP") combinedStatus = "CRITICAL_HEAP";
-      else if (totalBytes >= 2.5 * 1024 * 1024 * 1024 || lspStatus === "WARN_ELEVATED" || ideStatus === "WARN_ELEVATED") combinedStatus = "WARN_ELEVATED";
-
-      cachedProcessMemory = {
-        ideBytes,
-        ideFormatted: formatBytes(ideBytes),
-        ideCount,
-        ideStatus,
-        lspBytes,
-        lspFormatted: formatBytes(lspBytes),
-        lspCount,
-        lspStatus,
-        totalBytes,
-        totalFormatted: formatBytes(totalBytes),
-        rssBytes: totalBytes,
-        rssFormatted: formatBytes(totalBytes),
-        status: lspStatus,
-        combinedStatus,
-        isTier1: (combinedStatus === "WARN_ELEVATED"),
-        isTier2: (combinedStatus === "CRITICAL_HEAP"),
-        timestamp: Date.now()
-      };
+      cachedProcessMemory = buildHostMemorySnapshot(ideBytes, ideCount, lspBytes, lspCount);
       try { reapOrphanedSidecarsAsync().catch(() => {}); } catch (_) {}
     }).catch(() => {
       memoryRefreshInProgress = false;
@@ -1074,58 +1133,8 @@ function refreshHostProcessMemoryAsync() {
       memoryRefreshInProgress = false;
       if (!err && stdout) {
         try {
-          let ideBytes = 0;
-          let ideCount = 0;
-          let lspBytes = 0;
-          let lspCount = 0;
-          const lines = stdout.trim().split(/\r?\n/).filter(Boolean);
-          for (const line of lines) {
-            const match = line.trim().match(/^(\d+)\s+(.+)$/);
-            if (!match) continue;
-            const kb = parseInt(match[1], 10);
-            if (isNaN(kb)) continue;
-            const comm = match[2].toLowerCase();
-            if (comm.includes("antigravity") || comm.includes("electron")) {
-              ideBytes += kb * 1024;
-              ideCount++;
-            } else if (comm.includes("language_server")) {
-              lspBytes += kb * 1024;
-              lspCount++;
-            }
-          }
-          const totalBytes = ideBytes + lspBytes;
-
-          let lspStatus = "Healthy";
-          if (lspBytes >= 2.5 * 1024 * 1024 * 1024) lspStatus = "CRITICAL_HEAP";
-          else if (lspBytes >= 1.5 * 1024 * 1024 * 1024) lspStatus = "WARN_ELEVATED";
-
-          let ideStatus = "Healthy";
-          if (ideBytes >= 3.0 * 1024 * 1024 * 1024) ideStatus = "CRITICAL_HEAP";
-          else if (ideBytes >= 2.0 * 1024 * 1024 * 1024) ideStatus = "WARN_ELEVATED";
-
-          let combinedStatus = "Healthy";
-          if (totalBytes >= 3.5 * 1024 * 1024 * 1024 || lspStatus === "CRITICAL_HEAP" || ideStatus === "CRITICAL_HEAP") combinedStatus = "CRITICAL_HEAP";
-          else if (totalBytes >= 2.5 * 1024 * 1024 * 1024 || lspStatus === "WARN_ELEVATED" || ideStatus === "WARN_ELEVATED") combinedStatus = "WARN_ELEVATED";
-
-          cachedProcessMemory = {
-            ideBytes,
-            ideFormatted: formatBytes(ideBytes),
-            ideCount,
-            ideStatus,
-            lspBytes,
-            lspFormatted: formatBytes(lspBytes),
-            lspCount,
-            lspStatus,
-            totalBytes,
-            totalFormatted: formatBytes(totalBytes),
-            rssBytes: totalBytes,
-            rssFormatted: formatBytes(totalBytes),
-            status: lspStatus,
-            combinedStatus,
-            isTier1: (combinedStatus === "WARN_ELEVATED"),
-            isTier2: (combinedStatus === "CRITICAL_HEAP"),
-            timestamp: Date.now()
-          };
+          const parsed = parsePosixPsMemory(stdout);
+          cachedProcessMemory = buildHostMemorySnapshot(parsed.ideBytes, parsed.ideCount, parsed.lspBytes, parsed.lspCount);
           return;
         } catch (e) {}
       }
@@ -1136,7 +1145,11 @@ function refreshHostProcessMemoryAsync() {
 
 function getHostProcessMemory(options = {}) {
   if (!options || !options.skipRefresh) {
-    refreshHostProcessMemoryAsync();
+    if (options && options.syncIfCold && cachedProcessMemory.timestamp === 0) {
+      refreshHostProcessMemorySync();
+    } else {
+      refreshHostProcessMemoryAsync();
+    }
   }
   return cachedProcessMemory;
 }
@@ -1357,7 +1370,7 @@ function resolveResumeCandidateFile(args) {
       const primaryCand = readHandoffCandidate(primaryWsPath);
       if (primaryCand && !primaryCand.consumed) {
         const pktHash = primaryCand.packet.workspace_hash || hashWorkspacePath(primaryCand.packet.workspace_path);
-        if (!pktHash || pktHash === wsHash) {
+        if (wsHash ? (pktHash && pktHash === wsHash) : !pktHash) {
           return primaryCand.path;
         }
       }
@@ -1371,7 +1384,7 @@ function resolveResumeCandidateFile(args) {
       const cand = readHandoffCandidate(fp);
       if (!cand) return;
       const pktHash = cand.packet.workspace_hash || hashWorkspacePath(cand.packet.workspace_path);
-      if (!pktHash || pktHash === wsHash) {
+      if (wsHash ? (pktHash && pktHash === wsHash) : !pktHash) {
         candidates.push({ ...cand, isPrimary: Boolean(isPrimary) });
       }
     };
@@ -1431,6 +1444,10 @@ function resolveResumeCandidateFile(args) {
   }
 
   if (!targetFile || !fs.existsSync(targetFile)) {
+    if (args.workspace_path && !args.channel_name) {
+      const wsHash = hashWorkspacePath(args.workspace_path);
+      return wsHash ? path.join(workspacesDir, `${wsHash}.json`) : '';
+    }
     targetFile = latestStateFile;
   }
   return targetFile;
@@ -2122,7 +2139,10 @@ function handleGetHealth(args, callback) {
     // Multi-Dimensional Status evaluation (Decoupled from Turn-1 Host WAL/RSS pressure; v2.3.0 resets post-CHECKPOINT)
     const storage = getConversationStorageStats(transcriptInfo.conversationId);
     const skipProcRefresh = (userTurns <= 1 && formatMode === "anir") || wantResume;
-    const memory = getHostProcessMemory({ skipRefresh: skipProcRefresh });
+    const memory = getHostProcessMemory({
+      skipRefresh: skipProcRefresh,
+      syncIfCold: isCompact && !skipProcRefresh && userTurns > 1
+    });
 
     const isWalTier1 = storage.isWalTier1;
     const isWalTier2 = storage.isWalTier2;
@@ -2137,7 +2157,7 @@ function handleGetHealth(args, callback) {
     );
 
     let status = "HEALTHY";
-    let alertBanner = "✅ HEALTHY: Optimal reasoning capacity. Safe to continue development.";
+    let alertBanner = "\u2705 HEALTHY: Optimal reasoning capacity. Safe to continue development.";
     let actionRecommendation = "Continue normal engineering turns.";
 
     if (userTurns >= tier2Threshold || isCeilReached) {
@@ -2151,15 +2171,15 @@ function handleGetHealth(args, callback) {
       }
       if (contextCompressions > 0) reasons.push(`Context Compression active`);
       if (prefixTruncated) reasons.push(`Prefix Truncated (step ${firstStepIndex})`);
-      alertBanner = `🚨 CRITICAL (Tier 2): ${reasons.join(" | ")}!`;
+      alertBanner = `\u{1F6A8} CRITICAL (Tier 2): ${reasons.join(" | ")}!`;
       actionRecommendation = "Immediate /migrate serialisation recommended to prevent context loss and process crash.";
     } else if (prefixTruncated) {
       status = "PREFIX_TRUNCATED";
-      alertBanner = `⚠️ WARNING: Server Prefix Truncation Detected (Earliest step: ${firstStepIndex}). Earliest governance rules and instructions have been purged from context memory.`;
+      alertBanner = `\u26A0\uFE0F WARNING: Server Prefix Truncation Detected (Earliest step: ${firstStepIndex}). Earliest governance rules and instructions have been purged from context memory.`;
       actionRecommendation = "Executing /migrate is recommended to restore complete governance context.";
     } else if (retiredModel) {
       status = "WARNING_TIER_1";
-      alertBanner = `⚠️ RETIRED / WEAK MODEL SELECTED (${modelInfo.rawLabel}): Switch dropdown immediately to Gemini 4 Neon (High) or Gemini 4 Hydrogen (High/XHigh).`;
+      alertBanner = `\u26A0\uFE0F RETIRED / WEAK MODEL SELECTED (${modelInfo.rawLabel}): Switch dropdown immediately to Gemini 4 Neon (High) or Gemini 4 Hydrogen (High/XHigh).`;
       actionRecommendation = "Switch Model Selection dropdown to Gemini 4 Neon (High) or Gemini 4 Hydrogen (High / XHigh) before continuing.";
     } else if (userTurns >= tier1Threshold || isWarnReached) {
       status = "MILESTONE_REACHED";
@@ -2170,11 +2190,11 @@ function handleGetHealth(args, callback) {
           ? `Token budget ${livePromptTokens}/${econ.ceilTokens} (ETR: ${etr})`
           : `Economic budget ${activeKb}/${econ.ceilKb} KB (ETR: ${etr})`);
       }
-      alertBanner = `⚠️ MILESTONE (Tier 1): ${reasons.join(" | ")}. Optimal hand-off capacity.`;
+      alertBanner = `\u26A0\uFE0F MILESTONE (Tier 1): ${reasons.join(" | ")}. Optimal hand-off capacity.`;
       actionRecommendation = "Consider concluding feature chunk and executing /migrate to preserve clean attention and compact storage.";
     } else if (reanchorRequired) {
       status = "POST_COMPACTION_REANCHOR";
-      alertBanner = `⚠️ COMPACTION CHECKPOINT (step ${latestCheckpointStep}): Re-anchor negative constraints; active context recovered at ${livePromptTokens} tokens.`;
+      alertBanner = `\u26A0\uFE0F COMPACTION CHECKPOINT (step ${latestCheckpointStep}): Re-anchor negative constraints; active context recovered at ${livePromptTokens} tokens.`;
       actionRecommendation = "Call 'session_reanchor_constraints' to restore evaporated negative constraints into working memory.";
     }
 
@@ -2212,13 +2232,13 @@ function handleGetHealth(args, callback) {
     const neonEofRisk = Boolean(modelInfo.tierCode === "N4H" && livePromptTokens >= 120000 && lastTurnOutputTokens >= 4000);
     const highVerbosity = Boolean((modelInfo.tierCode === "N4X" || modelInfo.tierCode === "H4X") && econ.warnOutTokens && totalOutputTokens > econ.warnOutTokens);
     if (shouldMigrateCacheReset && status === "HEALTHY") {
-      alertBanner = "⚠️ KV-CACHE COLLAPSE DETECTED: Prompt cache dropped. Execute /migrate (ACT:MIGRATE_CACHE_RESET) to reset KV cache cleanly.";
+      alertBanner = "\u26A0\uFE0F KV-CACHE COLLAPSE DETECTED: Prompt cache dropped. Execute /migrate (ACT:MIGRATE_CACHE_RESET) to reset KV cache cleanly.";
       actionRecommendation = "Execute /migrate (ACT:MIGRATE_CACHE_RESET) to start a fresh chat with warm prompt caching.";
     } else if (apiEofStorm && status === "HEALTHY") {
-      alertBanner = `⚠️ API EOF STORM DETECTED (${eofStreak} streak / ${eofErrorCount} total): Split edits to <=2/turn, switch to Hydrogen, or execute /migrate (ACT:MIGRATE_EOF).`;
+      alertBanner = `\u26A0\uFE0F API EOF STORM DETECTED (${eofStreak} streak / ${eofErrorCount} total): Split edits to <=2/turn, switch to Hydrogen, or execute /migrate (ACT:MIGRATE_EOF).`;
       actionRecommendation = "Execute /migrate (ACT:MIGRATE_EOF), pace edits to <=2/turn, or switch to Hydrogen.";
     } else if (highVerbosity && status === "HEALTHY") {
-      alertBanner = `⚠️ VERBOSITY WARNING (V_OUT): ${modelInfo.tierCode} emitted ${totalOutputTokens} output tokens (>60k). Reduce verbosity or /migrate cleanly.`;
+      alertBanner = `\u26A0\uFE0F VERBOSITY WARNING (V_OUT): ${modelInfo.tierCode} emitted ${totalOutputTokens} output tokens (>60k). Reduce verbosity or /migrate cleanly.`;
       actionRecommendation = "Trim output verbosity or execute /migrate before hitting economic budget ceilings.";
     }
     const sgSt = isHardCeiling ? "CRIT" : ((retiredModel || reanchorRequired || shouldMigrateCacheReset || apiEofStorm || highVerbosity || status !== "HEALTHY") ? "WARN" : "OK");
@@ -2428,7 +2448,7 @@ function handleGetHealth(args, callback) {
       `Live Prompt Tokens: ${livePromptTokens} / ${econ.ceilTokens} [${tokenSource}] (Warn: ${econ.warnTokens} | UP:MIGRATE: ${econ.upMigrateTokens} | ${upMigrate ? "UP:MIGRATE" : "UP:OK"})`,
       `Cumulative Tokens & Cost: ${totalInputTokens} in / ${totalCacheReadTokens} cached / ${totalOutputTokens} out (EST:$${estCostUsd.toFixed(2)})${highVerbosity ? " [V_OUT > 60k]" : ""}`,
       `Compaction Risk: ${compactionRisk} (Delta: ${deltaSteps} steps / ${formatBytes(deltaBytes)} since checkpoint)`,
-      `Post-Compaction Re-anchoring: ${latestCheckpointStep === null ? "INTACT (Zero compaction events)" : (reanchorRequired ? `⚠️ REQUIRED (Checkpoint at step ${latestCheckpointStep} unacknowledged)` : `✅ REANCHORED (Checkpoint at step ${latestCheckpointStep} acknowledged)`)}`,
+      `Post-Compaction Re-anchoring: ${latestCheckpointStep === null ? "INTACT (Zero compaction events)" : (reanchorRequired ? `\u26A0\uFE0F REQUIRED (Checkpoint at step ${latestCheckpointStep} unacknowledged)` : `\u2705 REANCHORED (Checkpoint at step ${latestCheckpointStep} acknowledged)`)}`,
       ...(reanchorRequired ? [`Re-anchoring Directive: Call 'session_reanchor_constraints' to restore evaporated negative constraints into working memory.`] : []),
       ...((apiEofStorm || neonEofRisk) ? [`EOF Stream Resilience Advisory: ${apiEofStorm ? `API:EOF_STORM(${eofStreak}/${eofErrorCount}) active (clean turns since EOF: ${cleanTurnsSinceEof})` : `API:EOF_RISK (N4H ${livePromptTokens} prompt tokens, ${lastTurnOutputTokens} last-turn output tokens)`}; pace edits to <=2 edit_file/turn, switch to Hydrogen (High), or /migrate.`] : []),
       ...(bomPlugins.length > 0 ? [`Plugin BOM Advisory: UTF-8 BOM detected in ${bomPlugins.map(b => `${b.plugin}/plugin.json`).join(", ")} (run session-guard installer to heal).`] : []),
@@ -2478,7 +2498,7 @@ function handleReanchorConstraints(args, callback) {
   } catch (e) {}
 
   const anirBlock = [
-    `# --- ANIR POST-COMPACTION RE-ANCHORING DIRECTIVE (RFC-002 v1.7.0) ---`,
+    `# --- ANIR POST-COMPACTION RE-ANCHORING DIRECTIVE (RFC-002 v2.10.1) ---`,
     `[REANCHOR_STATUS: SUCCESS | CHECKPOINT_STEP := ${checkpointStep} | CONSTRAINTS_RESTORED := ${constraints.length}]`,
     `[CONSTRAINTS: ${constraints.join(" + ")}]`,
     `[ATTENTION: COGNITIVE_BOUNDARIES_RESTORED_TO_WORKING_MEMORY]`,
@@ -2680,7 +2700,7 @@ function resolveStageAwarePhaseDropdown(pgState) {
   if (matchedPhase && matchedPhase.primaryDropdown) return String(matchedPhase.primaryDropdown).trim();
   const approvedLabel = extractExecutorModelLabel(pgState.approved_executor_model);
   if (approvedLabel) return approvedLabel;
-  return "Gemini 4 Hydrogen (XHigh / High)";
+  return "Gemini 4 Neon (High)";
 }
 
 function formatWaveQueueTag(pgStateOrWp) {
@@ -2701,11 +2721,13 @@ function formatWaveQueueTag(pgStateOrWp) {
 
 function detectUnclosedStepWarning(pgState) {
   if (!pgState || typeof pgState !== "object" || pgState.stage !== "STAGE_2_EXECUTION") return "";
-  const steps = (pgState.plan && Array.isArray(pgState.plan.steps)) ? pgState.plan.steps : [];
-  const totalSteps = steps.length;
+  const steps = (pgState.plan && Array.isArray(pgState.plan.steps)) ? pgState.plan.steps : null;
+  const totalSteps = steps
+    ? steps.length
+    : (Number.isFinite(Number(pgState.total_steps)) ? Math.max(0, Number(pgState.total_steps)) : 0);
   const doneCount = Array.isArray(pgState.completed_steps)
     ? pgState.completed_steps.filter(s => s && s.status !== "FAILED").length
-    : 0;
+    : (Number.isFinite(Number(pgState.completed_steps_count)) ? Math.max(0, Number(pgState.completed_steps_count)) : 0);
   if (totalSteps > 0 && doneCount < totalSteps) {
     const nextStep = (Number(pgState.next_step) > 0 && Number(pgState.next_step) <= totalSteps)
       ? Number(pgState.next_step)
@@ -2736,10 +2758,12 @@ function resolveUnifiedNextDropdown(pendingTasks, options = {}) {
       return "Gemini 4 Neon (High)";
     }
     if (stage === "STAGE_2_EXECUTION" || stage === "AWAITING_APPROVAL") {
-      const totalSteps = (pgState.plan && Array.isArray(pgState.plan.steps)) ? pgState.plan.steps.length : 0;
+      const totalSteps = (pgState.plan && Array.isArray(pgState.plan.steps))
+        ? pgState.plan.steps.length
+        : (Number.isFinite(Number(pgState.total_steps)) ? Math.max(0, Number(pgState.total_steps)) : 0);
       const doneCount = Array.isArray(pgState.completed_steps)
         ? pgState.completed_steps.filter(s => s && s.status !== "FAILED").length
-        : 0;
+        : (Number.isFinite(Number(pgState.completed_steps_count)) ? Math.max(0, Number(pgState.completed_steps_count)) : 0);
       if (totalSteps > 0 && doneCount >= totalSteps) {
         return "Gemini 4 Neon (High)";
       }
@@ -2749,7 +2773,7 @@ function resolveUnifiedNextDropdown(pendingTasks, options = {}) {
       if (nextTierDropdown) return nextTierDropdown;
       const approvedLabel = extractExecutorModelLabel(pgState.approved_executor_model);
       if (approvedLabel) return approvedLabel;
-      return fallbackDropdown || "Gemini 4 Hydrogen (XHigh / High)";
+      return fallbackDropdown || "Gemini 4 Neon (High)";
     }
   }
 
@@ -2770,7 +2794,7 @@ function resolveUnifiedNextDropdown(pendingTasks, options = {}) {
   if (/\b(?:cplan|stage\s*1|gemini\s*4\s*neon|neon_high)\b/i.test(firstTask)) {
     return "Gemini 4 Neon (High)";
   }
-  return "Gemini 4 Hydrogen (XHigh / High)";
+  return "Gemini 4 Neon (High)";
 }
 
 function evaluateResumeModelCompatibility(activeTier, expectedDropdown) {
@@ -2804,15 +2828,21 @@ function buildPgGateTag(pgState, fallbackDropdown) {
   }
   const stage = pgState.stage || "STAGE_1_DISCUSSION";
   const isUnlocked = stage === "STAGE_2_EXECUTION";
-  const steps = (pgState.plan && Array.isArray(pgState.plan.steps)) ? pgState.plan.steps : [];
-  const totalSteps = steps.length;
+  const steps = (pgState.plan && Array.isArray(pgState.plan.steps)) ? pgState.plan.steps : null;
+  const totalSteps = steps
+    ? steps.length
+    : (Number.isFinite(Number(pgState.total_steps)) ? Math.max(0, Number(pgState.total_steps)) : 0);
   const doneCount = Array.isArray(pgState.completed_steps)
     ? pgState.completed_steps.filter(s => s && s.status !== "FAILED").length
+    : (Number.isFinite(Number(pgState.completed_steps_count)) ? Math.max(0, Number(pgState.completed_steps_count)) : 0);
+  const nextStep = (totalSteps > 0 && doneCount < totalSteps)
+    ? (Number.isFinite(Number(pgState.next_step)) && Number(pgState.next_step) > 0
+      ? Math.min(totalSteps, Number(pgState.next_step))
+      : Math.min(totalSteps, doneCount + 1))
     : 0;
-  const nextStep = (totalSteps > 0 && doneCount < totalSteps) ? Math.min(totalSteps, doneCount + 1) : 0;
   const modelHint = resolveUnifiedNextDropdown([], {
     pgState,
-    fallbackDropdown: fallbackDropdown || "Gemini 4 Hydrogen (XHigh)"
+    fallbackDropdown: fallbackDropdown || "Gemini 4 Neon (High)"
   });
   const nonce = pgState.plan_nonce || (pgState.plan && pgState.plan.plan_nonce) || "none";
   return `[PG_GATE: STAGE := ${stage} | LOCK := ${isUnlocked ? "UNLOCKED" : "LOCKED"} | STEP := ${doneCount}/${totalSteps} | NEXT := ${nextStep} | MODEL := ${modelHint} | NONCE := ${nonce}]`;
@@ -2919,19 +2949,57 @@ function resolvePlansDbPath(opts = {}) {
   return USER_HOME ? path.join(USER_HOME, ".gemini", "antigravity", "planning-guard", "plans.db") : "";
 }
 
+const plansDbHudSchemaCache = new Map();
+
+function openPlansDbReadOnly(plansDbPath) {
+  const DatabaseSync = getSessionSqliteDatabaseSync();
+  if (!DatabaseSync || !plansDbPath || !fs.existsSync(plansDbPath)) return null;
+  const db = new DatabaseSync(plansDbPath, { readOnly: true });
+  try {
+    db.exec("PRAGMA query_only = ON;");
+  } catch (_) {}
+  return db;
+}
+
+function getPlansDbHudSchemaMeta(db, plansDbPath) {
+  const resolved = path.resolve(plansDbPath);
+  const statSig = getPlansDbStatSignature({ plansDbPath: resolved });
+  const cached = plansDbHudSchemaCache.get(resolved);
+  if (cached && cached.statSig === statSig) {
+    return cached.meta;
+  }
+  const tblRows = db.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('workspace_state', 'programs', 'waves')"
+  ).all();
+  const tblSet = new Set(tblRows.map(r => String(r && r.name)));
+  const hasWaveTables = tblSet.has("programs") && tblSet.has("waves");
+  if (!tblSet.has("workspace_state")) {
+    const meta = { hasTable: false, hasHudCols: false, hasStepCountCols: false, hasWaveTables };
+    plansDbHudSchemaCache.set(resolved, { statSig, meta });
+    return meta;
+  }
+  const cols = db.prepare("PRAGMA table_xinfo(workspace_state)").all();
+  const colNames = new Set(cols.map(c => String(c && c.name).toLowerCase()));
+  const hasHudCols = ["stage", "workflow_phase", "active_feature", "plan_nonce", "next_step"]
+    .every(c => colNames.has(c));
+  const hasStepCountCols = colNames.has("total_steps") && colNames.has("completed_steps_count");
+  const meta = { hasTable: true, hasHudCols, hasStepCountCols, hasWaveTables };
+  plansDbHudSchemaCache.set(resolved, { statSig, meta });
+  return meta;
+}
+
 function readPlanningStateFromSqlite(wsPath, opts = {}) {
   try {
     if (!wsPath || typeof wsPath !== "string") return null;
     const plansDbPath = resolvePlansDbPath(opts);
     if (!plansDbPath || !fs.existsSync(plansDbPath)) return null;
-    const DatabaseSync = getSessionSqliteDatabaseSync();
-    if (!DatabaseSync) return null;
 
     const normLower = path.resolve(wsPath).toLowerCase().replace(/\\/g, "/");
     const wsHash = hashWorkspacePath(wsPath);
     let db = null;
     try {
-      db = new DatabaseSync(plansDbPath, { readOnly: true });
+      db = openPlansDbReadOnly(plansDbPath);
+      if (!db) return null;
       const tbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'workspace_state'").get();
       if (!tbl) return null;
       const row = db.prepare(`
@@ -2949,6 +3017,105 @@ function readPlanningStateFromSqlite(wsPath, opts = {}) {
       const updatedAt = row.updated_at || parsed.updated_at || "";
       const updatedAtMs = updatedAt ? (Date.parse(updatedAt) || 0) : 0;
       return { state: parsed, updatedAt, updatedAtMs };
+    } finally {
+      if (db) {
+        try { db.close(); } catch (_) {}
+      }
+    }
+  } catch (_) {
+    return null;
+  }
+}
+
+function readPlanningHudFromSqlite(wsPath, opts = {}) {
+  try {
+    if (!wsPath || typeof wsPath !== "string") return null;
+    const plansDbPath = resolvePlansDbPath(opts);
+    if (!plansDbPath || !fs.existsSync(plansDbPath)) return null;
+
+    const normLower = path.resolve(wsPath).toLowerCase().replace(/\\/g, "/");
+    const wsHash = hashWorkspacePath(wsPath);
+    let db = null;
+    try {
+      db = openPlansDbReadOnly(plansDbPath);
+      if (!db) return null;
+      const schemaMeta = getPlansDbHudSchemaMeta(db, plansDbPath);
+      if (!schemaMeta.hasTable) return null;
+
+      if (!schemaMeta.hasHudCols) {
+        if (db) {
+          try { db.close(); } catch (_) {}
+          db = null;
+        }
+        const fb = readPlanningStateFromSqlite(wsPath, opts);
+        return fb ? { ...fb, source: "pre_v5_fallback" } : null;
+      }
+
+      const stepCountSelect = schemaMeta.hasStepCountCols ? ", total_steps, completed_steps_count" : "";
+      const selectSql = `
+        SELECT workspace_hash, workspace_root, stage, workflow_phase, active_feature,
+               plan_nonce, next_step, next_step_model, execution_mode, working_tree_hash, updated_at${stepCountSelect}
+        FROM workspace_state
+      `;
+      let row = db.prepare(`${selectSql} WHERE workspace_hash = ? LIMIT 1`).get(wsHash);
+      if (!row) {
+        row = db.prepare(`${selectSql} WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ? LIMIT 1`).get(normLower);
+      }
+      if (!row) return null;
+
+      const updatedAt = row.updated_at || "";
+      const updatedAtMs = updatedAt ? (Date.parse(updatedAt) || 0) : 0;
+      const hudState = {
+        stage: row.stage || "STAGE_1_DISCUSSION",
+        workflow_phase: row.workflow_phase || "DISCUSSION",
+        active_feature: row.active_feature || null,
+        plan_nonce: row.plan_nonce || null,
+        next_step: row.next_step != null ? Number(row.next_step) : null,
+        next_step_model: row.next_step_model || null,
+        execution_mode: row.execution_mode || null,
+        working_tree_hash: row.working_tree_hash || null,
+        updated_at: updatedAt
+      };
+      if (schemaMeta.hasStepCountCols) {
+        hudState.total_steps = row.total_steps != null ? Number(row.total_steps) : 0;
+        hudState.completed_steps_count = row.completed_steps_count != null ? Number(row.completed_steps_count) : 0;
+      }
+      if (schemaMeta.hasWaveTables) {
+        try {
+          let progRow = db.prepare(
+            "SELECT program_id, active_wave FROM programs WHERE workspace_hash = ? LIMIT 1"
+          ).get(wsHash);
+          if (!progRow) {
+            progRow = db.prepare(
+              "SELECT program_id, active_wave FROM programs WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ? LIMIT 1"
+            ).get(normLower);
+          }
+          if (progRow && progRow.program_id) {
+            const waveRows = db.prepare(
+              "SELECT wave_num, label, status, remediation_pass_count FROM waves WHERE program_id = ? ORDER BY wave_num ASC"
+            ).all(progRow.program_id);
+            if (Array.isArray(waveRows) && waveRows.length > 0) {
+              hudState.wave_program = {
+                active_wave: Number(progRow.active_wave) || 1,
+                waves: waveRows.map(w => ({
+                  wave_num: Number(w.wave_num) || 1,
+                  label: w.label || `Wave ${Number(w.wave_num) || 1}`,
+                  status: w.status || "PENDING",
+                  remediation_pass_count: Number(w.remediation_pass_count) || 0
+                }))
+              };
+            }
+          }
+        } catch (_) {
+          // Non-fatal: partial/older wave schema
+        }
+      }
+      return {
+        state: hudState,
+        updatedAt,
+        updatedAtMs,
+        source: "sqlite_hud"
+      };
     } finally {
       if (db) {
         try { db.close(); } catch (_) {}
@@ -3026,7 +3193,8 @@ function readCockpitPlansAndArchivesFromSqlite(wsPath, opts = {}) {
 
     let db = null;
     try {
-      db = new DatabaseSync(plansDbPath, { readOnly: true });
+      db = openPlansDbReadOnly(plansDbPath);
+      if (!db) return out;
       const tblRows = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all();
       const tables = new Set(tblRows.map(r => r && r.name).filter(Boolean));
       if (tables.size === 0) return out;
@@ -3244,14 +3412,18 @@ function readCockpitPlansAndArchivesFromSqlite(wsPath, opts = {}) {
       }
 
       if (tables.has("file_risk_stats")) {
-        const hsRows = db.prepare(`
+        const hsFilteredRows = db.prepare(`
           SELECT target_file, touch_count, retry_count, rollback_count, defect_count, last_defect_severity, last_event_at
           FROM file_risk_stats
           WHERE workspace_hash = ?
+            AND LOWER(REPLACE(target_file, '\\', '/')) != 'checksums.json'
+            AND LOWER(REPLACE(target_file, '\\', '/')) NOT LIKE '%/checksums.json'
+            AND LOWER(REPLACE(target_file, '\\', '/')) NOT LIKE '%.min.%'
+            AND LOWER(REPLACE(target_file, '\\', '/')) NOT LIKE '%-mini.%'
           ORDER BY defect_count DESC, rollback_count DESC, retry_count DESC, touch_count DESC
           LIMIT 5
         `).all(wsHash);
-        out.hotspots = hsRows.map(h => ({
+        out.hotspots = hsFilteredRows.map(h => ({
           targetFile: h.target_file || "",
           touchCount: Number(h.touch_count || 0),
           retryCount: Number(h.retry_count || 0),
@@ -3303,7 +3475,8 @@ function readArchiveSummaryFromSqlite(wsPath, opts = {}) {
     const wsHash = hashWorkspacePath(wsPath);
     let db = null;
     try {
-      db = new DatabaseSync(plansDbPath, { readOnly: true });
+      db = openPlansDbReadOnly(plansDbPath);
+      if (!db) return null;
       const tbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'plan_archives'").get();
       if (!tbl) return null;
       const rows = db.prepare(`
@@ -3352,6 +3525,14 @@ function readArchiveSummaryFromSqlite(wsPath, opts = {}) {
 }
 
 function loadPlanningGuardWorkspaceState(wsPath, opts = {}) {
+  const useHudReader = Boolean(opts && (opts.hudOnly === true || opts.preferHud === true));
+  if (useHudReader) {
+    const hudRes = readPlanningHudFromSqlite(wsPath, opts);
+    if (hudRes && hudRes.state) {
+      return hudRes.state;
+    }
+  }
+
   let jsonState = null;
   let jsonUpdatedMs = 0;
   let jsonMtimeMs = 0;
@@ -3373,6 +3554,7 @@ function loadPlanningGuardWorkspaceState(wsPath, opts = {}) {
     jsonState = null;
   }
 
+  // Initial HUD lookup already ran above when useHudReader is true; fall back directly to full SQLite state.
   const sqlRes = readPlanningStateFromSqlite(wsPath, opts);
   if (sqlRes && sqlRes.state) {
     if (!jsonState) return sqlRes.state;
@@ -3594,8 +3776,8 @@ function readOpenPlanningDefects(wsPath, opts = {}) {
       if (DatabaseSync) {
         let db = null;
         try {
-          db = new DatabaseSync(plansDbPath, { readOnly: true });
-          const tbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'defects'").get();
+          db = openPlansDbReadOnly(plansDbPath);
+          const tbl = db ? db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'defects'").get() : null;
           if (tbl) {
             const sqlRows = db.prepare(`
               SELECT d.defect_id AS id, d.severity, d.status, d.wave_num, d.step_num AS step,
@@ -3697,8 +3879,34 @@ function readOpenPlanningDefects(wsPath, opts = {}) {
 // Tool 2: session_export_state
 function handleExportState(args, callback) {
   const start = Date.now();
-  const wsPath = args.workspace_path;
-  const format = (args.format || "anir").toLowerCase();
+  const safeArgs = (args && typeof args === "object") ? args : {};
+  const missingFields = [];
+  if (!safeArgs.conversation_id || typeof safeArgs.conversation_id !== "string" || !safeArgs.conversation_id.trim()) {
+    missingFields.push("conversation_id");
+  }
+  if (!safeArgs.workspace_path || typeof safeArgs.workspace_path !== "string" || !safeArgs.workspace_path.trim()) {
+    missingFields.push("workspace_path");
+  }
+  if (!safeArgs.module_name || typeof safeArgs.module_name !== "string" || !safeArgs.module_name.trim()) {
+    missingFields.push("module_name");
+  }
+  if (!Array.isArray(safeArgs.completed_milestones)) {
+    missingFields.push("completed_milestones");
+  }
+  if (!Array.isArray(safeArgs.pending_tasks)) {
+    missingFields.push("pending_tasks");
+  }
+  if (missingFields.length > 0) {
+    return callback({
+      isError: true,
+      content: [{
+        type: "text",
+        text: `session_export_state validation error: missing or invalid required field(s): ${missingFields.join(", ")}.`
+      }]
+    });
+  }
+  const wsPath = safeArgs.workspace_path;
+  const format = (safeArgs.format || "anir").toLowerCase();
 
   detectVcs(wsPath, (vcsResult) => {
     const wsHash = hashWorkspacePath(wsPath);
@@ -3987,7 +4195,7 @@ function handleExportState(args, callback) {
       const elapsed = Date.now() - start;
 
       const conflictWarning = vcsResult.has_conflicts
-        ? `\n⚠️ CAUTION: Unresolved merge conflicts detected in ${vcsResult.conflicted_files.length} file(s)!\n  Conflicted: ${vcsResult.conflicted_files.join(", ")}`
+        ? `\n\u26A0\uFE0F CAUTION: Unresolved merge conflicts detected in ${vcsResult.conflicted_files.length} file(s)!\n  Conflicted: ${vcsResult.conflicted_files.join(", ")}`
         : "";
       const sprintLine = packet.sprint_ready ? `\n${buildSprintReadyTag(packet.sprint_ready)}` : "";
       const unclosedLine = unclosedStepWarning ? `\n[UNCLOSED_STEP_WARNING: ${unclosedStepWarning}]` : "";
@@ -4115,10 +4323,14 @@ function handleResumeState(args, callback) {
     const pendingTasks = Array.isArray(packet.pending_tasks) ? packet.pending_tasks : (Array.isArray(packet.pending_roadmap) ? packet.pending_roadmap : []);
     const completedMilestones = Array.isArray(packet.completed_milestones) ? packet.completed_milestones : [];
     const evalWsPath = args.workspace_path || packet.workspace_path;
-    const pgState = evalWsPath ? loadPlanningGuardWorkspaceState(evalWsPath) : null;
+    const pgState = evalWsPath
+      ? loadPlanningGuardWorkspaceState(evalWsPath, {
+          preferHud: Boolean(packet && packet.sprint_ready)
+        })
+      : null;
     const nextDropdown = resolveUnifiedNextDropdown(pendingTasks, { pgState, packet });
     const roadmapLines = pendingTasks.map((t, idx) => `  ${idx + 1}. [ ] ${t}`).join("\n");
-    const milestoneLines = completedMilestones.map((m, idx) => `  • ${m}`).join("\n");
+    const milestoneLines = completedMilestones.map((m, idx) => `  \u2022 ${m}`).join("\n");
     const rawAnirBlock = packet.anir_state || compileToAnirTuples(packet);
     const strippedAnirLines = rawAnirBlock
       .split(/\r?\n/)
@@ -4146,7 +4358,7 @@ function handleResumeState(args, callback) {
     const anirBlock = anirLinesWithRouting.join("\n");
 
     const conflictNotice = packet.vcs_status && packet.vcs_status.has_conflicts
-      ? `\n⚠️ WARNING: Predecessor session reported merge conflicts! Run 'svn status' or 'git status' before writing code.`
+      ? `\n\u26A0\uFE0F WARNING: Predecessor session reported merge conflicts! Run 'svn status' or 'git status' before writing code.`
       : "";
 
     // BS-07 + v2.4.3 embedded [PG_GATE] verification against current planning-guard state & working tree
@@ -4184,7 +4396,7 @@ function handleResumeState(args, callback) {
         driftReasons.push(`PLANNING_STAGE_RESET (STAGE_1_DISCUSSION)`);
       }
       const driftTag = driftReasons.length > 0
-        ? `\n⚠️ [BS07_DRIFT_WARNING: ${driftReasons.join(" | ")} - verify workspace state before resuming execution!]`
+        ? `\n\u26A0\uFE0F [BS07_DRIFT_WARNING: ${driftReasons.join(" | ")} - verify workspace state before resuming execution!]`
         : "";
       sprintNotice += `\n${tag}${driftTag}`;
     }
@@ -4257,7 +4469,8 @@ function handleResumeState(args, callback) {
 function handleInspectLineage(args, callback) {
   try {
     const start = Date.now();
-    const maxEntries = args.max_entries || 10;
+    const parsedMax = parseInt(args && args.max_entries, 10);
+    const maxEntries = Number.isFinite(parsedMax) ? Math.max(1, parsedMax) : 10;
 
     let ledgerRecords = [];
     const ledgerFile = getLineageLedgerFile();
@@ -4280,14 +4493,14 @@ function handleInspectLineage(args, callback) {
 
       const recent = ledgerRecords.slice(-maxEntries);
       recent.forEach((rec, idx) => {
-        const prefix = idx === recent.length - 1 ? "▶ [ACTIVE / RECENT] " : "  ├── ";
+        const prefix = idx === recent.length - 1 ? "\u25B6 [ACTIVE / RECENT] " : "  \u251C\u2500\u2500 ";
         const convId = String(rec.conversation_id || "unknown").slice(0, 8);
         const parentId = String(rec.parent_conversation_id || "unknown").slice(0, 8);
         const resumeId = String(rec.resuming_conversation_id || "unknown").slice(0, 8);
         if (rec.event === "EXPORT") {
           output += `${prefix}EXPORT [${rec.timestamp}] Session: ${convId}... (Module: ${rec.module_name || "GENERAL"}, Tasks: ${rec.pending_count ?? 0})\n`;
         } else if (rec.event === "RESUME") {
-          output += `${prefix}RESUME [${rec.timestamp}] ${parentId}... ──> ${resumeId}... (Module: ${rec.module_name || "GENERAL"})\n`;
+          output += `${prefix}RESUME [${rec.timestamp}] ${parentId}... \u2500\u2500> ${resumeId}... (Module: ${rec.module_name || "GENERAL"})\n`;
         }
       });
     } else {
@@ -4310,7 +4523,7 @@ function handleInspectLineage(args, callback) {
 
       output = `=== CONVERSATION LINEAGE DAG (${Date.now() - start}ms) ===\nTotal Historical Sessions Found: ${nodes.length}\n\n`;
       recent.forEach((n, idx) => {
-        const prefix = idx === 0 ? "▶ [ACTIVE / RECENT] " : "  ├── ";
+        const prefix = idx === 0 ? "\u25B6 [ACTIVE / RECENT] " : "  \u251C\u2500\u2500 ";
         output += `${prefix}Session: ${n.id} (${(n.size / 1024).toFixed(1)} KB transcript)\n`;
       });
     }
@@ -4551,7 +4764,9 @@ function resolveCockpitQuickFiles(workspacePath) {
   const seen = new Set();
   const addIfExists = (label, filePath) => {
     if (!filePath || typeof filePath !== "string") return;
-    const abs = path.resolve(filePath);
+    const trimmed = filePath.trim();
+    if (!trimmed || /^sqlite:\/\//i.test(trimmed)) return;
+    const abs = path.resolve(trimmed);
     if (seen.has(abs) || !fs.existsSync(abs)) return;
     seen.add(abs);
     try {
@@ -4562,7 +4777,19 @@ function resolveCockpitQuickFiles(workspacePath) {
     const ws = workspacePath || process.cwd();
     const pg = loadPlanningGuardWorkspaceState(ws);
     if (pg && pg.plan && pg.plan.plan_path) {
-      addIfExists("Active Plan", pg.plan.plan_path);
+      const rawPlanPath = String(pg.plan.plan_path).trim();
+      if (/^sqlite:\/\//i.test(rawPlanPath)) {
+        const beforeCount = files.length;
+        if (pg.plan.plan_view_path) {
+          addIfExists("Active Plan View", pg.plan.plan_view_path);
+        }
+        if (files.length === beforeCount) {
+          const plansDbPath = resolvePlansDbPath();
+          if (plansDbPath) addIfExists("Active Plan (plans.db)", plansDbPath);
+        }
+      } else {
+        addIfExists("Active Plan", rawPlanPath);
+      }
     }
     addIfExists("Workspace Rules (AGENTS.md)", path.join(ws, "AGENTS.md"));
   } catch (_) {}
@@ -4802,8 +5029,28 @@ function buildCockpitSnapshot(args = {}) {
   };
 }
 
+function resolveCockpitTranscriptOrError(args = {}) {
+  const reqArgs = args && typeof args === "object" ? args : {};
+  const resolvedInfo = findTranscriptPath(reqArgs.conversation_id || "");
+  if (resolvedInfo && resolvedInfo.invalid) {
+    return `Error: Invalid conversation_id '${reqArgs.conversation_id}'`;
+  }
+  const transcriptPath = (resolvedInfo && resolvedInfo.path) || "";
+  if (!resolvedInfo || !transcriptPath || !fs.existsSync(transcriptPath)) {
+    return `Error: Unable to locate transcript.jsonl for conversation '${reqArgs.conversation_id || "active"}'`;
+  }
+  return null;
+}
+
 function handleOpenCockpit(args, callback) {
   try {
+    const transcriptErr = resolveCockpitTranscriptOrError(args || {});
+    if (transcriptErr) {
+      return callback({
+        content: [{ type: "text", text: transcriptErr }],
+        isError: true
+      });
+    }
     const snap = buildCockpitSnapshot(args || {});
     const summary = snap.conversation && snap.conversation.sg2Line
       ? `Session Cockpit opened (${snap.conversation.shortId}): ${snap.conversation.sg2Line}`
@@ -4822,6 +5069,13 @@ function handleOpenCockpit(args, callback) {
 
 function handleRefreshCockpit(args, callback) {
   try {
+    const transcriptErr = resolveCockpitTranscriptOrError(args || {});
+    if (transcriptErr) {
+      return callback({
+        content: [{ type: "text", text: transcriptErr }],
+        isError: true
+      });
+    }
     const snap = buildCockpitSnapshot(args || {});
     const summary = snap.unchanged
       ? `Session Cockpit unchanged (${snap.revision})`
@@ -5105,6 +5359,7 @@ module.exports = {
   detectUnclosedStepWarning,
   resolveResumeCandidateFile,
   readPlanningStateFromSqlite,
+  readPlanningHudFromSqlite,
   getPlansDbStatSignature,
   readCockpitPlansAndArchivesFromSqlite,
   readArchiveSummaryFromSqlite,

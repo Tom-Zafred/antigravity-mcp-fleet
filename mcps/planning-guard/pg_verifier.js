@@ -51,7 +51,7 @@ function splitPipeAware(body) {
 
 function stripWrappingQuotes(val) {
   const s = String(val || '').trim();
-  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")) || (s.startsWith('`') && s.endsWith('`'))) {
     return s.slice(1, -1);
   }
   return s;
@@ -171,37 +171,81 @@ function validateHygieneDirectiveStrict(rawBody, stepNum = 1) {
     return { ok: false, parsed, unknownTokens, errors };
   }
 
-  for (const seg of segments) {
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
     if (!seg) continue;
-    if (/^file\s*=/i.test(seg)) {
-      parsed.file = stripWrappingQuotes(seg.replace(/^file\s*=/i, '')).replace(/\\/g, '/');
-    } else if (/^BOM\s*=\s*([01])$/i.test(seg)) {
-      parsed.bom = Number(seg.match(/^BOM\s*=\s*([01])$/i)[1]);
-    } else if (/^EOL\s*=\s*(LF|CRLF)$/i.test(seg)) {
-      parsed.eol = seg.match(/^EOL\s*=\s*(LF|CRLF)$/i)[1].toUpperCase();
-    } else if (/^!EMDASH$/i.test(seg)) {
-      parsed.noEmdash = true;
-    } else if (/^!NONASCII$/i.test(seg)) {
-      parsed.noNonAscii = true;
-    } else if (/^ASCII\s*=\s*([01])$/i.test(seg)) {
-      parsed.noNonAscii = Number(seg.match(/^ASCII\s*=\s*([01])$/i)[1]) === 1;
-    } else if (/^FRESH_MINI\s*=/i.test(seg)) {
-      parsed.freshMini = stripWrappingQuotes(seg.replace(/^FRESH_MINI\s*=/i, '')).replace(/\\/g, '/');
-    } else {
+    const fileM = seg.match(/^file\s*[:=]\s*(.+)$/i);
+    if (fileM) {
+      const cleaned = stripWrappingQuotes(fileM[1]).replace(/\\/g, '/').trim();
+      if (cleaned && !/[;|&$`<>()]/.test(cleaned)) {
+        parsed.file = cleaned;
+        continue;
+      }
       unknownTokens.push(seg);
+      continue;
     }
+    const bomM = seg.match(/^BOM\s*[:=]\s*(0|1|true|false)$/i);
+    if (bomM) {
+      parsed.bom = (bomM[1] === '1' || bomM[1].toLowerCase() === 'true') ? 1 : 0;
+      continue;
+    }
+    if (/^!BOM$/i.test(seg) || /^NO_BOM$/i.test(seg)) {
+      parsed.bom = 0;
+      continue;
+    }
+    const noBomM = seg.match(/^NO_BOM\s*[:=]\s*(0|1|true|false)$/i);
+    if (noBomM) {
+      parsed.bom = (noBomM[1] === '1' || noBomM[1].toLowerCase() === 'true') ? 0 : 1;
+      continue;
+    }
+    const eolM = seg.match(/^EOL\s*[:=]\s*(LF|CRLF)$/i);
+    if (eolM) {
+      parsed.eol = eolM[1].toUpperCase();
+      continue;
+    }
+    if (/^!EMDASH$/i.test(seg) || /^NO_EMDASH$/i.test(seg) || /^EMDASH\s*[:=]\s*(?:0|false)$/i.test(seg) || /^NO_EMDASH\s*[:=]\s*(?:1|true)$/i.test(seg)) {
+      parsed.noEmdash = true;
+      continue;
+    }
+    if (/^EMDASH\s*[:=]\s*(?:1|true)$/i.test(seg) || /^NO_EMDASH\s*[:=]\s*(?:0|false)$/i.test(seg)) {
+      parsed.noEmdash = false;
+      continue;
+    }
+    if (/^!NONASCII$/i.test(seg) || /^NO_NONASCII$/i.test(seg) || /^ASCII_ONLY$/i.test(seg) || /^ASCII(?:_ONLY)?\s*[:=]\s*(?:1|true)$/i.test(seg) || /^(?:NONASCII|NO_NONASCII)\s*[:=]\s*(?:0|false)$/i.test(seg) || /^NO_NONASCII\s*[:=]\s*(?:1|true)$/i.test(seg)) {
+      parsed.noNonAscii = !/^(?:NO_NONASCII\s*[:=]\s*(?:0|false)|NONASCII\s*[:=]\s*(?:1|true))$/i.test(seg);
+      continue;
+    }
+    if (/^ASCII(?:_ONLY)?\s*[:=]\s*(?:0|false)$/i.test(seg) || /^NONASCII\s*[:=]\s*(?:1|true)$/i.test(seg)) {
+      parsed.noNonAscii = false;
+      continue;
+    }
+    const fmM = seg.match(/^FRESH_MINI\s*[:=]\s*(.+)$/i);
+    if (fmM) {
+      const val = stripWrappingQuotes(fmM[1]).replace(/\\/g, '/').trim();
+      if (val && !/[;|&$`<>()\s]/.test(val)) {
+        parsed.freshMini = val.toLowerCase() === 'true' ? true : (val.toLowerCase() === 'false' ? false : val);
+        continue;
+      }
+      unknownTokens.push(seg);
+      continue;
+    }
+    if (i === 0 && !parsed.file && !seg.includes('=') && !seg.includes(':') && !seg.startsWith('!') && !/\s/.test(seg) && /^[A-Za-z0-9_.\-/\\]+\.[A-Za-z0-9]+$/.test(stripWrappingQuotes(seg))) {
+      parsed.file = stripWrappingQuotes(seg).replace(/\\/g, '/').trim();
+      continue;
+    }
+    unknownTokens.push(seg);
   }
 
   if (unknownTokens.length > 0) {
     errors.push(
-      `BLOCKED_BY_INVALID_HYGIENE_DIRECTIVE [Step ${stepNum}]: Unknown/shell token(s) in [HYGIENE_${stepNum}]: ${unknownTokens.join(', ')}. Allowed tokens: file=, BOM=0|1, EOL=LF|CRLF, !EMDASH, !NONASCII, ASCII=0|1, FRESH_MINI=.`
+      `BLOCKED_BY_INVALID_HYGIENE_DIRECTIVE [Step ${stepNum}]: Unknown/shell token(s) in [HYGIENE_${stepNum}]: ${unknownTokens.join(', ')}. Allowed tokens: file=|<file>, BOM=0|1|true|false, !BOM, NO_BOM, EOL=LF|CRLF, !EMDASH, NO_EMDASH, !NONASCII, NO_NONASCII, ASCII=0|1|true|false, ASCII_ONLY, FRESH_MINI=.`
     );
   }
 
   return { ok: errors.length === 0, parsed, unknownTokens, errors };
 }
 
-function validateSweepDirectiveStrict(rawBody, workspaceRoot = '', stepNum = 1) {
+function validateSweepDirectiveStrict(rawBody, workspaceRoot = '', stepNum = 1, opts = {}) {
   const body = String(rawBody || '').trim();
   const segments = splitPipeAware(body);
   const parsed = {
@@ -220,15 +264,15 @@ function validateSweepDirectiveStrict(rawBody, workspaceRoot = '', stepNum = 1) 
 
   for (const seg of segments) {
     if (!seg) continue;
-    const eqIdx = seg.indexOf('=');
-    if (eqIdx <= 0) {
+    const kvMatch = seg.match(/^([A-Za-z_][A-Za-z0-9_-]*)\s*[:=]\s*(.+)$/);
+    if (!kvMatch) {
       unknownKeys.push(seg);
       continue;
     }
-    const key = seg.slice(0, eqIdx).trim().toLowerCase();
-    const rawVal = seg.slice(eqIdx + 1).trim();
+    const key = kvMatch[1].trim().toLowerCase();
+    const rawVal = kvMatch[2].trim();
 
-    if (key === 'dir' || key === 'path' || key === 'scope') {
+    if (key === 'dir' || key === 'path' || key === 'scope' || key === 'file' || key === 'target') {
       parsed.dir = stripWrappingQuotes(rawVal).replace(/\\/g, '/');
       hasDir = true;
     } else if (key === 'pattern' || key === 'regex' || key === 'match') {
@@ -264,7 +308,7 @@ function validateSweepDirectiveStrict(rawBody, workspaceRoot = '', stepNum = 1) 
 
   if (unknownKeys.length > 0) {
     errors.push(
-      `BLOCKED_BY_INVALID_SWEEP_DIRECTIVE [Step ${stepNum}]: Unknown key(s) in [SWEEP_${stepNum}]: ${unknownKeys.join(', ')}. Allowed keys: dir, path, scope, pattern, regex, match, flags, expect_max, expect, max, expect_min, min, glob, ext.`
+      `BLOCKED_BY_INVALID_SWEEP_DIRECTIVE [Step ${stepNum}]: Unknown key(s) in [SWEEP_${stepNum}]: ${unknownKeys.join(', ')}. Allowed keys: dir, path, scope, file, target, pattern, regex, match, flags, expect_max, expect, max, expect_min, min, glob, ext.`
     );
   }
   if (!parsed.pattern) {
@@ -283,7 +327,14 @@ function validateSweepDirectiveStrict(rawBody, workspaceRoot = '', stepNum = 1) 
     const absTarget = path.isAbsolute(parsed.dir)
       ? parsed.dir
       : path.resolve(workspaceRoot, parsed.dir);
-    if (!fs.existsSync(absTarget)) {
+    const normRel = parsed.dir.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    const normPrefix = `${normRel}/`;
+    const createdFiles = opts && opts.createdFiles instanceof Set ? opts.createdFiles : null;
+    const isCreatedTarget = Boolean(createdFiles && (
+      createdFiles.has(normRel) ||
+      Array.from(createdFiles).some(cf => cf.startsWith(normPrefix))
+    ));
+    if (!isCreatedTarget && !fs.existsSync(absTarget)) {
       errors.push(`BLOCKED_BY_INVALID_SWEEP_DIRECTIVE [Step ${stepNum}]: Target path does not exist on disk: ${parsed.dir}`);
     }
   }
@@ -318,7 +369,12 @@ function validateVerifyCmdSafe(cmd, stepNum = 1) {
   const raw = String(cmd || '').trim();
   const errors = [];
   if (!raw) return { ok: true, errors };
-  const unquoted = stripQuotedStrings(raw);
+  let strippedEnvRaw = raw;
+  const envPrefixRx = /^\$env:[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:'[^']*'|"[^"]*"|[A-Za-z0-9_./\\:-]+)\s*;\s*(?=\S)/i;
+  while (envPrefixRx.test(strippedEnvRaw)) {
+    strippedEnvRaw = strippedEnvRaw.replace(envPrefixRx, '');
+  }
+  const unquoted = stripQuotedStrings(strippedEnvRaw);
 
   if (/\bcmd(?:\.exe)?\s+\/c\b/i.test(unquoted)) {
     errors.push(`BLOCKED_BY_UNSAFE_VERIFY_CMD [Step ${stepNum}]: Disallowed cmd /c wrapper in verify command.`);
@@ -331,6 +387,18 @@ function validateVerifyCmdSafe(cmd, stepNum = 1) {
   }
   if (/;/.test(unquoted)) {
     errors.push(`BLOCKED_BY_UNSAFE_VERIFY_CMD [Step ${stepNum}]: Bare semicolon command chaining (;) is disallowed in [VERIFY_${stepNum}]; use cross-shell && instead.`);
+  }
+  const destructiveCmdPatterns = [
+    { rx: /\brm\s+(?:-[A-Za-z]*(?:r[A-Za-z]*f|f[A-Za-z]*r)[A-Za-z]*|--recursive\s+--force|--force\s+--recursive|-r\s+-f|-f\s+-r)\b/i, label: 'rm -rf' },
+    { rx: /\bRemove-Item\b[^\r\n]*?-Recurse\b/i, label: 'Remove-Item -Recurse' },
+    { rx: /\bdel\b[^\r\n]*?(?:\/s\b[^\r\n]*?\/q\b|\/q\b[^\r\n]*?\/s\b)/i, label: 'del /s /q' },
+    { rx: /\bDROP\s+(?:TABLE|DATABASE)\b/i, label: 'DROP TABLE/DATABASE' },
+    { rx: /\bTRUNCATE\s+TABLE\b/i, label: 'TRUNCATE TABLE' }
+  ];
+  for (const dp of destructiveCmdPatterns) {
+    if (dp.rx.test(strippedEnvRaw)) {
+      errors.push(`BLOCKED_BY_UNSAFE_VERIFY_CMD [Step ${stepNum}]: Destructive command (${dp.label}) is disallowed in verify commands.`);
+    }
   }
 
   return { ok: errors.length === 0, errors };
@@ -349,6 +417,10 @@ function parseStepDepsTokensVerifier(rawStr, bucket) {
       bucket.invalidDeps.push(tok);
     }
   }
+}
+
+function decodePipeAnchorToken(raw) {
+  return String(raw ?? '').replace(/\{\{PIPE\}\}/g, '|');
 }
 
 function parsePlanStructure(mdText) {
@@ -430,7 +502,7 @@ function parsePlanStructure(mdText) {
             }
             if (j === 4 && anchor === null) {
               const unquoted = tok.replace(/^"([\s\S]*)"$/, '$1').trim();
-              anchor = unquoted || null;
+              anchor = unquoted ? decodePipeAnchorToken(unquoted) : null;
               continue;
             }
             specText = specText ? `${specText} | ${tok}` : tok;
@@ -466,7 +538,7 @@ function parsePlanStructure(mdText) {
         file: opV41[3].replace(/\\/g, '/'),
         startLine: opV41[4] ? Number(opV41[4]) : null,
         endLine: opV41[5] ? Number(opV41[5]) : null,
-        anchor: anchorM ? anchorM[1].replace(/\\"/g, '"') : null,
+        anchor: anchorM ? decodePipeAnchorToken(anchorM[1].replace(/\\"/g, '"')) : null,
         spec: specM ? specM[1] : rest,
         allowLargeRefactor: /\bALLOW_LARGE_REFACTOR\b/i.test(line),
         planLine: i + 1
@@ -482,7 +554,7 @@ function parsePlanStructure(mdText) {
         opId: opV42[1],
         verb: rawVerb42 === 'CREATE' ? 'WRITE' : rawVerb42,
         file: opV42[3].trim().replace(/\\/g, '/'),
-        anchor: opV42[4] ? opV42[4].trim() : null,
+        anchor: opV42[4] ? decodePipeAnchorToken(opV42[4].trim()) : null,
         startLine: opV42[5] ? Number(opV42[5]) : null,
         endLine: opV42[6] ? Number(opV42[6]) : null,
         shaPrefix: opV42[7] ? opV42[7].toLowerCase() : null,
@@ -509,10 +581,11 @@ function parsePlanStructure(mdText) {
       bucket.sweeps.push({ stepNum: Number(swpM[1]), raw: swpM[2].trim(), planLine: i + 1 });
       continue;
     }
-    const verM = line.match(/^\[VERIFY_(\d+)\s*:\s*(.+)\]$/i);
+    const verM = line.match(/^(?:[-*+]\s*)?`?\[VERIFY(?:_(\d+))?\s*:\s*(.+)\]`?$/i);
     if (verM) {
+      const targetVerStep = verM[1] ? Number(verM[1]) : curStep;
       const cleaned = verM[2].trim().replace(/^VERIFY_CMD:\s*/i, '').replace(/\s*\|\s*EXPECT:.*$/i, '').trim();
-      bucket.verifyCmds.push({ stepNum: Number(verM[1]), cmd: cleaned, planLine: i + 1 });
+      bucket.verifyCmds.push({ stepNum: targetVerStep, cmd: cleaned, planLine: i + 1 });
       continue;
     }
     const prbM = line.match(/^\[PROBE_(\d+)\s*:\s*(.+)\]$/i);
@@ -564,6 +637,167 @@ function parseHygieneExemptions(mdText) {
   return exemptAll;
 }
 
+function estimateSymbolEndLine(lines, startIdx) {
+  if (!Array.isArray(lines) || startIdx < 0 || startIdx >= lines.length) return startIdx + 1;
+  const first = String(lines[startIdx] || '');
+  const isPy = /^\s*(?:async\s+)?(?:def|class)\s+/.test(first) && /:\s*(?:#.*)?$/.test(first);
+  if (isPy) {
+    const baseIndent = (first.match(/^[ \t]*/) || [''])[0].length;
+    let endIdx = startIdx;
+    for (let i = startIdx + 1; i < Math.min(lines.length, startIdx + 500); i++) {
+      const ln = lines[i];
+      if (!ln.trim() || /^\s*#/.test(ln)) continue;
+      const ind = (ln.match(/^[ \t]*/) || [''])[0].length;
+      if (ind <= baseIndent) break;
+      endIdx = i;
+    }
+    return endIdx + 1;
+  }
+  let depth = 0;
+  let parenDepth = 0;
+  let sawOpen = false;
+  let inBlockComment = false;
+  let inQuote = null;
+  let inTemplateText = false;
+  const templateBraceStack = [];
+  let canStartRegex = true;
+  let afterDot = false;
+  const regexPrecedingWords = /^(?:return|throw|case|delete|void|typeof|yield|await|in|instanceof|new|else|do|of)$/;
+  const maxScan = Math.min(lines.length, startIdx + 2500);
+  for (let i = startIdx; i < maxScan; i++) {
+    const ln = String(lines[i] || '');
+    for (let c = 0; c < ln.length; c++) {
+      const ch = ln[c];
+      const next = c + 1 < ln.length ? ln[c + 1] : '';
+      if (inBlockComment) {
+        if (ch === '*' && next === '/') { inBlockComment = false; c++; }
+        continue;
+      }
+      if (inQuote) {
+        if (ch === '\\') { c++; continue; }
+        if (ch === inQuote) {
+          inQuote = null;
+          canStartRegex = false;
+          afterDot = false;
+        }
+        continue;
+      }
+      if (inTemplateText) {
+        if (ch === '\\') { c++; continue; }
+        if (ch === '`') {
+          inTemplateText = false;
+          canStartRegex = false;
+          afterDot = false;
+          continue;
+        }
+        if (ch === '$' && next === '{') {
+          inTemplateText = false;
+          templateBraceStack.push(0);
+          canStartRegex = true;
+          afterDot = false;
+          c++;
+          continue;
+        }
+        continue;
+      }
+      if (ch === '/' && next === '/') break;
+      if (ch === '/' && next === '*') { inBlockComment = true; c++; continue; }
+      if (ch === '/' && canStartRegex) {
+        c++;
+        let inCharClass = false;
+        while (c < ln.length) {
+          const rch = ln[c];
+          if (rch === '\\') { c += 2; continue; }
+          if (!inCharClass && rch === '[') { inCharClass = true; c++; continue; }
+          if (inCharClass && rch === ']') { inCharClass = false; c++; continue; }
+          if (!inCharClass && rch === '/') break;
+          c++;
+        }
+        while (c + 1 < ln.length && /[a-z]/i.test(ln[c + 1])) c++;
+        canStartRegex = false;
+        afterDot = false;
+        continue;
+      }
+      if (ch === '"' || ch === "'") { inQuote = ch; afterDot = false; continue; }
+      if (ch === '`') { inTemplateText = true; afterDot = false; continue; }
+      if (ch === ' ' || ch === '\t') continue;
+      if (ch === '.') {
+        afterDot = true;
+        canStartRegex = false;
+        continue;
+      }
+      if (/[A-Za-z0-9_$]/.test(ch)) {
+        let endW = c + 1;
+        while (endW < ln.length && /[A-Za-z0-9_$]/.test(ln[endW])) endW++;
+        const word = ln.slice(c, endW);
+        canStartRegex = !afterDot && regexPrecedingWords.test(word);
+        afterDot = false;
+        c = endW - 1;
+        continue;
+      }
+      afterDot = false;
+      if ((ch === '+' || ch === '-') && next === ch) {
+        c++;
+        canStartRegex = false;
+        continue;
+      }
+      if (ch === '(') {
+        if (!sawOpen && templateBraceStack.length === 0) parenDepth++;
+        canStartRegex = true;
+        continue;
+      }
+      if (ch === ')') {
+        if (!sawOpen && templateBraceStack.length === 0 && parenDepth > 0) parenDepth--;
+        canStartRegex = false;
+        continue;
+      }
+      if (ch === ']') {
+        canStartRegex = false;
+        continue;
+      }
+      if (ch === '{') {
+        if (templateBraceStack.length > 0) {
+          templateBraceStack[templateBraceStack.length - 1]++;
+        } else if (sawOpen || parenDepth === 0) {
+          depth++;
+          sawOpen = true;
+        }
+        canStartRegex = true;
+        continue;
+      }
+      if (ch === '}') {
+        if (templateBraceStack.length > 0) {
+          const topIdx = templateBraceStack.length - 1;
+          if (templateBraceStack[topIdx] > 0) {
+            templateBraceStack[topIdx]--;
+            canStartRegex = true;
+          } else {
+            templateBraceStack.pop();
+            inTemplateText = true;
+            canStartRegex = false;
+          }
+          continue;
+        }
+        if (!sawOpen && parenDepth > 0) {
+          canStartRegex = true;
+          continue;
+        }
+        depth--;
+        if (sawOpen && depth <= 0) return i + 1;
+        canStartRegex = true;
+        continue;
+      }
+      canStartRegex = true;
+    }
+    if (inQuote) {
+      let bsCount = 0;
+      for (let k = ln.length - 1; k >= 0 && ln[k] === '\\'; k--) bsCount++;
+      if (bsCount % 2 === 0) inQuote = null;
+    }
+  }
+  return Math.min(lines.length, startIdx + 15);
+}
+
 function checkTargetFileHygienePreflight(mdText, workspaceRoot = '') {
   const issues = [];
   if (!workspaceRoot) return { ok: true, issues };
@@ -592,18 +826,14 @@ function checkTargetFileHygienePreflight(mdText, workspaceRoot = '') {
   };
 
   for (const [stepNum, bucket] of steps.entries()) {
-    const spansByFile = new Map();
+    const opsByFile = new Map();
     const nonDeleteFiles = [];
     const seenFilesInStep = new Set();
     for (const op of bucket.ops) {
       if (op.verb === 'DELETE') continue;
-      const list = spansByFile.get(op.file) || [];
-      if (op.verb === 'WRITE') {
-        list.push({ start: null, end: null });
-      } else {
-        list.push({ start: op.startLine, end: op.endLine });
-      }
-      spansByFile.set(op.file, list);
+      const list = opsByFile.get(op.file) || [];
+      list.push(op);
+      opsByFile.set(op.file, list);
       if (!seenFilesInStep.has(op.file)) {
         seenFilesInStep.add(op.file);
         nonDeleteFiles.push(op.file);
@@ -623,16 +853,41 @@ function checkTargetFileHygienePreflight(mdText, workspaceRoot = '') {
       } catch (_) {
         return;
       }
-      const spans = spansByFile.get(relFile) || [];
       const hasBom = buf.length >= 3 && buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF;
+      const txt = buf.toString('utf8');
+      const hasCrlf = /\r\n/.test(txt);
+      const lines = txt.replace(/^\uFEFF/, '').split(/\r?\n/);
+
+      // Resolve planned spans: WRITE/CREATE grant whole-file coverage; EDIT ops without explicit lines
+      // resolve their anchor to a narrow span instead of whole-file null coverage.
+      const fileOps = opsByFile.get(relFile) || [];
+      const spans = [];
+      for (const op of fileOps) {
+        if (op.verb === 'WRITE' || op.verb === 'CREATE') {
+          spans.push({ start: null, end: null, wholeFile: true });
+        } else if (op.startLine !== null && op.endLine !== null) {
+          spans.push({ start: op.startLine, end: op.endLine });
+        } else if (op.anchor) {
+          const symM = String(op.anchor).trim().match(/^@sym:([A-Za-z0-9_$]+)$/);
+          if (symM) {
+            const symLines = findSymbolLineInFile(lines, symM[1]);
+            for (const ln of symLines) {
+              spans.push({ start: ln, end: estimateSymbolEndLine(lines, ln - 1) });
+            }
+          } else {
+            const foundIdx = lines.findIndex(l => l.includes(op.anchor));
+            if (foundIdx >= 0) {
+              spans.push({ start: foundIdx + 1, end: foundIdx + 1 });
+            }
+          }
+        }
+      }
+
       if (rule.bom === 0 && !exemptions.bom && hasBom && !isLineCoveredBySpans(1, spans)) {
         pushIssue(`PREFLIGHT_HYGIENE [Step ${stepNum} | ${relFile}]: Pre-existing UTF-8 BOM outside planned spans.`);
       }
-      const txt = buf.toString('utf8');
-      const hasCrlf = /\r\n/.test(txt);
-      const lines = txt.split(/\r?\n/);
       if (rule.eol === 'LF' && hasCrlf) {
-        const coversWhole = spans.some(sp => (sp.start === null && sp.end === null) || (sp.start === 1 && sp.end >= lines.length));
+        const coversWhole = spans.some(sp => sp.wholeFile === true || (sp.start === 1 && sp.end >= lines.length));
         if (!coversWhole) {
           pushIssue(`PREFLIGHT_HYGIENE [Step ${stepNum} | ${relFile}]: Pre-existing CRLF line endings outside planned spans.`);
         }
@@ -666,7 +921,7 @@ function checkTargetFileHygienePreflight(mdText, workspaceRoot = '') {
       const check = validateHygieneDirectiveStrict(h.raw, stepNum);
       if (!check.ok) continue;
       const rule = check.parsed;
-      const targetFiles = rule.file ? [rule.file] : Array.from(spansByFile.keys());
+      const targetFiles = rule.file ? [rule.file] : Array.from(opsByFile.keys());
       for (const relFile of targetFiles) {
         explicitRuleFiles.add(relFile);
         inspectFileRule(relFile, rule);
@@ -780,7 +1035,11 @@ function verifyOpSpanCoverage(mdText, workspaceRoot = '') {
         if (symM) {
           const symName = symM[1];
           const symLines = findSymbolLineInFile(fileLines, symName);
-          const inRange = symLines.some(ln => ln >= winStart && ln <= winEnd);
+          const inRange = symLines.some(ln => {
+            if (ln >= winStart && ln <= winEnd) return true;
+            const symEnd = estimateSymbolEndLine(fileLines, ln - 1);
+            return op.startLine >= ln && op.startLine <= symEnd + 15;
+          });
           if (!inRange) {
             issues.push(`${op.opId}: Symbol anchor "@sym:${symName}" not found within #L${op.startLine}-L${op.endLine} (+/-15L) of ${op.file}${symLines.length ? ` (found at L${symLines.join(',L')})` : ' (not found)'}.`);
           }
@@ -1134,16 +1393,16 @@ function probeBaselineVerifyCommands(mdText, workspaceRoot = '', opts = {}) {
 
   for (const [stepNum, bucket] of steps.entries()) {
     for (const prb of bucket.probes) {
-      const safe = validateVerifyCmdSafe(prb.cmd, stepNum);
-      if (!safe.ok) {
-        allOk = false;
-        results.push({ stepNum, cmd: prb.cmd, ok: false, error: safe.errors.join('; ') });
-        continue;
-      }
       const ro = validateProbeReadOnly(prb.cmd, stepNum);
       if (!ro.ok) {
         allOk = false;
         results.push({ stepNum, cmd: prb.cmd, ok: false, error: ro.errors.join('; ') });
+        continue;
+      }
+      const safe = validateVerifyCmdSafe(prb.cmd, stepNum);
+      if (!safe.ok) {
+        allOk = false;
+        results.push({ stepNum, cmd: prb.cmd, ok: false, error: safe.errors.join('; ') });
         continue;
       }
       let execError = null;
@@ -1182,6 +1441,10 @@ function verifyBlueprintDeterministic(mdText, workspaceRoot = '', opts = {}) {
   const warnings = [];
   const steps = parsePlanStructure(text);
 
+  if (text.charCodeAt(0) === 0xFEFF || text.includes('\uFEFF')) {
+    blockers.push('BLUEPRINT_HYGIENE: Blueprint contains UTF-8 BOM (0xFEFF); save plan without BOM.');
+  }
+
   if (text.includes('\u2014')) {
     blockers.push('BLUEPRINT_HYGIENE: Blueprint contains U+2014 em-dash character(s); use ASCII hyphens.');
   }
@@ -1195,12 +1458,19 @@ function verifyBlueprintDeterministic(mdText, workspaceRoot = '', opts = {}) {
   const runtimeTargetFiles = [];
   const runtimeTargetRx = /\.(?:config|asax|ashx|js)$/i;
   const authCsRx = /(?:^|[\\\/])(?:auth|login|session|token|security|account|identity)[^\\\/]*\.cs$/i;
-  for (const [stepNum, bucket] of steps.entries()) {
+  const createdFilesByStep = new Set();
+  const sortedStepEntries = Array.from(steps.entries()).sort((a, b) => a[0] - b[0]);
+  for (const [stepNum, bucket] of sortedStepEntries) {
     if (stepNum > maxStepNum) maxStepNum = stepNum;
     totalCmds += bucket.cmds.length;
     for (const op of bucket.ops) {
-      if (op && op.file && (runtimeTargetRx.test(op.file) || authCsRx.test(op.file))) {
-        runtimeTargetFiles.push(op.file);
+      if (op && op.file) {
+        if (op.verb === 'WRITE') {
+          createdFilesByStep.add(String(op.file).replace(/\\/g, '/').toLowerCase());
+        }
+        if (runtimeTargetRx.test(op.file) || authCsRx.test(op.file)) {
+          runtimeTargetFiles.push(op.file);
+        }
       }
     }
     if (bucket.ops.length === 0 && bucket.cmds.length === 0 && bucket.verifyCmds.length === 0) {
@@ -1211,7 +1481,7 @@ function verifyBlueprintDeterministic(mdText, workspaceRoot = '', opts = {}) {
       if (!res.ok) blockers.push(...res.errors);
     }
     for (const sw of bucket.sweeps) {
-      const res = validateSweepDirectiveStrict(sw.raw, workspaceRoot, stepNum);
+      const res = validateSweepDirectiveStrict(sw.raw, workspaceRoot, stepNum, { createdFiles: createdFilesByStep });
       if (!res.ok) blockers.push(...res.errors);
     }
     for (const vc of bucket.verifyCmds) {
@@ -1248,19 +1518,23 @@ function verifyBlueprintDeterministic(mdText, workspaceRoot = '', opts = {}) {
   const preHyg = checkTargetFileHygienePreflight(text, workspaceRoot);
   if (!preHyg.ok) blockers.push(...preHyg.issues);
 
-  // Pre-CCPLAN Check (a): [CMD_k] side-effect & private-asset firewall
+  // Pre-CCPLAN Check (a): [CMD_k] & [VERIFY_k] side-effect, private-asset, and forbidden VCS firewall
   const cmdFirewallExempt = /\[CMD_FIREWALL_EXEMPT\b/i.test(text);
   if (!cmdFirewallExempt) {
     const privPathRx = /(?:^|[\s"'`=,(])(?:\.\/)?(?:private[\\\/]|secrets[\\\/]|\.env(?:\.[a-z0-9_-]+)?(?=$|[\s"'`,)\r\n])|credentials(?:\.(?:json|ya?ml|xml|txt|env|ini|cfg))?(?=$|[\s"'`,)\/\\\r\n]))/i;
     const redirRx = /(?:^|\s)[12]?>>?\s*[^\s&|;]+/;
     const rootDestRx = /\brm\s+-rf\s+(?:\/|[A-Za-z]:\\|\.\s*$|\.\.)|Remove-Item\b[^\r\n]*-Recurse[^\r\n]*(?:\/|[A-Za-z]:\\)/i;
     const driveRootWriteRx = /(?:^|[\s"'`(])(?:[A-Za-z]:\\(?:\s|$|['"`])|\/(?:etc|usr|var|bin|sbin|root)\/)/;
+    const forbiddenGitRx = /\bgit(?:\.exe)?\s+(?:commit|push|add|checkout)\b/i;
     for (const [stepNum, bucket] of steps.entries()) {
       const declaredStepFiles = new Set(bucket.ops.map(o => String(o.file || '').replace(/\\/g, '/').toLowerCase()));
       for (const cmdObj of bucket.cmds) {
         const rawCmd = String((cmdObj && cmdObj.cmd) || '').trim();
         if (!rawCmd) continue;
         const unquotedCmd = stripQuotedStrings(rawCmd);
+        if (forbiddenGitRx.test(rawCmd)) {
+          blockers.push(`CMD_FIREWALL_BLOCKED [Step ${stepNum} | ${cmdObj.cmdId}]: Forbidden git command detected ("${rawCmd.slice(0, 60)}"); repository uses exclusive Apache Subversion (SVN).`);
+        }
         if (privPathRx.test(rawCmd)) {
           blockers.push(`CMD_FIREWALL_BLOCKED [Step ${stepNum} | ${cmdObj.cmdId}]: [CMD] references restricted private/credential path (private/, .env, secrets/, or credentials).`);
         }
@@ -1274,6 +1548,13 @@ function verifyBlueprintDeterministic(mdText, workspaceRoot = '', opts = {}) {
           if (isRootSingle || path.isAbsolute(targetArg)) {
             blockers.push(`CMD_FIREWALL_BLOCKED [Step ${stepNum} | ${cmdObj.cmdId}]: [CMD] writes to undeclared root/absolute path "${targetArg}".`);
           }
+        }
+      }
+      for (const vc of (bucket.verifyCmds || [])) {
+        const rawVerify = String((vc && vc.cmd) || '').trim();
+        if (!rawVerify) continue;
+        if (forbiddenGitRx.test(rawVerify)) {
+          blockers.push(`CMD_FIREWALL_BLOCKED [Step ${stepNum} | VERIFY_${stepNum}]: Forbidden git command detected in [VERIFY_${stepNum}] ("${rawVerify.slice(0, 60)}"); repository uses exclusive Apache Subversion (SVN).`);
         }
       }
     }

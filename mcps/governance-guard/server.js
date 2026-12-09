@@ -18,6 +18,7 @@
  * Standard: British English (en-GB)
  */
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const readline = require('node:readline');
@@ -29,6 +30,66 @@ const SERVER_INFO = {
   name: 'governance-guard',
   version: '1.8.0'
 };
+
+const GOV_RUNTIME_FILES = Object.freeze(Array.from(new Set([path.basename(__filename), 'governance-engine.js'])));
+
+function computeToolsHash(toolsList) {
+  return crypto.createHash('sha256').update(JSON.stringify(Array.isArray(toolsList) ? toolsList : [])).digest('hex');
+}
+
+function getGovBootSnapshotsMap() {
+  if (!(global.__GOVERNANCE_GUARD_BOOT_SNAPSHOTS__ instanceof Map)) {
+    global.__GOVERNANCE_GUARD_BOOT_SNAPSHOTS__ = new Map();
+  }
+  return global.__GOVERNANCE_GUARD_BOOT_SNAPSHOTS__;
+}
+
+function captureGovBootSnapshot(baseDir = __dirname, moduleFiles = GOV_RUNTIME_FILES) {
+  const dirKey = `${path.resolve(baseDir)}|${moduleFiles.join(',')}`;
+  const map = getGovBootSnapshotsMap();
+  if (!map.has(dirKey)) {
+    const snap = new Map();
+    for (const rel of moduleFiles) {
+      const abs = path.join(baseDir, rel);
+      try {
+        const st = fs.statSync(abs);
+        const sha256 = crypto.createHash('sha256').update(fs.readFileSync(abs)).digest('hex');
+        snap.set(rel, { abs, mtimeMs: st.mtimeMs, size: st.size, sha256 });
+      } catch (_) {
+        snap.set(rel, { abs, mtimeMs: -1, size: -1, sha256: null });
+      }
+    }
+    map.set(dirKey, snap);
+  }
+  return map.get(dirKey);
+}
+
+function checkMcpProcessStaleness(opts = {}) {
+  const baseDir = opts.baseDir || __dirname;
+  const moduleFiles = Array.isArray(opts.moduleFiles) && opts.moduleFiles.length > 0
+    ? opts.moduleFiles
+    : GOV_RUNTIME_FILES;
+  const snap = captureGovBootSnapshot(baseDir, moduleFiles);
+  const driftedFiles = [];
+  for (const [rel, entry] of snap.entries()) {
+    try {
+      const st = fs.statSync(entry.abs);
+      if (st.mtimeMs === entry.mtimeMs && st.size === entry.size) continue;
+      const curHash = crypto.createHash('sha256').update(fs.readFileSync(entry.abs)).digest('hex');
+      if (entry.sha256 && curHash !== entry.sha256) {
+        driftedFiles.push(rel);
+      } else {
+        entry.mtimeMs = st.mtimeMs;
+        entry.size = st.size;
+      }
+    } catch (_) {
+      if (entry.sha256) driftedFiles.push(rel);
+    }
+  }
+  return { stale: driftedFiles.length > 0, driftedFiles, checkedCount: moduleFiles.length };
+}
+
+try { captureGovBootSnapshot(__dirname, GOV_RUNTIME_FILES); } catch (bootErr) { void bootErr; }
 
 let cleanServerPid = null;
 let cleanupIpcServer = null;
@@ -230,7 +291,8 @@ const TOOLS = [
       properties: {
         workspace_path: { type: 'string', description: 'Workspace path.' },
         family_id: { type: 'string', description: 'Target family ID.' },
-        target_file: { type: 'string', description: 'Target filename (default: AGENTS.md).' }
+        target_file: { type: 'string', description: 'Target filename (default: AGENTS.md).' },
+        sync_mode: { type: 'string', enum: ['auto', 'copy-hash'], description: 'Sync mode: auto (hardlink/symlink/atomic_copy fallback) or copy-hash (verified copy with SHA-256 drift check).' }
       },
       required: ['workspace_path', 'family_id']
     }
@@ -351,6 +413,10 @@ const TOOLS = [
   }
 ];
 
+if (!global.__GOVERNANCE_GUARD_BOOT_TOOLS_HASH__) {
+  global.__GOVERNANCE_GUARD_BOOT_TOOLS_HASH__ = computeToolsHash(TOOLS);
+}
+
 // 2. Tool Dispatch Handlers
 function formatJsonResponse(data, args) {
   const indent = args && args.verbose === true ? 2 : undefined;
@@ -382,7 +448,8 @@ function handleInspectWorkspace(args) {
     const modelTier = modelAudit.telemetry ? modelAudit.telemetry.tierCode : 'UNK';
     const wsState = isUnmanaged ? 'UNMANAGED' : (isRegistered ? 'ENROLLED' : 'UNREGISTERED');
     const linkCode = linkIntegrity ? (linkIntegrity.isLinked ? 'OK' : 'SEVERED') : 'NA';
-    const anir = `[GOV|WS:${wsState}|FAM:${resolved ? resolved.familyId : 'NONE'}|LINK:${linkCode}|M:${modelTier}${modelAudit.compliant ? '' : '|BLOCK:RETIRED_MODEL'}]`;
+    const staleCheck = checkMcpProcessStaleness();
+    const anir = `[GOV|WS:${wsState}|FAM:${resolved ? resolved.familyId : 'NONE'}|LINK:${linkCode}|M:${modelTier}${modelAudit.compliant ? '' : '|BLOCK:RETIRED_MODEL'}${staleCheck.stale ? '|STALE_MCP' : ''}]`;
 
     let compactDigest = null;
     if (args.compact_digest) {
@@ -406,6 +473,11 @@ function handleInspectWorkspace(args) {
       modelCompliant: modelAudit.compliant,
       modelTier
     };
+
+    if (staleCheck.stale) {
+      payload.staleMcp = true;
+      payload.driftedFiles = staleCheck.driftedFiles;
+    }
 
     if (!modelAudit.compliant) {
       payload.modelViolation = modelAudit.violation;
@@ -438,7 +510,9 @@ function handleInspectWorkspace(args) {
 
 function handleSwitchFamily(args) {
   try {
-    const res = engine.switchWorkspaceFamily(args.workspace_path, args.family_id, args.target_file || 'AGENTS.md');
+    const res = engine.switchWorkspaceFamily(args.workspace_path, args.family_id, args.target_file || 'AGENTS.md', {
+      sync_mode: args.sync_mode
+    });
     return formatJsonResponse(res, args);
   } catch (err) {
     return { isError: true, content: [{ type: 'text', text: `Switch Family Error: ${err.message}` }] };
@@ -682,17 +756,27 @@ function handleAuditHierarchy(args) {
 
 function handleFilterRules(args) {
   try {
+    let resolvedFamilyId = args.family_id || '';
+    if (!resolvedFamilyId) {
+      const wsTarget = args.workspace_path || process.cwd();
+      const resolved = engine.resolveFamily(wsTarget);
+      if (resolved && resolved.familyId) {
+        resolvedFamilyId = resolved.familyId;
+      }
+    }
     const rules = engine.filterRulesByContext(args.family_id, {
       workspacePath: args.workspace_path,
       phase: args.phase,
       domain: args.domain,
-      filePaths: args.file_paths
+      filePaths: args.file_paths,
+      includeGlobal: args.include_global !== false
     });
     return formatJsonResponse({
-      familyId: args.family_id || 'inferred',
+      familyId: resolvedFamilyId || 'inferred',
       rulesCount: rules.length,
       rules: rules.map(r => ({
         index: r.index,
+        tier: r.tier || 'family',
         phase: r.phase,
         domain: r.domain,
         vector: r.vector,
@@ -711,8 +795,14 @@ function handleVerifyAction(args) {
       transcriptPath: args.transcript_path,
       bypassModelGate: args.bypass_model_gate === true
     });
-    const anir = `[GOV|VERIFY:${res.compliant ? 'PASS' : 'BLOCK'}|V:${res.violations.length}]`;
-    return formatJsonResponse({ anir, ...res }, args);
+    const staleCheck = checkMcpProcessStaleness();
+    const anir = `[GOV|VERIFY:${res.compliant ? 'PASS' : 'BLOCK'}|V:${res.violations.length}${staleCheck.stale ? '|STALE_MCP' : ''}]`;
+    const payload = { anir, ...res };
+    if (staleCheck.stale) {
+      payload.staleMcp = true;
+      payload.driftedFiles = staleCheck.driftedFiles;
+    }
+    return formatJsonResponse(payload, args);
   } catch (err) {
     return { isError: true, content: [{ type: 'text', text: `Verify Action Error: ${err.message}` }] };
   }
@@ -785,6 +875,25 @@ function handleToolCall(name, args) {
 
 // 3. Stdio JSON-RPC 2.0 Interface
 if (require.main === module) {
+  function getMaxGovRuntimeMtimeMs() {
+    let maxMtime = 0;
+    for (const relFile of GOV_RUNTIME_FILES) {
+      try {
+        const st = fs.statSync(path.join(__dirname, relFile));
+        if (st && st.mtimeMs > maxMtime) maxMtime = st.mtimeMs;
+      } catch (statErr) {
+        void statErr;
+      }
+    }
+    return maxMtime;
+  }
+
+  let activeGovModule = { TOOLS, SERVER_INFO, handleToolCall, startIpcServer };
+  let lastLoadedGovMtimeMs = getMaxGovRuntimeMtimeMs();
+  let clientKnownToolsHash = computeToolsHash(TOOLS);
+  let lastLoadedToolsHash = clientKnownToolsHash;
+  global.__GOVERNANCE_GUARD_SCHEMA_DRIFT__ = false;
+
   const rl = readline.createInterface({
     input: process.stdin,
     output: process.stdout,
@@ -793,6 +902,50 @@ if (require.main === module) {
 
   function send(msg) {
     process.stdout.write(JSON.stringify(msg) + '\n');
+  }
+
+  function getHotGovModule() {
+    try {
+      const currentMtime = getMaxGovRuntimeMtimeMs();
+      if (currentMtime > lastLoadedGovMtimeMs) {
+        for (const relFile of GOV_RUNTIME_FILES) {
+          try {
+            const resolved = require.resolve(path.join(__dirname, relFile));
+            delete require.cache[resolved];
+          } catch (cacheErr) {
+            void cacheErr;
+          }
+        }
+        try {
+          const resolvedSelf = require.resolve(__filename);
+          delete require.cache[resolvedSelf];
+        } catch (selfCacheErr) {
+          void selfCacheErr;
+        }
+        const reloaded = require(__filename);
+        if (reloaded && typeof reloaded.handleToolCall === 'function') {
+          activeGovModule = reloaded;
+          lastLoadedGovMtimeMs = currentMtime;
+          const nextToolsHash = computeToolsHash(reloaded.TOOLS || TOOLS);
+          if (nextToolsHash !== lastLoadedToolsHash) {
+            lastLoadedToolsHash = nextToolsHash;
+            if (nextToolsHash !== clientKnownToolsHash) {
+              global.__GOVERNANCE_GUARD_SCHEMA_DRIFT__ = true;
+              try {
+                send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+              } catch (notifyErr) {
+                void notifyErr;
+              }
+            } else {
+              global.__GOVERNANCE_GUARD_SCHEMA_DRIFT__ = false;
+            }
+          }
+        }
+      }
+    } catch (reloadErr) {
+      void reloadErr;
+    }
+    return activeGovModule;
   }
 
   rl.on('line', (line) => {
@@ -807,14 +960,16 @@ if (require.main === module) {
         return;
       }
 
+      const mod = getHotGovModule();
+
       if (req.method === 'initialize') {
         return send({
           jsonrpc: '2.0',
           id: req.id,
           result: {
             protocolVersion: '2024-11-05',
-            capabilities: { tools: {} },
-            serverInfo: SERVER_INFO
+            capabilities: { tools: { listChanged: true } },
+            serverInfo: (mod && mod.SERVER_INFO) ? mod.SERVER_INFO : SERVER_INFO
           }
         });
       }
@@ -824,17 +979,23 @@ if (require.main === module) {
       }
 
       if (req.method === 'tools/list') {
+        const currentTools = (mod && mod.TOOLS) ? mod.TOOLS : TOOLS;
+        clientKnownToolsHash = computeToolsHash(currentTools);
+        lastLoadedToolsHash = clientKnownToolsHash;
+        global.__GOVERNANCE_GUARD_BOOT_TOOLS_HASH__ = clientKnownToolsHash;
+        global.__GOVERNANCE_GUARD_SCHEMA_DRIFT__ = false;
         return send({
           jsonrpc: '2.0',
           id: req.id,
-          result: { tools: TOOLS }
+          result: { tools: currentTools }
         });
       }
 
       if (req.method === 'tools/call') {
         const toolName = req.params?.name;
         const toolArgs = req.params?.arguments || {};
-        const res = handleToolCall(toolName, toolArgs);
+        const dispatch = (mod && typeof mod.handleToolCall === 'function') ? mod.handleToolCall : handleToolCall;
+        const res = dispatch(toolName, toolArgs);
         return send({
           jsonrpc: '2.0',
           id: req.id,
@@ -936,7 +1097,7 @@ function handleIpcStatus(args, cwd) {
     if (!integrity.isEnrolled || integrity.isLinked) {
       return { stdout: '', stderr: '', exitCode: 0, fallback: false };
     }
-    const stderr = `\n⚠️ [Governance Sentinel] Link severed in workspace '${path.basename(targetPath)}' (${integrity.reason}, nlink=${integrity.nlink}).\n  Run '/gov heal' (or '/gov 1') to restore physical hardlink before committing.\n\n`;
+    const stderr = `\n\u26A0\uFE0F [Governance Sentinel] Link severed in workspace '${path.basename(targetPath)}' (${integrity.reason}, nlink=${integrity.nlink}).\n  Run '/gov heal' (or '/gov 1') to restore physical hardlink before committing.\n\n`;
     return { stdout: '', stderr, exitCode: 1, fallback: false };
   }
 
@@ -966,15 +1127,15 @@ function handleIpcStatus(args, cwd) {
   ];
 
   if (integrity.isEnrolled) {
-    lines.push(`Link Status:       🟢 INTACT (Hardlink synchronised, nlink=${integrity.nlink})`);
+    lines.push(`Link Status:       \u{1F7E2} INTACT (Hardlink synchronised, nlink=${integrity.nlink})`);
   } else {
-    lines.push('Link Status:       ⚪ Workspace not enrolled in a governance family.');
+    lines.push('Link Status:       \u26AA Workspace not enrolled in a governance family.');
   }
 
   lines.push('');
   lines.push('Registered Families in Vault:');
   for (const [id, fam] of Object.entries(registry.families || {})) {
-    lines.push(`  • [${id}] (Mode: ${fam.mode}) - ${fam.name} (${(fam.workspaces || []).length} workspaces)`);
+    lines.push(`  \u2022 [${id}] (Mode: ${fam.mode}) - ${fam.name} (${(fam.workspaces || []).length} workspaces)`);
   }
   lines.push('================================================================\n');
 
@@ -992,7 +1153,7 @@ function handleIpcExplain(args, cwd) {
     } else {
       return {
         stdout: '',
-        stderr: '❌ Error: No family specified and current workspace is unregistered.\nUsage: /gov explain <family_name> or /gov 2 <family_name>\n',
+        stderr: '\u274C Error: No family specified and current workspace is unregistered.\nUsage: /gov explain <family_name> or /gov 2 <family_name>\n',
         exitCode: 1,
         fallback: false
       };
@@ -1005,7 +1166,7 @@ function handleIpcExplain(args, cwd) {
     const available = Object.keys(registry.families || {}).join(', ');
     return {
       stdout: '',
-      stderr: `❌ Unknown Family: '${familyId}' not found. Available: [${available}]\n`,
+      stderr: `\u274C Unknown Family: '${familyId}' not found. Available: [${available}]\n`,
       exitCode: 1,
       fallback: false
     };
@@ -1014,7 +1175,7 @@ function handleIpcExplain(args, cwd) {
   const rulesPath = path.join(engine.getGovernanceRoot(), family.rulesFile);
   const raw = fs.existsSync(rulesPath) ? fs.readFileSync(rulesPath, 'utf8') : '';
   const decompiled = (family.mode === 'machine' ? engine.decompileToProse(raw) : raw);
-  const prefix = autoDetected ? `ℹ️ Auto-detected active family: [${familyId}]\n\n` : '\n';
+  const prefix = autoDetected ? `\u2139\uFE0F Auto-detected active family: [${familyId}]\n\n` : '\n';
   return { stdout: `${prefix}${decompiled}\n`, stderr: '', exitCode: 0, fallback: false };
 }
 
@@ -1025,7 +1186,7 @@ function handleIpcHeal(args, cwd) {
     const stdout = [
       '',
       `Healing hardlink for workspace '${path.resolve(targetWs)}'...`,
-      '✅ Physical hardlink re-established successfully!',
+      '\u2705 Physical hardlink re-established successfully!',
       `  Workspace:       ${res.workspacePath}`,
       `  Assigned Family: ${res.familyId}`,
       `  Target File:     ${res.targetFile}`,
@@ -1034,7 +1195,7 @@ function handleIpcHeal(args, cwd) {
     ].join('\n');
     return { stdout, stderr: '', exitCode: 0, fallback: false };
   } catch (err) {
-    return { stdout: '', stderr: `\n❌ Heal Failed: ${err.message}\n`, exitCode: 1, fallback: false };
+    return { stdout: '', stderr: `\n\u274C Heal Failed: ${err.message}\n`, exitCode: 1, fallback: false };
   }
 }
 
@@ -1076,7 +1237,7 @@ function handleIpcPropose(args, cwd) {
 
   const targetDesc = familyId ? `Family [${familyId}]` : 'Global Rules';
   const res = engine.validateRule(ruleText, familyId, phase);
-  const badge = res.isValid ? '✅ PASS' : res.hasConflict ? '❌ CONFLICT' : '⚠️ REDUNDANT';
+  const badge = res.isValid ? '\u2705 PASS' : res.hasConflict ? '\u274C CONFLICT' : '\u26A0\uFE0F REDUNDANT';
 
   const lines = [
     '',
@@ -1088,7 +1249,7 @@ function handleIpcPropose(args, cwd) {
   ];
   if (res.hasConflict) lines.push(`  Conflict:     ${res.conflictReason}`);
   if (res.mismatch && res.mismatch.isMismatch) {
-    lines.push(`  ⚠️ Sentinel:  ${res.mismatch.warning}`);
+    lines.push(`  \u26A0\uFE0F Sentinel:  ${res.mismatch.warning}`);
   }
   lines.push('');
 
@@ -1146,7 +1307,7 @@ function handleIpcDispatch(req) {
         ];
         if (auditRes.healedActions.length > 0) {
           out.push('\nAuto-Heal Actions Taken:');
-          auditRes.healedActions.forEach(a => out.push(`  ✓ ${a}`));
+          auditRes.healedActions.forEach(a => out.push(`  \u2713 ${a}`));
         }
         return { stdout: out.join('\n'), stderr: '', exitCode: 0, fallback: false };
       } catch (err) {
