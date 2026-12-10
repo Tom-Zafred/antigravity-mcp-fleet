@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - ci-preflight
   pull_request:
     branches:
       - main

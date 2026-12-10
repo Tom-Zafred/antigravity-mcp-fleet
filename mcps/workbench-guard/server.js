@@ -8349,8 +8349,9 @@ function runXplanAudit(args, callback) {
     const needsDiffInfo = ext === '.js' || ext === '.mjs' || ext === '.cjs' || ext === '.py' || secretScanExtRx.test(ext) || textNonAsciiExtRx.test(ext) || /^\.env/i.test(baseName);
     let dInfo = { isTrackedModified: false, addedText: '', addedLineNumbers: [] };
     if (needsDiffInfo) {
-      const absKey = path.resolve(file).toLowerCase();
-      const relFromVcs = vcs ? path.relative(vcsRoot, absKey) : '';
+      const absPath = path.resolve(file);
+      const absKey = absPath.toLowerCase();
+      const relFromVcs = vcs ? path.relative(vcsRoot, absPath) : '';
       const insideVcs = Boolean(vcs && relFromVcs && !relFromVcs.startsWith('..') && !path.isAbsolute(relFromVcs));
       let underUntracked = vcsUntrackedNormSet.has(absKey);
       if (!underUntracked && vcsUntrackedNormSet.size > 0) {

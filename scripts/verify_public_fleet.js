@@ -563,6 +563,143 @@ function gate10NonTtyConinGuardParity() {
   return `${requiredGuardedFiles.length}/${requiredGuardedFiles.length} fleet/bundle files and ${guardedSites} console device site(s) guarded by AGY_FORCE_CONIN`;
 }
 
+function isLowerCasePathExpr(expr) {
+  return /\.toLowerCase\s*\(|(?:^|[^A-Za-z0-9_$])(?:absKey|[A-Za-z0-9_$]+(?:Key|Lower))(?:\b|$)/.test(expr);
+}
+
+function hasWin32PlatformGuard(lines, lineIdx) {
+  const win32Rx = /process\.platform\s*===\s*['"]win32['"]/;
+  if (win32Rx.test(lines[lineIdx])) return true;
+  const windowStart = Math.max(0, lineIdx - 16);
+  for (let j = lineIdx - 1; j >= windowStart; j--) {
+    const prev = lines[j];
+    if (/^(?:async\s+)?function\b/.test(prev) || /\}\s*else\b/.test(prev)) break;
+    if (win32Rx.test(prev)) return true;
+  }
+  return false;
+}
+
+function extractPathRelativeArgs(line, startIdx) {
+  let depth = 1;
+  let quote = null;
+  let commaIdx = -1;
+  let endCommaOrParen = -1;
+  for (let k = startIdx; k < line.length; k++) {
+    const ch = line[k];
+    if (quote !== null) {
+      if (ch === '\\') {
+        k++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '/' && line[k + 1] === '/') break;
+    if (ch === '(') {
+      depth++;
+    } else if (ch === ')') {
+      depth--;
+      if (depth === 0) {
+        if (commaIdx === -1) return null;
+        if (endCommaOrParen === -1) endCommaOrParen = k;
+        return [
+          line.slice(startIdx, commaIdx).trim(),
+          line.slice(commaIdx + 1, endCommaOrParen).trim()
+        ];
+      }
+    } else if (ch === ',' && depth === 1) {
+      if (commaIdx === -1) {
+        commaIdx = k;
+      } else if (endCommaOrParen === -1) {
+        endCommaOrParen = k;
+      }
+    }
+  }
+  return null;
+}
+
+function findMixedCasePathRelativeViolations(lines) {
+  const hits = [];
+  const token = 'path.relative(';
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) continue;
+    if (!line.includes(token)) continue;
+    let quote = null;
+    for (let pos = 0; pos < line.length; pos++) {
+      const ch = line[pos];
+      if (quote !== null) {
+        if (ch === '\\') {
+          pos++;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === '`') {
+        quote = ch;
+        continue;
+      }
+      if (ch === '/' && line[pos + 1] === '/') break;
+      if (line.startsWith(token, pos) && (pos === 0 || !/[A-Za-z0-9_$.]/.test(line[pos - 1]))) {
+        const args = extractPathRelativeArgs(line, pos + token.length);
+        if (args && args[0] && args[1]) {
+          const leftLower = isLowerCasePathExpr(args[0]);
+          const rightLower = isLowerCasePathExpr(args[1]);
+          if (leftLower !== rightLower && !hasWin32PlatformGuard(lines, i)) {
+            hits.push({ line: i + 1, arg1: args[0], arg2: args[1] });
+          }
+        }
+      }
+    }
+  }
+  return hits;
+}
+
+function gate11PosixRelativeCaseParity() {
+  const scanRoots = [
+    path.join(ROOT_DIR, 'mcps'),
+    path.join(ROOT_DIR, 'bundle'),
+    path.join(ROOT_DIR, 'scripts')
+  ];
+  const violations = [];
+  let scannedFiles = 0;
+
+  for (const root of scanRoots) {
+    for (const filePath of walkJsFiles(root)) {
+      const rel = path.relative(ROOT_DIR, filePath).replace(/\\/g, '/');
+      const base = path.basename(filePath);
+      if (base === 'verify.js' || rel === 'scripts/verify_public_fleet.js') continue;
+      scannedFiles++;
+      const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/);
+      for (const hit of findMixedCasePathRelativeViolations(lines)) {
+        violations.push(`${rel}:${hit.line} (${hit.arg1}, ${hit.arg2})`);
+      }
+    }
+  }
+
+  assert.strictEqual(
+    violations.length,
+    0,
+    `Found mixed-case path.relative() outside win32 guard: ${violations.join(', ')}`
+  );
+
+  const candidates = ['.github/workflows/ci.yml', 'public_repo/ci.yml'];
+  const present = candidates.filter((rel) => fs.existsSync(path.join(ROOT_DIR, rel)));
+  for (const rel of present) {
+    const yml = fs.readFileSync(path.join(ROOT_DIR, rel), 'utf8');
+    assert.ok(/\bci-preflight\b/.test(yml), `CI workflow ${rel} must trigger on ci-preflight branch`);
+  }
+
+  const ciNote = present.length > 0 ? `; ci-preflight verified in ${present.join(', ')}` : '';
+  return `POSIX path.relative() case parity verified across ${scannedFiles} file(s)${ciNote}`;
+}
+
 function runPublicFleetVerification() {
   const gates = [
     ['Gate 1 (Live MCP Tool Counts & Core Profile)', gate1LiveToolCountsVsDocs],
@@ -574,7 +711,8 @@ function runPublicFleetVerification() {
     ['Gate 7 (4/4 Checksums & 1-Byte Tamper Rejection)', gate7StandaloneChecksumsAndTamperRejection],
     ['Gate 8 (Exact 112 Planning-Guard Exports)', gate8PlanningGuardExact112Exports],
     ['Gate 9 (3-OS CI Workflow Matrix)', gate9CiWorkflowMatrixCheck],
-    ['Gate 10 (Non-TTY CONIN$ Guard Parity)', gate10NonTtyConinGuardParity]
+    ['Gate 10 (Non-TTY CONIN$ Guard Parity)', gate10NonTtyConinGuardParity],
+    ['Gate 11 (POSIX path.relative Case Parity & ci-preflight)', gate11PosixRelativeCaseParity]
   ];
 
   console.log('================================================================');
@@ -600,6 +738,7 @@ if (require.main === module) {
 module.exports = {
   runPublicFleetVerification,
   sha256NormalizedText,
+  findMixedCasePathRelativeViolations,
   gate1LiveToolCountsVsDocs,
   gate2ZeroEvalCalls,
   gate3ZeroKill9InInstallers,
@@ -610,5 +749,6 @@ module.exports = {
   gate8PlanningGuardExact112Exports,
   gate8PlanningGuardExact103Exports,
   gate9CiWorkflowMatrixCheck,
-  gate10NonTtyConinGuardParity
+  gate10NonTtyConinGuardParity,
+  gate11PosixRelativeCaseParity
 };

@@ -1737,10 +1737,11 @@ function checkStepScopeBoundaryFence(workspaceRoot, stepNum, startSnap, stepOps 
   }
 
   const offenders = [];
+  const wsRootLower = path.resolve(workspaceRoot).toLowerCase();
   if (startSnap.mode === 'fs') {
     for (const [absKey, oldHash] of Object.entries(startSnap.files || {})) {
       const currHash = Object.prototype.hasOwnProperty.call(currSnap.files, absKey) ? currSnap.files[absKey] : 'DELETED';
-      const relOut = path.relative(workspaceRoot, absKey).replace(/\\/g, '/') || absKey;
+      const relOut = path.relative(wsRootLower, absKey).replace(/\\/g, '/') || absKey;
       if (currHash !== oldHash && !declaredAbs.has(absKey) && !(allowAnyPackageChecksums && /^mcps\/[^\/]+\/checksums\.json$/i.test(relOut))) {
         offenders.push(relOut);
       }
@@ -1748,7 +1749,7 @@ function checkStepScopeBoundaryFence(workspaceRoot, stepNum, startSnap, stepOps 
   } else {
     for (const [absKey, currHash] of Object.entries(currSnap.files || {})) {
       const oldHash = Object.prototype.hasOwnProperty.call(startSnap.files || {}, absKey) ? startSnap.files[absKey] : undefined;
-      const rel = path.relative(workspaceRoot, absKey).replace(/\\/g, '/');
+      const rel = path.relative(wsRootLower, absKey).replace(/\\/g, '/');
       const isPromotedSvnAdd = Boolean(
         oldHash === undefined &&
         currSnap.addedFiles &&

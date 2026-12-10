@@ -1362,6 +1362,25 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
       assert.strictEqual(untrackedBadJson.verdict, 'FAIL', `Untracked VCS file with empty_catch & NON_ASCII must FAIL, got: ${JSON.stringify(untrackedBadJson)}`);
       assert.ok(untrackedBadJson.findings.some(f => f.includes('untracked_bad.js:empty_catch')));
       assert.ok(untrackedBadJson.findings.some(f => f.includes('untracked_bad.js:NON_ASCII(L2:U+00B0)')));
+
+      // Mixed-case POSIX regression: path.relative(vcsRoot, absPath) must preserve original case
+      const gitLintUpperWs18 = path.join(tmp18, 'XPLAN_Git_Lint18_Upper');
+      fs.mkdirSync(gitLintUpperWs18, { recursive: true });
+      const cleanUpper18 = path.join(gitLintUpperWs18, 'clean_committed_upper.js');
+      fs.writeFileSync(cleanUpper18, 'function oldEmptyUpper() { try { return 1; } catch (e) {} }\n// pre-existing \u00B5L note\n', 'utf8');
+      cp.execFileSync('git', ['init'], { cwd: gitLintUpperWs18, stdio: 'ignore', windowsHide: true });
+      cp.execFileSync('git', ['config', 'user.email', 'verify-harness-local'], { cwd: gitLintUpperWs18, stdio: 'ignore', windowsHide: true });
+      cp.execFileSync('git', ['config', 'user.name', 'Test'], { cwd: gitLintUpperWs18, stdio: 'ignore', windowsHide: true });
+      cp.execFileSync('git', ['add', 'clean_committed_upper.js'], { cwd: gitLintUpperWs18, stdio: 'ignore', windowsHide: true });
+      cp.execFileSync('git', ['commit', '-m', 'clean mixed-case baseline'], { cwd: gitLintUpperWs18, stdio: 'ignore', windowsHide: true });
+      let cleanUpperJson = null;
+      srv.runXplanAudit({ workspace_path: gitLintUpperWs18, files: [cleanUpper18], format: 'json' }, res => { cleanUpperJson = JSON.parse(res.content[0].text); });
+      assert.strictEqual(cleanUpperJson.verdict, 'PASS', `Mixed-case clean tracked VCS file must PASS diff-scoped lint, got: ${JSON.stringify(cleanUpperJson)}`);
+      assert.strictEqual(cleanUpperJson.diff_lint, 'OK');
+      assert.strictEqual(cleanUpperJson.hygiene, 'OK');
+      assert.ok(path.posix.relative('/Tmp/Repo', '/tmp/repo/a.js').startsWith('..'), 'POSIX path.relative must reject mixed-case mismatch');
+      const serverSrc18 = fs.readFileSync(SERVER_PATH, 'utf8');
+      assert.ok(serverSrc18.includes('path.relative(vcsRoot, absPath)'), 'server.js must preserve original-case absPath in path.relative(vcsRoot, absPath)');
     }
 
     // Untracked/non-VCS empty_catch, void-silenced catch, non-BOM NON_ASCII (excluding BOM & U+2014), and BOM-workspace scientific Unicode

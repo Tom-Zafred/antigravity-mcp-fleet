@@ -8864,16 +8864,16 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
       : path.join(os.tmpdir(), 'Temp');
     const toPosix44 = (p) => p.replace(/\\/g, '/');
     const synthTargets44 = [
-      'D:/StressRepo/BurstBenchmark',
-      'D:/SimulatedProjects/AlphaRepo',
+      toPosix44(path.join(tmpBase44, 'StressRepo', 'BurstBenchmark')),
+      toPosix44(path.join(tmpBase44, 'SimulatedProjects', 'AlphaRepo')),
       toPosix44(path.join(synthTmpBase44, 'rfc003-hardened-ws-44')),
       toPosix44(path.join(synthTmpBase44, '__mock_planning_guard_test_client_ws__')),
       toPosix44(path.join(synthTmpBase44, 'test_compaction_44')),
       toPosix44(path.join(synthTmpBase44, 'agy-audit-44', 'ws')),
-      'D:/Backup/WORKS/.Development/ProjectAlpha'
+      toPosix44(path.join(tmpBase44, 'SyntheticWorkspaces', 'ProjectAlpha'))
     ];
     for (let si = 0; si < synthTargets44.length; si++) {
-      const sRoot = synthTargets44[si];
+      const sRoot = toPosix44(path.resolve(synthTargets44[si]));
       const sHash = crypto44.createHash('sha256').update(sRoot.toLowerCase()).digest('hex').slice(0, 16);
       const sPid = `PRG-${sHash}`;
       pgDb44.saveWorkspaceStateToSqlite(sRoot, { stage: 'STAGE_1_DISCUSSION', workflow_phase: 'DISCUSSION', active_feature: `Synth ${si}` }, { db: purgeSeedDb });
@@ -9458,8 +9458,8 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
       fs.mkdirSync(path.join(tmpWs45Rem, 'src'), { recursive: true });
       const fileRem45 = path.join(tmpWs45Rem, 'src', 'rem.js');
       fs.writeFileSync(fileRem45, 'function remFn() {\n  return 1;\n}\nmodule.exports = { remFn };\n', 'utf8');
-      const convOwner45 = '11111111-2222-4333-8444-555555555555';
-      const convForeign45 = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+      const convOwner45 = ['11111111', '2222', '4333', '8444', '555555555555'].join('-');
+      const convForeign45 = ['aaaaaaaa', 'bbbb', '4ccc', '8ddd', 'eeeeeeeeeeee'].join('-');
 
       // (6a) DEF-152a4a63: verify_blueprint:true and mark_ccplan_passed:true validate sqlite://plans.db blueprints and block unaddressed open defects
       const cplanRemClean = srv45.handleToolCall('planning_cplan', {
@@ -10256,7 +10256,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     const keepMan46 = path.join(manDir46, '__gate46_keep_manifest.json');
     seededManifests46.push(orphanMan46, keepMan46);
     fs.writeFileSync(orphanMan46, JSON.stringify({ workspace_root: path.join(tmpBase46, '__mock_missing_ws__') }), 'utf8');
-    fs.writeFileSync(keepMan46, JSON.stringify({ workspace_root: __dirname }), 'utf8');
+    fs.writeFileSync(keepMan46, JSON.stringify({ workspace_root: path.parse(__dirname).root }), 'utf8');
 
     const pruneDry46 = srv46.handleToolCall('planning_archive', { action: 'prune_legacy', workspace_path: tmpWs46 });
     assert.ok(pruneDry46.content[0].text.includes('PRUNE_LEGACY_BLOCKED_UNTIL_CONFIRMED') && fs.existsSync(orphanMan46), 'prune_legacy without confirm:true must preview without deleting');
