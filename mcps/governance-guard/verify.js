@@ -1090,6 +1090,74 @@ try {
     }
   });
 
+  // Test 26: RFC-004 Unenrolled Workspace Compact Digest Null Fallback
+  runTest('Regression Test 26: Unenrolled Workspace Compact Digest Null Fallback (RFC-004)', () => {
+    const govSandbox26Empty = fs.mkdtempSync(path.join(os.tmpdir(), 'gov_test26_empty_'));
+    const govSandbox26Pop = fs.mkdtempSync(path.join(os.tmpdir(), 'gov_test26_pop_'));
+    const unenrolledWs26 = fs.mkdtempSync(path.join(os.tmpdir(), 'gov_ws26_unenrolled_'));
+    const prevTestGovRoot26 = process.env.TEST_GOV_ROOT;
+    const srv26 = require('./server.js');
+    try {
+      // 1. Empty registry
+      process.env.TEST_GOV_ROOT = govSandbox26Empty;
+      engine.invalidateAllCaches();
+      const emptyInspectRes = srv26.handleToolCall('governance_inspect_workspace', {
+        workspace_path: unenrolledWs26,
+        compact_digest: true
+      });
+      assert.strictEqual(Boolean(emptyInspectRes && emptyInspectRes.isError), false, `Empty registry inspect must not error: ${JSON.stringify(emptyInspectRes)}`);
+      const emptyPayload = JSON.parse(emptyInspectRes.content[0].text);
+      assert.strictEqual(emptyPayload.needsIntake, true, 'Unenrolled workspace in empty registry must report needsIntake: true');
+      assert.strictEqual(emptyPayload.compactDigest, null, 'Unenrolled workspace in empty registry must return compactDigest: null');
+
+      const emptyDirectDigest = engine.generateCompactDigest(null, { workspacePath: unenrolledWs26 });
+      assert.deepStrictEqual(
+        emptyDirectDigest,
+        { familyId: null, totalRules: 0, digestLines: 0, estimatedTokens: 0, digest: '' },
+        'generateCompactDigest(null) in empty registry must return empty digest object'
+      );
+
+      // 2. Populated registry (with enterprise-core and custom family, but workspace is unenrolled)
+      process.env.TEST_GOV_ROOT = govSandbox26Pop;
+      engine.invalidateAllCaches();
+      engine.createFamily('enterprise-core', { mode: 'machine', name: 'Enterprise Core 26' });
+      engine.commitRule('enterprise-core', 'Always validate input parameters.', 'DURING', { bypassModelGate: true });
+      const popInspectRes = srv26.handleToolCall('governance_inspect_workspace', {
+        workspace_path: unenrolledWs26,
+        compact_digest: true
+      });
+      assert.strictEqual(Boolean(popInspectRes && popInspectRes.isError), false, `Populated registry inspect must not error: ${JSON.stringify(popInspectRes)}`);
+      const popPayload = JSON.parse(popInspectRes.content[0].text);
+      assert.strictEqual(popPayload.needsIntake, true, 'Unenrolled workspace in populated registry must report needsIntake: true');
+      assert.strictEqual(popPayload.compactDigest, null, 'Unenrolled workspace in populated registry must return compactDigest: null');
+
+      const popDirectDigest = engine.generateCompactDigest(null, { workspacePath: unenrolledWs26 });
+      assert.deepStrictEqual(
+        popDirectDigest,
+        { familyId: null, totalRules: 0, digestLines: 0, estimatedTokens: 0, digest: '' },
+        'generateCompactDigest(null) on unenrolled workspace in populated registry must return empty digest object'
+      );
+
+      // 3. Unmanaged workspace also keeps compactDigest: null
+      engine.setWorkspaceUnmanaged(unenrolledWs26);
+      const unmInspectRes = srv26.handleToolCall('governance_inspect_workspace', {
+        workspace_path: unenrolledWs26,
+        compact_digest: true
+      });
+      assert.strictEqual(Boolean(unmInspectRes && unmInspectRes.isError), false, 'Unmanaged workspace inspect must not error');
+      const unmPayload = JSON.parse(unmInspectRes.content[0].text);
+      assert.strictEqual(unmPayload.isUnmanaged, true, 'Unmanaged workspace must report isUnmanaged: true');
+      assert.strictEqual(unmPayload.compactDigest, null, 'Unmanaged workspace must return compactDigest: null');
+    } finally {
+      if (prevTestGovRoot26 === undefined) delete process.env.TEST_GOV_ROOT;
+      else process.env.TEST_GOV_ROOT = prevTestGovRoot26;
+      engine.invalidateAllCaches();
+      try { fs.rmSync(govSandbox26Empty, { recursive: true, force: true }); } catch (cleanErr1) { void cleanErr1; }
+      try { fs.rmSync(govSandbox26Pop, { recursive: true, force: true }); } catch (cleanErr2) { void cleanErr2; }
+      try { fs.rmSync(unenrolledWs26, { recursive: true, force: true }); } catch (cleanErr3) { void cleanErr3; }
+    }
+  });
+
   console.log('\n================================================================');
   console.log(`VERIFICATION SUMMARY: ${testsPassed} / ${testsTotal} PASSED`);
   if (failures.length > 0) {

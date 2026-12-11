@@ -8,13 +8,13 @@
     "NOTICE": "e4a443a997d410d32a9d7f326b85006832c6f2fd9e3ea7ae6cb073be1244767f",
     "README.md": "6cd47f52e8dd6aadb98da92efad5d4e89e4302f6dfc50c2035fb4a3fa73f5c3a",
     "governance-cli.js": "c391802bbe48c3f521b5a15ab8089d91e17b437b88d100a60780e04b1265b763",
-    "governance-engine.js": "cbb237b298ebee082bfca79e20e74b44e031795f81393219f173e0c0e07507de",
-    "governance-guard.js": "6fda1525041c58290239f119c1572cdcf9d65a6cf54ec0e2dfaed4ec527ca902",
+    "governance-engine.js": "326ed91eb37822215dfdcddce8fa29017367bea5ff14a9c65cf734f4e053ca40",
+    "governance-guard.js": "495d870bc915b06a26f1454a4e83a36fcbe298f6079f59df9414453dfb04a50d",
     "install.js": "6ff77c4bd3c358d3b1b03df7f9884aed0fc627d1cb408e499fe3beb3581b1130",
     "instructions.md": "4555d369305b55dc03d45940c210d03329c7f9c94bfef362c8e65ed224f20464",
     "package.json": "23d39362c82731677b1ceca4ff3567852983c4b92f2263a78e3c42e12cef0e39",
     "uninstall.js": "25776734057810f74d1651a516c78b4ca5b51b7ac34b92f73dcbd0eb5a662ca6",
-    "verify.js": "3043e06161027dcd50c6c297acef7d5ed0dbb32e63698195c3582efb1d18936f",
+    "verify.js": "fa52a2e9cade5ec1c236453ffa679ad987b1ed64a259910875774ce86f1ac0de",
     "verify_all.js": "97d2034a3d53f229081e63de5b85752473d547a630c35279d2af0c65ba4a4d18"
   }
 }

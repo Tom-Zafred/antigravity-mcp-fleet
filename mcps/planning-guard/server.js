@@ -36,6 +36,13 @@ const RUNTIME_MODULE_FILES = Object.freeze([
   'server.js'
 ]);
 
+if (typeof pgState.registerSqliteLaneResolver === 'function' && typeof pgDb.resolveConversationLaneInSqlite === 'function') {
+  pgState.registerSqliteLaneResolver((convId, wsRoot) => pgDb.resolveConversationLaneInSqlite(convId, wsRoot));
+}
+if (typeof pgState.registerSqliteLaneUpserter === 'function' && typeof pgDb.upsertWorkspaceLaneInSqlite === 'function') {
+  pgState.registerSqliteLaneUpserter((wsRoot, laneInfo, opts) => pgDb.upsertWorkspaceLaneInSqlite(wsRoot, laneInfo, opts));
+}
+
 const { handleToolCall } = pgHandlers;
 
 // --- TOOL DEFINITIONS (tools/list) ---
@@ -106,6 +113,7 @@ const TOOLS = [
         register_waves: { type: 'array', items: WAVE_ITEM_SCHEMA },
         wave_num: { type: 'integer' },
         reset_waves: { type: 'boolean' },
+        lane: { type: 'string' },
         transcript_path: { type: 'string' },
         workspace_path: { type: 'string' }
       },
@@ -175,6 +183,7 @@ const TOOLS = [
         collection: { type: 'string' },
         bypass_model_gate: { type: 'boolean' },
         force_takeover: { type: 'boolean' },
+        lane: { type: 'string' },
         transcript_path: { type: 'string' },
         workspace_path: { type: 'string' }
       },
@@ -197,6 +206,7 @@ const TOOLS = [
         bypass_compaction_barrier: { type: 'boolean' },
         bypass_model_gate: { type: 'boolean' },
         apply_compiled_patches: { type: 'boolean' },
+        lane: { type: 'string' },
         transcript_path: { type: 'string' },
         workspace_path: { type: 'string' }
       },
@@ -225,6 +235,7 @@ const TOOLS = [
         verify_cmd: { type: 'string' },
         verify_timeout_ms: { type: 'integer', description: '5000..140000ms (adaptive default: 60000)' },
         defects_observed: { type: 'array', items: { type: 'string' } },
+        lane: { type: 'string' },
         transcript_path: { type: 'string' },
         workspace_path: { type: 'string' }
       },
@@ -243,6 +254,7 @@ const TOOLS = [
         diagnostic_log: { type: 'string', description: 'Diagnostic output excerpt' },
         rollback_action_taken: { type: 'string', description: 'Revert action taken' },
         recoverable: { type: 'boolean', description: 'Keep Stage 2 unlocked on Strike #1 for 1 bounded self-heal retry' },
+        lane: { type: 'string', description: 'Optional multi-chat lane ID' },
         transcript_path: { type: 'string', description: 'Explicit transcript.jsonl path' },
         workspace_path: { type: 'string', description: 'Workspace root path' }
       },
@@ -257,6 +269,7 @@ const TOOLS = [
       properties: {
         step_number: { type: 'integer', description: 'Step number to roll back' },
         step: { type: 'integer', description: 'Alias for step_number' },
+        lane: { type: 'string', description: 'Optional multi-chat lane ID' },
         workspace_path: { type: 'string', description: 'Workspace root path' }
       },
       required: []
@@ -269,6 +282,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         reason: { type: 'string', description: 'Reset reason' },
+        lane: { type: 'string', description: 'Optional multi-chat lane ID' },
         workspace_path: { type: 'string', description: 'Workspace root path' }
       },
       required: []
@@ -282,6 +296,7 @@ const TOOLS = [
       properties: {
         target_file: { type: 'string', description: 'Absolute target file path' },
         content: { type: 'string', description: 'File contents' },
+        lane: { type: 'string', description: 'Optional multi-chat lane ID' },
         workspace_path: { type: 'string', description: 'Workspace root path' }
       },
       required: ['target_file', 'content']
@@ -302,6 +317,7 @@ const TOOLS = [
         replace_verify_cmd: { type: 'string', description: 'Replacement VERIFY command for this step' },
         defects_observed: { type: 'array', items: { type: 'string' }, description: 'Defects observed prompting this amendment' },
         reason: { type: 'string', description: 'Audit reason for the bounded amendment' },
+        lane: { type: 'string', description: 'Optional multi-chat lane ID' },
         workspace_path: { type: 'string', description: 'Workspace root path' }
       },
       required: ['step_number', 'reason']
@@ -316,6 +332,7 @@ const TOOLS = [
         step_number: { type: 'integer', description: 'Step number (1-indexed)' },
         step: { type: 'integer', description: 'Alias for step_number' },
         include_slices: { type: 'boolean', description: 'Opt-in: append bounded live [TARGET_SLICE] disk context for this step ops (default: false)' },
+        lane: { type: 'string', description: 'Optional multi-chat lane ID' },
         workspace_path: { type: 'string', description: 'Workspace root path' }
       },
       required: []
@@ -329,7 +346,7 @@ const TOOLS = [
       properties: {
         action: {
           type: 'string',
-          enum: ['list', 'get', 'pin', 'delete', 'browser_plan', 'baseline', 'invariant', 'export', 'metrics', 'prune_legacy', 'help'],
+          enum: ['list', 'get', 'pin', 'delete', 'browser_plan', 'baseline', 'invariant', 'export', 'metrics', 'prune_legacy', 'release_lane', 'help'],
           description: 'Archive operation to execute'
         },
         archive_id: { type: 'string', description: 'Target archive ID (e.g. ARC-...)' },
@@ -345,6 +362,7 @@ const TOOLS = [
         invariant_id: { type: 'string', description: 'Target invariant ID for update or delete' },
         sub_action: { type: 'string', enum: ['save', 'list', 'delete', 'diff'], description: 'Sub-action for baseline (save|list|diff) or invariant (save|list|delete)' },
         limit: { type: 'integer', description: 'Maximum rows to return (default: 50)' },
+        lane: { type: 'string', description: 'Optional multi-chat lane ID (for release_lane)' },
         workspace_path: { type: 'string', description: 'Workspace root path' }
       },
       required: ['action']

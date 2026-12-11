@@ -10,6 +10,7 @@ const vm = require('node:vm');
 const crypto = require('node:crypto');
 const { execSync, execFileSync } = require('node:child_process');
 const {
+  ACTIVE_STATUS_FILE,
   ANIR_PLAN_VERSION,
   AWAITING_APPROVAL_GUARD_TTL_MS,
   BATCH_REGEX,
@@ -41,6 +42,9 @@ const {
   checkNewRootPollution,
   checkStepScopeBoundaryFence,
   clearWorkspaceBackups,
+  computeLanePartitionKey,
+  computeLaneScopedWorkingTreeHash,
+  computeWorkspaceHash,
   detectNewShellDebrisRootFiles,
   detectUnversionedRootFiles,
   evaluateXplanGate,
@@ -49,7 +53,10 @@ const {
   findVcsRootUpwards,
   formatWaveQueueAnir,
   getSanitisedTreeHash,
+  getSprintManifestPath,
+  getWaveManifestDir,
   getWorkspaceEntry,
+  getWorkspaceRunnerDir,
   harvestBlastRadiusFiles,
   hasStepBackup,
   initSprintManifest,
@@ -61,15 +68,20 @@ const {
   normaliseConfirmationCommand,
   normaliseStepNumber,
   normaliseStepsArray,
+  normalizeLaneId,
   readSprintManifest,
   readVcsStatusRaw,
+  registerSqliteLaneResolver,
+  registerSqliteLaneUpserter,
   registerSqliteManifestBridge,
   registerSqliteSnapshotBridge,
   registerSqliteStateSaver,
   resolveActiveTranscriptPath,
   resolveCompanionBundleSiblings,
+  resolveDefaultWorkspaceRoot,
   resolvePackageCompanionFiles,
   resolvePlanDiskPath,
+  resolveWorkspaceStateFile,
   restoreStepTargetFiles,
   saveWorkspaceState: rawSaveWorkspaceState,
   snapshotRootEntries,
@@ -77,6 +89,7 @@ const {
   snapshotWorkspaceCodeStatus,
   syncPlanMarkdownStep,
   syncWaveProgramState,
+  workspaceCache,
   computeReceiptSignature,
   verifyReceiptSignature,
   verifyStepTargetDeltas,
@@ -171,14 +184,20 @@ function extractTargetFilesForStep(state, stepNum) {
 
 function registerPgDbRuntimeBridges() {
   if (typeof registerSqliteStateSaver === 'function' && pgDb && typeof pgDb.saveWorkspaceStateToSqlite === 'function') {
-    registerSqliteStateSaver((wsRoot, st) => pgDb.saveWorkspaceStateToSqlite(wsRoot, st));
+    registerSqliteStateSaver((wsRoot, st, opts) => pgDb.saveWorkspaceStateToSqlite(wsRoot, st, opts));
+  }
+  if (typeof registerSqliteLaneResolver === 'function' && pgDb && typeof pgDb.resolveConversationLaneInSqlite === 'function') {
+    registerSqliteLaneResolver((convId, wsRoot) => pgDb.resolveConversationLaneInSqlite(convId, wsRoot));
+  }
+  if (typeof registerSqliteLaneUpserter === 'function' && pgDb && typeof pgDb.upsertWorkspaceLaneInSqlite === 'function') {
+    registerSqliteLaneUpserter((wsRoot, laneInfo, opts) => pgDb.upsertWorkspaceLaneInSqlite(wsRoot, laneInfo, opts));
   }
   if (typeof registerSqliteManifestBridge === 'function' && pgDb) {
     registerSqliteManifestBridge({
-      saveSprintManifest: (wsRoot, manifest) => pgDb.saveSprintManifestToSqlite(wsRoot, manifest),
-      readSprintManifest: (wsRoot) => pgDb.readSprintManifestFromSqlite(wsRoot),
-      saveWaveManifest: (wsRoot, manifest) => pgDb.saveWaveManifestToSqlite(wsRoot, manifest),
-      listWaveManifests: (wsRoot) => pgDb.listWaveManifestsFromSqlite(wsRoot)
+      saveSprintManifest: (wsRoot, manifest, opts) => pgDb.saveSprintManifestToSqlite(wsRoot, manifest, opts),
+      readSprintManifest: (wsRoot, opts) => pgDb.readSprintManifestFromSqlite(wsRoot, opts),
+      saveWaveManifest: (wsRoot, manifest, opts) => pgDb.saveWaveManifestToSqlite(wsRoot, manifest, opts),
+      listWaveManifests: (wsRoot, opts) => pgDb.listWaveManifestsFromSqlite(wsRoot, opts)
     });
   }
   if (pgDefects && typeof pgDefects.registerSqliteDefectBridge === 'function' && pgDb) {
@@ -204,9 +223,10 @@ function registerPgDbRuntimeBridges() {
         const db = pgDb.openPlansDb({ dbPath: opts.dbPath, readonly: true });
         if (!db) return false;
         try {
-          const wsNorm = path.resolve(wsRoot || '.').replace(/\\/g, '/').toLowerCase();
-          const wsHash = crypto.createHash('sha256').update(wsNorm).digest('hex').slice(0, 16);
-          const progId = `PRG-${wsHash}`;
+          const laneId = opts.laneId || opts.lane_id || opts.lane || 'default';
+          const progId = typeof pgDb.computeProgramId === 'function'
+            ? pgDb.computeProgramId(wsRoot, laneId)
+            : `PRG-${computeLanePartitionKey(wsRoot, laneId)}`;
           const prog = db.prepare('SELECT active_wave FROM programs WHERE program_id = ?').get(progId);
           const targetWave = Number.isFinite(Number(opts.waveNum))
             ? Math.max(1, parseInt(opts.waveNum, 10) || 1)
@@ -227,10 +247,11 @@ function registerPgDbRuntimeBridges() {
 
 registerPgDbRuntimeBridges();
 
-function safeRecordAuditEvent(workspaceRoot, eventObj) {
+function safeRecordAuditEvent(workspaceRoot, eventObj, laneId) {
   try {
     if (pgDb && typeof pgDb.appendAuditChainEventInSqlite === 'function') {
-      return pgDb.appendAuditChainEventInSqlite(workspaceRoot, eventObj);
+      const effectiveLane = laneId || (eventObj && (eventObj.laneId || eventObj.lane_id)) || undefined;
+      return pgDb.appendAuditChainEventInSqlite(workspaceRoot, eventObj, effectiveLane ? { laneId: effectiveLane } : {});
     }
   } catch (_) {}
   return null;
@@ -263,8 +284,25 @@ function assertKernelTriggersIntact(workspaceRoot) {
   return null;
 }
 
+function findLowestUncompletedStepNum(plannedSteps, completedSteps) {
+  const doneList = (Array.isArray(completedSteps) ? completedSteps : []).filter(s => s && s.status !== 'FAILED');
+  const total = Array.isArray(plannedSteps) ? plannedSteps.length : 0;
+  if (total <= 0) return doneList.length + 1;
+  const doneSet = new Set(doneList.map(s => Number(s.step)).filter(n => Number.isInteger(n) && n >= 1));
+  for (let s = 1; s <= total; s++) {
+    if (!doneSet.has(s)) return s;
+  }
+  return total + 1;
+}
+
 function saveWorkspaceState(entry) {
   if (!entry || !entry.state) return;
+  const laneId = normalizeLaneId(entry.laneId || (entry.state && entry.state.lane_id));
+  const partitionKey = entry.partitionKey || computeLanePartitionKey(entry.workspaceRoot, laneId);
+  entry.laneId = laneId;
+  entry.partitionKey = partitionKey;
+  entry.state.lane_id = laneId;
+  entry.memoizedLanesCache = null;
   if (isSqliteOnlyMode()) {
     entry.state.updated_at = new Date().toISOString();
     entry.memoizedStatusCompact = null;
@@ -272,8 +310,18 @@ function saveWorkspaceState(entry) {
     let sqliteOk = false;
     try {
       if (entry.workspaceRoot && entry.state) {
-        const sqlRes = pgDb.saveWorkspaceStateToSqlite(entry.workspaceRoot, entry.state);
+        const skipLaneHb = Boolean(entry.state._skipLaneHeartbeat);
+        const persistState = skipLaneHb ? { ...entry.state } : entry.state;
+        if (skipLaneHb) delete persistState._skipLaneHeartbeat;
+        const sqlRes = pgDb.saveWorkspaceStateToSqlite(entry.workspaceRoot, persistState, { laneId, partitionKey });
         sqliteOk = Boolean(sqlRes && sqlRes.ok);
+        if (!skipLaneHb && typeof pgDb.upsertWorkspaceLaneInSqlite === 'function') {
+          pgDb.upsertWorkspaceLaneInSqlite(entry.workspaceRoot, { ...entry.state, lane_id: laneId }, {
+            laneId,
+            partitionKey,
+            preserveTerminalStatus: true
+          });
+        }
       }
     } catch (_) {}
     if (sqliteOk) {
@@ -283,6 +331,151 @@ function saveWorkspaceState(entry) {
   }
 
   rawSaveWorkspaceState(entry);
+}
+
+function collectStateTargetFiles(state, workspaceRoot) {
+  const out = [];
+  const seen = new Set();
+  const wsAbs = workspaceRoot ? path.resolve(String(workspaceRoot)) : '';
+  const addTarget = (raw) => {
+    if (!raw || typeof raw !== 'string') return;
+    const cleaned = raw.trim().replace(/^['"`]+|['"`]+$/g, '').replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!cleaned) return;
+    let rel = cleaned;
+    if (wsAbs && path.isAbsolute(cleaned)) {
+      const r = path.relative(wsAbs, path.resolve(cleaned)).replace(/\\/g, '/').replace(/^\.\//, '');
+      if (r && !r.startsWith('..') && !path.isAbsolute(r)) rel = r;
+    }
+    const key = rel.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(rel);
+    }
+  };
+  if (!state || typeof state !== 'object') return out;
+  for (const lf of (Array.isArray(state.leased_files) ? state.leased_files : [])) addTarget(lf);
+  for (const af of ((state.blast_radius && Array.isArray(state.blast_radius.affected_files)) ? state.blast_radius.affected_files : [])) addTarget(af);
+  const plan = state.plan;
+  if (plan && typeof plan === 'object') {
+    for (const tf of (Array.isArray(plan.target_files) ? plan.target_files : [])) addTarget(tf);
+    if (plan.anir_ops_by_step && typeof plan.anir_ops_by_step === 'object') {
+      for (const sKey of Object.keys(plan.anir_ops_by_step)) {
+        for (const tf of extractTargetFilesForStep(state, Number(sKey) || sKey)) addTarget(tf);
+      }
+    }
+    for (const op of (Array.isArray(plan.ir_ops) ? plan.ir_ops : [])) {
+      if (op && typeof op === 'object') addTarget(op.file || op.targetFile || op.target_file);
+    }
+    for (const patch of (Array.isArray(plan.compiled_patches) ? plan.compiled_patches : [])) {
+      if (patch && patch.relFile) addTarget(patch.relFile);
+    }
+  }
+  if (state.step_file_baselines && typeof state.step_file_baselines === 'object') {
+    for (const sb of Object.values(state.step_file_baselines)) {
+      if (sb && typeof sb === 'object') {
+        for (const k of Object.keys(sb)) addTarget(k);
+      }
+    }
+  }
+  return out;
+}
+
+function computeLaneAwareTreeHash(workspaceRoot, targetFiles = [], sharedVcsStatus = null, isMockWs = false) {
+  if (isMockWs || !workspaceRoot) {
+    return { fullTreeHash: 'untracked', currHash: 'untracked', acceptedHashes: new Set(['untracked']) };
+  }
+  const fullTreeHash = getSanitisedTreeHash(workspaceRoot, [], sharedVcsStatus);
+  const hasTargets = Array.isArray(targetFiles) && targetFiles.length > 0;
+  const currHash = (fullTreeHash !== 'untracked' && hasTargets)
+    ? computeLaneScopedWorkingTreeHash(workspaceRoot, targetFiles)
+    : fullTreeHash;
+  const acceptedHashes = new Set([currHash, fullTreeHash].filter(Boolean));
+  if (currHash !== 'untracked') acceptedHashes.delete('untracked');
+  return { fullTreeHash, currHash, acceptedHashes };
+}
+
+function formatTargetFileConflictError(conflicts = []) {
+  const lines = [];
+  const staleHints = [];
+  for (const c of conflicts) {
+    const idleMins = Math.round((Number(c.idle_ms) || 0) / 60000);
+    const staleTag = c.is_stale ? ` [STALE_LANE_LEASE: idle=${idleMins}m > 30m]` : '';
+    lines.push(
+      `- Sibling lane \`${c.lane_id}\` (${c.stage}, feature="${c.feature || 'Unnamed'}", owner=\`${c.owner_conversation_id || 'unknown'}\`, idle=${idleMins}m)${staleTag}: ${(c.overlapping_files || []).join(', ')}`
+    );
+    if (c.is_stale) {
+      staleHints.push(`planning_archive(action: "release_lane", lane: "${c.lane_id}")`);
+    }
+  }
+  const remediation = staleHints.length > 0
+    ? `Release stale lane lease via \`${staleHints[0]}\`, or narrow this lane's target files to avoid overlapping an active Stage-2 sprint.`
+    : 'Wait for the sibling Stage-2 lane to finish/re-lock, or narrow target files so lanes edit disjoint files.';
+  return {
+    isError: true,
+    content: [{
+      type: 'text',
+      text: `[BLOCKED] **BLOCKED_BY_TARGET_FILE_CONFLICT**: Target file(s) are currently leased by active sibling STAGE_2_EXECUTION lane(s):\n${lines.join('\n')}\n\n*Remediation*: ${remediation}`
+    }]
+  };
+}
+
+function getPlansDbWalStatSig() {
+  try {
+    const dbPath = pgDb && typeof pgDb.getPlansDbPath === 'function' ? pgDb.getPlansDbPath() : '';
+    if (!dbPath) return 'none';
+    const resolved = path.resolve(dbPath);
+    let mainSig = 'missing';
+    try {
+      const st = fs.statSync(resolved);
+      mainSig = `${st.size}:${st.mtimeMs}`;
+    } catch (err) { void err; }
+    let walSig = 'missing';
+    try {
+      const wst = fs.statSync(`${resolved}-wal`);
+      walSig = `${wst.size}:${wst.mtimeMs}`;
+    } catch (err) { void err; }
+    return `${resolved}|${mainSig}|${walSig}`;
+  } catch (_) {
+    return 'err';
+  }
+}
+
+function formatLaneSummaryLine(workspaceRoot, laneId, entryCache, options = {}) {
+  const safeLane = normalizeLaneId(laneId);
+  const opts = (options && typeof options === 'object') ? options : {};
+  const laneStatus = String(opts.laneStatus || (entryCache && entryCache.state && entryCache.state.lane_status) || '').toUpperCase();
+  const stage = String(opts.stage || (entryCache && entryCache.state && entryCache.state.stage) || '').toUpperCase();
+  const exactCount = Boolean(opts.exactCount);
+  const sig = getPlansDbWalStatSig();
+  if (
+    entryCache &&
+    entryCache.memoizedLanesCache &&
+    entryCache.memoizedLanesCache.sig === sig &&
+    entryCache.memoizedLanesCache.laneId === safeLane &&
+    entryCache.memoizedLanesCache.laneStatus === laneStatus &&
+    entryCache.memoizedLanesCache.stage === stage &&
+    entryCache.memoizedLanesCache.exactCount === exactCount
+  ) {
+    return entryCache.memoizedLanesCache.value;
+  }
+  const res = (pgDb && typeof pgDb.listWorkspaceLanesInSqlite === 'function')
+    ? pgDb.listWorkspaceLanesInSqlite(workspaceRoot, { status: 'ACTIVE' })
+    : { activeCount: 0, maxLanes: 12, lanes: [] };
+  const maxLanes = Number(res && res.maxLanes) || 12;
+  const rawCount = Number(res && res.activeCount) || 0;
+  const inActiveList = Boolean(res && Array.isArray(res.lanes) && res.lanes.some(l => l.lane_id === safeLane));
+  const isReleasedOrIdle = laneStatus === 'RELEASED' || laneStatus === 'ARCHIVED' || (!inActiveList && stage === 'STAGE_1_DISCUSSION');
+  const activeCount = (exactCount || isReleasedOrIdle)
+    ? rawCount
+    : Math.max(rawCount, inActiveList ? rawCount : 1);
+  const value = {
+    summary: res,
+    line: `[LANE: ${safeLane} | ACTIVE_LANES: ${activeCount}/${maxLanes}]`
+  };
+  if (entryCache) {
+    entryCache.memoizedLanesCache = { sig, laneId: safeLane, laneStatus, stage, exactCount, value };
+  }
+  return value;
 }
 
 function createSliceCacheAdapter(workspaceRoot, state) {
@@ -406,9 +599,10 @@ function handleGetStatus(args, entry, state) {
   if (args.log_defect) {
     const recRes = pgDefects.recordDefects(args.log_defect, {
       workspaceRoot: entry.workspaceRoot,
+      laneId: entry.laneId,
       source: 'planning_get_status'
     });
-    try { pgDb.syncDefectsToSqlite(entry.workspaceRoot, recRes.entries); } catch (_) {}
+    try { pgDb.syncDefectsToSqlite(entry.workspaceRoot, recRes.entries, { laneId: entry.laneId }); } catch (err) { void err; }
     safeRecordAuditEvent(entry.workspaceRoot, {
       eventType: 'DEFECT_LOG',
       actor: 'planning_get_status',
@@ -417,8 +611,8 @@ function handleGetStatus(args, entry, state) {
         recorded: recRes.recorded,
         ids: Array.isArray(recRes.entries) ? recRes.entries.map(e => e.id || e.defect_id) : []
       }
-    });
-    const openNow = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
+    }, entry.laneId);
+    const openNow = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot, laneId: entry.laneId });
     return {
       content: [{
         type: 'text',
@@ -429,17 +623,18 @@ function handleGetStatus(args, entry, state) {
   if (args.resolve_defect) {
     const resDef = pgDefects.resolveDefect(args.resolve_defect, {
       workspaceRoot: entry.workspaceRoot,
+      laneId: entry.laneId,
       resolution: 'STATUS_RESOLVE'
     });
     if (resDef.resolved) {
-      try { pgDb.syncDefectsToSqlite(entry.workspaceRoot, [], { resolveId: resDef.id, resolution: 'STATUS_RESOLVE' }); } catch (_) {}
+      try { pgDb.syncDefectsToSqlite(entry.workspaceRoot, [], { resolveId: resDef.id, resolution: 'STATUS_RESOLVE', laneId: entry.laneId }); } catch (err) { void err; }
       safeRecordAuditEvent(entry.workspaceRoot, {
         eventType: 'DEFECT_RESOLVE',
         actor: 'planning_get_status',
         payload: { id: resDef.id, resolution: 'STATUS_RESOLVE' }
-      });
+      }, entry.laneId);
     }
-    const openNow = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
+    const openNow = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot, laneId: entry.laneId });
     return {
       content: [{
         type: 'text',
@@ -450,7 +645,7 @@ function handleGetStatus(args, entry, state) {
   const composedReadOnlyBlocks = [];
   let composedReadOnlyError = false;
   if (args.list_defects === true) {
-    const openNow = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
+    const openNow = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot, laneId: entry.laneId });
     composedReadOnlyBlocks.push(pgDefects.formatDefectLedgerAnir(openNow) || '[DEFECT_LEDGER: 0 OPEN]');
   }
   if (args.verify_audit_chain === true) {
@@ -546,7 +741,7 @@ function handleGetStatus(args, entry, state) {
           }]
         };
       }
-      const openDefectsForVerify = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
+      const openDefectsForVerify = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot, laneId: entry.laneId });
       const vRes = pgVerifier.verifyBlueprintDeterministic(bpRes.text, entry.workspaceRoot, {
         probeBaseline: args.probe_baseline === true,
         openDefects: openDefectsForVerify
@@ -557,6 +752,7 @@ function handleGetStatus(args, entry, state) {
       if (allOk && state.stage === 'AWAITING_APPROVAL') {
         state.workflow_phase = 'CCPLAN_PASSED';
         state.ccplan_passed_nonce = state.plan_nonce || null;
+        state.auto_ccplan_blockers = [];
         saveWorkspaceState(entry);
         phaseMarked = true;
       }
@@ -578,7 +774,7 @@ function handleGetStatus(args, entry, state) {
         };
       }
       if (bpRes.text) {
-        const openDefectsForMark = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
+        const openDefectsForMark = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot, laneId: entry.laneId });
         const vRes = pgVerifier.verifyBlueprintDeterministic(bpRes.text, entry.workspaceRoot, {
           openDefects: openDefectsForMark
         });
@@ -597,6 +793,7 @@ function handleGetStatus(args, entry, state) {
       }
       state.workflow_phase = 'CCPLAN_PASSED';
       state.ccplan_passed_nonce = state.plan_nonce || null;
+      state.auto_ccplan_blockers = [];
       saveWorkspaceState(entry);
       phaseMarked = true;
     }
@@ -618,7 +815,7 @@ function handleGetStatus(args, entry, state) {
     });
     try {
       if (typeof pgDb.syncWaveProgramToSqlite === 'function') {
-        pgDb.syncWaveProgramToSqlite(entry.workspaceRoot, state.wave_program, { feature: state.active_feature, resetWaves: shouldResetWaves });
+        pgDb.syncWaveProgramToSqlite(entry.workspaceRoot, state.wave_program, { feature: state.active_feature, resetWaves: shouldResetWaves, laneId: entry.laneId });
       }
     } catch (_) {}
     saveWorkspaceState(entry);
@@ -672,26 +869,27 @@ function handleGetStatus(args, entry, state) {
       : ((state.wave_program && Number(state.wave_program.active_wave)) || (state.plan && Number(state.plan.wave_num)) || 1);
     const passConvId = resolveIncomingConversationId(args, state && state.plan && state.plan.plan_path, null) || state.owner_conversation_id || null;
     if (xplanVerdictArg === 'PASS') {
-      const autoRes = pgDefects.resolveDefectsByWorkspace(entry.workspaceRoot, 'XPLAN_PASS');
+      const autoRes = pgDefects.resolveDefectsByWorkspace(entry.workspaceRoot, 'XPLAN_PASS', { laneId: entry.laneId });
       if (autoRes.resolvedCount > 0) {
         statusExtras += `\n[DEFECT_LEDGER: AUTO_RESOLVED ${autoRes.resolvedCount} defect(s) on xplan PASS]`;
       }
       try {
-        pgDb.syncDefectsToSqlite(entry.workspaceRoot, [], { resolveAll: true, resolution: 'XPLAN_PASS' });
-        pgDb.markWaveStatusInSqlite(entry.workspaceRoot, activeWaveNum, 'XPLAN_PASSED');
+        pgDb.syncDefectsToSqlite(entry.workspaceRoot, [], { resolveAll: true, resolution: 'XPLAN_PASS', laneId: entry.laneId });
+        pgDb.markWaveStatusInSqlite(entry.workspaceRoot, activeWaveNum, 'XPLAN_PASSED', { laneId: entry.laneId });
       } catch (_) {}
       safeRecordAuditEvent(entry.workspaceRoot, {
         eventType: 'XPLAN_VERDICT',
         actor: 'planning_get_status',
         waveNum: activeWaveNum,
         payload: { verdict: 'PASS', feature: state.active_feature || null, plan_nonce: state.plan_nonce || null }
-      });
+      }, entry.laneId);
       const sqliteOpenCount = (() => {
-        try { return pgDb.countOpenDefectsInSqlite(entry.workspaceRoot); } catch (_) { return 0; }
+        try { return pgDb.countOpenDefectsInSqlite(entry.workspaceRoot, { laneId: entry.laneId }); } catch (_) { return 0; }
       })();
-      const passManifest = readSprintManifest(entry.workspaceRoot) || {};
+      const passManifest = readSprintManifest(entry.workspaceRoot, { laneId: entry.laneId }) || {};
       const archivedWavePath = archiveWaveManifest(entry.workspaceRoot, {
         wave_num: activeWaveNum,
+        lane_id: entry.laneId,
         xplan_verdict: 'PASS',
         conversation_id: passConvId,
         plan_nonce: state.plan_nonce || passManifest.plan_nonce || null,
@@ -795,6 +993,7 @@ function handleGetStatus(args, entry, state) {
             wave_queue: (wpAfterPass && Array.isArray(wpAfterPass.waves)) ? wpAfterPass.waves : []
           };
           const cleanupRes = pgDb.cleanupCompletedJob(entry.workspaceRoot, {
+            laneId: entry.laneId,
             metricsPayload,
             collectionName: activeCollectionForArchive,
             stateSnapshot: stateSnapshotForArchive
@@ -817,11 +1016,51 @@ function handleGetStatus(args, entry, state) {
           }
         } catch (_) {}
       }
-      const wsRunners = listWorkspaceRunners(entry.workspaceRoot);
+      const wsRunners = listWorkspaceRunners(entry.workspaceRoot, entry.laneId);
       xplanRunnersLine = wsRunners.length > 0
         ? `[RUNNERS: ${wsRunners.map(r => r.name).join(', ')}]`
         : '[RUNNERS: NONE]';
       statusExtras += `\n${xplanRunnersLine}`;
+      if (!hasAnyPendingWave) {
+        state.lane_status = 'RELEASED';
+        state.leased_files = [];
+        try {
+          if (typeof pgDb.releaseWorkspaceLaneInSqlite === 'function') {
+            pgDb.releaseWorkspaceLaneInSqlite(entry.workspaceRoot, entry.laneId, { status: 'RELEASED' });
+          }
+        } catch (err) { void err; }
+        const siblingLanesRes = (typeof pgDb.listWorkspaceLanesInSqlite === 'function')
+          ? pgDb.listWorkspaceLanesInSqlite(entry.workspaceRoot, { status: 'ACTIVE' })
+          : { lanes: [] };
+        const activeSiblings = (siblingLanesRes.lanes || []).filter(l => l.lane_id !== entry.laneId);
+        if (activeSiblings.length > 0) {
+          const rawCommitFiles = (Array.isArray(passManifest.mutated_files) && passManifest.mutated_files.length > 0)
+            ? passManifest.mutated_files
+            : collectStateTargetFiles(state, entry.workspaceRoot);
+          const wsAbsPass = path.resolve(entry.workspaceRoot);
+          const commitScopeFiles = [];
+          const seenCommit = new Set();
+          for (const rf of rawCommitFiles) {
+            const clean = String(rf || '').trim().replace(/\\/g, '/');
+            if (!clean) continue;
+            const rel = path.isAbsolute(clean)
+              ? path.relative(wsAbsPass, path.resolve(clean)).replace(/\\/g, '/').replace(/^\.\//, '')
+              : clean.replace(/^\.\//, '');
+            if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+            const k = rel.toLowerCase();
+            if (!seenCommit.has(k)) {
+              seenCommit.add(k);
+              commitScopeFiles.push(rel);
+            }
+          }
+          const scopedTargetsStr = commitScopeFiles.length > 0
+            ? commitScopeFiles.map(f => (/[\s"']/.test(f) ? `"${f}"` : f)).join(' ')
+            : '.';
+          const siblingSummary = activeSiblings.map(l => `${l.lane_id}(${l.stage})`).join(', ');
+          statusExtras += `\n[SIBLING_LANES_ACTIVE: COUNT=${activeSiblings.length} | LANES=${siblingSummary}]`;
+          statusExtras += `\n[NEXT_COMMIT_CMD: svn commit ${scopedTargetsStr} -m "${String(state.active_feature || 'Complete wave').replace(/"/g, "'")}"]`;
+        }
+      }
     } else if (xplanVerdictArg === 'FAIL') {
       const wpAfterFail = syncWaveProgramState(state, {
         waveNum: activeWaveNum,
@@ -833,7 +1072,7 @@ function handleGetStatus(args, entry, state) {
         conversationId: passConvId || undefined
       });
       try {
-        pgDb.markWaveStatusInSqlite(entry.workspaceRoot, activeWaveNum, 'REMEDIATING', { incrementRemediation: true });
+        pgDb.markWaveStatusInSqlite(entry.workspaceRoot, activeWaveNum, 'REMEDIATING', { incrementRemediation: true, laneId: entry.laneId });
       } catch (_) {}
       const failedWaveObj = (wpAfterFail && Array.isArray(wpAfterFail.waves))
         ? wpAfterFail.waves.find(w => Number(w.wave_num) === activeWaveNum)
@@ -842,12 +1081,13 @@ function handleGetStatus(args, entry, state) {
       if (args.defects_observed) {
         const recRes = pgDefects.recordDefects(args.defects_observed, {
           workspaceRoot: entry.workspaceRoot,
+          laneId: entry.laneId,
           source: 'xplan_fail',
           wave_num: activeWaveNum,
           remediation_pass: remPassCount
         });
-        const openAfterFail = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
-        try { pgDb.syncDefectsToSqlite(entry.workspaceRoot, openAfterFail); } catch (_) {}
+        const openAfterFail = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot, laneId: entry.laneId });
+        try { pgDb.syncDefectsToSqlite(entry.workspaceRoot, openAfterFail, { laneId: entry.laneId }); } catch (err) { void err; }
         safeRecordAuditEvent(entry.workspaceRoot, {
           eventType: 'DEFECT_LOG',
           actor: 'xplan_fail',
@@ -858,12 +1098,12 @@ function handleGetStatus(args, entry, state) {
             recorded: recRes.recorded,
             ids: Array.isArray(recRes.entries) ? recRes.entries.map(e => e.id || e.defect_id) : []
           }
-        });
+        }, entry.laneId);
         if (recRes.totalOpen > 0) {
           statusExtras += `\n${pgDefects.formatDefectLedgerAnir(openAfterFail)}`;
         }
       } else {
-        const openExisting = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
+        const openExisting = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot, laneId: entry.laneId });
         if (openExisting.length > 0) {
           statusExtras += `\n${pgDefects.formatDefectLedgerAnir(openExisting)}`;
         }
@@ -873,7 +1113,7 @@ function handleGetStatus(args, entry, state) {
         actor: 'planning_get_status',
         waveNum: activeWaveNum,
         payload: { verdict: 'FAIL', remediation_pass: remPassCount, feature: state.active_feature || null, plan_nonce: state.plan_nonce || null }
-      });
+      }, entry.laneId);
       if (remPassCount >= 3) {
         statusExtras += `\n[REMEDIATION_LOOP_ESCALATION: WAVE=W${activeWaveNum} | PASS=${remPassCount} | ACTION=STOP_REMEDIATING_AND_ESCALATE_TO_OPERATOR]`;
       }
@@ -882,9 +1122,22 @@ function handleGetStatus(args, entry, state) {
     phaseMarked = true;
   }
   const telemetryAlerts = buildStage1TelemetryAlerts(state, args, entry.workspaceRoot);
+  const { summary: liveLanesSummary, line: liveLaneBanner } = formatLaneSummaryLine(
+    entry.workspaceRoot,
+    entry.laneId,
+    entry,
+    { laneStatus: state.lane_status, stage: state.stage, exactCount: true }
+  );
+  const liveLanesDigest = JSON.stringify({
+    lane: entry.laneId,
+    activeCount: liveLanesSummary.activeCount,
+    lanes: (liveLanesSummary.lanes || []).map(l => [l.lane_id, l.stage, l.is_stale, l.updated_at])
+  });
+  const lanesDigestChanged = entry.memoizedLanesDigest !== liveLanesDigest;
   const bypassMemo = Boolean(
     phaseMarked ||
     telemetryAlerts ||
+    lanesDigestChanged ||
     args.transcript_path ||
     args.verify_blueprint ||
     args.log_defect ||
@@ -1006,9 +1259,24 @@ function handleGetStatus(args, entry, state) {
     });
   }
 
+  const activeLanesBlock = (liveLanesSummary && Array.isArray(liveLanesSummary.lanes) && liveLanesSummary.lanes.length > 0)
+    ? [
+        `- **Active Workspace Lanes**:`,
+        ...liveLanesSummary.lanes.map(l => {
+          const idleMins = Math.round((Number(l.idle_ms) || 0) / 60000);
+          const staleFlag = l.is_stale ? ' [STALE]' : '';
+          const leasedCnt = Array.isArray(l.leased_files) ? l.leased_files.length : 0;
+          const marker = l.lane_id === entry.laneId ? ' (current)' : '';
+          return `  * \`${l.lane_id}\`${marker} | ${l.stage} | feature="${l.feature || 'None'}" | files=${leasedCnt} | idle=${idleMins}m${staleFlag}`;
+        })
+      ].join('\n')
+    : '';
+
   const compactLines = [
     `### Planning Gate Status: ${state.stage}`,
+    liveLaneBanner,
     `- **Project**: ${projectName}`,
+    `- **Lane**: \`${entry.laneId}\` (${liveLanesSummary.activeCount}/${liveLanesSummary.maxLanes || 12} active)`,
     `- **Workflow Phase**: ${effectivePhase}`,
     `- **Active Feature**: ${state.active_feature || 'None (Exploratory Discussion)'}`,
     `- **Plan Path**: \`${(state.plan && state.plan.plan_path) ? state.plan.plan_path : 'None'}\``,
@@ -1018,6 +1286,7 @@ function handleGetStatus(args, entry, state) {
     progressGauge,
     unclosedStepBanner,
     waveProgramLine,
+    activeLanesBlock,
     `- **Trade-Offs Logged**: ${state.tradeoffs ? 'Yes' : 'No'}`,
     `- **Workspace**: \`${entry.workspaceRoot}\``,
     `- **Last Updated**: ${state.updated_at}`,
@@ -1026,7 +1295,8 @@ function handleGetStatus(args, entry, state) {
   ].filter(Boolean);
 
   const compactBase = compactLines.join('\n');
-  if (!bypassMemo) {
+  if (!bypassMemo || lanesDigestChanged) {
+    entry.memoizedLanesDigest = liveLanesDigest;
     entry.memoizedStatusCompact = compactBase;
   }
 
@@ -1666,11 +1936,45 @@ function handleCplan(args, entry, state) {
   if (cplanTrigBlock) return cplanTrigBlock;
 
   // Enforce concurrent conversation ownership locks BEFORE any SQLite workspace_defaults or plan_drafts mutation
+  const rawExplicitLane = args.lane || args.lane_id || args.channel_name;
+  const hasExplicitLane = typeof rawExplicitLane === 'string' && rawExplicitLane.trim().length > 0;
   const incomingConvId = resolveIncomingConversationId(args, initialExplicitPath || 'sqlite://plans.db', cplanTPath);
   const activeOwnerConvId = state.owner_conversation_id || extractConversationIdFromBrainPath(state.plan && state.plan.plan_path);
   const activeSprintUpdatedMs = state.updated_at ? Date.parse(state.updated_at) : 0;
   const activeSprintIsFresh = Number.isFinite(activeSprintUpdatedMs) && (Date.now() - activeSprintUpdatedMs) < (30 * 60 * 1000);
   let concurrentTakeoverBanner = '';
+
+  const tryAutoAllocateLane = (occupantLabel) => {
+    const lanesSnap = (pgDb && typeof pgDb.listWorkspaceLanesInSqlite === 'function')
+      ? pgDb.listWorkspaceLanesInSqlite(entry.workspaceRoot, { status: 'ACTIVE' })
+      : { activeCount: 0, maxLanes: 12, lanes: [] };
+    const maxLanes = Number(lanesSnap && lanesSnap.maxLanes) || 12;
+    if (lanesSnap.activeCount >= maxLanes) {
+      return {
+        ok: false,
+        errorResult: {
+          isError: true,
+          content: [{
+            type: 'text',
+            text: `[BLOCKED] **BLOCKED_BY_LANE_CAP**: Workspace already has ${lanesSnap.activeCount}/${maxLanes} active lanes.\n\n*Remediation*: Release a finished or stale lane via \`planning_archive(action: "release_lane", lane: "<lane_id>")\`, or pass \`lane: "default", force_takeover: true\` to override an existing lane.`
+          }]
+        }
+      };
+    }
+    let nextLaneId = (pgDb && typeof pgDb.deriveReadableLaneId === 'function')
+      ? pgDb.deriveReadableLaneId(args.feature || args.title || args.name, incomingConvId)
+      : normalizeLaneId(`lane-${String(incomingConvId || 'chat').slice(0, 4)}`);
+    const activeSet = new Set((lanesSnap.lanes || []).map(l => l.lane_id));
+    if (nextLaneId === 'default' || activeSet.has(nextLaneId)) {
+      const suffix = crypto.createHash('sha1').update(`${incomingConvId || ''}:${Date.now()}:${activeSet.size}`).digest('hex').slice(0, 4);
+      nextLaneId = normalizeLaneId(`${nextLaneId}-${suffix}`);
+    }
+    entry = getWorkspaceEntry({ ...args, lane: nextLaneId });
+    state = entry.state;
+    concurrentTakeoverBanner = `\n[AUTO_LANE_DECOUPLED: Default lane occupied by ${occupantLabel}; opened lane "${entry.laneId}"]`;
+    return { ok: true };
+  };
+
   if (
     state.stage === 'STAGE_2_EXECUTION' &&
     activeOwnerConvId &&
@@ -1680,19 +1984,24 @@ function handleCplan(args, entry, state) {
   ) {
     const stage2HandoffCheck = isConversationLineageHandoff(activeOwnerConvId, incomingConvId, entry.workspaceRoot, { stateUpdatedMs: activeSprintUpdatedMs });
     if (!stage2HandoffCheck.ok && args.force_takeover !== true) {
-      return {
-        isError: true,
-        content: [{
-          type: 'text',
-          text: `[BLOCKED] **BLOCKED_BY_CONCURRENT_ACTIVE_SPRINT**: Workspace already has an active Stage 2 sprint ("${state.active_feature || 'Unnamed'}") owned by conversation \`${activeOwnerConvId}\` (incoming: \`${incomingConvId}\`).\n\n*Remediation*: Wait for the active sprint to finish or re-lock, hand off via \`/migrate\` -> \`/resume\`, or pass \`force_takeover: true\` if explicitly authorised by the operator.`
-        }]
-      };
+      if (!hasExplicitLane && entry.laneId === 'default') {
+        const alloc = tryAutoAllocateLane(activeOwnerConvId);
+        if (!alloc.ok) return alloc.errorResult;
+      } else {
+        return {
+          isError: true,
+          content: [{
+            type: 'text',
+            text: `[BLOCKED] **BLOCKED_BY_CONCURRENT_ACTIVE_SPRINT**: Workspace already has an active Stage 2 sprint ("${state.active_feature || 'Unnamed'}") owned by conversation \`${activeOwnerConvId}\` (incoming: \`${incomingConvId}\`).\n\n*Remediation*: Wait for the active sprint to finish or re-lock, hand off via \`/migrate\` -> \`/resume\`, or pass \`force_takeover: true\` if explicitly authorised by the operator.`
+          }]
+        };
+      }
+    } else {
+      concurrentTakeoverBanner = stage2HandoffCheck.ok
+        ? `\n[SESSION_HANDOFF_TAKEOVER: Inherited STAGE_2_EXECUTION sprint "${state.active_feature || 'Unnamed'}" from predecessor conversation ${activeOwnerConvId} (${stage2HandoffCheck.reason}).]`
+        : `\n[CONCURRENT_PLAN_TAKEOVER_ADVISORY: Forced takeover of STAGE_2_EXECUTION sprint "${state.active_feature || 'Unnamed'}" previously owned by conversation ${activeOwnerConvId}.]`;
     }
-    concurrentTakeoverBanner = stage2HandoffCheck.ok
-      ? `\n[SESSION_HANDOFF_TAKEOVER: Inherited STAGE_2_EXECUTION sprint "${state.active_feature || 'Unnamed'}" from predecessor conversation ${activeOwnerConvId} (${stage2HandoffCheck.reason}).]`
-      : `\n[CONCURRENT_PLAN_TAKEOVER_ADVISORY: Forced takeover of STAGE_2_EXECUTION sprint "${state.active_feature || 'Unnamed'}" previously owned by conversation ${activeOwnerConvId}.]`;
-  }
-  if (
+  } else if (
     state.stage === 'AWAITING_APPROVAL' &&
     activeOwnerConvId &&
     incomingConvId &&
@@ -1702,17 +2011,56 @@ function handleCplan(args, entry, state) {
     const awaitingIsFresh = Number.isFinite(awaitingCreatedMs) && (Date.now() - awaitingCreatedMs) < AWAITING_APPROVAL_GUARD_TTL_MS;
     const handoffCheck = isConversationLineageHandoff(activeOwnerConvId, incomingConvId, entry.workspaceRoot, { stateUpdatedMs: awaitingCreatedMs });
     if (awaitingIsFresh && !handoffCheck.ok && args.force_takeover !== true) {
+      if (!hasExplicitLane && entry.laneId === 'default') {
+        const alloc = tryAutoAllocateLane(activeOwnerConvId);
+        if (!alloc.ok) return alloc.errorResult;
+      } else {
+        return {
+          isError: true,
+          content: [{
+            type: 'text',
+            text: `[BLOCKED] **BLOCKED_BY_CONCURRENT_AWAITING_APPROVAL**: Workspace already has a fresh AWAITING_APPROVAL blueprint ("${state.active_feature || 'Unnamed'}") owned by conversation \`${activeOwnerConvId}\` (incoming: \`${incomingConvId}\`).\n\n*Remediation*: Wait for the sibling blueprint to expire or complete, hand off via \`/migrate\` -> \`/resume\`, or pass \`force_takeover: true\` if explicitly authorised by the operator.`
+          }]
+        };
+      }
+    } else {
+      concurrentTakeoverBanner = handoffCheck.ok
+        ? `\n[SESSION_HANDOFF_TAKEOVER: Inherited AWAITING_APPROVAL blueprint "${state.active_feature || 'Unnamed'}" from predecessor conversation ${activeOwnerConvId} (${handoffCheck.reason}).]`
+        : `\n[CONCURRENT_PLAN_TAKEOVER_ADVISORY: Replaced AWAITING_APPROVAL blueprint "${state.active_feature || 'Unnamed'}" previously owned by conversation ${activeOwnerConvId}.]`;
+    }
+  } else if (
+    !hasExplicitLane &&
+    entry.laneId === 'default' &&
+    args.force_takeover !== true &&
+    state.stage === 'STAGE_1_DISCUSSION' &&
+    state.plan &&
+    ['AWAITING_XPLAN', 'EXECUTING', 'STEP_FAILED', 'ROLLED_BACK', 'CROSS_FAMILY_PAUSE'].includes(String(state.workflow_phase || '').toUpperCase()) &&
+    activeOwnerConvId &&
+    incomingConvId &&
+    activeOwnerConvId !== incomingConvId &&
+    activeSprintIsFresh
+  ) {
+    const pausedHandoffCheck = isConversationLineageHandoff(activeOwnerConvId, incomingConvId, entry.workspaceRoot, { stateUpdatedMs: activeSprintUpdatedMs });
+    if (!pausedHandoffCheck.ok) {
+      const alloc = tryAutoAllocateLane(activeOwnerConvId);
+      if (!alloc.ok) return alloc.errorResult;
+    }
+  }
+
+  // Enforce workspace lane cap before activating a brand-new lane
+  if (pgDb && typeof pgDb.listWorkspaceLanesInSqlite === 'function' && args.force_takeover !== true) {
+    const capSnap = pgDb.listWorkspaceLanesInSqlite(entry.workspaceRoot, { status: 'ACTIVE' });
+    const maxLanes = Number(capSnap && capSnap.maxLanes) || 12;
+    const laneAlreadyActive = (capSnap.lanes || []).some(l => l.lane_id === entry.laneId);
+    if (!laneAlreadyActive && capSnap.activeCount >= maxLanes) {
       return {
         isError: true,
         content: [{
           type: 'text',
-          text: `[BLOCKED] **BLOCKED_BY_CONCURRENT_AWAITING_APPROVAL**: Workspace already has a fresh AWAITING_APPROVAL blueprint ("${state.active_feature || 'Unnamed'}") owned by conversation \`${activeOwnerConvId}\` (incoming: \`${incomingConvId}\`).\n\n*Remediation*: Wait for the sibling blueprint to expire or complete, hand off via \`/migrate\` -> \`/resume\`, or pass \`force_takeover: true\` if explicitly authorised by the operator.`
+          text: `[BLOCKED] **BLOCKED_BY_LANE_CAP**: Workspace already has ${capSnap.activeCount}/${maxLanes} active lanes.\n\n*Remediation*: Release a finished or stale lane via \`planning_archive(action: "release_lane", lane: "<lane_id>")\`, or pass \`force_takeover: true\` on an existing lane.`
         }]
       };
     }
-    concurrentTakeoverBanner = handoffCheck.ok
-      ? `\n[SESSION_HANDOFF_TAKEOVER: Inherited AWAITING_APPROVAL blueprint "${state.active_feature || 'Unnamed'}" from predecessor conversation ${activeOwnerConvId} (${handoffCheck.reason}).]`
-      : `\n[CONCURRENT_PLAN_TAKEOVER_ADVISORY: Replaced AWAITING_APPROVAL blueprint "${state.active_feature || 'Unnamed'}" previously owned by conversation ${activeOwnerConvId}.]`;
   }
 
   // Persist workspace_defaults to SQLite whenever supplied (only after ownership locks pass)
@@ -1728,7 +2076,7 @@ function handleCplan(args, entry, state) {
   let patchedLockedPlan = false;
   if (cplanMode === 'draft_start' || cplanMode === 'draft_append' || cplanMode === 'patch_step' || cplanMode === 'patch_op') {
     const existingDraftCheck = ((cplanMode === 'patch_step' || cplanMode === 'patch_op') && typeof pgDb.loadPlanDraftFromSqlite === 'function')
-      ? pgDb.loadPlanDraftFromSqlite(entry.workspaceRoot)
+      ? pgDb.loadPlanDraftFromSqlite(entry.workspaceRoot, { laneId: entry.laneId })
       : null;
     const hasActiveDraftForPatch = Boolean(existingDraftCheck && existingDraftCheck.found && existingDraftCheck.draft);
     const hasLockedSqlitePlanForPatch = Boolean(
@@ -1774,7 +2122,7 @@ function handleCplan(args, entry, state) {
           collection: prevPlan.collection,
           render_view: Boolean(prevPlan.plan_view_path)
         }
-      }, { mode: 'draft_start' });
+      }, { mode: 'draft_start', laneId: entry.laneId });
       const normSingleOp = (args.op && typeof args.op === 'object' && !Array.isArray(args.op))
         ? normaliseIrOpsBritishEnglish([args.op])[0]
         : undefined;
@@ -1787,11 +2135,11 @@ function handleCplan(args, entry, state) {
         ...extractOpPatchFields(args)
       };
       const patchOpRes = (seedRes && seedRes.ok)
-        ? pgDb.savePlanDraftInSqlite(entry.workspaceRoot, patchPayload, { mode: 'patch_op', opId: patchPayload.op_id })
+        ? pgDb.savePlanDraftInSqlite(entry.workspaceRoot, patchPayload, { mode: 'patch_op', opId: patchPayload.op_id, laneId: entry.laneId })
         : seedRes;
       if (!patchOpRes || !patchOpRes.ok) {
         if (typeof pgDb.deletePlanDraftFromSqlite === 'function') {
-          try { pgDb.deletePlanDraftFromSqlite(entry.workspaceRoot); } catch (delErr) { void delErr; }
+          try { pgDb.deletePlanDraftFromSqlite(entry.workspaceRoot, { laneId: entry.laneId }); } catch (delErr) { void delErr; }
         }
         return {
           isError: true,
@@ -1801,7 +2149,7 @@ function handleCplan(args, entry, state) {
           }]
         };
       }
-      const reloaded = pgDb.loadPlanDraftFromSqlite(entry.workspaceRoot);
+      const reloaded = pgDb.loadPlanDraftFromSqlite(entry.workspaceRoot, { laneId: entry.laneId });
       const patchedDraft = reloaded && reloaded.draft;
       committedFromDraft = true;
       committedDraftMeta = {
@@ -1931,7 +2279,7 @@ function handleCplan(args, entry, state) {
         let dryRunOpts = undefined;
         try {
           const existingDraftForDryRun = (typeof pgDb.loadPlanDraftFromSqlite === 'function')
-            ? pgDb.loadPlanDraftFromSqlite(entry.workspaceRoot)
+            ? pgDb.loadPlanDraftFromSqlite(entry.workspaceRoot, { laneId: entry.laneId })
             : null;
           if (existingDraftForDryRun && existingDraftForDryRun.found && existingDraftForDryRun.draft &&
               Array.isArray(existingDraftForDryRun.draft.ir_ops) && existingDraftForDryRun.draft.ir_ops.length > 0) {
@@ -2032,6 +2380,7 @@ function handleCplan(args, entry, state) {
       }
       const draftRes = pgDb.savePlanDraftInSqlite(entry.workspaceRoot, draftPayload, {
         mode: cplanMode,
+        laneId: entry.laneId,
         stepNumber: args.step_number ?? args.step,
         opId: args.op_id ?? args.opId ?? args.seq
       });
@@ -2044,6 +2393,20 @@ function handleCplan(args, entry, state) {
           }]
         };
       }
+      if (incomingConvId && pgDb && typeof pgDb.bindConversationToLaneInSqlite === 'function') {
+        try { pgDb.bindConversationToLaneInSqlite(incomingConvId, entry.workspaceRoot, entry.laneId); } catch (err) { void err; }
+      }
+      if (pgDb && typeof pgDb.upsertWorkspaceLaneInSqlite === 'function') {
+        try {
+          pgDb.upsertWorkspaceLaneInSqlite(entry.workspaceRoot, {
+            ...state,
+            lane_id: entry.laneId,
+            feature: draftPayload.feature || state.active_feature || null,
+            owner_conversation_id: incomingConvId || state.owner_conversation_id || null
+          }, { laneId: entry.laneId, partitionKey: entry.partitionKey });
+        } catch (err) { void err; }
+      }
+      const draftLaneBanner = `\n${formatLaneSummaryLine(entry.workspaceRoot, entry.laneId).line}${concurrentTakeoverBanner}`;
       const opFirstForTag = (draftIrOps && draftIrOps[0]) || draftOp;
       const opTag = cplanMode === 'patch_op'
         ? ` | OP=${String(args.op_id ?? args.opId ?? args.seq ?? (opFirstForTag && (opFirstForTag.seq ?? opFirstForTag.op_id ?? opFirstForTag.opId ?? opFirstForTag.opCode ?? opFirstForTag.op_code)) ?? '').replace(/^OP_/i, '').trim()}`
@@ -2054,14 +2417,14 @@ function handleCplan(args, entry, state) {
       return {
         content: [{
           type: 'text',
-          text: `[SQLITE_DRAFT: ${cplanMode.toUpperCase()} | ID=${draftRes.draftId}${opTag} | CHUNKS=${draftRes.chunkCount} | STEPS=${draftRes.stepCount} | OPS=${draftRes.opCount} | DISK_MD=0]\nDraft staged in SQLite plans.db (STAGE_1_DISCUSSION remains LOCKED; zero disk .md files written). Next: ${nextModeHint}`
+          text: `[SQLITE_DRAFT: ${cplanMode.toUpperCase()} | ID=${draftRes.draftId}${opTag} | CHUNKS=${draftRes.chunkCount} | STEPS=${draftRes.stepCount} | OPS=${draftRes.opCount} | DISK_MD=0]\nDraft staged in SQLite plans.db (STAGE_1_DISCUSSION remains LOCKED; zero disk .md files written). Next: ${nextModeHint}${draftLaneBanner}`
         }]
       };
     }
   }
   if (cplanMode === 'draft_commit') {
     const loadedDraftRes = (typeof pgDb.loadPlanDraftFromSqlite === 'function')
-      ? pgDb.loadPlanDraftFromSqlite(entry.workspaceRoot)
+      ? pgDb.loadPlanDraftFromSqlite(entry.workspaceRoot, { laneId: entry.laneId })
       : { ok: false, found: false };
     if (!loadedDraftRes || !loadedDraftRes.found || !loadedDraftRes.draft) {
       return {
@@ -2147,6 +2510,7 @@ function handleCplan(args, entry, state) {
   let inMemoryCompiledMd = '';
 
   let aggregatedDryRunBlockers = [];
+  let pendingPlanDiskWrite = null;
   if (callerProvidedPlanContent) {
     effectiveArgs.plan_content = normalisePlanBritishEnglish(effectiveArgs.plan_content);
     const stampedContent = /\[GROUNDING:\s*(?:VERIFIED|EXEMPT)/i.test(effectiveArgs.plan_content)
@@ -2156,8 +2520,12 @@ function handleCplan(args, entry, state) {
     if (!/^sqlite:\/\//i.test(String(planPath || '').trim())) {
       const cleanTarget = planPath.trim().replace(/^file:\/\/\//i, '');
       const resolvedPlanDisk = path.isAbsolute(cleanTarget) ? path.resolve(cleanTarget) : path.resolve(entry.workspaceRoot, cleanTarget);
-      fs.mkdirSync(path.dirname(resolvedPlanDisk), { recursive: true });
-      fs.writeFileSync(resolvedPlanDisk, stampedContent, 'utf-8');
+      if (planAlreadyExistedOnDisk) {
+        fs.mkdirSync(path.dirname(resolvedPlanDisk), { recursive: true });
+        fs.writeFileSync(resolvedPlanDisk, stampedContent, 'utf-8');
+      } else {
+        pendingPlanDiskWrite = { path: resolvedPlanDisk, content: stampedContent };
+      }
     } else {
       inMemoryCompiledMd = stampedContent;
     }
@@ -2192,15 +2560,21 @@ function handleCplan(args, entry, state) {
     if (explicitPlanPath && !/^sqlite:\/\//i.test(String(explicitPlanPath).trim())) {
       const cleanTarget = planPath.trim().replace(/^file:\/\/\//i, '');
       const resolvedPlanDisk = path.isAbsolute(cleanTarget) ? path.resolve(cleanTarget) : path.resolve(entry.workspaceRoot, cleanTarget);
-      fs.mkdirSync(path.dirname(resolvedPlanDisk), { recursive: true });
-      fs.writeFileSync(resolvedPlanDisk, inMemoryCompiledMd, 'utf8');
+      if (planAlreadyExistedOnDisk) {
+        fs.mkdirSync(path.dirname(resolvedPlanDisk), { recursive: true });
+        fs.writeFileSync(resolvedPlanDisk, inMemoryCompiledMd, 'utf8');
+      } else {
+        pendingPlanDiskWrite = { path: resolvedPlanDisk, content: inMemoryCompiledMd };
+      }
     }
   }
 
   const diskPlanFile = resolvePlanDiskPath(planPath, entry.workspaceRoot);
   const planDiskText = inMemoryCompiledMd
     ? inMemoryCompiledMd
-    : (diskPlanFile ? (() => { try { return fs.readFileSync(diskPlanFile, 'utf-8'); } catch (_) { return ''; } })() : String(effectiveArgs.plan_content || ''));
+    : (pendingPlanDiskWrite
+      ? pendingPlanDiskWrite.content
+      : (diskPlanFile ? (() => { try { return fs.readFileSync(diskPlanFile, 'utf-8'); } catch (_) { return ''; } })() : String(effectiveArgs.plan_content || '')));
   const extractedAnirSteps = planDiskText
     ? extractStepsFromAnirContent(planDiskText).map(s => normalisePlanBritishEnglish(s))
     : [];
@@ -2370,7 +2744,7 @@ function handleCplan(args, entry, state) {
     ...irTargetFilesForHarvest
   ];
   const harvestedFiles = harvestBlastRadiusFiles(
-    steps,
+    pendingPlanDiskWrite ? [...steps, pendingPlanDiskWrite.content] : steps,
     resolvePlanDiskPath(planPath, entry.workspaceRoot) || (planPath.startsWith('sqlite://') ? '' : planPath.replace(/^file:\/\/\//i, '')),
     combinedAffectedInput.length > 0 ? combinedAffectedInput : undefined,
     entry.workspaceRoot
@@ -2378,17 +2752,56 @@ function handleCplan(args, entry, state) {
 
   // PF-1: Hard Pre-Flight Plan & Blind-Spot Rejection Gate + In-Memory Deterministic Verifier (zero state mutation on reject)
   const completedStepNums = new Set((state.completed_steps || []).filter(s => s.status === 'COMPLETED').map(s => s.step));
-  const preflightArgs = inMemoryCompiledMd ? { ...args, plan_content: inMemoryCompiledMd } : args;
+  const preflightArgs = inMemoryCompiledMd
+    ? { ...args, plan_content: inMemoryCompiledMd }
+    : (pendingPlanDiskWrite ? { ...args, plan_content: pendingPlanDiskWrite.content } : args);
   const preflight = auditBlueprintPreflight(steps, planPath, harvestedFiles, entry.workspaceRoot, preflightArgs, completedStepNums);
-  const openDefectsForCplan = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
+  const openDefectsForCplan = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot, laneId: entry.laneId });
   const effectivePlanVer = preflight.anir ? (preflight.anir.planVersion || '4.0') : '4.0';
-  const shouldAutoCcplan = effectiveArgs.auto_ccplan !== false && Boolean(planDiskText);
-  const autoVer = shouldAutoCcplan
+  const hasAnirV4PlusHeader = /\[ANIR_PLAN\s*\|\s*VER:\s*(?:4(?:\.\d+)?|5(?:\.\d+)?)\b/i.test(String(planDiskText || ''));
+  const shouldAutoCcplan = effectiveArgs.auto_ccplan === true
+    || (effectiveArgs.auto_ccplan !== false && effectiveArgs.skip_preflight_audit !== true && Boolean(planDiskText) && (hasAnirV4PlusHeader || hasSqliteNativeBlueprint));
+  let autoVer = shouldAutoCcplan
     ? pgVerifier.verifyBlueprintDeterministic(planDiskText, entry.workspaceRoot, {
         openDefects: openDefectsForCplan,
         stepDeps: effectiveArgs.step_deps
       })
     : null;
+  if (autoVer && !autoVer.ok && Array.isArray(autoVer.blockers) && autoVer.blockers.length > 0) {
+    const anirPatches = (preflight.anir && Array.isArray(preflight.anir.patches)) ? preflight.anir.patches : [];
+    const anirAnchorErrs = (preflight.anir && Array.isArray(preflight.anir.anchorErrors)) ? preflight.anir.anchorErrors : [];
+    const hasCleanSimulatedChain = Boolean(preflight.ok && anirPatches.length > 0 && anirAnchorErrs.length === 0);
+    const normPatchFile = (f) => String(f || '').replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+    const filteredBlockers = autoVer.blockers.filter((b) => {
+      const msg = String(b || '');
+      const opMatch = msg.match(/^OP_(\d+)\.\d+:/i);
+      const stepMatch = msg.match(/\[Step\s+(\d+)\b/i);
+      const bStep = opMatch ? parseInt(opMatch[1], 10) : (stepMatch ? parseInt(stepMatch[1], 10) : null);
+      if (bStep && completedStepNums.has(bStep)) {
+        return false;
+      }
+      if (hasCleanSimulatedChain && opMatch && bStep && /(?:Anchor not found|Symbol anchor .* not found|Declared end line L\d+ exceeds file length)/i.test(msg)) {
+        const coveredByPriorPatch = anirPatches.some((p) => {
+          if (!p || p.stepNum >= bStep || !p.relFile) return false;
+          const pf = normPatchFile(p.relFile);
+          return pf && msg.toLowerCase().includes(pf);
+        });
+        if (coveredByPriorPatch) return false;
+      }
+      return true;
+    });
+    if (filteredBlockers.length !== autoVer.blockers.length) {
+      const okFiltered = filteredBlockers.length === 0;
+      const wCount = Array.isArray(autoVer.warnings) ? autoVer.warnings.length : 0;
+      autoVer = {
+        ...autoVer,
+        ok: okFiltered,
+        blockers: filteredBlockers,
+        blockersAnir: filteredBlockers.slice(0, 12).map((b, idx) => `[BLOCKER_${idx + 1}: ${String(b || '').replace(/\s+/g, ' ').trim().slice(0, 220)}]`),
+        summaryAnir: `[VERIFY_BLUEPRINT | STATUS: ${okFiltered ? 'PASS' : 'FAIL'} | OPS: ${autoVer.checkedOps || 0} | BLOCKERS: ${filteredBlockers.length} | WARNINGS: ${wCount}]`
+      };
+    }
+  }
 
   if (!hasSqliteNativeBlueprint && !preflight.ok) {
     return {
@@ -2438,7 +2851,7 @@ function handleCplan(args, entry, state) {
             render_view: effectiveArgs.render_view,
             reset_waves: effectiveArgs.reset_waves
           }).filter(([, v]) => v !== undefined))
-        }, { mode: 'draft_start' });
+        }, { mode: 'draft_start', laneId: entry.laneId });
         if (stashRes && stashRes.ok && stashRes.draftId) {
           stashedDraftId = stashRes.draftId;
         }
@@ -2457,6 +2870,56 @@ function handleCplan(args, entry, state) {
     };
   }
 
+  const hasExplicitBlastRadius = Boolean(
+    (args.blast_radius && Array.isArray(args.blast_radius.affected_files)) ||
+    Array.isArray(args.affected_files)
+  );
+  const effectiveAffectedFiles = [];
+  const blastTargetSeen = new Set();
+  const addBlastTarget = (rawTarget) => {
+    const clean = String(rawTarget || '').trim().replace(/^['"`]+|['"`]+$/g, '').replace(/\\/g, '/');
+    if (!clean) return;
+    const absNorm = (path.isAbsolute(clean) ? path.resolve(clean) : path.resolve(entry.workspaceRoot, clean)).replace(/\\/g, '/').toLowerCase();
+    if (blastTargetSeen.has(absNorm)) return;
+    blastTargetSeen.add(absNorm);
+    effectiveAffectedFiles.push(clean);
+  };
+  for (const hf of harvestedFiles) addBlastTarget(hf);
+  if (!hasExplicitBlastRadius) {
+    const tmpPlanForTargets = {
+      plan: {
+        anir_ops_by_step: (preflight.anir && preflight.anir.stepOps) || {},
+        compiled_patches: (preflight.anir && preflight.anir.patches) || [],
+        ir_ops: normalisedIrOpsInput
+      }
+    };
+    for (let sIdx = 1; sIdx <= steps.length; sIdx++) {
+      for (const tf of extractTargetFilesForStep(tmpPlanForTargets, sIdx)) {
+        addBlastTarget(tf);
+      }
+    }
+  }
+
+  let targetOverlapWarning = '';
+  if (effectiveAffectedFiles.length > 0 && pgDb && typeof pgDb.findTargetFileConflictsInSqlite === 'function') {
+    const conflictRes = pgDb.findTargetFileConflictsInSqlite(entry.workspaceRoot, entry.laneId, effectiveAffectedFiles);
+    if (conflictRes && Array.isArray(conflictRes.hardConflicts) && conflictRes.hardConflicts.length > 0) {
+      return formatTargetFileConflictError(conflictRes.hardConflicts);
+    }
+    if (conflictRes && Array.isArray(conflictRes.softOverlaps) && conflictRes.softOverlaps.length > 0) {
+      const warnItems = conflictRes.softOverlaps.map(c => {
+        const staleTag = c.is_stale ? ',STALE' : '';
+        return `lane=${c.lane_id}(${(c.overlapping_files || []).join(',')}${staleTag})`;
+      });
+      targetOverlapWarning = `\n[TARGET_FILE_OVERLAP_WARNING: ${warnItems.join(' ; ')}]`;
+    }
+  }
+
+  if (pendingPlanDiskWrite) {
+    fs.mkdirSync(path.dirname(pendingPlanDiskWrite.path), { recursive: true });
+    fs.writeFileSync(pendingPlanDiskWrite.path, pendingPlanDiskWrite.content, 'utf-8');
+  }
+
   // IP-2 & NEW-4: Reset stale progress from previous features unless preserve_progress is true
   let supersededArchiveBanner = '';
   if (
@@ -2473,6 +2936,7 @@ function handleCplan(args, entry, state) {
         .filter(s => s && s.status !== 'FAILED')
         .map(s => Number(s.step));
       const supRes = pgDb.archiveActivePlanInSqlite(entry.workspaceRoot, {
+        laneId: entry.laneId,
         status: 'SUPERSEDED',
         retentionMode: 'rolling',
         ttlDays: 30,
@@ -2506,43 +2970,15 @@ function handleCplan(args, entry, state) {
     state.step_fail_counts = {};
     state.auto_applied_patches = {};
     state.step_scope_baselines = {};
+    state.step_file_baselines = {};
     state.sprint_amendments = { count: 0, added_files: [], history: [] };
-    clearWorkspaceBackups(entry.workspaceRoot);
+    clearWorkspaceBackups(entry.workspaceRoot, entry.laneId);
   } else if (Array.isArray(state.completed_steps)) {
     for (const cs of state.completed_steps) {
       syncPlanMarkdownStep(planPath, cs.step, cs.status === 'FAILED' ? 'FAILED' : 'EXECUTED');
     }
   }
 
-  const hasExplicitBlastRadius = Boolean(
-    (args.blast_radius && Array.isArray(args.blast_radius.affected_files)) ||
-    Array.isArray(args.affected_files)
-  );
-  const effectiveAffectedFiles = [];
-  const blastTargetSeen = new Set();
-  const addBlastTarget = (rawTarget) => {
-    const clean = String(rawTarget || '').trim().replace(/^['"`]+|['"`]+$/g, '').replace(/\\/g, '/');
-    if (!clean) return;
-    const absNorm = (path.isAbsolute(clean) ? path.resolve(clean) : path.resolve(entry.workspaceRoot, clean)).replace(/\\/g, '/').toLowerCase();
-    if (blastTargetSeen.has(absNorm)) return;
-    blastTargetSeen.add(absNorm);
-    effectiveAffectedFiles.push(clean);
-  };
-  for (const hf of harvestedFiles) addBlastTarget(hf);
-  if (!hasExplicitBlastRadius) {
-    const tmpPlanForTargets = {
-      plan: {
-        anir_ops_by_step: (preflight.anir && preflight.anir.stepOps) || {},
-        compiled_patches: (preflight.anir && preflight.anir.patches) || [],
-        ir_ops: normalisedIrOpsInput
-      }
-    };
-    for (let sIdx = 1; sIdx <= steps.length; sIdx++) {
-      for (const tf of extractTargetFilesForStep(tmpPlanForTargets, sIdx)) {
-        addBlastTarget(tf);
-      }
-    }
-  }
   if (effectiveAffectedFiles.length > 0 || (args.blast_radius && Array.isArray(args.blast_radius.affected_files))) {
     state.blast_radius = {
       risk_level: (args.blast_radius && args.blast_radius.risk_level) || args.risk_level || 'LOW',
@@ -2633,13 +3069,18 @@ function handleCplan(args, entry, state) {
   const nextStepTier = nextStepIdx ? classifyStepModelTier(steps[nextStepIdx - 1], profile) : null;
 
   entry.sentSliceHashes = new Set();
-  try { pgDb.clearSliceCacheInSqlite(entry.workspaceRoot); } catch (_) {}
+  try { pgDb.clearSliceCacheInSqlite(entry.workspaceRoot, { laneId: entry.laneId }); } catch (err) { void err; }
+  delete state._skipLaneHeartbeat;
+  state.lane_id = entry.laneId;
+  state.lane_status = 'ACTIVE';
+  state.leased_files = effectiveAffectedFiles;
   state.cplan_revision_count = (state.cplan_revision_count || 0) + 1;
   state.cplan_file_baselines = cplanBaselines;
   state.cplan_root_entries = snapshotRootEntries(entry.workspaceRoot);
   state.stage = 'AWAITING_APPROVAL';
   state.workflow_phase = 'PLAN_LOCKED';
   state.ccplan_passed_nonce = null;
+  state.auto_ccplan_blockers = [];
   state.xplan_verdict = null;
   const parsedMetaWave = (() => {
     const m = String(planDiskText || '').match(/\[(?:META:[^\]]*\bWAVE(?:_NUM)?\s*:=\s*|WAVE\s*:\s*W?)(\d+)/i);
@@ -2685,8 +3126,12 @@ function handleCplan(args, entry, state) {
     if (autoVer.ok) {
       state.workflow_phase = 'CCPLAN_PASSED';
       state.ccplan_passed_nonce = planNonce;
+      state.auto_ccplan_blockers = [];
       autoCcplanBanner = `\n${autoVer.summaryAnir}\n[AUTO_CCPLAN: PROMOTED -> CCPLAN_PASSED | READY_CMD: sprint]${autoWarnLines}`;
     } else {
+      state.auto_ccplan_blockers = Array.isArray(autoVer.blockers) && autoVer.blockers.length > 0
+        ? autoVer.blockers.slice(0, 12)
+        : ['VERIFY_BLUEPRINT_FAILED'];
       const inlineBlockers = (Array.isArray(autoVer.blockersAnir) && autoVer.blockersAnir.length > 0)
         ? '\n' + autoVer.blockersAnir.join('\n')
         : (Array.isArray(autoVer.blockers) && autoVer.blockers.length > 0
@@ -2758,6 +3203,9 @@ function handleCplan(args, entry, state) {
     for (const item of indexedPatches) compiledPatchesMerged.push(item.p);
   }
 
+  const laneInitialTreeHash = (initialTreeHash !== 'untracked' && effectiveAffectedFiles.length > 0)
+    ? computeLaneScopedWorkingTreeHash(entry.workspaceRoot, effectiveAffectedFiles)
+    : initialTreeHash;
   state.last_approval_byte_offset = 0;
   state.last_approval_transcript_path = null;
   state.last_approval_tail_fingerprint = null;
@@ -2768,7 +3216,7 @@ function handleCplan(args, entry, state) {
     ? state.origin_conversation_id
     : (incomingConvId || state.origin_conversation_id || null);
   state.plan_nonce = planNonce;
-  state.working_tree_hash = initialTreeHash;
+  state.working_tree_hash = laneInitialTreeHash;
   state.next_step = nextStepIdx;
   state.next_step_model = nextStepTier;
   state.last_authorised_profile = profile;
@@ -2780,7 +3228,7 @@ function handleCplan(args, entry, state) {
     steps: steps,
     model_phases: modelPhases,
     plan_nonce: planNonce,
-    working_tree_hash: initialTreeHash,
+    working_tree_hash: laneInitialTreeHash,
     executor_profile: profile,
     verify_cmd: preflight.anir ? preflight.anir.verifyCmd : null,
     verify_cmd_by_step: preflight.anir ? (preflight.anir.stepVerifyCmds || {}) : {},
@@ -2803,15 +3251,16 @@ function handleCplan(args, entry, state) {
     created_at: new Date().toISOString()
   };
   if (!isSameFeatureRefinement) {
-    initSprintManifest(entry.workspaceRoot, state);
+    initSprintManifest(entry.workspaceRoot, state, { laneId: entry.laneId });
   } else {
-    const existingManifest = readSprintManifest(entry.workspaceRoot);
+    const existingManifest = readSprintManifest(entry.workspaceRoot, { laneId: entry.laneId });
     if (!existingManifest) {
-      initSprintManifest(entry.workspaceRoot, state);
+      initSprintManifest(entry.workspaceRoot, state, { laneId: entry.laneId });
     } else {
       const reanchored = {
         ...existingManifest,
         version: SERVER_VERSION,
+        lane_id: entry.laneId,
         workspace_root: path.resolve(entry.workspaceRoot || '.'),
         feature: state.active_feature || existingManifest.feature || 'Untitled',
         plan_path: (state.plan && state.plan.plan_path) || existingManifest.plan_path || null,
@@ -2828,8 +3277,11 @@ function handleCplan(args, entry, state) {
         hygiene_checks_passed: Number(existingManifest.hygiene_checks_passed || 0),
         sweep_checks_passed: Number(existingManifest.sweep_checks_passed || 0)
       };
-      writeSprintManifest(entry.workspaceRoot, reanchored);
+      writeSprintManifest(entry.workspaceRoot, reanchored, { laneId: entry.laneId });
     }
+  }
+  if (incomingConvId && pgDb && typeof pgDb.bindConversationToLaneInSqlite === 'function') {
+    try { pgDb.bindConversationToLaneInSqlite(incomingConvId, entry.workspaceRoot, entry.laneId); } catch (err) { void err; }
   }
   saveWorkspaceState(entry);
   let planTextForSqlite = planDiskText;
@@ -2883,12 +3335,14 @@ function handleCplan(args, entry, state) {
           cmdByStep: state.plan.step_cmds,
           completeByStep: state.plan.step_complete_flags
         }, {
+          laneId: entry.laneId,
           planText: planTextForSqlite,
           openDefects: openDefectsForCplan,
           workspaceDefaults: effectiveWsDefaults,
           resetWaves: shouldResetWaves
         })
       : pgDb.syncPlanToSqlite(entry.workspaceRoot, state, {
+          laneId: entry.laneId,
           planText: planTextForSqlite,
           openDefects: openDefectsForCplan,
           irOps: Array.isArray(effectiveArgs.ir_ops) ? effectiveArgs.ir_ops : undefined,
@@ -2901,11 +3355,12 @@ function handleCplan(args, entry, state) {
         saveWorkspaceState(entry);
       }
       if (committedFromDraft && typeof pgDb.deletePlanDraftFromSqlite === 'function') {
-        try { pgDb.deletePlanDraftFromSqlite(entry.workspaceRoot); } catch (_) {}
+        try { pgDb.deletePlanDraftFromSqlite(entry.workspaceRoot, { laneId: entry.laneId }); } catch (err) { void err; }
       }
       let viewName = 'none';
       if (effectiveArgs.render_view === true) {
         const viewRes = pgDb.renderPlanViewMarkdown(entry.workspaceRoot, {
+          laneId: entry.laneId,
           viewPath: sqlSync.viewPath
         });
         if (viewRes && viewRes.viewPath) {
@@ -2941,9 +3396,9 @@ function handleCplan(args, entry, state) {
           escalated_steps: riskEscalatedSteps.map(e => e.step),
           cycle_blocked: Boolean(sqlSync.cycleBlocked && sqlSync.cycleBlocked.blocked)
         }
-      });
+      }, entry.laneId);
       try {
-        const auditRes = pgDb.auditPlanCollisionsInSqlite(entry.workspaceRoot);
+        const auditRes = pgDb.auditPlanCollisionsInSqlite(entry.workspaceRoot, { laneId: entry.laneId });
         if (auditRes && auditRes.available && !auditRes.ok) {
           const ovCount = Array.isArray(auditRes.overlaps) ? auditRes.overlaps.length : 0;
           const capCount = Array.isArray(auditRes.fileCapBreaches) ? auditRes.fileCapBreaches.length : 0;
@@ -2953,7 +3408,7 @@ function handleCplan(args, entry, state) {
       try {
         const cycleRes = (sqlSync && sqlSync.cycleCheck && typeof sqlSync.cycleCheck === 'object')
           ? sqlSync.cycleCheck
-          : pgDb.detectStepCyclesInSqlite(entry.workspaceRoot, { waveNum: sqlSync.waveNum });
+          : pgDb.detectStepCyclesInSqlite(entry.workspaceRoot, { waveNum: sqlSync.waveNum, laneId: entry.laneId });
         if (cycleRes && cycleRes.hasCycle && Array.isArray(cycleRes.cycles) && cycleRes.cycles.length > 0) {
           sqlitePlanBanner += `\n[STEP_DAG_CYCLE: ${cycleRes.cycles.map(c => c.chain).join(' ; ')}]`;
         }
@@ -2988,7 +3443,7 @@ function handleCplan(args, entry, state) {
         }
       } catch (_) {}
       try {
-        const readyRes = pgDb.getReadyStepsInSqlite(entry.workspaceRoot, { waveNum: sqlSync.waveNum, planNonce });
+        const readyRes = pgDb.getReadyStepsInSqlite(entry.workspaceRoot, { waveNum: sqlSync.waveNum, planNonce, laneId: entry.laneId });
         if (readyRes && readyRes.ok && readyRes.anirBanner && (readyRes.hasDeps || effectivePlanVer === '5.0' || (Array.isArray(args.ir_ops) && args.ir_ops.length > 0))) {
           sqlitePlanBanner += `\n${readyRes.anirBanner}`;
         }
@@ -3042,7 +3497,7 @@ function handleCplan(args, entry, state) {
         plan_nonce: planNonce,
         error: errMsg
       }
-    });
+    }, entry.laneId);
   }
   const phase1Range = modelPhases.length > 0
     ? `S${modelPhases[0].startStep}${modelPhases[0].endStep > modelPhases[0].startStep ? '-S' + modelPhases[0].endStep : ''}`
@@ -3184,12 +3639,14 @@ function handleCplan(args, entry, state) {
     effectiveBytes: cplanBloat.effectiveBytes
   });
 
+  const cplanLaneLine = `\n${formatLaneSummaryLine(entry.workspaceRoot, entry.laneId).line}`;
+
   return {
     content: [{
       type: 'text',
       text: `### [PLAN] CPLAN BLUEPRINT RECORDED
 
-[ANIR_STATE: AWAITING_APPROVAL | v${SERVER_VERSION} | ANIR_PLAN: v${effectivePlanVer}${profile ? ` (${profile.toUpperCase()})` : ''} | FEATURE: ${featureTitle} | NONCE: ${planNonce} | TREE: ${initialTreeHash} | AUDIT: ${preflight.scorecard} | LOCKED: Wait for human "go", "go <N>", or "go all". Never execute on cplan.]${supersededArchiveBanner}${autoCcplanBanner}${sqlitePlanBanner}${waveQueueLine}${switchBanner}${effortMapLine}${patchCoverageLine}${handoffDirectiveLine}${blueprintSizeWarn}${diskFirstHint}${v41AdvLines}${neonOrderingAdvisory}${neonRatioAdvisory}${neonAntiEofAdvisory}${hudBanner}${encBanner}${knownTrapsBanner}${cloneBanner}${rootHygieneBanner}${concurrentTakeoverBanner}${operatorFooter}`
+[ANIR_STATE: AWAITING_APPROVAL | v${SERVER_VERSION} | ANIR_PLAN: v${effectivePlanVer}${profile ? ` (${profile.toUpperCase()})` : ''} | FEATURE: ${featureTitle} | NONCE: ${planNonce} | TREE: ${laneInitialTreeHash} | AUDIT: ${preflight.scorecard} | LOCKED: Wait for human "go", "go <N>", or "go all". Never execute on cplan.]${cplanLaneLine}${targetOverlapWarning}${supersededArchiveBanner}${autoCcplanBanner}${sqlitePlanBanner}${waveQueueLine}${switchBanner}${effortMapLine}${patchCoverageLine}${handoffDirectiveLine}${blueprintSizeWarn}${diskFirstHint}${v41AdvLines}${neonOrderingAdvisory}${neonRatioAdvisory}${neonAntiEofAdvisory}${hudBanner}${encBanner}${knownTrapsBanner}${cloneBanner}${rootHygieneBanner}${concurrentTakeoverBanner}${operatorFooter}`
     }]
   };
 }
@@ -3254,14 +3711,23 @@ function handleApproveExecution(args, entry, state) {
         }]
       };
     }
+    if (targetFiles.length > 0 && pgDb && typeof pgDb.findTargetFileConflictsInSqlite === 'function') {
+      const dbConf = pgDb.findTargetFileConflictsInSqlite(entry.workspaceRoot, entry.laneId, targetFiles);
+      if (dbConf && Array.isArray(dbConf.hardConflicts) && dbConf.hardConflicts.length > 0) {
+        return formatTargetFileConflictError(dbConf.hardConflicts);
+      }
+    }
     invalidateTreeHashCache(entry.workspaceRoot);
-    const baselineHash = getSanitisedTreeHash(entry.workspaceRoot);
+    const { currHash: baselineHash } = computeLaneAwareTreeHash(entry.workspaceRoot, targetFiles);
     const errSummary = String(args.error_summary || `DB Error Fast-Path (${sigRes.matchedSignature})`).trim();
     const syntheticOps = targetFiles.map((f, idx) => `[OP_1.${idx + 1}:EDIT:${f}]`);
     const s1Baseline = snapshotStepTargetFiles(entry.workspaceRoot, syntheticOps);
     const nowIso = new Date().toISOString();
     const hotfixSteps = [`Step 1: Repair and upload DB hotfix (${errSummary})`];
 
+    state.lane_id = entry.laneId;
+    state.lane_status = 'ACTIVE';
+    state.leased_files = targetFiles;
     state.stage = 'STAGE_2_EXECUTION';
     state.execution_mode = 'DB_HOTFIX_FAST_PATH';
     state.allowed_steps = 1;
@@ -3297,12 +3763,20 @@ function handleApproveExecution(args, entry, state) {
       approved_at: nowIso
     };
     state.stage2_unlocked_at = nowIso;
+    const dbFastConvId = resolveIncomingConversationId(args, '', tPath);
+    if (dbFastConvId) {
+      state.owner_conversation_id = dbFastConvId;
+      if (!state.origin_conversation_id) state.origin_conversation_id = dbFastConvId;
+      if (pgDb && typeof pgDb.bindConversationToLaneInSqlite === 'function') {
+        try { pgDb.bindConversationToLaneInSqlite(dbFastConvId, entry.workspaceRoot, entry.laneId); } catch (err) { void err; }
+      }
+    }
     saveWorkspaceState(entry);
     safeRecordAuditEvent(entry.workspaceRoot, {
       eventType: 'APPROVE',
       actor: 'planning_approve_execution',
       payload: { mode: 'DB_HOTFIX_FAST_PATH', files: targetFiles, signature: sigRes.matchedSignature }
-    });
+    }, entry.laneId);
 
     const uploadScope = targetFiles.some(f => /\.cs(?:proj)?$/i.test(f))
       ? 'RELEASE_BINARIES_AND_SQL'
@@ -3355,16 +3829,25 @@ function handleApproveExecution(args, entry, state) {
         }]
       };
     }
+    if (targetFiles.length > 0 && pgDb && typeof pgDb.findTargetFileConflictsInSqlite === 'function') {
+      const qfConf = pgDb.findTargetFileConflictsInSqlite(entry.workspaceRoot, entry.laneId, targetFiles);
+      if (qfConf && Array.isArray(qfConf.hardConflicts) && qfConf.hardConflicts.length > 0) {
+        return formatTargetFileConflictError(qfConf.hardConflicts);
+      }
+    }
     invalidateTreeHashCache(entry.workspaceRoot);
-    const baselineHash = getSanitisedTreeHash(entry.workspaceRoot);
+    const { currHash: baselineHash } = computeLaneAwareTreeHash(entry.workspaceRoot, targetFiles);
     const qfTitle = actionSummary || `Quick-Fix (${qfIntent.operatorText.slice(0, 60)})`;
     const syntheticOps = targetFiles.map((f, idx) => `[OP_1.${idx + 1}:EDIT:${f}]`);
     const s1Baseline = snapshotStepTargetFiles(entry.workspaceRoot, syntheticOps);
     const s1ScopeBaseline = snapshotWorkspaceCodeStatus(entry.workspaceRoot);
-    backupStepTargetFiles(entry.workspaceRoot, 1, syntheticOps, []);
+    backupStepTargetFiles(entry.workspaceRoot, 1, syntheticOps, [], { laneId: entry.laneId });
     const nowIso = new Date().toISOString();
     const qfSteps = [`Step 1: ${qfTitle}`];
 
+    state.lane_id = entry.laneId;
+    state.lane_status = 'ACTIVE';
+    state.leased_files = targetFiles;
     state.stage = 'STAGE_2_EXECUTION';
     state.execution_mode = 'QUICK_FIX_FAST_PATH';
     state.allowed_steps = 1;
@@ -3404,12 +3887,20 @@ function handleApproveExecution(args, entry, state) {
       approved_at: nowIso
     };
     state.stage2_unlocked_at = nowIso;
+    const qfConvId = resolveIncomingConversationId(args, '', tPath);
+    if (qfConvId) {
+      state.owner_conversation_id = qfConvId;
+      if (!state.origin_conversation_id) state.origin_conversation_id = qfConvId;
+      if (pgDb && typeof pgDb.bindConversationToLaneInSqlite === 'function') {
+        try { pgDb.bindConversationToLaneInSqlite(qfConvId, entry.workspaceRoot, entry.laneId); } catch (err) { void err; }
+      }
+    }
     saveWorkspaceState(entry);
     safeRecordAuditEvent(entry.workspaceRoot, {
       eventType: 'APPROVE',
       actor: 'planning_approve_execution',
       payload: { mode: 'QUICK_FIX_FAST_PATH', files: targetFiles, intent: qfIntent.matchedIntent }
-    });
+    }, entry.laneId);
 
     return {
       content: [{
@@ -3475,7 +3966,20 @@ function handleApproveExecution(args, entry, state) {
       }]
     };
   }
-  const nextStepNum = completedCount + 1;
+  if (state.workflow_phase !== 'CCPLAN_PASSED' && Array.isArray(state.auto_ccplan_blockers) && state.auto_ccplan_blockers.length > 0) {
+    const blockerList = state.auto_ccplan_blockers
+      .slice(0, 12)
+      .map((b, idx) => `- [${idx + 1}] ${String(b || '').replace(/\s+/g, ' ').trim().slice(0, 240)}`)
+      .join('\n');
+    return {
+      isError: true,
+      content: [{
+        type: 'text',
+        text: `[BLOCKED] **BLOCKED_BY_FAILED_CCPLAN**: Cannot unlock \`STAGE_2_EXECUTION\` while \`auto_ccplan\` deterministic blueprint verification failed with ${state.auto_ccplan_blockers.length} unresolved blocker(s):\n${blockerList}\n\n*Remediation*: Fix the blueprint blocker(s) above and re-run \`planning_cplan\` (or \`planning_get_status(verify_blueprint: true)\`) before unlocking execution.`
+      }]
+    };
+  }
+  const nextStepNum = findLowestUncompletedStepNum(plannedSteps, completedList);
   const hasNextPlannedStep = plannedSteps.length >= nextStepNum;
   const rawStepTier = hasNextPlannedStep ? classifyStepModelTier(plannedSteps[nextStepNum - 1], activeProfile) : null;
   const escalatedStepInfo = state.step_fail_counts && state.step_fail_counts[nextStepNum];
@@ -3512,14 +4016,23 @@ function handleApproveExecution(args, entry, state) {
     }
   }
 
+  // 1.4 Target-File Lease Conflict Gate BEFORE unlocking STAGE_2_EXECUTION
+  const approveLaneTargets = collectStateTargetFiles(state, entry.workspaceRoot);
+  if (approveLaneTargets.length > 0 && pgDb && typeof pgDb.findTargetFileConflictsInSqlite === 'function') {
+    const approveConflicts = pgDb.findTargetFileConflictsInSqlite(entry.workspaceRoot, entry.laneId, approveLaneTargets);
+    if (approveConflicts && Array.isArray(approveConflicts.hardConflicts) && approveConflicts.hardConflicts.length > 0) {
+      return formatTargetFileConflictError(approveConflicts.hardConflicts);
+    }
+  }
+
   // 1.5 Working-Tree Diff Sentry (with IP-7 In-Flight Mode Upgrade Tolerance; BS-06 pre-mutation check)
   let refreshedStage2TreeHash = null;
   if (state.stage === 'STAGE_2_EXECUTION') {
     invalidateTreeHashCache(entry.workspaceRoot);
-    refreshedStage2TreeHash = getSanitisedTreeHash(entry.workspaceRoot);
+    refreshedStage2TreeHash = computeLaneAwareTreeHash(entry.workspaceRoot, approveLaneTargets).currHash;
   } else if (state.working_tree_hash && state.working_tree_hash !== 'untracked') {
-    const currentTreeHash = getSanitisedTreeHash(entry.workspaceRoot);
-    if (currentTreeHash !== state.working_tree_hash && currentTreeHash !== 'untracked') {
+    const { fullTreeHash: rawApproveFullHash, currHash: currentTreeHash } = computeLaneAwareTreeHash(entry.workspaceRoot, approveLaneTargets);
+    if (currentTreeHash !== state.working_tree_hash && rawApproveFullHash !== state.working_tree_hash && currentTreeHash !== 'untracked') {
       return {
         isError: true,
         content: [{
@@ -3605,13 +4118,14 @@ function handleApproveExecution(args, entry, state) {
     entry.workspaceRoot,
     nextStepNum,
     stepOps,
-    state.plan && state.plan.compiled_patches
+    state.plan && state.plan.compiled_patches,
+    { laneId: entry.laneId }
   );
 
   const approveWaveNum = (state.plan && Number(state.plan.wave_num)) || (state.wave_program && Number(state.wave_program.active_wave)) || 1;
   try {
     const snapTargets = extractStepTargetRelPaths(stepOps, state.plan && state.plan.compiled_patches, nextStepNum);
-    pgDb.captureStepSnapshotsToSqlite(entry.workspaceRoot, nextStepNum, snapTargets, { preserveExisting: true, waveNum: approveWaveNum });
+    pgDb.captureStepSnapshotsToSqlite(entry.workspaceRoot, nextStepNum, snapTargets, { preserveExisting: true, waveNum: approveWaveNum, laneId: entry.laneId });
   } catch (_) {}
 
   let patchNotice = '';
@@ -3679,6 +4193,12 @@ function handleApproveExecution(args, entry, state) {
     }
     state.owner_conversation_id = approveIncomingConvId;
   }
+  state.lane_id = entry.laneId;
+  state.lane_status = 'ACTIVE';
+  state.leased_files = approveLaneTargets;
+  if (approveIncomingConvId && pgDb && typeof pgDb.bindConversationToLaneInSqlite === 'function') {
+    try { pgDb.bindConversationToLaneInSqlite(approveIncomingConvId, entry.workspaceRoot, entry.laneId); } catch (err) { void err; }
+  }
   state.stage = 'STAGE_2_EXECUTION';
   state.workflow_phase = 'EXECUTING';
   state.execution_mode = mode;
@@ -3707,7 +4227,7 @@ function handleApproveExecution(args, entry, state) {
     waveNum: approveWaveNum,
     stepNum: nextStepNum,
     payload: { mode, allowed_steps: allowedSteps === Infinity ? 'ALL' : allowedSteps, confirmation }
-  });
+  }, entry.laneId);
 
   const modeNotice = mode === 'STEP_BY_STEP'
     ? `Mode: **STEP_BY_STEP** (Allowed: 1 step). Gate will automatically re-lock to STAGE_1_DISCUSSION once this step completes.`
@@ -3750,10 +4270,12 @@ function handleApproveExecution(args, entry, state) {
     ? `\n[PLAN_FILE: ${resolvedApprovePlanPath}]`
     : '';
 
+  const approveLaneBanner = `\n${formatLaneSummaryLine(entry.workspaceRoot, entry.laneId).line}`;
+
   return {
     content: [{
       type: 'text',
-      text: `[OK] **EXECUTION GATE UNLOCKED** | STAGE_2_EXECUTION | ${mode} (${allowedSteps === Infinity ? 'ALL' : allowedSteps}) | CMD="${confirmation}"${planFileLine}${patchNotice}${dedupLine}${allOpsLine}${opsBlock}${preCachedTargets}${stepDirectiveBlock}${step1MicroBanner}${encContext}${contractTag}`
+      text: `[OK] **EXECUTION GATE UNLOCKED** | STAGE_2_EXECUTION | ${mode} (${allowedSteps === Infinity ? 'ALL' : allowedSteps}) | CMD="${confirmation}"${approveLaneBanner}${planFileLine}${patchNotice}${dedupLine}${allOpsLine}${opsBlock}${preCachedTargets}${stepDirectiveBlock}${step1MicroBanner}${encContext}${contractTag}`
     }]
   };
 }
@@ -4326,11 +4848,12 @@ function handleStepComplete(args, entry, state) {
 
   const completedList = state.completed_steps || [];
   const plannedStepsForBounds = (state.plan && Array.isArray(state.plan.steps)) ? state.plan.steps : [];
+  const defaultNextStepNum = findLowestUncompletedStepNum(plannedStepsForBounds, completedList);
   const rawStepInputs = (Array.isArray(args.steps_completed) && args.steps_completed.length > 0)
     ? args.steps_completed
     : ((args.step_number !== undefined || args.step !== undefined)
       ? [args.step_number !== undefined ? args.step_number : args.step]
-      : [completedList.length + 1]);
+      : [defaultNextStepNum]);
   if (plannedStepsForBounds.length > 0) {
     const outOfRangeSteps = [];
     for (const rawStepVal of rawStepInputs) {
@@ -4353,7 +4876,35 @@ function handleStepComplete(args, entry, state) {
   }
   const batchSteps = (Array.isArray(args.steps_completed) && args.steps_completed.length > 0)
     ? args.steps_completed.map(n => normaliseStepNumber(n, 1))
-    : [normaliseStepNumber(args.step_number !== undefined ? args.step_number : args.step, completedList.length + 1)];
+    : [normaliseStepNumber(args.step_number !== undefined ? args.step_number : args.step, defaultNextStepNum)];
+  const completedStepNumSet = new Set(
+    completedList
+      .filter(s => s && s.status !== 'FAILED')
+      .map(s => Number(s.step))
+      .filter(n => Number.isInteger(n) && n >= 1)
+  );
+  const priorInBatchSet = new Set();
+  for (const s of batchSteps) {
+    if (!completedStepNumSet.has(s)) {
+      const missingPrereqs = [];
+      for (let p = 1; p < s; p++) {
+        if (!completedStepNumSet.has(p) && !priorInBatchSet.has(p)) {
+          missingPrereqs.push(p);
+        }
+      }
+      if (missingPrereqs.length > 0) {
+        const doneSorted = Array.from(completedStepNumSet).sort((a, b) => a - b);
+        return {
+          isError: true,
+          content: [{
+            type: 'text',
+            text: `[BLOCKED] **BLOCKED_BY_STEP_OUT_OF_ORDER**: Cannot complete Step ${s} before prerequisite step(s) [${missingPrereqs.join(', ')}] are completed (completed: [${doneSorted.join(', ') || 'none'}]).\n\n*Remediation*: Complete Step ${missingPrereqs[0]} first (or pass \`steps_completed: [${missingPrereqs[0]}, ..., ${s}]\`) before completing Step ${s}.`
+          }]
+        };
+      }
+    }
+    priorInBatchSet.add(s);
+  }
   const stepNum = batchSteps[batchSteps.length - 1];
   const summary = String(args.step_summary || args.summary || args.description || 'Step executed successfully').trim();
   const verificationProof = args.verification_proof ? String(args.verification_proof).trim() : null;
@@ -4398,7 +4949,28 @@ function handleStepComplete(args, entry, state) {
     : entry.workspaceRoot;
   invalidateTreeHashCache(entry.workspaceRoot);
   const sharedVcsStatus = isMockWs ? null : readVcsStatusRaw(sharedVcsRoot);
-  const currHash = isMockWs ? 'untracked' : getSanitisedTreeHash(entry.workspaceRoot, [], sharedVcsStatus);
+  const laneTargetFiles = collectStateTargetFiles(state, entry.workspaceRoot);
+  const laneTargetLowerSet = new Set(laneTargetFiles.map(f => String(f).replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()));
+  const { fullTreeHash, currHash, acceptedHashes: acceptedReceiptHashes } = computeLaneAwareTreeHash(
+    entry.workspaceRoot,
+    laneTargetFiles,
+    sharedVcsStatus,
+    isMockWs
+  );
+  const siblingLeased = (pgDb && typeof pgDb.listSiblingLeasedFilesInSqlite === 'function')
+    ? pgDb.listSiblingLeasedFilesInSqlite(entry.workspaceRoot, entry.laneId)
+    : { files: [], laneByRelLower: Object.create(null), laneByAbsLower: Object.create(null) };
+  const isSiblingLeasedPath = (rawPath) => {
+    if (!rawPath || typeof rawPath !== 'string') return false;
+    const cleanRel = rawPath.trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+    const absNorm = path.resolve(entry.workspaceRoot, rawPath.trim()).replace(/\\/g, '/').toLowerCase();
+    const relFromWs = path.relative(path.resolve(entry.workspaceRoot), absNorm).replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+    if (laneTargetLowerSet.has(cleanRel) || laneTargetLowerSet.has(relFromWs)) return false;
+    return Boolean(
+      (siblingLeased.laneByRelLower && (siblingLeased.laneByRelLower[cleanRel] || siblingLeased.laneByRelLower[relFromWs])) ||
+      (siblingLeased.laneByAbsLower && siblingLeased.laneByAbsLower[absNorm])
+    );
+  };
 
   if (effectiveVerifyTreeChange) {
     if (state.working_tree_hash && currHash === state.working_tree_hash && modifiedTargetCount === 0) {
@@ -4581,13 +5153,16 @@ function handleStepComplete(args, entry, state) {
       currentStepCmds,
       state.plan.anir_ops_by_step
     );
-    if (!scopeRes.ok) {
+    const filteredOffenders = (scopeRes && Array.isArray(scopeRes.offenders))
+      ? scopeRes.offenders.filter(off => !isSiblingLeasedPath(off))
+      : [];
+    if (!scopeRes.ok && filteredOffenders.length > 0) {
       const fenceCode = state.execution_mode === 'QUICK_FIX_FAST_PATH' ? 'BLOCKED_BY_QUICK_FIX_SCOPE' : 'BLOCKED_BY_UNDECLARED_FILE_MUTATION';
       return {
         isError: true,
         content: [{
           type: 'text',
-          text: `[BLOCKED] **${fenceCode}**: Step ${stepNum} mutated tracked code file(s) outside declared targets: ${scopeRes.offenders.join(', ')}.\n\n*Remediation*: Call \`planning_amend_step(step_number: ${stepNum}, add_target_files: [...], reason: "...")\` to add bounded target file(s) mid-sprint, or revert undeclared edits.`
+          text: `[BLOCKED] **${fenceCode}**: Step ${stepNum} mutated tracked code file(s) outside declared targets: ${filteredOffenders.join(', ')}.\n\n*Remediation*: Call \`planning_amend_step(step_number: ${stepNum}, add_target_files: [...], reason: "...")\` to add bounded target file(s) mid-sprint, or revert undeclared edits.`
         }]
       };
     }
@@ -4826,7 +5401,10 @@ function handleStepComplete(args, entry, state) {
         }
       }
 
-      const modifiedTestFiles = sharedVcsStatus ? extractModifiedTestFilesFromStatus(sharedVcsStatus) : null;
+      const rawModifiedTestFiles = sharedVcsStatus ? extractModifiedTestFilesFromStatus(sharedVcsStatus) : null;
+      const modifiedTestFiles = Array.isArray(rawModifiedTestFiles)
+        ? rawModifiedTestFiles.filter(tf => !isSiblingLeasedPath(tf))
+        : null;
       const diffIntegrity = auditTestDiffIntegrity(vcsRoot, modifiedTestFiles);
       if (!diffIntegrity.ok) {
         return {
@@ -4845,7 +5423,7 @@ function handleStepComplete(args, entry, state) {
       const planCreatedTsEarly = state.plan && state.plan.created_at ? Date.parse(state.plan.created_at) : 0;
       const isReusableValidReceipt = (rec) => {
         if (!rec || rec.status !== 'VERIFIED_PASS') return false;
-        if (rec.working_tree_hash !== currHash) return false;
+        if (!rec.working_tree_hash || !acceptedReceiptHashes.has(rec.working_tree_hash)) return false;
         if (Array.isArray(rec.overrides_used) && rec.overrides_used.some(o => o === 'allow_test_edits' || o === 'allow_empty_tests' || o === 'reset_baseline')) return false;
         if (typeof rec.overrides_used === 'string' && /allow_test_edits|allow_empty_tests|reset_baseline/.test(rec.overrides_used)) return false;
         const rTs = rec.timestamp ? Date.parse(rec.timestamp) : (rec.created_at ? Date.parse(rec.created_at) : 0);
@@ -4899,8 +5477,11 @@ function handleStepComplete(args, entry, state) {
             return null;
           };
           const sqlRec = pgDb.getLatestReceiptFromSqlite(entry.workspaceRoot, {
-            candidateRoots: [entry.workspaceRoot, vcsRoot]
-          });
+            candidateRoots: [entry.workspaceRoot, vcsRoot],
+            laneId: entry.laneId
+          }) || (entry.laneId !== 'default'
+            ? pgDb.getLatestReceiptFromSqlite(entry.workspaceRoot, { candidateRoots: [entry.workspaceRoot, vcsRoot], laneId: 'default' })
+            : null);
           if (sqlRec) {
             const verifiedKey = verifySqlRecSig(sqlRec);
             if (verifiedKey) {
@@ -4919,15 +5500,21 @@ function handleStepComplete(args, entry, state) {
                 const progIds = [];
                 for (const rRoot of [entry.workspaceRoot, vcsRoot]) {
                   if (!rRoot) continue;
+                  const lanePid = typeof pgDb.computeProgramId === 'function'
+                    ? pgDb.computeProgramId(rRoot, entry.laneId)
+                    : `PRG-${computeLanePartitionKey(rRoot, entry.laneId)}`;
+                  if (!progIds.includes(lanePid)) progIds.push(lanePid);
                   const wsNormR = path.resolve(rRoot).replace(/\\/g, '/').toLowerCase();
                   const pid = `PRG-${crypto.createHash('sha256').update(wsNormR).digest('hex').slice(0, 16)}`;
                   if (!progIds.includes(pid)) progIds.push(pid);
                 }
                 const placeholders = progIds.map(() => '?').join(', ');
-                if (placeholders) {
+                const hashList = Array.from(acceptedReceiptHashes).filter(h => h && h !== 'untracked');
+                const hashPlaceholders = hashList.map(() => '?').join(', ');
+                if (placeholders && hashPlaceholders) {
                   const rows = dbR.prepare(
-                    `SELECT r.*, p.workspace_root FROM receipts r JOIN programs p ON p.program_id = r.program_id WHERE r.program_id IN (${placeholders}) AND r.working_tree_hash = ? AND r.status = 'VERIFIED_PASS' ORDER BY r.created_at DESC, r.rowid DESC LIMIT 25`
-                  ).all(...progIds, currHash);
+                    `SELECT r.*, p.workspace_root FROM receipts r JOIN programs p ON p.program_id = r.program_id WHERE r.program_id IN (${placeholders}) AND r.working_tree_hash IN (${hashPlaceholders}) AND r.status = 'VERIFIED_PASS' ORDER BY r.created_at DESC, r.rowid DESC LIMIT 25`
+                  ).all(...progIds, ...hashList);
                   for (const rRow of rows) {
                     const rowObj = {
                       ...rRow,
@@ -5058,7 +5645,7 @@ function handleStepComplete(args, entry, state) {
           const activeWaveNumEarly = (state.plan && Number(state.plan.wave_num)) || (state.wave_program && Number(state.wave_program.active_wave)) || 1;
           try {
             for (const sNum of batchSteps) {
-              const sqlRecSave = pgDb.recordReceiptInSqlite(entry.workspaceRoot, { ...autoVerifiedReceipt, receipt_id: undefined, step_num: sNum }, { waveNum: activeWaveNumEarly });
+              const sqlRecSave = pgDb.recordReceiptInSqlite(entry.workspaceRoot, { ...autoVerifiedReceipt, receipt_id: undefined, step_num: sNum }, { waveNum: activeWaveNumEarly, laneId: entry.laneId });
               if (sqlRecSave && sqlRecSave.ok) receiptPersistedToSqlite = true;
             }
           } catch (saveRecErr) { void saveRecErr; }
@@ -5251,7 +5838,7 @@ function handleStepComplete(args, entry, state) {
         if (sqliteOnlyAutoVerify) {
           try {
             for (const sNum of batchSteps) {
-              const sqlRecSave = pgDb.recordReceiptInSqlite(entry.workspaceRoot, { ...signedRec, step_num: sNum }, { waveNum: activeWaveNumEarly });
+              const sqlRecSave = pgDb.recordReceiptInSqlite(entry.workspaceRoot, { ...signedRec, step_num: sNum }, { waveNum: activeWaveNumEarly, laneId: entry.laneId });
               if (sqlRecSave && sqlRecSave.ok) receiptPersistedToSqlite = true;
             }
           } catch (_) {}
@@ -5266,7 +5853,8 @@ function handleStepComplete(args, entry, state) {
               void receiptReadErr;
             }
           }
-          store[wsKey] = signedRec;
+          const laneRecKey = entry.laneId === 'default' ? wsKey : `${wsKey}::${entry.laneId}`;
+          store[laneRecKey] = signedRec;
           fs.writeFileSync(RECEIPTS_FILE, JSON.stringify(store, null, 2), 'utf8');
         }
         autoVerifyExecuted = true;
@@ -5303,17 +5891,25 @@ function handleStepComplete(args, entry, state) {
     : (findVcsRootUpwards(entry.workspaceRoot) || entry.workspaceRoot);
   const vcsKeyForReceipt = vcsRootForReceipt.toLowerCase().replace(/\\/g, '/');
   let receiptKey = autoVerifiedKey || exactKeyForReceipt;
+  const laneExactRecKey = entry.laneId === 'default' ? exactKeyForReceipt : `${exactKeyForReceipt}::${entry.laneId}`;
+  const laneVcsRecKey = entry.laneId === 'default' ? vcsKeyForReceipt : `${vcsKeyForReceipt}::${entry.laneId}`;
+  const readReceiptFromFileStore = (store) => {
+    if (!store || typeof store !== 'object') return null;
+    if (isMockWs || isSyntheticTestWorkspace(entry.workspaceRoot)) {
+      if (store[laneExactRecKey]) { receiptKey = exactKeyForReceipt; return store[laneExactRecKey]; }
+      receiptKey = exactKeyForReceipt;
+      return store[exactKeyForReceipt] || null;
+    }
+    if (store[laneExactRecKey]) { receiptKey = exactKeyForReceipt; return store[laneExactRecKey]; }
+    if (store[laneVcsRecKey]) { receiptKey = vcsKeyForReceipt; return store[laneVcsRecKey]; }
+    receiptKey = store[exactKeyForReceipt] ? exactKeyForReceipt : vcsKeyForReceipt;
+    return store[receiptKey] || null;
+  };
 
   if (!activeReceipt && !isSqliteOnlyMode() && RECEIPTS_FILE && fs.existsSync(RECEIPTS_FILE)) {
     try {
       const store = JSON.parse(fs.readFileSync(RECEIPTS_FILE, 'utf8')) || {};
-      if (isMockWs || isSyntheticTestWorkspace(entry.workspaceRoot)) {
-        receiptKey = exactKeyForReceipt;
-        activeReceipt = store[exactKeyForReceipt] || null;
-      } else {
-        receiptKey = store[exactKeyForReceipt] ? exactKeyForReceipt : vcsKeyForReceipt;
-        activeReceipt = store[receiptKey] || null;
-      }
+      activeReceipt = readReceiptFromFileStore(store);
     } catch (activeReceiptErr) {
       void activeReceiptErr;
     }
@@ -5321,8 +5917,11 @@ function handleStepComplete(args, entry, state) {
   if (!activeReceipt && pgDb && typeof pgDb.getLatestReceiptFromSqlite === 'function') {
     try {
       const sqlRec = pgDb.getLatestReceiptFromSqlite(entry.workspaceRoot, {
-        candidateRoots: [entry.workspaceRoot, vcsRootForReceipt]
-      });
+        candidateRoots: [entry.workspaceRoot, vcsRootForReceipt],
+        laneId: entry.laneId
+      }) || (entry.laneId !== 'default'
+        ? pgDb.getLatestReceiptFromSqlite(entry.workspaceRoot, { candidateRoots: [entry.workspaceRoot, vcsRootForReceipt], laneId: 'default' })
+        : null);
       if (sqlRec) {
         activeReceipt = sqlRec;
         receiptKey = sqlRec.workspace_root
@@ -5334,13 +5933,7 @@ function handleStepComplete(args, entry, state) {
   if (!activeReceipt && isSqliteOnlyMode() && RECEIPTS_FILE && fs.existsSync(RECEIPTS_FILE)) {
     try {
       const store = JSON.parse(fs.readFileSync(RECEIPTS_FILE, 'utf8')) || {};
-      if (isMockWs || isSyntheticTestWorkspace(entry.workspaceRoot)) {
-        receiptKey = exactKeyForReceipt;
-        activeReceipt = store[exactKeyForReceipt] || null;
-      } else {
-        receiptKey = store[exactKeyForReceipt] ? exactKeyForReceipt : vcsKeyForReceipt;
-        activeReceipt = store[receiptKey] || null;
-      }
+      activeReceipt = readReceiptFromFileStore(store);
     } catch (activeReceiptErr) {
       void activeReceiptErr;
     }
@@ -5373,7 +5966,7 @@ function handleStepComplete(args, entry, state) {
           }]
         };
       }
-      if (activeReceipt.working_tree_hash && currHash !== 'untracked' && activeReceipt.working_tree_hash !== currHash) {
+      if (activeReceipt.working_tree_hash && currHash !== 'untracked' && !acceptedReceiptHashes.has(activeReceipt.working_tree_hash)) {
         return {
           isError: true,
           content: [{
@@ -5445,7 +6038,7 @@ function handleStepComplete(args, entry, state) {
   }
 
   if (args.require_verified_receipt === true || claimsTestSuccess || isFinalCodeStep) {
-    const treeMatches = !activeReceipt || !activeReceipt.working_tree_hash || currHash === 'untracked' || activeReceipt.working_tree_hash === currHash;
+    const treeMatches = !activeReceipt || !activeReceipt.working_tree_hash || currHash === 'untracked' || acceptedReceiptHashes.has(activeReceipt.working_tree_hash);
     if (!activeReceipt || activeReceipt.status !== 'VERIFIED_PASS' || !treeMatches) {
       const errCode = isFinalCodeStep && !claimsTestSuccess && args.require_verified_receipt !== true
         ? 'BLOCKED_BY_MISSING_FINAL_CODE_RECEIPT'
@@ -5555,7 +6148,7 @@ function handleStepComplete(args, entry, state) {
   let receiptBadge = 'NONE';
   if (activeReceipt) {
     const sigOk = verifyReceiptSignature(receiptKey, activeReceipt);
-    const treeOk = !activeReceipt.working_tree_hash || currHash === 'untracked' || activeReceipt.working_tree_hash === currHash;
+    const treeOk = !activeReceipt.working_tree_hash || currHash === 'untracked' || acceptedReceiptHashes.has(activeReceipt.working_tree_hash);
     if (!sigOk) receiptBadge = `INVALID_SIG:${activeReceipt.receipt_sig || 'none'}`;
     else if (!treeOk) receiptBadge = `STALE(${activeReceipt.working_tree_hash}):${activeReceipt.receipt_sig || 'v1'}`;
     else receiptBadge = `${activeReceipt.status}:${activeReceipt.receipt_sig || 'v1'}`;
@@ -5580,7 +6173,7 @@ function handleStepComplete(args, entry, state) {
     state.next_step = null;
     state.next_step_model = null;
   } else if (remainingCount > 0) {
-    const upcomingStepNum = stepNum + 1 <= plannedSteps.length ? (stepNum + 1) : (completedCount + 1);
+    const upcomingStepNum = Math.min(plannedSteps.length, findLowestUncompletedStepNum(plannedSteps, completedList));
     const upcomingOps = (state.plan && state.plan.anir_ops_by_step && state.plan.anir_ops_by_step[upcomingStepNum]) || [];
     const refreshedBaseline = snapshotStepTargetFiles(entry.workspaceRoot, upcomingOps);
     const refreshedScopeBaseline = snapshotWorkspaceCodeStatus(entry.workspaceRoot);
@@ -5619,9 +6212,9 @@ function handleStepComplete(args, entry, state) {
     : '';
 
   // Continuous Zero-Overhead Sprint Manifest Persistence (RFC-003 v3.7.0)
-  let activeManifest = readSprintManifest(entry.workspaceRoot);
+  let activeManifest = readSprintManifest(entry.workspaceRoot, { laneId: entry.laneId });
   if (!activeManifest || (state.plan_nonce && activeManifest.plan_nonce && activeManifest.plan_nonce !== state.plan_nonce)) {
-    activeManifest = initSprintManifest(entry.workspaceRoot, state).manifest;
+    activeManifest = initSprintManifest(entry.workspaceRoot, state, { laneId: entry.laneId }).manifest;
   }
   const normaliseMutatedPaths = (items) => {
     const seen = new Set();
@@ -5678,7 +6271,7 @@ function handleStepComplete(args, entry, state) {
     if (compConvId) activeManifest.conversation_id = compConvId;
     activeManifest.wave_num = activeWaveNum;
   }
-  const savedManifestPath = writeSprintManifest(entry.workspaceRoot, activeManifest);
+  const savedManifestPath = writeSprintManifest(entry.workspaceRoot, activeManifest, { laneId: entry.laneId });
 
   if (allPlannedStepsDone && !isFastPathMode) {
     syncWaveProgramState(state, {
@@ -5691,11 +6284,12 @@ function handleStepComplete(args, entry, state) {
     });
     try {
       if (typeof pgDb.markWaveStatusInSqlite === 'function') {
-        pgDb.markWaveStatusInSqlite(entry.workspaceRoot, activeWaveNum, 'EXECUTED_UNAUDITED');
+        pgDb.markWaveStatusInSqlite(entry.workspaceRoot, activeWaveNum, 'EXECUTED_UNAUDITED', { laneId: entry.laneId });
       }
     } catch (_) {}
     const archivedWavePath = archiveWaveManifest(entry.workspaceRoot, {
       wave_num: activeWaveNum,
+      lane_id: entry.laneId,
       conversation_id: compConvId,
       plan_nonce: state.plan_nonce || activeManifest.plan_nonce || null,
       feature: state.active_feature || activeManifest.feature || undefined,
@@ -5711,6 +6305,7 @@ function handleStepComplete(args, entry, state) {
   if (args.defects_observed) {
     const stepDefRes = pgDefects.recordDefects(args.defects_observed, {
       workspaceRoot: entry.workspaceRoot,
+      laneId: entry.laneId,
       step: stepNum,
       source: 'planning_step_complete'
     });
@@ -5761,7 +6356,7 @@ function handleStepComplete(args, entry, state) {
   try {
     if (activeReceipt && !receiptPersistedToSqlite) {
       for (const sNum of batchSteps) {
-        pgDb.recordReceiptInSqlite(entry.workspaceRoot, { ...activeReceipt, step_num: sNum }, { waveNum: activeWaveNum });
+        pgDb.recordReceiptInSqlite(entry.workspaceRoot, { ...activeReceipt, step_num: sNum }, { waveNum: activeWaveNum, laneId: entry.laneId });
       }
     }
     for (const sNum of batchSteps) {
@@ -5769,10 +6364,10 @@ function handleStepComplete(args, entry, state) {
         summary,
         tree_hash_after: currHash || state.working_tree_hash || null,
         completed_at: new Date().toISOString()
-      }, { waveNum: activeWaveNum });
+      }, { waveNum: activeWaveNum, laneId: entry.laneId });
     }
     if (args.defects_observed) {
-      pgDb.syncDefectsToSqlite(entry.workspaceRoot, pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot }));
+      pgDb.syncDefectsToSqlite(entry.workspaceRoot, pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot, laneId: entry.laneId }), { laneId: entry.laneId });
     }
   } catch (_) {}
   safeRecordAuditEvent(entry.workspaceRoot, {
@@ -5786,8 +6381,8 @@ function handleStepComplete(args, entry, state) {
       tree_hash: currHash,
       receipt_sig: (activeReceipt && activeReceipt.receipt_sig) || null
     }
-  });
-  const openDefectsFinal = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
+  }, entry.laneId);
+  const openDefectsFinal = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot, laneId: entry.laneId });
   const openDefectsCount = openDefectsFinal.length;
   const defectFinalLine = openDefectsCount > 0 ? `\n${pgDefects.formatDefectLedgerAnir(openDefectsFinal)}` : '';
   const xplanVerdict = (allPlannedStepsDone || state.execution_mode === 'QUICK_FIX_FAST_PATH')
@@ -5871,11 +6466,12 @@ function handleStepComplete(args, entry, state) {
         entry.workspaceRoot,
         nextStepNum,
         nextOps,
-        state.plan && state.plan.compiled_patches
+        state.plan && state.plan.compiled_patches,
+        { laneId: entry.laneId }
       );
       try {
         const nextSnapTargets = extractStepTargetRelPaths(nextOps, state.plan && state.plan.compiled_patches, nextStepNum);
-        pgDb.captureStepSnapshotsToSqlite(entry.workspaceRoot, nextStepNum, nextSnapTargets, { preserveExisting: true, waveNum: activeWaveNum });
+        pgDb.captureStepSnapshotsToSqlite(entry.workspaceRoot, nextStepNum, nextSnapTargets, { preserveExisting: true, waveNum: activeWaveNum, laneId: entry.laneId });
       } catch (_) {}
       if (!state.auto_applied_patches || typeof state.auto_applied_patches !== 'object') state.auto_applied_patches = {};
       const nextAutoMeta = state.auto_applied_patches[nextStepNum] || { appliedKeys: [], appliedOpIds: [] };
@@ -6043,7 +6639,7 @@ function handleStepFail(args, entry, state) {
     syncPlanMarkdownStep(state.plan.plan_path, stepNum, 'FAILED');
   }
   invalidateTreeHashCache(entry.workspaceRoot);
-  const refreshedHash = getSanitisedTreeHash(entry.workspaceRoot);
+  const { currHash: refreshedHash } = computeLaneAwareTreeHash(entry.workspaceRoot, collectStateTargetFiles(state, entry.workspaceRoot));
   state.working_tree_hash = refreshedHash;
   if (state.plan) state.plan.working_tree_hash = refreshedHash;
 
@@ -6067,16 +6663,16 @@ function handleStepFail(args, entry, state) {
       escalated_tier: escalatedTier,
       reason: String(failureReason || '').slice(0, 200)
     }
-  });
+  }, entry.laneId);
 
   const amendCount = (state.sprint_amendments && Number(state.sprint_amendments.count)) || 0;
   const allowSelfHealRetry = Boolean(args.recoverable === true && strikeCount === 1 && amendCount < MAX_AMENDMENTS_PER_SPRINT);
   if (allowSelfHealRetry) {
     state.stage = 'STAGE_2_EXECUTION';
     state.workflow_phase = 'SELF_HEAL_RETRY';
-    const failManifest = readSprintManifest(entry.workspaceRoot) || initSprintManifest(entry.workspaceRoot, state).manifest;
+    const failManifest = readSprintManifest(entry.workspaceRoot, { laneId: entry.laneId }) || initSprintManifest(entry.workspaceRoot, state, { laneId: entry.laneId }).manifest;
     failManifest.failures = (failManifest.failures || 0) + 1;
-    writeSprintManifest(entry.workspaceRoot, failManifest);
+    writeSprintManifest(entry.workspaceRoot, failManifest, { laneId: entry.laneId });
     saveWorkspaceState(entry);
 
     let selfHealText = `[SELF_HEAL_RETRY] **RECOVERABLE STEP FAILURE (STRIKE #1) - STAGE_2_EXECUTION KEPT UNLOCKED**\n`;
@@ -6103,9 +6699,9 @@ function handleStepFail(args, entry, state) {
   state.workflow_phase = 'STEP_FAILED';
   state.allowed_steps = 0;
   state.execution_mode = null;
-  const failManifest = readSprintManifest(entry.workspaceRoot) || initSprintManifest(entry.workspaceRoot, state).manifest;
+  const failManifest = readSprintManifest(entry.workspaceRoot, { laneId: entry.laneId }) || initSprintManifest(entry.workspaceRoot, state, { laneId: entry.laneId }).manifest;
   failManifest.failures = (failManifest.failures || 0) + 1;
-  writeSprintManifest(entry.workspaceRoot, failManifest);
+  writeSprintManifest(entry.workspaceRoot, failManifest, { laneId: entry.laneId });
   saveWorkspaceState(entry);
 
   let reportText = `[ALERT] **STEP FAILURE RECORDED & GATE RELOCKED**\n`;
@@ -6143,7 +6739,7 @@ function handleStepRollback(args, entry, state) {
     targetNum !== null &&
     targetNum >= 1 &&
     !completedList.some(s => s.step === targetNum) &&
-    hasStepBackup(entry.workspaceRoot, targetNum)
+    hasStepBackup(entry.workspaceRoot, targetNum, { laneId: entry.laneId })
   );
 
   if (completedList.length === 0 && !hasInProgressBackup) {
@@ -6199,6 +6795,7 @@ function handleStepRollback(args, entry, state) {
   if (typeof pgDb.rollbackToStepInSqlite === 'function') {
     const sqlRbAll = pgDb.rollbackToStepInSqlite(entry.workspaceRoot, firstRbStep, {
       waveNum: rbWaveNum,
+      laneId: entry.laneId,
       stepNums: orderedRollback.map(r => r.step),
       reason: `Upstream S${firstRbStep} rolled back`
     });
@@ -6213,7 +6810,7 @@ function handleStepRollback(args, entry, state) {
         for (const ds of sqlRbAll.invalidatedSteps) dagInvalidatedSet.add(Number(ds));
       }
       for (const noSnapStep of (sqlRbAll.stepsWithoutSnapshots || [])) {
-        const diskFallback = restoreStepTargetFiles(entry.workspaceRoot, noSnapStep);
+        const diskFallback = restoreStepTargetFiles(entry.workspaceRoot, noSnapStep, { laneId: entry.laneId });
         if (diskFallback && diskFallback.ok === false) {
           return buildRollbackIntegrityError(diskFallback);
         }
@@ -6227,7 +6824,7 @@ function handleStepRollback(args, entry, state) {
     for (const rb of orderedRollback) {
       let rRes = null;
       try {
-        const sqlRb = pgDb.restoreStepSnapshotsFromSqlite(entry.workspaceRoot, rb.step, { waveNum: rbWaveNum });
+        const sqlRb = pgDb.restoreStepSnapshotsFromSqlite(entry.workspaceRoot, rb.step, { waveNum: rbWaveNum, laneId: entry.laneId });
         if (sqlRb && sqlRb.ok === false && sqlRb.available !== false) {
           return buildRollbackIntegrityError(sqlRb);
         }
@@ -6236,8 +6833,8 @@ function handleStepRollback(args, entry, state) {
         }
       } catch (_) {}
       if (!rRes) {
-        rRes = restoreStepTargetFiles(entry.workspaceRoot, rb.step);
-        try { pgDb.markStepStatusInSqlite(entry.workspaceRoot, rb.step, 'PENDING', { summary: null }, { waveNum: rbWaveNum }); } catch (_) {}
+        rRes = restoreStepTargetFiles(entry.workspaceRoot, rb.step, { laneId: entry.laneId });
+        try { pgDb.markStepStatusInSqlite(entry.workspaceRoot, rb.step, 'PENDING', { summary: null }, { waveNum: rbWaveNum, laneId: entry.laneId }); } catch (err) { void err; }
       }
       if (rRes && Array.isArray(rRes.restored)) restoredFiles.push(...rRes.restored);
       if (rRes && Array.isArray(rRes.removed)) removedFiles.push(...rRes.removed);
@@ -6246,6 +6843,7 @@ function handleStepRollback(args, entry, state) {
       try {
         const invRes = pgDb.invalidateDownstreamStepsInSqlite(entry.workspaceRoot, rb.step, {
           waveNum: rbWaveNum,
+          laneId: entry.laneId,
           reason: `Upstream S${rb.step} rolled back`
         });
         if (invRes && invRes.ok && Array.isArray(invRes.invalidatedSteps)) {
@@ -6282,7 +6880,7 @@ function handleStepRollback(args, entry, state) {
       invalidated_steps: Array.from(dagInvalidatedSet).sort((a, b) => a - b),
       restored_count: restoredFiles.length + removedFiles.length
     }
-  });
+  }, entry.laneId);
   state.next_step = firstRbStep;
   const activeProfileRb = (state.plan && state.plan.executor_profile) || 'hydrogen';
   const plannedStepsForRb = (state.plan && Array.isArray(state.plan.steps)) ? state.plan.steps : [];
@@ -6296,17 +6894,17 @@ function handleStepRollback(args, entry, state) {
   state.step_scope_baselines[firstRbStep] = snapshotWorkspaceCodeStatus(entry.workspaceRoot);
 
   invalidateTreeHashCache(entry.workspaceRoot);
-  const refreshedHash = getSanitisedTreeHash(entry.workspaceRoot);
+  const { currHash: refreshedHash } = computeLaneAwareTreeHash(entry.workspaceRoot, collectStateTargetFiles(state, entry.workspaceRoot));
   state.working_tree_hash = refreshedHash;
   if (state.plan) state.plan.working_tree_hash = refreshedHash;
 
   if (!hasInProgressBackup || dagInvalidatedSet.size > 0) {
     state.executed_steps = Array.isArray(state.completed_steps) ? state.completed_steps.length : 0;
   }
-  const rbManifest = readSprintManifest(entry.workspaceRoot);
+  const rbManifest = readSprintManifest(entry.workspaceRoot, { laneId: entry.laneId });
   if (rbManifest) {
     rbManifest.rollbacks = (rbManifest.rollbacks || 0) + rolledBackSteps.length;
-    writeSprintManifest(entry.workspaceRoot, rbManifest);
+    writeSprintManifest(entry.workspaceRoot, rbManifest, { laneId: entry.laneId });
   }
   try {
     const rbRiskTargets = new Set([...restoredFiles, ...removedFiles]);
@@ -6329,6 +6927,7 @@ function handleStepRollback(args, entry, state) {
   try {
     if (state.plan && state.plan.plan_view_path) {
       pgDb.renderPlanViewMarkdown(entry.workspaceRoot, {
+        laneId: entry.laneId,
         viewPath: state.plan.plan_view_path
       });
     }
@@ -6353,6 +6952,7 @@ function handleResetDiscussion(args, entry, state) {
   state.stage = 'STAGE_1_DISCUSSION';
   state.workflow_phase = 'DISCUSSION';
   state.ccplan_passed_nonce = null;
+  state.auto_ccplan_blockers = [];
   state.xplan_verdict = null;
   state.active_feature = null;
   state.owner_conversation_id = null;
@@ -6377,9 +6977,22 @@ function handleResetDiscussion(args, entry, state) {
   state.approved_executor_model = null;
   state.auto_applied_patches = {};
   state.step_scope_baselines = {};
+  state.step_file_baselines = {};
+  state.leased_files = [];
+  state.lane_status = 'RELEASED';
   state.sprint_amendments = { count: 0, added_files: [], history: [] };
-  clearWorkspaceBackups(entry.workspaceRoot);
-  saveWorkspaceState(entry);
+  clearWorkspaceBackups(entry.workspaceRoot, entry.laneId);
+  state._skipLaneHeartbeat = true;
+  try {
+    saveWorkspaceState(entry);
+  } finally {
+    delete state._skipLaneHeartbeat;
+  }
+  try {
+    if (pgDb && typeof pgDb.releaseWorkspaceLaneInSqlite === 'function') {
+      pgDb.releaseWorkspaceLaneInSqlite(entry.workspaceRoot, entry.laneId, { status: 'RELEASED' });
+    }
+  } catch (err) { void err; }
 
   return {
     content: [{
@@ -6539,6 +7152,12 @@ function handleAmendStep(args, entry, state) {
         }]
       };
     }
+    if (validatedAddedFiles.length > 0 && pgDb && typeof pgDb.findTargetFileConflictsInSqlite === 'function') {
+      const amendConf = pgDb.findTargetFileConflictsInSqlite(entry.workspaceRoot, entry.laneId, validatedAddedFiles);
+      if (amendConf && Array.isArray(amendConf.hardConflicts) && amendConf.hardConflicts.length > 0) {
+        return formatTargetFileConflictError(amendConf.hardConflicts);
+      }
+    }
   }
 
   let parsedSweeps = null;
@@ -6681,6 +7300,7 @@ function handleAmendStep(args, entry, state) {
   if (args.defects_observed) {
     pgDefects.recordDefects(args.defects_observed, {
       workspaceRoot: entry.workspaceRoot,
+      laneId: entry.laneId,
       step: stepNum,
       source: 'planning_amend_step'
     });
@@ -6700,14 +7320,15 @@ function handleAmendStep(args, entry, state) {
     timestamp: amendTs
   };
   state.sprint_amendments.history.push(amendRecord);
+  state.leased_files = collectStateTargetFiles(state, entry.workspaceRoot);
   saveWorkspaceState(entry);
 
-  let amManifest = readSprintManifest(entry.workspaceRoot);
-  if (!amManifest) amManifest = initSprintManifest(entry.workspaceRoot, state).manifest;
+  let amManifest = readSprintManifest(entry.workspaceRoot, { laneId: entry.laneId });
+  if (!amManifest) amManifest = initSprintManifest(entry.workspaceRoot, state, { laneId: entry.laneId }).manifest;
   if (!Array.isArray(amManifest.steps)) amManifest.steps = [];
   amManifest.steps.push(amendRecord);
   amManifest.amendments = (amManifest.amendments || 0) + 1;
-  writeSprintManifest(entry.workspaceRoot, amManifest);
+  writeSprintManifest(entry.workspaceRoot, amManifest, { laneId: entry.laneId });
 
   return {
     content: [{
@@ -6918,11 +7539,12 @@ function handleSafeWriteFile(args, entry, state) {
 
 function handleGetStep(args, entry, state) {
   const stepNum = normaliseStepNumber(args.step_number !== undefined ? args.step_number : args.step, state.next_step || 1);
-  const openDefects = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot });
+  const openDefects = pgDefects.listOpenDefects({ workspaceRoot: entry.workspaceRoot, laneId: entry.laneId });
   const activePlanNonce = state.plan_nonce || (state.plan && state.plan.plan_nonce) || undefined;
   const activeWaveNum = (state.plan && state.plan.wave_num) || (state.wave_program && state.wave_program.active_wave) || undefined;
   const micro = pgDb.getStepMicroPayload(entry.workspaceRoot, stepNum, {
     state,
+    laneId: entry.laneId,
     dbPath: args.db_path,
     openDefects,
     planNonce: activePlanNonce,
@@ -6956,6 +7578,7 @@ function handleGetStep(args, entry, state) {
     try {
       const readyDag = pgDb.getReadyStepsInSqlite(entry.workspaceRoot, {
         dbPath: args.db_path,
+        laneId: entry.laneId,
         planNonce: activePlanNonce,
         waveNum: activeWaveNum
       });
@@ -7024,6 +7647,7 @@ function handleArchive(args, entry) {
       '- `export`: Export verified Markdown for an `archive_id` or `collection` to `out_path` (strictly confined to active workspace or Antigravity brain directory).',
       '- `metrics`: Show archive compression savings, pinned vs rolling totals, invariants/baselines counts, and completed job velocity metrics.',
       '- `prune_legacy`: Two-step fail-closed cleanup of orphaned legacy `.json` sprint manifests in `MANIFESTS_DIR`. Omitting `confirm: true` returns a dry-run preview; pass `confirm: true` to delete orphaned manifests safely.',
+      '- `release_lane`: Release a finished or stale multi-chat lane (`lane`) in SQLite and clear only its sidecar/runner files without disturbing sibling lanes.',
       '- **Retention Consequence**: Unassigned archives use a 30-day rolling TTL and auto-purge after expiry; pinned collection archives (`retention_mode: "permanent"`) never expire unless explicitly deleted with `confirm: true`.'
     ];
     return { content: [{ type: 'text', text: helpLines.join('\n') }] };
@@ -7369,11 +7993,93 @@ function handleArchive(args, entry) {
     };
   }
 
+  if (action === 'release_lane') {
+    const targetLaneId = normalizeLaneId(args.lane || args.lane_id || args.channel_name || (entry && entry.laneId) || 'default');
+    const targetPartitionKey = computeLanePartitionKey(wsRoot, targetLaneId);
+    const baseWsHash = computeWorkspaceHash(wsRoot);
+    const relRes = (pgDb && typeof pgDb.releaseWorkspaceLaneInSqlite === 'function')
+      ? pgDb.releaseWorkspaceLaneInSqlite(wsRoot, targetLaneId, { status: 'RELEASED' })
+      : { ok: true, released: false, unboundConversations: 0 };
+    try {
+      if (pgDb && typeof pgDb.deletePlanDraftFromSqlite === 'function') {
+        pgDb.deletePlanDraftFromSqlite(wsRoot, { laneId: targetLaneId });
+      }
+      if (pgDb && typeof pgDb.openPlansDb === 'function') {
+        const dbRel = pgDb.openPlansDb();
+        if (dbRel) {
+          try {
+            const tblRows = dbRel.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(r => String(r.name));
+            const tblSet = new Set(tblRows);
+            if (tblSet.has('programs')) {
+              dbRel.prepare('DELETE FROM programs WHERE workspace_hash = ?').run(targetPartitionKey);
+            }
+            if (tblSet.has('workspace_state')) {
+              dbRel.prepare('DELETE FROM workspace_state WHERE workspace_hash = ?').run(targetPartitionKey);
+            }
+            if (tblSet.has('plan_drafts')) {
+              dbRel.prepare('DELETE FROM plan_drafts WHERE workspace_hash = ?').run(targetPartitionKey);
+            }
+          } finally {
+            pgDb.closePlansDb(dbRel);
+          }
+        }
+      }
+    } catch (err) { void err; }
+
+    let sidecarsRemoved = 0;
+    const targetStateInfo = resolveWorkspaceStateFile({ workspace_path: wsRoot, lane: targetLaneId });
+    if (targetStateInfo && targetStateInfo.filePath) {
+      workspaceCache.delete(targetStateInfo.filePath);
+      if (fs.existsSync(targetStateInfo.filePath)) {
+        try { fs.rmSync(targetStateInfo.filePath, { force: true }); sidecarsRemoved++; } catch (err) { void err; }
+      }
+    }
+    const manifestSidecar = getSprintManifestPath(wsRoot, targetLaneId);
+    if (manifestSidecar && fs.existsSync(manifestSidecar)) {
+      try { fs.rmSync(manifestSidecar, { force: true }); sidecarsRemoved++; } catch (err) { void err; }
+    }
+    const runnerDir = getWorkspaceRunnerDir(wsRoot, targetLaneId);
+    if (runnerDir && fs.existsSync(runnerDir)) {
+      try { fs.rmSync(runnerDir, { recursive: true, force: true }); sidecarsRemoved++; } catch (err) { void err; }
+    }
+    const waveDir = getWaveManifestDir(wsRoot, targetLaneId);
+    if (waveDir && targetLaneId !== 'default' && fs.existsSync(waveDir)) {
+      try { fs.rmSync(waveDir, { recursive: true, force: true }); sidecarsRemoved++; } catch (err) { void err; }
+    }
+    clearWorkspaceBackups(wsRoot, targetLaneId);
+
+    if (ACTIVE_STATUS_FILE && fs.existsSync(ACTIVE_STATUS_FILE)) {
+      try {
+        const prevAct = JSON.parse(fs.readFileSync(ACTIVE_STATUS_FILE, 'utf8'));
+        if (prevAct && prevAct.workspaceHash === baseWsHash && prevAct.lanes && typeof prevAct.lanes === 'object' && Object.prototype.hasOwnProperty.call(prevAct.lanes, targetLaneId)) {
+          delete prevAct.lanes[targetLaneId];
+          if (prevAct.laneId === targetLaneId) {
+            prevAct.stage = 'STAGE_1_DISCUSSION';
+            prevAct.executionMode = null;
+          }
+          const tmpAct = `${ACTIVE_STATUS_FILE}.${process.pid}.tmp`;
+          fs.writeFileSync(tmpAct, JSON.stringify(prevAct, null, 2), 'utf8');
+          fs.renameSync(tmpAct, ACTIVE_STATUS_FILE);
+        }
+      } catch (err) { void err; }
+    }
+
+    const remainingLanes = (pgDb && typeof pgDb.listWorkspaceLanesInSqlite === 'function')
+      ? pgDb.listWorkspaceLanesInSqlite(wsRoot, { status: 'ACTIVE' })
+      : { activeCount: 0, maxLanes: 12, lanes: [] };
+    return {
+      content: [{
+        type: 'text',
+        text: `[OK] **LANE_RELEASED**: lane="${targetLaneId}" | active_lanes=${remainingLanes.activeCount}/${remainingLanes.maxLanes || 12} | unbound_conversations=${relRes.unboundConversations || 0} | sidecars_removed=${sidecarsRemoved}`
+      }]
+    };
+  }
+
   return {
     isError: true,
     content: [{
       type: 'text',
-      text: `[BLOCKED] Unsupported planning_archive action "${action}". Valid actions: list, get, pin, delete, browser_plan, baseline, invariant, export, metrics, prune_legacy, help.`
+      text: `[BLOCKED] Unsupported planning_archive action "${action}". Valid actions: list, get, pin, delete, browser_plan, baseline, invariant, export, metrics, prune_legacy, release_lane, help.`
     }]
   };
 }
@@ -7395,7 +8101,21 @@ const TOOL_HANDLERS = {
 };
 
 function handleToolCall(name, args = {}) {
-  const entry = getWorkspaceEntry(args);
+  const safeArgs = (args && typeof args === 'object' && !Array.isArray(args)) ? { ...args } : {};
+  const explicitLane = safeArgs.lane || safeArgs.lane_id || safeArgs.channel_name;
+  if (!(typeof explicitLane === 'string' && explicitLane.trim())) {
+    const planHint = safeArgs.plan_path || safeArgs.plan_file || safeArgs.artifact_path || safeArgs.path || '';
+    const txHint = safeArgs.transcript_path || '';
+    const convId = resolveIncomingConversationId(safeArgs, planHint, txHint);
+    if (convId && pgDb && typeof pgDb.resolveConversationLaneInSqlite === 'function') {
+      const wsRootHint = resolveDefaultWorkspaceRoot(safeArgs);
+      const laneRes = pgDb.resolveConversationLaneInSqlite(convId, wsRootHint);
+      if (laneRes && laneRes.found && laneRes.isActive !== false && laneRes.laneId) {
+        safeArgs.lane = laneRes.laneId;
+      }
+    }
+  }
+  const entry = getWorkspaceEntry(safeArgs);
   const state = entry.state;
   const handler = Object.prototype.hasOwnProperty.call(TOOL_HANDLERS, name) ? TOOL_HANDLERS[name] : null;
   if (!handler) {
@@ -7404,7 +8124,7 @@ function handleToolCall(name, args = {}) {
       content: [{ type: 'text', text: `Unknown tool: ${name}` }]
     };
   }
-  return handler(args, entry, state);
+  return handler(safeArgs, entry, state);
 }
 
 module.exports = {

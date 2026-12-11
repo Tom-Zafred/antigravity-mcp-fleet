@@ -3703,6 +3703,430 @@ async function runGate(name, fn) {
     }
   });
 
+  await runGate('1.27 Wave 3 Multi-Chat Lane Handoffs, Resume Disambiguation & Cockpit Active Workspace Lanes', async () => {
+    const crypto = require('node:crypto');
+    const vm = require('node:vm');
+    const { DatabaseSync } = require('node:sqlite');
+    const srv = require(SERVER_PATH);
+
+    const tmp27 = fs.mkdtempSync(path.join(os.tmpdir(), 'sg_gate27_lanes_'));
+    const prevCfg27 = process.env.SESSION_GUARD_CONFIG_DIR;
+    const prevPlansDb27 = process.env.PLANNING_GUARD_PLANS_DB;
+    const cfg27 = path.join(tmp27, 'cfg');
+    const ws27 = path.join(tmp27, 'ws_27_lanes');
+    const dbPath27 = path.join(tmp27, 'plans.db');
+    const ws27Norm = path.resolve(ws27).replace(/\\/g, '/');
+    const ws27Hash = crypto.createHash('sha256').update(ws27Norm.toLowerCase()).digest('hex').slice(0, 16);
+    const userHome = process.env.USERPROFILE || process.env.HOME || '';
+    const healthFile27 = path.join(userHome, '.gemini', 'antigravity', 'session-guard', 'health_status.json');
+    const partHealthFile27 = path.join(userHome, '.gemini', 'antigravity', 'session-guard', `health_status_${ws27Hash}.json`);
+    const backupHealth27 = fs.existsSync(healthFile27) ? fs.readFileSync(healthFile27, 'utf8') : null;
+    const backupPartHealth27 = fs.existsSync(partHealthFile27) ? fs.readFileSync(partHealthFile27, 'utf8') : null;
+    const convId27 = '__gate27_cockpit_lanes__';
+    const transcript27 = path.join(userHome, '.gemini', 'antigravity', 'brain', convId27, '.system_generated', 'logs', 'transcript.jsonl');
+    let db27 = null;
+
+    try {
+      fs.mkdirSync(cfg27, { recursive: true });
+      fs.mkdirSync(ws27, { recursive: true });
+      process.env.SESSION_GUARD_CONFIG_DIR = cfg27;
+      process.env.PLANNING_GUARD_PLANS_DB = dbPath27;
+
+      db27 = new DatabaseSync(dbPath27);
+      db27.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE workspace_lanes (
+          workspace_hash TEXT NOT NULL,
+          lane_id TEXT NOT NULL,
+          partition_key TEXT NOT NULL,
+          workspace_root TEXT NOT NULL,
+          feature TEXT,
+          stage TEXT DEFAULT 'STAGE_1_DISCUSSION',
+          workflow_phase TEXT DEFAULT 'DISCUSSION',
+          owner_conversation_id TEXT,
+          origin_conversation_id TEXT,
+          plan_path TEXT,
+          leased_files_json TEXT,
+          status TEXT DEFAULT 'ACTIVE',
+          last_activity_at TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (workspace_hash, lane_id)
+        ) STRICT;
+        CREATE TABLE conversation_lanes (
+          conversation_id TEXT PRIMARY KEY,
+          workspace_hash TEXT NOT NULL,
+          lane_id TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+      `);
+
+      const nowIso27 = new Date().toISOString();
+      const staleIso27 = new Date(Date.now() - (45 * 60 * 1000)).toISOString();
+      db27.prepare(`
+        INSERT INTO workspace_lanes (
+          workspace_hash, lane_id, partition_key, workspace_root, feature, stage, workflow_phase,
+          owner_conversation_id, origin_conversation_id, plan_path, leased_files_json, status,
+          last_activity_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?)
+      `).run(
+        ws27Hash, 'lane-alpha', `${ws27Hash}--lane-alpha`, ws27Norm, 'Alpha Lane Feature',
+        'STAGE_2_EXECUTION', 'EXECUTING', 'conv-27-alpha', 'conv-27-alpha',
+        path.join(tmp27, 'alpha_plan.md'), JSON.stringify(['src/alpha1.js', 'src/alpha2.js']),
+        nowIso27, nowIso27, nowIso27
+      );
+      db27.prepare(`
+        INSERT INTO workspace_lanes (
+          workspace_hash, lane_id, partition_key, workspace_root, feature, stage, workflow_phase,
+          owner_conversation_id, origin_conversation_id, plan_path, leased_files_json, status,
+          last_activity_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?)
+      `).run(
+        ws27Hash, 'lane-beta', `${ws27Hash}--lane-beta`, ws27Norm, 'Beta Lane Feature',
+        'STAGE_1_DISCUSSION', 'DISCUSSION', 'conv-27-beta', 'conv-27-beta',
+        path.join(tmp27, 'beta_plan.md'), JSON.stringify(['src/beta1.js']),
+        staleIso27, staleIso27, staleIso27
+      );
+
+      // 1. Two sibling lanes exporting via session_export_state write isolated channels/<wsHash>--<lane>.json packets without clobbering
+      const expAlpha = await new Promise((resolve) => srv.handleExportState({
+        conversation_id: 'conv-27-alpha',
+        workspace_path: ws27,
+        lane: 'lane-alpha',
+        module_name: 'MOD_ALPHA_G27',
+        completed_milestones: ['ALPHA_M1'],
+        pending_tasks: ['ALPHA_TASK_1'],
+        force: true
+      }, resolve));
+      assert.ok(!expAlpha.isError, `Alpha export failed: ${JSON.stringify(expAlpha)}`);
+
+      const expBeta = await new Promise((resolve) => srv.handleExportState({
+        conversation_id: 'conv-27-beta',
+        workspace_path: ws27,
+        lane: 'lane-beta',
+        module_name: 'MOD_BETA_G27',
+        completed_milestones: ['BETA_M1'],
+        pending_tasks: ['BETA_TASK_1'],
+        force: true
+      }, resolve));
+      assert.ok(!expBeta.isError, `Beta export failed: ${JSON.stringify(expBeta)}`);
+
+      const alphaChanPath = path.join(cfg27, 'channels', `${ws27Hash}--lane-alpha.json`);
+      const betaChanPath = path.join(cfg27, 'channels', `${ws27Hash}--lane-beta.json`);
+      assert.ok(fs.existsSync(alphaChanPath), `Missing isolated alpha packet at ${alphaChanPath}`);
+      assert.ok(fs.existsSync(betaChanPath), `Missing isolated beta packet at ${betaChanPath}`);
+
+      const alphaPkt = JSON.parse(fs.readFileSync(alphaChanPath, 'utf8'));
+      const betaPkt = JSON.parse(fs.readFileSync(betaChanPath, 'utf8'));
+      assert.strictEqual(alphaPkt.status, 'PENDING_RESUMPTION');
+      assert.strictEqual(betaPkt.status, 'PENDING_RESUMPTION');
+      assert.strictEqual(alphaPkt.module_name, 'MOD_ALPHA_G27');
+      assert.strictEqual(betaPkt.module_name, 'MOD_BETA_G27');
+      assert.strictEqual(alphaPkt.lane_id, 'lane-alpha');
+      assert.strictEqual(betaPkt.lane_id, 'lane-beta');
+
+      const pendingBoth = srv.listPendingWorkspaceHandoffs(ws27);
+      assert.strictEqual(pendingBoth.length, 2, `Expected 2 pending handoffs, got ${pendingBoth.length}`);
+
+      // 5a. Snapshot includes workspace_lanes with leased_files_count, stale, and pending_resumption before consumption
+      fs.mkdirSync(path.dirname(transcript27), { recursive: true });
+      fs.writeFileSync(transcript27, JSON.stringify({
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (High). </USER_SETTINGS_CHANGE>\nresume'
+      }) + '\n', 'utf8');
+
+      const snapBefore = srv.buildCockpitSnapshot({
+        conversation_id: convId27,
+        workspace_path: ws27,
+        plansDbPath: dbPath27
+      });
+      assert.ok(Array.isArray(snapBefore.workspace_lanes) && snapBefore.workspace_lanes.length === 2, `Expected 2 workspace_lanes in snapshot, got ${JSON.stringify(snapBefore.workspace_lanes)}`);
+      const snapAlpha = snapBefore.workspace_lanes.find(l => l.lane_id === 'lane-alpha');
+      const snapBeta = snapBefore.workspace_lanes.find(l => l.lane_id === 'lane-beta');
+      assert.ok(snapAlpha && snapAlpha.stage === 'STAGE_2_EXECUTION' && snapAlpha.leased_files_count === 2 && snapAlpha.is_stale === false && snapAlpha.pending_resumption === true);
+      assert.ok(snapBeta && snapBeta.stage === 'STAGE_1_DISCUSSION' && snapBeta.leased_files_count === 1 && snapBeta.is_stale === true && snapBeta.pending_resumption === true);
+
+      // 3. Bare /resume emits [RESUME_DISAMBIGUATION_REQUIRED] listing both pending lanes without consuming either when 2+ lanes are PENDING_RESUMPTION
+      const disambigRes = await new Promise((resolve) => {
+        srv.handleGetHealth({
+          conversation_id: '00000000-0000-4000-8000-000000002701',
+          workspace_path: ws27,
+          resume: true
+        }, resolve);
+      });
+      assert.ok(!disambigRes.isError, 'Disambiguation notice must not return isError:true');
+      const disambigText = disambigRes.content[0].text;
+      assert.ok(disambigText.includes('[RESUME_DISAMBIGUATION_REQUIRED: COUNT=2'), `Expected [RESUME_DISAMBIGUATION_REQUIRED: COUNT=2], got: ${disambigText}`);
+      assert.ok(disambigText.includes('lane-alpha') && disambigText.includes('lane-beta'), 'Disambiguation output must list both pending lanes');
+      assert.ok(disambigText.includes('MOD_ALPHA_G27') && disambigText.includes('MOD_BETA_G27'), 'Disambiguation output must list module names for both lanes');
+      assert.strictEqual(JSON.parse(fs.readFileSync(alphaChanPath, 'utf8')).status, 'PENDING_RESUMPTION', 'Disambiguation must not consume lane-alpha');
+      assert.strictEqual(JSON.parse(fs.readFileSync(betaChanPath, 'utf8')).status, 'PENDING_RESUMPTION', 'Disambiguation must not consume lane-beta');
+
+      // 4a. Explicit lane consumes only the selected lane while leaving sibling lane PENDING_RESUMPTION
+      const succAlphaId = '00000000-0000-4000-8000-000000002702';
+      const resumeAlphaRes = await new Promise((resolve) => {
+        srv.handleGetHealth({
+          conversation_id: succAlphaId,
+          workspace_path: ws27,
+          lane: 'lane-alpha',
+          resume: true
+        }, resolve);
+      });
+      assert.ok(!resumeAlphaRes.isError, `Explicit lane resume failed: ${JSON.stringify(resumeAlphaRes)}`);
+      const resumeAlphaText = resumeAlphaRes.content[0].text;
+      assert.ok(resumeAlphaText.includes('MOD_ALPHA_G27') && !resumeAlphaText.includes('[RESUME_DISAMBIGUATION_REQUIRED'), `Expected MOD_ALPHA_G27 resume without disambiguation, got: ${resumeAlphaText}`);
+      assert.strictEqual(JSON.parse(fs.readFileSync(alphaChanPath, 'utf8')).status, 'CONSUMED', 'Explicit lane resume must consume lane-alpha');
+      assert.strictEqual(JSON.parse(fs.readFileSync(betaChanPath, 'utf8')).status, 'PENDING_RESUMPTION', 'Explicit lane resume must leave lane-beta PENDING_RESUMPTION');
+      const boundRow = db27.prepare('SELECT lane_id FROM conversation_lanes WHERE conversation_id = ?').get(succAlphaId);
+      assert.strictEqual(boundRow && boundRow.lane_id, 'lane-alpha', 'Successor conversation must be bound to lane-alpha in conversation_lanes');
+
+      // 2. Bare /resume auto-resumes when 1 lane remains PENDING_RESUMPTION
+      const succBetaId = '00000000-0000-4000-8000-000000002703';
+      const autoResumeBeta = await new Promise((resolve) => {
+        srv.handleGetHealth({
+          conversation_id: succBetaId,
+          workspace_path: ws27,
+          resume: true
+        }, resolve);
+      });
+      assert.ok(!autoResumeBeta.isError, `Single-lane bare /resume failed: ${JSON.stringify(autoResumeBeta)}`);
+      const autoResumeText = autoResumeBeta.content[0].text;
+      assert.ok(autoResumeText.includes('MOD_BETA_G27') && !autoResumeText.includes('[RESUME_DISAMBIGUATION_REQUIRED'), `Expected single remaining lane MOD_BETA_G27 auto-resume, got: ${autoResumeText}`);
+      assert.strictEqual(JSON.parse(fs.readFileSync(betaChanPath, 'utf8')).status, 'CONSUMED', 'Single-lane bare /resume must consume lane-beta');
+
+      // 4b. Explicit channel_name consumes only the selected lane while leaving sibling PENDING_RESUMPTION
+      const expGamma = await new Promise((resolve) => srv.handleExportState({
+        conversation_id: 'conv-27-gamma',
+        workspace_path: ws27,
+        lane: 'lane-gamma',
+        module_name: 'MOD_GAMMA_G27',
+        completed_milestones: ['GAMMA_M1'],
+        pending_tasks: ['GAMMA_TASK_1'],
+        force: true
+      }, resolve));
+      const expDelta = await new Promise((resolve) => srv.handleExportState({
+        conversation_id: 'conv-27-delta',
+        workspace_path: ws27,
+        lane: 'lane-delta',
+        module_name: 'MOD_DELTA_G27',
+        completed_milestones: ['DELTA_M1'],
+        pending_tasks: ['DELTA_TASK_1'],
+        force: true
+      }, resolve));
+      assert.ok(!expGamma.isError && !expDelta.isError, 'Gamma/Delta exports must succeed');
+
+      const gammaChanPath = path.join(cfg27, 'channels', `${ws27Hash}--lane-gamma.json`);
+      const deltaChanPath = path.join(cfg27, 'channels', `${ws27Hash}--lane-delta.json`);
+      const resumeGammaRes = await new Promise((resolve) => {
+        srv.handleGetHealth({
+          conversation_id: '00000000-0000-4000-8000-000000002704',
+          workspace_path: ws27,
+          channel_name: `${ws27Hash}--lane-gamma`,
+          resume: true
+        }, resolve);
+      });
+      assert.ok(!resumeGammaRes.isError && resumeGammaRes.content[0].text.includes('MOD_GAMMA_G27'), 'Explicit channel_name resume must succeed for lane-gamma');
+      assert.strictEqual(JSON.parse(fs.readFileSync(gammaChanPath, 'utf8')).status, 'CONSUMED', 'Explicit channel_name must consume lane-gamma');
+      assert.strictEqual(JSON.parse(fs.readFileSync(deltaChanPath, 'utf8')).status, 'PENDING_RESUMPTION', 'Explicit channel_name must leave lane-delta PENDING_RESUMPTION');
+
+      // 5b. cockpit.html Active Workspace Lanes panel & valid script syntax
+      const cockpitHtml27 = srv.readCockpitHtml();
+      assert.ok(cockpitHtml27.includes('Active Workspace Lanes'), 'cockpit.html must include Active Workspace Lanes heading');
+      assert.ok(cockpitHtml27.includes('id="lanesSection"'), 'cockpit.html must include #lanesSection');
+      assert.ok(cockpitHtml27.includes('id="lanesBody"'), 'cockpit.html must include #lanesBody');
+      assert.ok(cockpitHtml27.includes('id="lanesCountPill"'), 'cockpit.html must include #lanesCountPill');
+      assert.ok(cockpitHtml27.includes('workspace_lanes'), 'cockpit.html must bind workspace_lanes');
+      assert.ok(cockpitHtml27.includes('PENDING_RESUMPTION'), 'cockpit.html must render PENDING_RESUMPTION badge');
+      assert.ok(cockpitHtml27.includes('STALE'), 'cockpit.html must render STALE badge');
+      assert.ok(cockpitHtml27.includes('/12'), 'cockpit.html must display N/12 lane capacity count');
+      assert.strictEqual(cockpitHtml27.includes('innerHTML'), false, 'cockpit.html must avoid innerHTML');
+      assert.strictEqual(cockpitHtml27.includes(String.fromCharCode(0x2014)), false, 'cockpit.html must not contain em-dash characters');
+      const scriptMatch27 = cockpitHtml27.match(/<script>([\s\S]*?)<\/script>/);
+      assert.ok(scriptMatch27 && scriptMatch27[1], 'cockpit.html must contain inline <script> bundle');
+      new vm.Script(scriptMatch27[1]);
+    } finally {
+      if (db27) {
+        try { db27.close(); } catch (dbErr27) { void dbErr27; }
+      }
+      if (prevCfg27 === undefined) delete process.env.SESSION_GUARD_CONFIG_DIR;
+      else process.env.SESSION_GUARD_CONFIG_DIR = prevCfg27;
+      if (prevPlansDb27 === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+      else process.env.PLANNING_GUARD_PLANS_DB = prevPlansDb27;
+      try {
+        fs.rmSync(path.join(userHome, '.gemini', 'antigravity', 'brain', convId27), { recursive: true, force: true });
+      } catch (brainErr27) { void brainErr27; }
+      try {
+        if (backupHealth27 === null) {
+          if (fs.existsSync(healthFile27)) fs.unlinkSync(healthFile27);
+        } else {
+          fs.mkdirSync(path.dirname(healthFile27), { recursive: true });
+          fs.writeFileSync(healthFile27, backupHealth27, 'utf8');
+        }
+        if (backupPartHealth27 === null) {
+          if (fs.existsSync(partHealthFile27)) fs.unlinkSync(partHealthFile27);
+        } else {
+          fs.mkdirSync(path.dirname(partHealthFile27), { recursive: true });
+          fs.writeFileSync(partHealthFile27, backupPartHealth27, 'utf8');
+        }
+      } catch (restoreErr27) { void restoreErr27; }
+      try { fs.rmSync(tmp27, { recursive: true, force: true }); } catch (cleanErr27) { void cleanErr27; }
+    }
+  });
+
+  // Gate 28: RFC-002 context_telemetry.js Hot-Reload Watch & Initialize Version Parity
+  await runGate('1.28 RFC-002 context_telemetry.js Hot-Reload Watch & Initialize Version Parity', async () => {
+    const tmp28 = fs.mkdtempSync(path.join(os.tmpdir(), 'sg-gate28-'));
+    let child28 = null;
+    try {
+      const hotDir28 = path.join(tmp28, 'hot');
+      const ws28 = path.join(tmp28, 'ws');
+      const cfg28 = path.join(tmp28, 'cfg');
+      const plansDb28 = path.join(tmp28, 'plans.db');
+      fs.mkdirSync(hotDir28, { recursive: true });
+      fs.mkdirSync(ws28, { recursive: true });
+      fs.mkdirSync(cfg28, { recursive: true });
+
+      const hotServer28 = path.join(hotDir28, 'server.js');
+      const hotTelemetry28 = path.join(hotDir28, 'context_telemetry.js');
+      fs.copyFileSync(SERVER_PATH, hotServer28);
+      fs.copyFileSync(path.join(__dirname, 'cockpit.html'), path.join(hotDir28, 'cockpit.html'));
+      fs.writeFileSync(
+        hotTelemetry28,
+        "module.exports = { marker: 'v1', redactBeforeTruncate: (s) => 'V1:' + String(s == null ? '' : s) };\n",
+        'utf8'
+      );
+
+      child28 = cp.spawn(process.execPath, [hotServer28], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        env: {
+          ...process.env,
+          SESSION_GUARD_CONFIG_DIR: cfg28,
+          PLANNING_GUARD_PLANS_DB: plansDb28,
+          AGY_SKIP_MCP_REFRESH: '1'
+        }
+      });
+
+      const pending28 = new Map();
+      const notifications28 = [];
+      let buf28 = '';
+      child28.stdout.on('data', (chunk) => {
+        buf28 += chunk.toString('utf8');
+        let nl;
+        while ((nl = buf28.indexOf('\n')) !== -1) {
+          const line = buf28.slice(0, nl).trim();
+          buf28 = buf28.slice(nl + 1);
+          if (!line) continue;
+          try {
+            const msg = JSON.parse(line);
+            if (msg.id !== undefined && pending28.has(msg.id)) {
+              const { resolve } = pending28.get(msg.id);
+              pending28.delete(msg.id);
+              resolve(msg);
+            } else if (msg.method) {
+              notifications28.push(msg.method);
+            }
+          } catch (parseErr28) {
+            void parseErr28;
+          }
+        }
+      });
+
+      let reqId28 = 1;
+      const rpc28 = (method, params = {}) => new Promise((resolve, reject) => {
+        const id = reqId28++;
+        const timer = setTimeout(() => {
+          pending28.delete(id);
+          reject(new Error(`JSON-RPC timeout waiting for ${method} (id=${id})`));
+        }, 5000);
+        pending28.set(id, {
+          resolve: (msg) => { clearTimeout(timer); resolve(msg); }
+        });
+        child28.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+      });
+
+      const baseVer28 = require(SERVER_PATH).SERVER_VERSION;
+      const hotVer28 = `${baseVer28}-hot`;
+      const initBefore28 = await rpc28('initialize', { protocolVersion: '2024-11-05', capabilities: {} });
+      const actualBeforeVer28 = initBefore28.result.serverInfo.version;
+      assert.strictEqual(actualBeforeVer28, baseVer28, `Initial initialize version must be ${baseVer28}, got: ${actualBeforeVer28}`);
+
+      const expBefore28 = await rpc28('tools/call', {
+        name: 'session_export_state',
+        arguments: {
+          conversation_id: '00000000-0000-4000-8000-000000002801',
+          workspace_path: ws28,
+          module_name: 'MOD_G28',
+          completed_milestones: ['M1'],
+          pending_tasks: ['T1'],
+          force: true,
+          format: 'json'
+        }
+      });
+      assert.ok(expBefore28.result && !expBefore28.result.isError, `Initial export failed: ${JSON.stringify(expBefore28)}`);
+      const storedBeforeMatch28 = expBefore28.result.content[0].text.match(/Packet Stored:\s*(.+)/);
+      assert.ok(storedBeforeMatch28 && storedBeforeMatch28[1], `Expected Packet Stored path in output: ${expBefore28.result.content[0].text}`);
+      const pktBefore28 = JSON.parse(fs.readFileSync(storedBeforeMatch28[1].trim(), 'utf8'));
+      assert.strictEqual(pktBefore28.module_name, 'V1:MOD_G28', `Expected V1 context_telemetry redactor, got: ${pktBefore28.module_name}`);
+      assert.strictEqual(notifications28.length, 0, 'No list_changed notifications expected before file change');
+
+      // Update context_telemetry.js independently with bumped mtime while leaving server.js untouched
+      const tPlus5s = new Date(Date.now() + 5000);
+      fs.writeFileSync(
+        hotTelemetry28,
+        "module.exports = { marker: 'v2', redactBeforeTruncate: (s) => 'V2:' + String(s == null ? '' : s) };\n",
+        'utf8'
+      );
+      fs.utimesSync(hotTelemetry28, tPlus5s, tPlus5s);
+
+      const expAfter28 = await rpc28('tools/call', {
+        name: 'session_export_state',
+        arguments: {
+          conversation_id: '00000000-0000-4000-8000-000000002802',
+          workspace_path: ws28,
+          module_name: 'MOD_G28',
+          completed_milestones: ['M1'],
+          pending_tasks: ['T1'],
+          force: true,
+          format: 'json'
+        }
+      });
+      assert.ok(expAfter28.result && !expAfter28.result.isError, `Post-telemetry hot-reload export failed: ${JSON.stringify(expAfter28)}`);
+      const storedAfterMatch28 = expAfter28.result.content[0].text.match(/Packet Stored:\s*(.+)/);
+      assert.ok(storedAfterMatch28 && storedAfterMatch28[1], `Expected Packet Stored path in output: ${expAfter28.result.content[0].text}`);
+      const pktAfter28 = JSON.parse(fs.readFileSync(storedAfterMatch28[1].trim(), 'utf8'));
+      assert.strictEqual(pktAfter28.module_name, 'V2:MOD_G28', `getHotModule must evict and reload context_telemetry.js independently, got: ${pktAfter28.module_name}`);
+      assert.ok(notifications28.includes('notifications/tools/list_changed'), 'Expected tools/list_changed notification on context_telemetry.js reload');
+      assert.ok(notifications28.includes('notifications/resources/list_changed'), 'Expected resources/list_changed notification on context_telemetry.js reload');
+
+      // Update server.js SERVER_VERSION on disk and verify initialize reports the hot-reloaded version
+      const serverSrc28 = fs.readFileSync(hotServer28, 'utf8');
+      const verDeclRx28 = /(const SERVER_VERSION\s*=\s*")([^"]+)(")/;
+      assert.ok(verDeclRx28.test(serverSrc28), 'Expected SERVER_VERSION declaration in copied server.js');
+      const patchedServerSrc28 = serverSrc28.replace(verDeclRx28, `$1${hotVer28}$3`);
+      assert.notStrictEqual(patchedServerSrc28, serverSrc28, 'Expected SERVER_VERSION replacement to modify copied server.js');
+      const tPlus10s = new Date(Date.now() + 10000);
+      fs.writeFileSync(hotServer28, patchedServerSrc28, 'utf8');
+      fs.utimesSync(hotServer28, tPlus10s, tPlus10s);
+
+      const initAfter28 = await rpc28('initialize', { protocolVersion: '2024-11-05', capabilities: {} });
+      const actualHotVer28 = initAfter28.result.serverInfo.version;
+      assert.strictEqual(
+        actualHotVer28,
+        hotVer28,
+        `initialize serverInfo.version must reflect hot-reloaded SERVER_VERSION, got: ${actualHotVer28}`
+      );
+    } finally {
+      if (child28) {
+        try { child28.stdin.end(); } catch (stdinErr28) { void stdinErr28; }
+        try { child28.kill('SIGTERM'); } catch (killErr28) { void killErr28; }
+      }
+      try { fs.rmSync(tmp28, { recursive: true, force: true }); } catch (cleanErr28) { void cleanErr28; }
+    }
+  });
+
   try { fs.rmSync(SANDBOX_CONFIG_DIR, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
 
   console.log('\n================================================================================');

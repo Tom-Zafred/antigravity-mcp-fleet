@@ -403,6 +403,62 @@ function hashWorkspacePath(wsPath) {
   return crypto.createHash("sha256").update(norm).digest("hex").slice(0, 16);
 }
 
+const MAX_ACTIVE_LANES_PER_WORKSPACE = 12;
+const STALE_LANE_IDLE_MS = 30 * 60 * 1000;
+
+function normalizeLaneId(raw) {
+  if (raw === null || raw === undefined) return "default";
+  const cleaned = String(raw)
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/-{2,}/g, "-")
+    .replace(/^[-_]+|[-_]+$/g, "")
+    .slice(0, 64)
+    .replace(/^[-_]+|[-_]+$/g, "");
+  return cleaned || "default";
+}
+
+function stripWorkspaceHashLanePrefix(raw, wsHash) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  if (wsHash) {
+    const prefix = `${String(wsHash).toLowerCase()}--`;
+    if (s.toLowerCase().startsWith(prefix)) {
+      return s.slice(prefix.length);
+    }
+  }
+  const m = s.match(/^[0-9a-f]{16}--(.+)$/i);
+  return m ? m[1] : s;
+}
+
+function computeLanePartitionKey(wsPath, laneId) {
+  const wsHash = hashWorkspacePath(wsPath);
+  if (!wsHash) return "";
+  const safeLane = normalizeLaneId(laneId);
+  return safeLane === "default" ? wsHash : `${wsHash}--${safeLane}`;
+}
+
+function derivePacketLaneId(filePath, pkt, wsHash) {
+  if (pkt && typeof pkt === "object" && pkt.lane_id && String(pkt.lane_id).trim()) {
+    return normalizeLaneId(pkt.lane_id);
+  }
+  if (filePath && typeof filePath === "string") {
+    const base = path.basename(filePath, ".json");
+    if (wsHash) {
+      const prefix = `${String(wsHash).toLowerCase()}--`;
+      if (base.toLowerCase().startsWith(prefix)) {
+        return normalizeLaneId(base.slice(prefix.length));
+      }
+    }
+    const m = base.match(/^[0-9a-f]{16}--(.+)$/i);
+    if (m) {
+      return normalizeLaneId(m[1]);
+    }
+  }
+  return "default";
+}
+
 
 // Helper: Resolve workspace-partitioned health status file (RFC-002 v1.8.0 / AGY v2.22.0)
 function resolveHealthStatusFile(wsPath) {
@@ -719,6 +775,7 @@ const TOOLS = [
         resume: { type: "boolean", description: "Fuse Turn-1 /resume + [PG_GATE] into health call" },
         workspace_path: { type: "string", description: "Workspace root (for resume:true)" },
         channel_name: { type: "string", description: "Channel slug (for resume:true)" },
+        lane: { type: "string", description: "Optional planning lane ID (for resume:true disambiguation)" },
         resuming_conversation_id: { type: "string", description: "Successor UUID (for resume:true)" }
       }
     }
@@ -739,6 +796,7 @@ const TOOLS = [
         pending_tasks: { type: "array", items: { type: "string" }, description: "Queued successor tasks" },
         active_constraints: { type: "array", items: { type: "string" }, description: "Negative constraints" },
         channel_name: { type: "string", description: "Channel slug" },
+        lane: { type: "string", description: "Optional planning lane ID (default: resolved from conversation_lanes or 'default')" },
         format: { type: "string", enum: ["anir", "json"], description: "Format (default: anir)" },
         force: { type: "boolean", description: "Bypass VCS conflict gate" }
       },
@@ -754,6 +812,7 @@ const TOOLS = [
         resuming_conversation_id: { type: "string", description: "Successor conversation UUID" },
         workspace_path: { type: "string", description: "Workspace root path" },
         channel_name: { type: "string", description: "Channel slug" },
+        lane: { type: "string", description: "Optional planning lane ID to resume when multiple lanes are pending" },
         format: { type: "string", enum: ["anir", "json"], description: "Format (default: anir)" }
       }
     }
@@ -1354,16 +1413,179 @@ function scanPluginJsonBomFiles(options = {}) {
 
 // Tool 1: session_get_health (v1.5.0 with Incremental Delta Byte Scanner & Storage Watchdog; v2.4.2 fused Eager /resume)
 
+function listPendingWorkspaceHandoffs(wsPath) {
+  if (!wsPath || typeof wsPath !== "string") return [];
+  const wsHash = hashWorkspacePath(wsPath);
+  if (!wsHash) return [];
+  const channelsDir = getChannelsDir();
+  const workspacesDir = getWorkspacesDir();
+  const primaryWsPath = path.join(workspacesDir, `${wsHash}.json`);
+
+  const filesToScan = [];
+  const seenFiles = new Set();
+  const addScanTarget = (fp, isPrimary, isLaneChannel) => {
+    if (!fp) return;
+    const norm = path.resolve(fp);
+    if (seenFiles.has(norm)) return;
+    seenFiles.add(norm);
+    filesToScan.push({ path: fp, isPrimary: Boolean(isPrimary), isLaneChannel: Boolean(isLaneChannel) });
+  };
+
+  addScanTarget(primaryWsPath, true, false);
+  if (fs.existsSync(channelsDir)) {
+    const lanePrefix = `${wsHash}--`;
+    try {
+      for (const f of fs.readdirSync(channelsDir)) {
+        if (f.endsWith(".json") && f.toLowerCase().startsWith(lanePrefix.toLowerCase())) {
+          addScanTarget(path.join(channelsDir, f), false, true);
+        }
+      }
+    } catch (err) { void err; }
+  }
+
+  const candidates = [];
+  const consumedMaxTsByLane = new Map();
+  const consumedParentsByLane = new Map();
+
+  for (const item of filesToScan) {
+    const cand = readHandoffCandidate(item.path);
+    if (!cand) continue;
+    const pktHash = cand.packet.workspace_hash || hashWorkspacePath(cand.packet.workspace_path);
+    if (pktHash !== wsHash) continue;
+    const laneId = derivePacketLaneId(cand.path, cand.packet, wsHash);
+    const parentId = cand.packet.parent_conversation_id ? String(cand.packet.parent_conversation_id) : "";
+    const statusStr = String(cand.packet.status || "").toUpperCase();
+    if (cand.consumed || statusStr === "CONSUMED") {
+      const prevTs = consumedMaxTsByLane.get(laneId) || 0;
+      if (cand.tsMs > prevTs) consumedMaxTsByLane.set(laneId, cand.tsMs);
+      if (parentId) {
+        let pSet = consumedParentsByLane.get(laneId);
+        if (!pSet) {
+          pSet = new Set();
+          consumedParentsByLane.set(laneId, pSet);
+        }
+        pSet.add(parentId);
+      }
+    } else if (statusStr === "PENDING_RESUMPTION" || !cand.consumed) {
+      candidates.push({
+        ...cand,
+        lane_id: laneId,
+        parent_conversation_id: parentId,
+        isPrimary: item.isPrimary,
+        isLaneChannel: item.isLaneChannel
+      });
+    }
+  }
+
+  const byDedupeKey = new Map();
+  for (const cand of candidates) {
+    const consumedTs = consumedMaxTsByLane.get(cand.lane_id) || 0;
+    const consumedParents = consumedParentsByLane.get(cand.lane_id);
+    if (cand.parent_conversation_id && consumedParents && consumedParents.has(cand.parent_conversation_id)) {
+      continue;
+    }
+    if (consumedTs > 0 && (cand.isPrimary ? cand.tsMs < consumedTs : cand.tsMs <= consumedTs)) {
+      continue;
+    }
+    const dedupeKey = cand.lane_id !== "default"
+      ? `lane:${cand.lane_id}`
+      : (cand.parent_conversation_id ? `parent:${cand.parent_conversation_id}` : `lane:${cand.lane_id}`);
+    const existing = byDedupeKey.get(dedupeKey);
+    const candScore = (cand.tsMs * 10) + (cand.isLaneChannel && cand.lane_id !== "default" ? 2 : (cand.isPrimary ? 1 : 0));
+    const existingScore = existing
+      ? ((existing.tsMs * 10) + (existing.isLaneChannel && existing.lane_id !== "default" ? 2 : (existing.isPrimary ? 1 : 0)))
+      : -1;
+    if (!existing || candScore > existingScore) {
+      byDedupeKey.set(dedupeKey, {
+        lane_id: cand.lane_id,
+        module_name: String(cand.packet.module_name || "GENERAL"),
+        parent_conversation_id: cand.parent_conversation_id || "",
+        timestamp: String(cand.packet.timestamp || ""),
+        tsMs: cand.tsMs,
+        path: cand.path,
+        packet: cand.packet,
+        isPrimary: cand.isPrimary,
+        isLaneChannel: cand.isLaneChannel
+      });
+    }
+  }
+
+  return Array.from(byDedupeKey.values()).sort((a, b) => b.tsMs - a.tsMs);
+}
+
 function resolveResumeCandidateFile(args) {
+  const safeArgs = (args && typeof args === "object") ? args : {};
   const channelsDir = getChannelsDir();
   const workspacesDir = getWorkspacesDir();
   const latestStateFile = getLatestStateFile();
+  const wsHash = safeArgs.workspace_path ? hashWorkspacePath(safeArgs.workspace_path) : null;
   let targetFile = null;
-  if (args.channel_name) {
-    targetFile = path.join(channelsDir, `${path.basename(String(args.channel_name))}.json`);
-  } else if (args.workspace_path) {
-    const wsHash = hashWorkspacePath(args.workspace_path);
+
+  if (safeArgs.lane && String(safeArgs.lane).trim()) {
+    const reqLane = normalizeLaneId(stripWorkspaceHashLanePrefix(safeArgs.lane, wsHash));
+    if (wsHash) {
+      const laneChanPath = path.join(channelsDir, `${wsHash}--${reqLane}.json`);
+      const primaryWsPath = path.join(workspacesDir, `${wsHash}.json`);
+      if (fs.existsSync(laneChanPath)) {
+        return laneChanPath;
+      }
+      if (fs.existsSync(primaryWsPath)) {
+        const primaryCand = readHandoffCandidate(primaryWsPath);
+        if (primaryCand && derivePacketLaneId(primaryWsPath, primaryCand.packet, wsHash) === reqLane) {
+          return primaryWsPath;
+        }
+      }
+      return reqLane === "default" ? primaryWsPath : laneChanPath;
+    }
+    if (fs.existsSync(channelsDir)) {
+      const matches = [];
+      try {
+        for (const f of fs.readdirSync(channelsDir)) {
+          if (!f.endsWith(".json")) continue;
+          const fp = path.join(channelsDir, f);
+          const cand = readHandoffCandidate(fp);
+          if (cand && derivePacketLaneId(fp, cand.packet, null) === reqLane) {
+            matches.push(cand);
+          }
+        }
+      } catch (err) { void err; }
+      if (matches.length > 0) {
+        matches.sort((a, b) => (Number(!a.consumed) - Number(!b.consumed)) || (b.tsMs - a.tsMs));
+        return matches[0].path;
+      }
+    }
+    const lat = readHandoffCandidate(latestStateFile);
+    if (lat && derivePacketLaneId(latestStateFile, lat.packet, null) === reqLane) {
+      return latestStateFile;
+    }
+    return path.join(channelsDir, `${reqLane}.json`);
+  }
+
+  if (safeArgs.channel_name && String(safeArgs.channel_name).trim()) {
+    const rawChan = path.basename(String(safeArgs.channel_name));
+    const directChan = path.join(channelsDir, `${rawChan}.json`);
+    if (fs.existsSync(directChan)) {
+      return directChan;
+    }
+    if (wsHash) {
+      const stripped = stripWorkspaceHashLanePrefix(rawChan, wsHash);
+      const normLane = normalizeLaneId(stripped);
+      const laneChan = path.join(channelsDir, `${wsHash}--${normLane}.json`);
+      if (fs.existsSync(laneChan)) {
+        return laneChan;
+      }
+    }
+    targetFile = directChan;
+  } else if (safeArgs.workspace_path) {
     const primaryWsPath = wsHash ? path.join(workspacesDir, `${wsHash}.json`) : null;
+    const pendingHandoffs = listPendingWorkspaceHandoffs(safeArgs.workspace_path);
+
+    if (pendingHandoffs.length === 1) {
+      return pendingHandoffs[0].path;
+    }
+    if (pendingHandoffs.length >= 2) {
+      return pendingHandoffs[0].path;
+    }
 
     // Anti-Zombie Fast-Path (v2.6.1): if primary workspace pointer is PENDING_RESUMPTION, return immediately (skips channels/*.json scan)
     if (primaryWsPath) {
@@ -1444,18 +1666,25 @@ function resolveResumeCandidateFile(args) {
   }
 
   if (!targetFile || !fs.existsSync(targetFile)) {
-    if (args.workspace_path && !args.channel_name) {
-      const wsHash = hashWorkspacePath(args.workspace_path);
-      return wsHash ? path.join(workspacesDir, `${wsHash}.json`) : '';
+    if (safeArgs.workspace_path && !safeArgs.channel_name && !safeArgs.lane) {
+      return wsHash ? path.join(workspacesDir, `${wsHash}.json`) : "";
     }
-    targetFile = latestStateFile;
+    if (!targetFile) {
+      targetFile = latestStateFile;
+    }
   }
   return targetFile;
 }
 
 function peekHandoffParentId(args) {
   try {
-    const candidateFile = resolveResumeCandidateFile(args);
+    const safeArgs = (args && typeof args === "object") ? args : {};
+    if (!safeArgs.lane && !safeArgs.channel_name && safeArgs.workspace_path) {
+      if (listPendingWorkspaceHandoffs(safeArgs.workspace_path).length >= 2) {
+        return null;
+      }
+    }
+    const candidateFile = resolveResumeCandidateFile(safeArgs);
     const cand = readHandoffCandidate(candidateFile);
     return (cand && cand.packet && cand.packet.parent_conversation_id) ? String(cand.packet.parent_conversation_id) : null;
   } catch (_) {
@@ -1480,6 +1709,7 @@ function handleGetHealth(args, callback) {
     const resumeArgs = {
       workspace_path: args.workspace_path,
       channel_name: args.channel_name,
+      lane: args.lane,
       resuming_conversation_id: args.resuming_conversation_id || (typeof args.conversation_id === "string" && args.conversation_id.trim()) || resolvedConvId,
       active_tier: String(detectedTier || "UNK").toUpperCase(),
       format: (formatMode === "compact" || formatMode === "markdown") ? "json" : "anir"
@@ -2946,7 +3176,265 @@ function resolvePlansDbPath(opts = {}) {
   if (override && String(override).trim()) {
     return path.resolve(String(override).trim());
   }
+  if (process.env.PLANNING_GUARD_HOME_DIR && String(process.env.PLANNING_GUARD_HOME_DIR).trim()) {
+    return path.join(path.resolve(String(process.env.PLANNING_GUARD_HOME_DIR).trim()), "plans.db");
+  }
   return USER_HOME ? path.join(USER_HOME, ".gemini", "antigravity", "planning-guard", "plans.db") : "";
+}
+
+function resolvePlanningGuardActiveStatusFile(opts = {}) {
+  if (opts.activeStatusPath && String(opts.activeStatusPath).trim()) {
+    return path.resolve(String(opts.activeStatusPath).trim());
+  }
+  if (process.env.PLANNING_GUARD_HOME_DIR && String(process.env.PLANNING_GUARD_HOME_DIR).trim()) {
+    return path.join(path.resolve(String(process.env.PLANNING_GUARD_HOME_DIR).trim()), "active_status.json");
+  }
+  const explicitDb = opts.plansDbPath || opts.dbPath || process.env.PLANNING_GUARD_PLANS_DB;
+  if (explicitDb && String(explicitDb).trim()) {
+    return path.join(path.dirname(path.resolve(String(explicitDb).trim())), "active_status.json");
+  }
+  return USER_HOME ? path.join(USER_HOME, ".gemini", "antigravity", "planning-guard", "active_status.json") : "";
+}
+
+function resolvePlanningGuardWorkspaceJsonCandidates(wsPath, partitionKey, opts = {}) {
+  const candidates = [];
+  if (!partitionKey) return candidates;
+  const seen = new Set();
+  const addHome = (homeDir) => {
+    if (!homeDir || !String(homeDir).trim()) return;
+    const fp = path.join(path.resolve(String(homeDir).trim()), "workspaces", `workspace-${partitionKey}.json`);
+    const key = path.resolve(fp).toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      candidates.push(fp);
+    }
+  };
+  if (opts.planningGuardHomeDir) addHome(opts.planningGuardHomeDir);
+  if (process.env.PLANNING_GUARD_HOME_DIR) addHome(process.env.PLANNING_GUARD_HOME_DIR);
+  const explicitDb = opts.plansDbPath || opts.dbPath || process.env.PLANNING_GUARD_PLANS_DB;
+  if (explicitDb && String(explicitDb).trim()) {
+    addHome(path.dirname(path.resolve(String(explicitDb).trim())));
+  }
+  if (USER_HOME) {
+    addHome(path.join(USER_HOME, ".gemini", "antigravity", "planning-guard"));
+  }
+  return candidates;
+}
+
+function resolveConversationLaneFromPlansDb(wsPath, conversationId, opts = {}) {
+  const convId = String(conversationId || "").trim();
+  if (!convId) return null;
+  const plansDbPath = resolvePlansDbPath(opts);
+  if (!plansDbPath || !fs.existsSync(plansDbPath)) return null;
+  const DatabaseSync = getSessionSqliteDatabaseSync();
+  if (!DatabaseSync) return null;
+  const wsHash = wsPath ? hashWorkspacePath(wsPath) : null;
+  let db = null;
+  try {
+    db = openPlansDbReadOnly(plansDbPath);
+    if (!db) return null;
+    const tbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'conversation_lanes'").get();
+    if (!tbl) return null;
+    const row = wsHash
+      ? db.prepare("SELECT lane_id FROM conversation_lanes WHERE conversation_id = ? AND workspace_hash = ? LIMIT 1").get(convId, wsHash)
+      : db.prepare("SELECT lane_id FROM conversation_lanes WHERE conversation_id = ? LIMIT 1").get(convId);
+    if (row && row.lane_id) {
+      return normalizeLaneId(row.lane_id);
+    }
+    return null;
+  } catch (_) {
+    return null;
+  } finally {
+    if (db) {
+      try { db.close(); } catch (err) { void err; }
+    }
+  }
+}
+
+function resolveEffectiveLaneId(wsPath, opts = {}) {
+  const safeOpts = (opts && typeof opts === "object") ? opts : {};
+  const wsHash = wsPath ? hashWorkspacePath(wsPath) : null;
+  const explicit = safeOpts.laneId || safeOpts.lane_id || safeOpts.lane || safeOpts.channel_name;
+  if (explicit && String(explicit).trim()) {
+    return normalizeLaneId(stripWorkspaceHashLanePrefix(explicit, wsHash));
+  }
+  const convId = safeOpts.conversationId || safeOpts.conversation_id;
+  if (convId && String(convId).trim()) {
+    const bound = resolveConversationLaneFromPlansDb(wsPath, convId, safeOpts);
+    if (bound) return bound;
+  }
+  return "default";
+}
+
+function bindConversationLaneInPlansDb(conversationId, wsPath, laneId, opts = {}) {
+  const convId = String(conversationId || "").trim();
+  if (!convId || convId === "active-successor-session" || !wsPath) return false;
+  const plansDbPath = resolvePlansDbPath(opts);
+  if (!plansDbPath || !fs.existsSync(plansDbPath)) return false;
+  const DatabaseSync = getSessionSqliteDatabaseSync();
+  if (!DatabaseSync) return false;
+  const wsHash = hashWorkspacePath(wsPath);
+  if (!wsHash) return false;
+  const safeLane = normalizeLaneId(laneId);
+  let db = null;
+  try {
+    db = new DatabaseSync(plansDbPath);
+    db.exec("PRAGMA busy_timeout = 1000;");
+    const tbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'conversation_lanes'").get();
+    if (!tbl) return false;
+    const nowIso = new Date().toISOString();
+    db.prepare(`
+      INSERT INTO conversation_lanes (conversation_id, workspace_hash, lane_id, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(conversation_id) DO UPDATE SET
+        workspace_hash = excluded.workspace_hash,
+        lane_id = excluded.lane_id,
+        updated_at = excluded.updated_at
+    `).run(convId, wsHash, safeLane, nowIso);
+    return true;
+  } catch (_) {
+    return false;
+  } finally {
+    if (db) {
+      try { db.close(); } catch (err) { void err; }
+    }
+  }
+}
+
+function readPlanningGuardWorkspaceLanes(wsPath, opts = {}) {
+  if (!wsPath || typeof wsPath !== "string") return [];
+  const wsHash = hashWorkspacePath(wsPath);
+  if (!wsHash) return [];
+  const nowMs = Number.isFinite(Number(opts && opts.nowMs)) ? Number(opts.nowMs) : Date.now();
+  const pendingHandoffs = listPendingWorkspaceHandoffs(wsPath);
+  const pendingLaneSet = new Set(pendingHandoffs.map(h => normalizeLaneId(h.lane_id)));
+
+  let rawLanes = [];
+  let hasWorkspaceLanesTable = false;
+  const convsByLane = new Map();
+
+  const plansDbPath = resolvePlansDbPath(opts);
+  if (plansDbPath && fs.existsSync(plansDbPath)) {
+    const DatabaseSync = getSessionSqliteDatabaseSync();
+    if (DatabaseSync) {
+      let db = null;
+      try {
+        db = openPlansDbReadOnly(plansDbPath);
+        if (db) {
+          const tblRows = db.prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('workspace_lanes', 'conversation_lanes')"
+          ).all();
+          const tblSet = new Set(tblRows.map(r => String(r && r.name)));
+          if (tblSet.has("conversation_lanes")) {
+            const convRows = db.prepare(
+              "SELECT conversation_id, lane_id FROM conversation_lanes WHERE workspace_hash = ? ORDER BY updated_at DESC"
+            ).all(wsHash);
+            for (const cr of convRows) {
+              if (!cr || !cr.conversation_id) continue;
+              const lid = normalizeLaneId(cr.lane_id);
+              const list = convsByLane.get(lid) || [];
+              list.push(String(cr.conversation_id));
+              convsByLane.set(lid, list);
+            }
+          }
+          if (tblSet.has("workspace_lanes")) {
+            hasWorkspaceLanesTable = true;
+            const rows = db.prepare(`
+              SELECT workspace_hash, lane_id, partition_key, workspace_root, feature, stage, workflow_phase,
+                     owner_conversation_id, origin_conversation_id, plan_path, leased_files_json, status,
+                     last_activity_at, created_at, updated_at
+              FROM workspace_lanes
+              WHERE workspace_hash = ? AND status = 'ACTIVE'
+              ORDER BY CASE WHEN lane_id = 'default' THEN 0 ELSE 1 END, last_activity_at DESC, lane_id ASC
+            `).all(wsHash);
+            rawLanes = rows.map(r => {
+              let leasedFiles = [];
+              if (r.leased_files_json) {
+                try {
+                  const parsed = JSON.parse(r.leased_files_json);
+                  if (Array.isArray(parsed)) leasedFiles = parsed;
+                } catch (err) { void err; }
+              }
+              return {
+                workspace_hash: r.workspace_hash,
+                lane_id: normalizeLaneId(r.lane_id),
+                partition_key: r.partition_key || computeLanePartitionKey(wsPath, r.lane_id),
+                workspace_root: r.workspace_root || wsPath,
+                feature: r.feature || null,
+                stage: r.stage || "STAGE_1_DISCUSSION",
+                workflow_phase: r.workflow_phase || "DISCUSSION",
+                owner_conversation_id: r.owner_conversation_id || null,
+                origin_conversation_id: r.origin_conversation_id || null,
+                plan_path: r.plan_path || null,
+                leased_files: leasedFiles,
+                status: r.status || "ACTIVE",
+                last_activity_at: r.last_activity_at || r.updated_at || "",
+                created_at: r.created_at || "",
+                updated_at: r.updated_at || ""
+              };
+            });
+          }
+        }
+      } catch (err) { void err;
+      } finally {
+        if (db) {
+          try { db.close(); } catch (err) { void err; }
+        }
+      }
+    }
+  }
+
+  if (!hasWorkspaceLanesTable) {
+    const activeStatusFile = resolvePlanningGuardActiveStatusFile(opts);
+    if (activeStatusFile && fs.existsSync(activeStatusFile)) {
+      try {
+        const snap = JSON.parse(fs.readFileSync(activeStatusFile, "utf8"));
+        if (snap && snap.workspaceHash === wsHash && snap.lanes && typeof snap.lanes === "object") {
+          for (const [k, v] of Object.entries(snap.lanes)) {
+            if (!v || typeof v !== "object") continue;
+            const st = String(v.status || "ACTIVE").toUpperCase();
+            if (st !== "ACTIVE") continue;
+            const lid = normalizeLaneId(v.lane_id || k);
+            rawLanes.push({
+              workspace_hash: wsHash,
+              lane_id: lid,
+              partition_key: v.partition_key || computeLanePartitionKey(wsPath, lid),
+              workspace_root: v.workspace_root || snap.workspaceRoot || wsPath,
+              feature: v.feature || null,
+              stage: v.stage || "STAGE_1_DISCUSSION",
+              workflow_phase: v.workflow_phase || "DISCUSSION",
+              owner_conversation_id: v.owner_conversation_id || null,
+              origin_conversation_id: v.origin_conversation_id || null,
+              plan_path: v.plan_path || null,
+              leased_files: Array.isArray(v.leased_files) ? v.leased_files : [],
+              status: st,
+              last_activity_at: v.last_activity_at || v.updated_at || "",
+              created_at: v.created_at || "",
+              updated_at: v.updated_at || ""
+            });
+          }
+        }
+      } catch (err) { void err; }
+    }
+  }
+
+  return rawLanes.map(lane => {
+    const actMs = Date.parse(lane.last_activity_at || lane.updated_at || "");
+    const idleMs = Number.isFinite(actMs) ? Math.max(0, nowMs - actMs) : 0;
+    const isStale = idleMs > STALE_LANE_IDLE_MS;
+    const leasedFiles = Array.isArray(lane.leased_files) ? lane.leased_files : [];
+    const boundConvs = convsByLane.get(lane.lane_id) || [];
+    return {
+      ...lane,
+      leased_files: leasedFiles,
+      leased_files_count: leasedFiles.length,
+      bound_conversations: boundConvs,
+      idle_ms: idleMs,
+      stale: isStale,
+      is_stale: isStale,
+      pending_resumption: pendingLaneSet.has(lane.lane_id)
+    };
+  });
 }
 
 const plansDbHudSchemaCache = new Map();
@@ -2956,8 +3444,10 @@ function openPlansDbReadOnly(plansDbPath) {
   if (!DatabaseSync || !plansDbPath || !fs.existsSync(plansDbPath)) return null;
   const db = new DatabaseSync(plansDbPath, { readOnly: true });
   try {
-    db.exec("PRAGMA query_only = ON;");
-  } catch (_) {}
+    db.exec('PRAGMA busy_timeout = 2000; PRAGMA query_only = ON;');
+  } catch (err) {
+    void err;
+  }
   return db;
 }
 
@@ -2995,19 +3485,28 @@ function readPlanningStateFromSqlite(wsPath, opts = {}) {
     if (!plansDbPath || !fs.existsSync(plansDbPath)) return null;
 
     const normLower = path.resolve(wsPath).toLowerCase().replace(/\\/g, "/");
-    const wsHash = hashWorkspacePath(wsPath);
+    const laneId = resolveEffectiveLaneId(wsPath, opts);
+    const partitionKey = opts.partitionKey || computeLanePartitionKey(wsPath, laneId);
     let db = null;
     try {
       db = openPlansDbReadOnly(plansDbPath);
       if (!db) return null;
       const tbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'workspace_state'").get();
       if (!tbl) return null;
-      const row = db.prepare(`
+      let row = db.prepare(`
         SELECT workspace_hash, workspace_root, state_json, updated_at
         FROM workspace_state
-        WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
+        WHERE workspace_hash = ?
         LIMIT 1
-      `).get(wsHash, normLower);
+      `).get(partitionKey);
+      if (!row && laneId === "default") {
+        row = db.prepare(`
+          SELECT workspace_hash, workspace_root, state_json, updated_at
+          FROM workspace_state
+          WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ?
+          LIMIT 1
+        `).get(normLower);
+      }
       if (!row || !row.state_json) return null;
       const parsed = JSON.parse(row.state_json);
       if (!parsed || typeof parsed !== "object") return null;
@@ -3034,7 +3533,8 @@ function readPlanningHudFromSqlite(wsPath, opts = {}) {
     if (!plansDbPath || !fs.existsSync(plansDbPath)) return null;
 
     const normLower = path.resolve(wsPath).toLowerCase().replace(/\\/g, "/");
-    const wsHash = hashWorkspacePath(wsPath);
+    const laneId = resolveEffectiveLaneId(wsPath, opts);
+    const partitionKey = opts.partitionKey || computeLanePartitionKey(wsPath, laneId);
     let db = null;
     try {
       db = openPlansDbReadOnly(plansDbPath);
@@ -3047,7 +3547,7 @@ function readPlanningHudFromSqlite(wsPath, opts = {}) {
           try { db.close(); } catch (_) {}
           db = null;
         }
-        const fb = readPlanningStateFromSqlite(wsPath, opts);
+        const fb = readPlanningStateFromSqlite(wsPath, { ...opts, laneId, partitionKey });
         return fb ? { ...fb, source: "pre_v5_fallback" } : null;
       }
 
@@ -3057,8 +3557,8 @@ function readPlanningHudFromSqlite(wsPath, opts = {}) {
                plan_nonce, next_step, next_step_model, execution_mode, working_tree_hash, updated_at${stepCountSelect}
         FROM workspace_state
       `;
-      let row = db.prepare(`${selectSql} WHERE workspace_hash = ? LIMIT 1`).get(wsHash);
-      if (!row) {
+      let row = db.prepare(`${selectSql} WHERE workspace_hash = ? LIMIT 1`).get(partitionKey);
+      if (!row && laneId === "default") {
         row = db.prepare(`${selectSql} WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ? LIMIT 1`).get(normLower);
       }
       if (!row) return null;
@@ -3066,6 +3566,7 @@ function readPlanningHudFromSqlite(wsPath, opts = {}) {
       const updatedAt = row.updated_at || "";
       const updatedAtMs = updatedAt ? (Date.parse(updatedAt) || 0) : 0;
       const hudState = {
+        lane_id: laneId,
         stage: row.stage || "STAGE_1_DISCUSSION",
         workflow_phase: row.workflow_phase || "DISCUSSION",
         active_feature: row.active_feature || null,
@@ -3084,8 +3585,8 @@ function readPlanningHudFromSqlite(wsPath, opts = {}) {
         try {
           let progRow = db.prepare(
             "SELECT program_id, active_wave FROM programs WHERE workspace_hash = ? LIMIT 1"
-          ).get(wsHash);
-          if (!progRow) {
+          ).get(partitionKey);
+          if (!progRow && laneId === "default") {
             progRow = db.prepare(
               "SELECT program_id, active_wave FROM programs WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ? LIMIT 1"
             ).get(normLower);
@@ -3202,14 +3703,28 @@ function readCockpitPlansAndArchivesFromSqlite(wsPath, opts = {}) {
 
       let prog = null;
       if (tables.has("programs")) {
-        prog = db.prepare(`
-          SELECT program_id, workspace_hash, workspace_root, feature, plan_path, plan_nonce,
-                 plan_version, executor_profile, working_tree_hash, workflow_phase, active_wave, updated_at
-          FROM programs
-          WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
-          ORDER BY updated_at DESC
-          LIMIT 1
-        `).get(wsHash, normLower);
+        const laneId = resolveEffectiveLaneId(wsPath, opts);
+        const partitionKey = opts.partitionKey || computeLanePartitionKey(wsPath, laneId);
+        if (partitionKey) {
+          prog = db.prepare(`
+            SELECT program_id, workspace_hash, workspace_root, feature, plan_path, plan_nonce,
+                   plan_version, executor_profile, working_tree_hash, workflow_phase, active_wave, updated_at
+            FROM programs
+            WHERE workspace_hash = ?
+            ORDER BY updated_at DESC
+            LIMIT 1
+          `).get(partitionKey);
+        }
+        if (!prog) {
+          prog = db.prepare(`
+            SELECT program_id, workspace_hash, workspace_root, feature, plan_path, plan_nonce,
+                   plan_version, executor_profile, working_tree_hash, workflow_phase, active_wave, updated_at
+            FROM programs
+            WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
+            ORDER BY updated_at DESC
+            LIMIT 1
+          `).get(wsHash, normLower);
+        }
       }
 
       if (prog) {
@@ -3525,9 +4040,13 @@ function readArchiveSummaryFromSqlite(wsPath, opts = {}) {
 }
 
 function loadPlanningGuardWorkspaceState(wsPath, opts = {}) {
-  const useHudReader = Boolean(opts && (opts.hudOnly === true || opts.preferHud === true));
+  const safeOpts = (opts && typeof opts === "object") ? opts : {};
+  const laneId = resolveEffectiveLaneId(wsPath, safeOpts);
+  const partitionKey = safeOpts.partitionKey || computeLanePartitionKey(wsPath, laneId);
+  const scopedOpts = { ...safeOpts, laneId, partitionKey };
+  const useHudReader = Boolean(scopedOpts.hudOnly === true || scopedOpts.preferHud === true);
   if (useHudReader) {
-    const hudRes = readPlanningHudFromSqlite(wsPath, opts);
+    const hudRes = readPlanningHudFromSqlite(wsPath, scopedOpts);
     if (hudRes && hudRes.state) {
       return hudRes.state;
     }
@@ -3537,17 +4056,16 @@ function loadPlanningGuardWorkspaceState(wsPath, opts = {}) {
   let jsonUpdatedMs = 0;
   let jsonMtimeMs = 0;
   try {
-    const wsHash = hashWorkspacePath(wsPath);
-    if (wsHash && USER_HOME) {
-      const pgFile = path.join(USER_HOME, ".gemini", "antigravity", "planning-guard", "workspaces", `workspace-${wsHash}.json`);
-      if (fs.existsSync(pgFile)) {
-        const st = fs.statSync(pgFile);
-        jsonMtimeMs = Number(st.mtimeMs) || 0;
-        const parsed = JSON.parse(fs.readFileSync(pgFile, "utf8"));
-        if (parsed && typeof parsed === "object") {
-          jsonState = parsed;
-          jsonUpdatedMs = parsed.updated_at ? (Date.parse(parsed.updated_at) || 0) : jsonMtimeMs;
-        }
+    const jsonCandidates = resolvePlanningGuardWorkspaceJsonCandidates(wsPath, partitionKey, scopedOpts);
+    for (const pgFile of jsonCandidates) {
+      if (!pgFile || !fs.existsSync(pgFile)) continue;
+      const st = fs.statSync(pgFile);
+      jsonMtimeMs = Number(st.mtimeMs) || 0;
+      const parsed = JSON.parse(fs.readFileSync(pgFile, "utf8"));
+      if (parsed && typeof parsed === "object") {
+        jsonState = parsed;
+        jsonUpdatedMs = parsed.updated_at ? (Date.parse(parsed.updated_at) || 0) : jsonMtimeMs;
+        break;
       }
     }
   } catch (_) {
@@ -3555,7 +4073,7 @@ function loadPlanningGuardWorkspaceState(wsPath, opts = {}) {
   }
 
   // Initial HUD lookup already ran above when useHudReader is true; fall back directly to full SQLite state.
-  const sqlRes = readPlanningStateFromSqlite(wsPath, opts);
+  const sqlRes = readPlanningStateFromSqlite(wsPath, scopedOpts);
   if (sqlRes && sqlRes.state) {
     if (!jsonState) return sqlRes.state;
     const sqlTs = sqlRes.updatedAtMs || 0;
@@ -3767,6 +4285,8 @@ function readOpenPlanningDefects(wsPath, opts = {}) {
     ? crypto.createHash("sha256").update(path.resolve(String(wsPath)).toLowerCase()).digest("hex").slice(0, 12)
     : null;
   const normWsRoot = wsPath ? path.resolve(String(wsPath)).toLowerCase().replace(/\\/g, "/") : null;
+  const laneId = wsPath ? resolveEffectiveLaneId(wsPath, safeOpts) : "default";
+  const partitionKey = wsPath ? (safeOpts.partitionKey || computeLanePartitionKey(wsPath, laneId)) : null;
 
   const shouldQuerySqlite = Boolean(explicitDbOpt || !ledgerOverride);
   if (shouldQuerySqlite) {
@@ -3779,15 +4299,25 @@ function readOpenPlanningDefects(wsPath, opts = {}) {
           db = openPlansDbReadOnly(plansDbPath);
           const tbl = db ? db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'defects'").get() : null;
           if (tbl) {
-            const sqlRows = db.prepare(`
-              SELECT d.defect_id AS id, d.severity, d.status, d.wave_num, d.step_num AS step,
-                     d.target_file AS file, d.summary, d.source, d.workspace_hash,
-                     p.workspace_root, d.created_at
-              FROM defects d
-              LEFT JOIN programs p ON p.program_id = d.program_id
-              WHERE (? IS NULL OR d.workspace_hash = ? OR LOWER(REPLACE(p.workspace_root, '\\', '/')) = ?)
-              ORDER BY d.severity ASC, d.defect_id ASC
-            `).all(normWsRoot, sgWsHash, normWsRoot);
+            const sqlRows = (laneId !== "default" && partitionKey)
+              ? db.prepare(`
+                  SELECT d.defect_id AS id, d.severity, d.status, d.wave_num, d.step_num AS step,
+                         d.target_file AS file, d.summary, d.source, d.workspace_hash,
+                         p.workspace_root, d.created_at
+                  FROM defects d
+                  LEFT JOIN programs p ON p.program_id = d.program_id
+                  WHERE d.workspace_hash = ?
+                  ORDER BY d.severity ASC, d.defect_id ASC
+                `).all(partitionKey)
+              : db.prepare(`
+                  SELECT d.defect_id AS id, d.severity, d.status, d.wave_num, d.step_num AS step,
+                         d.target_file AS file, d.summary, d.source, d.workspace_hash,
+                         p.workspace_root, d.created_at
+                  FROM defects d
+                  LEFT JOIN programs p ON p.program_id = d.program_id
+                  WHERE (? IS NULL OR d.workspace_hash = ? OR (LOWER(REPLACE(p.workspace_root, '\\', '/')) = ? AND (d.workspace_hash IS NULL OR d.workspace_hash NOT LIKE '%--%')))
+                  ORDER BY d.severity ASC, d.defect_id ASC
+                `).all(normWsRoot, sgWsHash, normWsRoot);
             for (const row of sqlRows) {
               if (!row || !row.id) continue;
               byId.set(row.id, {
@@ -3939,8 +4469,13 @@ function handleExportState(args, callback) {
       }
       return m;
     });
+    const resolvedLaneId = resolveEffectiveLaneId(wsPath, {
+      lane: safeArgs.lane,
+      channel_name: safeArgs.channel_name,
+      conversationId: safeArgs.conversation_id
+    });
     const basePendingTasks = Array.isArray(args.pending_tasks) ? [...args.pending_tasks] : [];
-    const openDefects = readOpenPlanningDefects(wsPath);
+    const openDefects = readOpenPlanningDefects(wsPath, { laneId: resolvedLaneId });
     const prependedDefects = [];
     if (openDefects.length > 0) {
       const existingLower = basePendingTasks.map(t => String(t || "").toLowerCase());
@@ -3960,7 +4495,10 @@ function handleExportState(args, callback) {
     const activeTier = resolveExportModelTier(args.conversation_id, wsPath);
 
     // Inspect active Stage 2 planning-guard blueprint to embed compact [SPRINT_READY] fast-path (BS-07)
-    const pgState = loadPlanningGuardWorkspaceState(wsPath);
+    const pgState = loadPlanningGuardWorkspaceState(wsPath, {
+      laneId: resolvedLaneId,
+      conversationId: safeArgs.conversation_id
+    });
     let sprintReady = null;
     if (pgState && (pgState.stage === "AWAITING_APPROVAL" || pgState.stage === "STAGE_2_EXECUTION") &&
         pgState.plan && Array.isArray(pgState.plan.steps) && pgState.plan.steps.length > 0) {
@@ -4055,6 +4593,7 @@ function handleExportState(args, callback) {
       deep_link: `conversation://${args.conversation_id}`,
       workspace_path: args.workspace_path,
       workspace_hash: wsHash,
+      lane_id: resolvedLaneId,
       module_name: redactBeforeTruncate(String(args.module_name || ""), 120),
       ledger_path: args.ledger_path || "",
       index_path: args.index_path || "",
@@ -4164,17 +4703,36 @@ function handleExportState(args, callback) {
     const channelsDir = getChannelsDir();
     const workspacesDir = getWorkspacesDir();
     const latestStateFile = getLatestStateFile();
-    const channelFile = args.channel_name
-      ? path.join(channelsDir, `${path.basename(String(args.channel_name))}.json`)
+    const laneChannelFile = wsHash
+      ? path.join(channelsDir, `${wsHash}--${resolvedLaneId}.json`)
+      : null;
+    const explicitChannelFile = safeArgs.channel_name
+      ? path.join(channelsDir, `${path.basename(String(safeArgs.channel_name))}.json`)
       : null;
     const wsFile = wsHash ? path.join(workspacesDir, `${wsHash}.json`) : null;
-    const targetFile = channelFile || wsFile || latestStateFile;
-    const mirrorTargets = Array.from(new Set([channelFile, wsFile, latestStateFile].filter(Boolean)));
+    const existingPending = wsPath ? listPendingWorkspaceHandoffs(wsPath) : [];
+    const otherLanePending = existingPending.some(h => h.lane_id !== resolvedLaneId);
+    const shouldMirrorPrimary = resolvedLaneId === "default" || !otherLanePending;
+    const targetFile = explicitChannelFile || laneChannelFile || wsFile || latestStateFile;
+    const mirrorTargets = Array.from(new Set([
+      laneChannelFile,
+      explicitChannelFile,
+      shouldMirrorPrimary ? wsFile : null,
+      shouldMirrorPrimary ? latestStateFile : null
+    ].filter(Boolean)));
 
     try {
       for (const dst of mirrorTargets) {
         atomicWriteFileSync(dst, serialized);
       }
+      cockpitRevisionCache.clear();
+
+      const workspaceLanes = wsPath ? readPlanningGuardWorkspaceLanes(wsPath) : [];
+      const laneRegistered = workspaceLanes.some(l => l.lane_id === resolvedLaneId);
+      const activeLanesCount = workspaceLanes.length > 0
+        ? (laneRegistered ? workspaceLanes.length : workspaceLanes.length + 1)
+        : 1;
+      const laneTag = `[LANE: ${resolvedLaneId} | ACTIVE_LANES: ${activeLanesCount}/${MAX_ACTIVE_LANES_PER_WORKSPACE}]`;
 
       appendLineageRecord({
         event: "EXPORT",
@@ -4182,6 +4740,7 @@ function handleExportState(args, callback) {
         conversation_id: args.conversation_id,
         workspace_path: args.workspace_path,
         workspace_hash: wsHash,
+        lane_id: resolvedLaneId,
         module_name: args.module_name,
         milestones_count: (args.completed_milestones || []).length,
         pending_count: (args.pending_tasks || []).length,
@@ -4207,7 +4766,7 @@ function handleExportState(args, callback) {
           `                 SESSION HAND-OFF PACKET EXPORTED SUCCESSFULLY (v${SERVER_VERSION})         `,
           `================================================================================`,
           `Packet Stored: ${targetFile}`,
-          `Workspace Partition: ${wsHash ? `workspaces/${wsHash}.json` : "global"}`,
+          `Workspace Partition: ${wsHash ? `workspaces/${wsHash}.json` : "global"} | ${laneTag}`,
           `Payload Size: ${Buffer.byteLength(serialized)} bytes (${elapsed}ms execution)`,
           `Parent Conversation: ${args.conversation_id}`,
           `Module: ${args.module_name}`,
@@ -4227,6 +4786,7 @@ function handleExportState(args, callback) {
         actionCard = [
           `SESSION HAND-OFF PACKET EXPORTED (v${SERVER_VERSION} ANIR)`,
           `Stored: ${targetFile} (${Buffer.byteLength(serialized)}B | ${elapsed}ms | ${wsHash ? `workspaces/${wsHash}.json` : "global"})`,
+          `${laneTag}`,
           `Next Dropdown: ${nextDropdown} | State: PENDING_RESUMPTION${conflictWarning}`,
           `${packet.anir_state}`,
           `Next: New tab -> Select '${nextDropdown}' -> /resume`
@@ -4260,7 +4820,26 @@ function readHandoffCandidate(filePath) {
 
 function handleResumeState(args, callback) {
   const start = Date.now();
-  const targetFile = resolveResumeCandidateFile(args);
+  const safeArgs = (args && typeof args === "object") ? args : {};
+  const explicitLane = (safeArgs.lane && String(safeArgs.lane).trim()) ? String(safeArgs.lane).trim() : "";
+  const explicitChannel = (safeArgs.channel_name && String(safeArgs.channel_name).trim()) ? String(safeArgs.channel_name).trim() : "";
+
+  if (!explicitLane && !explicitChannel && safeArgs.workspace_path) {
+    const pendingHandoffs = listPendingWorkspaceHandoffs(safeArgs.workspace_path);
+    if (pendingHandoffs.length >= 2) {
+      const disambigLines = [
+        `[RESUME_DISAMBIGUATION_REQUIRED: COUNT=${pendingHandoffs.length} | WORKSPACE=${safeArgs.workspace_path}]`,
+        `Multiple unconsumed session hand-off packets are PENDING_RESUMPTION. Re-run /resume specifying lane: "<lane_id>" (or channel_name):`,
+        ...pendingHandoffs.map(h =>
+          `  - lane_id: ${h.lane_id} | module_name: ${h.module_name || "GENERAL"} | parent_conversation_id: ${h.parent_conversation_id || "NONE"} | timestamp: ${h.timestamp || "unknown"}`
+        )
+      ].join("\n");
+      callback({ content: [{ type: "text", text: disambigLines }] });
+      return;
+    }
+  }
+
+  const targetFile = resolveResumeCandidateFile(safeArgs);
 
   if (!fs.existsSync(targetFile)) {
     callback({
@@ -4275,7 +4854,12 @@ function handleResumeState(args, callback) {
     const packet = JSON.parse(raw);
 
     const isAlreadyConsumed = packet.status === "CONSUMED";
-    const resumedSessionId = args.resuming_conversation_id || "active-successor-session";
+    const resumedSessionId = safeArgs.resuming_conversation_id || "active-successor-session";
+    const evalWsPath = safeArgs.workspace_path || packet.workspace_path;
+    const pktWsHash = packet.workspace_hash || hashWorkspacePath(packet.workspace_path || evalWsPath);
+    const pktLaneId = explicitLane
+      ? normalizeLaneId(stripWorkspaceHashLanePrefix(explicitLane, pktWsHash))
+      : derivePacketLaneId(targetFile, packet, pktWsHash);
 
     if (!isAlreadyConsumed) {
       packet.status = "CONSUMED";
@@ -4284,8 +4868,7 @@ function handleResumeState(args, callback) {
       const updated = JSON.stringify(packet, null, 2);
       atomicWriteFileSync(targetFile, updated);
 
-      // 3-way lockstep CONSUMED sync across latest.json, workspaces/<hash>.json, and matching channels/*.json
-      const pktWsHash = packet.workspace_hash || hashWorkspacePath(packet.workspace_path);
+      // 3-way lockstep CONSUMED sync across latest.json, workspaces/<hash>.json, and matching channels/*.json strictly for matching (parent_conversation_id, lane_id)
       const channelsDir = getChannelsDir();
       const workspacesDir = getWorkspacesDir();
       const syncCandidates = [getLatestStateFile()];
@@ -4301,11 +4884,18 @@ function handleResumeState(args, callback) {
         if (!peerFile || peerFile === targetFile || !fs.existsSync(peerFile)) continue;
         try {
           const peerPkt = JSON.parse(fs.readFileSync(peerFile, "utf8"));
-          if (peerPkt && peerPkt.parent_conversation_id === packet.parent_conversation_id && peerPkt.status !== "CONSUMED") {
+          const peerLaneId = derivePacketLaneId(peerFile, peerPkt, pktWsHash);
+          if (
+            peerPkt &&
+            peerPkt.parent_conversation_id === packet.parent_conversation_id &&
+            peerLaneId === pktLaneId &&
+            peerPkt.status !== "CONSUMED"
+          ) {
             atomicWriteFileSync(peerFile, updated);
           }
         } catch (_) {}
       }
+      cockpitRevisionCache.clear();
 
       appendLineageRecord({
         event: "RESUME",
@@ -4314,18 +4904,24 @@ function handleResumeState(args, callback) {
         resuming_conversation_id: resumedSessionId,
         workspace_path: packet.workspace_path,
         workspace_hash: pktWsHash,
+        lane_id: pktLaneId,
         module_name: packet.module_name
       });
     }
 
+    if (evalWsPath && resumedSessionId && resumedSessionId !== "active-successor-session") {
+      bindConversationLaneInPlansDb(resumedSessionId, evalWsPath, pktLaneId);
+    }
+
     const elapsed = Date.now() - start;
-    const format = (args.format || "anir").toLowerCase();
+    const format = (safeArgs.format || "anir").toLowerCase();
     const pendingTasks = Array.isArray(packet.pending_tasks) ? packet.pending_tasks : (Array.isArray(packet.pending_roadmap) ? packet.pending_roadmap : []);
     const completedMilestones = Array.isArray(packet.completed_milestones) ? packet.completed_milestones : [];
-    const evalWsPath = args.workspace_path || packet.workspace_path;
     const pgState = evalWsPath
       ? loadPlanningGuardWorkspaceState(evalWsPath, {
-          preferHud: Boolean(packet && packet.sprint_ready)
+          preferHud: Boolean(packet && packet.sprint_ready),
+          laneId: pktLaneId,
+          conversationId: resumedSessionId
         })
       : null;
     const nextDropdown = resolveUnifiedNextDropdown(pendingTasks, { pgState, packet });
@@ -4818,7 +5414,40 @@ function buildCockpitSnapshot(args = {}) {
     } catch (_) {}
   }
   const plansDbStatSig = getPlansDbStatSignature(reqArgs);
-  const combinedStatSig = `${statSig}|${plansDbStatSig}`;
+  const activeStatusFile = resolvePlanningGuardActiveStatusFile(reqArgs);
+  let activeStatusSig = "no_status";
+  if (activeStatusFile && fs.existsSync(activeStatusFile)) {
+    try {
+      const ast = fs.statSync(activeStatusFile);
+      activeStatusSig = `${ast.mtimeMs}:${ast.size}`;
+    } catch (err) { void err; }
+  }
+  const wsHashForSig = hashWorkspacePath(wsPath);
+  let handoffSig = "no_handoffs";
+  if (wsHashForSig) {
+    const parts = [];
+    const primaryHandoff = path.join(getWorkspacesDir(), `${wsHashForSig}.json`);
+    if (fs.existsSync(primaryHandoff)) {
+      try {
+        const pst = fs.statSync(primaryHandoff);
+        parts.push(`p:${pst.mtimeMs}:${pst.size}`);
+      } catch (err) { void err; }
+    }
+    const cDir = getChannelsDir();
+    if (fs.existsSync(cDir)) {
+      try {
+        const lanePref = `${wsHashForSig}--`.toLowerCase();
+        for (const f of fs.readdirSync(cDir).sort()) {
+          if (f.endsWith(".json") && f.toLowerCase().startsWith(lanePref)) {
+            const fst = fs.statSync(path.join(cDir, f));
+            parts.push(`${f}:${fst.mtimeMs}:${fst.size}`);
+          }
+        }
+      } catch (err) { void err; }
+    }
+    if (parts.length > 0) handoffSig = parts.join(",");
+  }
+  const combinedStatSig = `${statSig}|${plansDbStatSig}|${activeStatusSig}|${handoffSig}`;
 
   const revCacheKey = `${targetConvId || "auto"}|${wsPath}`;
   if (lastRevision) {
@@ -4855,7 +5484,11 @@ function buildCockpitSnapshot(args = {}) {
   const { baseline, diet, fetchedAtMs } = getCachedContextTelemetry(modelTierCode, wsPath);
   const recentConversations = listRecentConversations(8);
   const quickFiles = resolveCockpitQuickFiles(wsPath);
-  const plansAndArchives = readCockpitPlansAndArchivesFromSqlite(wsPath, reqArgs);
+  const plansAndArchives = readCockpitPlansAndArchivesFromSqlite(wsPath, {
+    ...reqArgs,
+    conversationId: activeConvId
+  });
+  const workspaceLanes = readPlanningGuardWorkspaceLanes(wsPath, reqArgs);
 
   const livePromptTokens = Number(hSnap.livePromptTokens || econ.livePromptTokens || 0);
   const econCeil = Number((hSnap.dualCap && hSnap.dualCap.economicCeilingTokens) || econ.ceilTokens || 180000);
@@ -4883,10 +5516,15 @@ function buildCockpitSnapshot(args = {}) {
   const sgAct = (memEntry && memEntry.sgAct) || "OK";
   const sg2Line = (memEntry && memEntry.sg2Line) || econ.sg2 || healthText.split("\n")[0] || "[SG2|UNKNOWN]";
 
+  const lanesDigest = workspaceLanes
+    .map(l => `${l.lane_id}:${l.stage}:${l.workflow_phase}:${l.status}:${l.stale ? 1 : 0}:${l.pending_resumption ? 1 : 0}:${l.leased_files_count}:${l.updated_at || ""}`)
+    .join(",");
+
   const revSeed = [
     activeConvId,
     combinedStatSig,
     plansDbStatSig,
+    lanesDigest,
     (memEntry && memEntry.functionalDigest) || sg2Line,
     fixedOverheadTokens,
     hostCompLimit,
@@ -5025,6 +5663,7 @@ function buildCockpitSnapshot(args = {}) {
     quickFiles,
     recentConversations,
     plansAndArchives,
+    workspace_lanes: workspaceLanes,
     anonymisedDiagnostic
   };
 }
@@ -5097,6 +5736,7 @@ if (require.main === module) {
   cleanupStaleTmpFilesSync(HEALTH_STATUS_DIR);
   cleanupStaleTmpFilesSync(getConfigDir());
   let activeModule = {
+    SERVER_VERSION,
     TOOLS,
     RESOURCES,
     readCockpitHtml,
@@ -5109,16 +5749,31 @@ if (require.main === module) {
     handleRefreshCockpit,
     captureLsExitTailSync
   };
-  let lastLoadedMtimeMs = (() => { try { return fs.statSync(__filename).mtimeMs; } catch (_) { return 0; } })();
+  const hotWatchFiles = [__filename, path.join(__dirname, "context_telemetry.js")];
+  function getHotWatchedMtimeMs() {
+    let maxMtime = 0;
+    for (const watchedPath of hotWatchFiles) {
+      try {
+        const mtime = fs.statSync(watchedPath).mtimeMs;
+        if (mtime > maxMtime) maxMtime = mtime;
+      } catch (err) {
+        void err;
+      }
+    }
+    return maxMtime;
+  }
+  let lastLoadedMtimeMs = getHotWatchedMtimeMs();
 
   function getHotModule() {
     try {
-      const currentMtime = fs.statSync(__filename).mtimeMs;
+      const currentMtime = getHotWatchedMtimeMs();
       if (currentMtime > lastLoadedMtimeMs) {
         try {
           const ctResolved = require.resolve(path.join(__dirname, "context_telemetry.js"));
           delete require.cache[ctResolved];
-        } catch (_) {}
+        } catch (err) {
+          void err;
+        }
         delete require.cache[require.resolve(__filename)];
         const reloaded = require(__filename);
         if (reloaded && typeof reloaded.handleGetHealth === "function") {
@@ -5127,10 +5782,14 @@ if (require.main === module) {
           try {
             send({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
             send({ jsonrpc: "2.0", method: "notifications/resources/list_changed" });
-          } catch (_) {}
+          } catch (err) {
+            void err;
+          }
         }
       }
-    } catch (_) {}
+    } catch (err) {
+      void err;
+    }
     return activeModule;
   }
 
@@ -5193,7 +5852,7 @@ if (require.main === module) {
         id,
         result: {
           protocolVersion: "2024-11-05",
-          serverInfo: { name: "session-guard", version: SERVER_VERSION },
+          serverInfo: { name: "session-guard", version: (mod && mod.SERVER_VERSION) || SERVER_VERSION },
           capabilities: {
             tools: { listChanged: true },
             resources: { listChanged: true }
@@ -5357,6 +6016,12 @@ module.exports = {
   buildPgGateTag,
   formatWaveQueueTag,
   detectUnclosedStepWarning,
+  MAX_ACTIVE_LANES_PER_WORKSPACE,
+  STALE_LANE_IDLE_MS,
+  normalizeLaneId,
+  computeLanePartitionKey,
+  listPendingWorkspaceHandoffs,
+  readPlanningGuardWorkspaceLanes,
   resolveResumeCandidateFile,
   readPlanningStateFromSqlite,
   readPlanningHudFromSqlite,

@@ -7,13 +7,13 @@
     "LICENSE": "a86c56ae1cb16fed0db8fa14805154ceea4121f0289f8a316a5abc62fb47f51e",
     "NOTICE": "e4a443a997d410d32a9d7f326b85006832c6f2fd9e3ea7ae6cb073be1244767f",
     "README.md": "0e0aa8c79bc87487fccfdd8bb87caf91839db22e22283ee02fb94e5e05e03a90",
-    "cockpit.html": "4de9326f91864590390c227b851b1a7672f15a13c5ccf31c2f4e9f20d00c838c",
+    "cockpit.html": "7bca3dcfd21aae4492ac83a6628cf2fbcacd0ce832b6ef9a51f787d1daeed5d7",
     "context_telemetry.js": "c96763fdda4aa3259a6a5bc3937a3d5240db2fb5c337f1872507b7bd10310067",
     "install.js": "9b0f0f49307095238e9beace7dd8c14722dfc90864b5233120662972a10295ba",
     "instructions.md": "8e10e09028fe1b6c174cce9ed70513700197ebf18060669818cc2326c0dfb6e0",
     "package.json": "d473f4f484398dcec331bd069daa0a60bad5cafc0b84576d3f12ec62f1b41eae",
-    "server.js": "6fc667fc4848a17a3f94c0fb75ee5c7a4593ceec502dba98f0b2e7378e978c71",
+    "server.js": "2841d5f8944fffcbfacfbd99bee0944daea3b7146acbad097dcb278c3727e6bc",
     "uninstall.js": "6673a0d1435a39f9f20bd9659d392d1d152b780dd515ddf8a3e56378a3e1ad5f",
-    "verify.js": "b804629fcf5f9ab8b909bfbce1cbd28480b3989c2a11e6082e96dcf3f7a76745"
+    "verify.js": "06ea285a76391feda9b0d275914c85e93ff0284ad594c82c28e2816aa85b55ea"
   }
 }

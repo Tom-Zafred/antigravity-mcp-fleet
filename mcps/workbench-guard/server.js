@@ -399,6 +399,61 @@ function writeExecutionReceipt(workspaceRoot, payload = {}) {
       ? { ...prevReceipt.unresolved_failures }
       : {};
     const cmdKey = String(payload.command || 'default').trim();
+    if (payload.clear_failure_only) {
+      if (!prevReceipt) return null;
+      const hadFailureKey = Object.prototype.hasOwnProperty.call(unresolvedFailures, cmdKey);
+      const prevFlags = Array.isArray(prevReceipt.falsification_flags) ? [...prevReceipt.falsification_flags] : [];
+      const ecoSuffix = cmdKey.startsWith('compiler_gate:') ? cmdKey.slice('compiler_gate:'.length) : '';
+      const compFlagExact = ecoSuffix ? `COMPILER_GATE_FAILED (${ecoSuffix})` : '';
+      const washoutNeedle = `unresolved failure in '${cmdKey}'`;
+      const hasMatchingFlag = prevFlags.some(f =>
+        (compFlagExact && f === compFlagExact) ||
+        String(f).includes(washoutNeedle)
+      );
+      if (!hadFailureKey && !hasMatchingFlag && prevReceipt.command !== cmdKey) {
+        return prevReceipt;
+      }
+      if (hadFailureKey) {
+        delete unresolvedFailures[cmdKey];
+      }
+      const remainingFailures = Object.keys(unresolvedFailures);
+      const cleanedFlags = prevFlags.filter(f => {
+        if (compFlagExact && f === compFlagExact) return false;
+        if (String(f).includes(washoutNeedle)) return false;
+        if (remainingFailures.length === 0 && String(f).startsWith('CROSS_SUITE_FAILURE_WASHOUT_BLOCKED')) return false;
+        return true;
+      });
+      if (remainingFailures.length > 0 && !cleanedFlags.some(f => String(f).startsWith('CROSS_SUITE_FAILURE_WASHOUT_BLOCKED'))) {
+        cleanedFlags.push(`CROSS_SUITE_FAILURE_WASHOUT_BLOCKED (unresolved failure in '${remainingFailures[0]}')`);
+      }
+      const prevCmd = String(prevReceipt.command || 'default').trim();
+      const isClearingPrevCmd = prevCmd === cmdKey;
+      const prevIsSyntaxCheck = /(?:^|\s)(?:--check|-c)\b|\bpy_compile\b/i.test(prevCmd) || prevCmd.startsWith('compiler_gate:') || prevReceipt.status === 'SYNTAX_ONLY';
+      const recExit = isClearingPrevCmd ? 0 : Number(prevReceipt.exit_code ?? 0);
+      const recPassed = isClearingPrevCmd ? 0 : Number(prevReceipt.passed_count || 0);
+      const recFailed = isClearingPrevCmd ? 0 : Number(prevReceipt.failed_count || 0);
+      const recOverrides = Array.isArray(prevReceipt.overrides_used) ? [...prevReceipt.overrides_used] : [];
+      let recStatus;
+      if (recExit !== 0 || recFailed > 0) {
+        recStatus = recPassed > 0 ? 'PARTIAL' : 'VERIFIED_FAIL';
+      } else if (cleanedFlags.length > 0 || remainingFailures.length > 0) {
+        recStatus = 'PARTIAL';
+      } else if ((isClearingPrevCmd || prevIsSyntaxCheck) && recPassed === 0) {
+        recStatus = 'SYNTAX_ONLY';
+      } else {
+        recStatus = 'VERIFIED_PASS';
+      }
+      if (recPassed > 0 && recFailed === 0 && recExit === 0 && cleanedFlags.length === 0) {
+        baselines[prevCmd] = recPassed;
+      }
+      const treeHash = payload.working_tree_hash || computeContentTreeHash(root);
+      const ts = new Date().toISOString();
+      const receiptSig = computeReceiptSignature(wsKey, treeHash, recStatus, recExit, recPassed, recFailed, prevCmd, recOverrides, ts);
+      const record = { receipt_id: crypto.randomBytes(4).toString('hex'), receipt_sig: receiptSig, working_tree_hash: treeHash, command: prevCmd, exit_code: recExit, passed_count: recPassed, failed_count: recFailed, falsification_flags: cleanedFlags, overrides_used: recOverrides, status: recStatus, baselines, unresolved_failures: unresolvedFailures, timestamp: ts };
+      store[wsKey] = record;
+      fs.writeFileSync(RECEIPTS_FILE, JSON.stringify(store, null, 2), 'utf8');
+      return record;
+    }
     const passed = Number(payload.passed_count || 0), failed = Number(payload.failed_count || 0), exitCode = Number(payload.exit_code ?? 0);
     const flags = Array.isArray(payload.extra_flags) ? [...payload.extra_flags] : [];
     const isSyntaxCheck = /(?:^|\s)(?:--check|-c)\b|\bpy_compile\b/i.test(cmdKey);
@@ -1431,6 +1486,7 @@ const TOOLS = [
         all_waves: { type: 'boolean', description: 'Audit cumulative mutated_files across archived wave manifests in plans.db or wave-*.json files (default: false).' },
         wave_manifests_dir: { type: 'string', description: 'Optional directory containing wave-*.json manifests or sqlite://wave_manifests[/<wsHash>] URI (defaults to plans.db and ~/.gemini/antigravity/planning-guard/manifests/waves/<wsHash>).' },
         files: { type: 'array', items: { type: 'string' }, description: 'Optional explicit sprint file list.' },
+        lane: { type: 'string', description: 'Optional multi-chat lane_id (defaults to default lane; scopes manifest/ops lookups and sibling-lane lease exclusion).' },
         check_hygiene: { type: 'boolean', description: 'Verify BOM/CRLF/em-dash/freshness hygiene (default: true).' },
         include_summary: { type: 'boolean', description: 'Include compact changed-file and symbol diff summary in output (default: false).' },
         format: { type: 'string', enum: ['anir', 'json'], description: 'Output format (default: anir).' }
@@ -3383,21 +3439,56 @@ function runCompilerGate(args, callback) {
     cmdArgs = ['-m', 'py_compile', projectPath];
   } else if (ecosystem === 'node' || ecosystem === 'javascript' || ecosystem === 'js') {
     let targetJs = projectPath;
+    let isDirOrPkg = base === 'package.json';
+    let pkgParseErr = null;
+    let resolvedEntry = null;
     try {
       const st = fs.statSync(projectPath);
-      if (st.isDirectory() || base === 'package.json') {
+      if (st.isDirectory()) isDirOrPkg = true;
+      if (isDirOrPkg) {
         const dir = st.isDirectory() ? projectPath : path.dirname(projectPath);
         const pkgFile = path.join(dir, 'package.json');
-        let mainEntry = 'index.js';
+        const candidates = [];
         if (fs.existsSync(pkgFile)) {
-          const pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf-8'));
-          if (pkg.main) mainEntry = pkg.main;
+          try {
+            const pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf-8'));
+            if (pkg && typeof pkg.main === 'string' && pkg.main.trim()) {
+              candidates.push(path.join(dir, pkg.main.trim()));
+            }
+          } catch (jsonErr) {
+            pkgParseErr = jsonErr;
+          }
         }
-        const candidate = path.join(dir, mainEntry);
-        if (fs.existsSync(candidate)) targetJs = candidate;
-        else if (fs.existsSync(path.join(dir, 'server.js'))) targetJs = path.join(dir, 'server.js');
+        candidates.push(path.join(dir, 'index.js'), path.join(dir, 'server.js'));
+        for (const cand of candidates) {
+          try {
+            if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+              resolvedEntry = cand;
+              break;
+            }
+          } catch (statErr) {
+            void statErr;
+          }
+        }
+        if (resolvedEntry) {
+          targetJs = resolvedEntry;
+        }
       }
-    } catch (_) {}
+    } catch (fsErr) {
+      void fsErr;
+    }
+    if (isDirOrPkg && !resolvedEntry) {
+      const reason = pkgParseErr
+        ? `Invalid package.json (${pkgParseErr.message}) and no fallback index.js or server.js entrypoint found`
+        : 'No valid Node.js entrypoint found (checked package.json main, index.js, server.js)';
+      return callback({
+        isError: true,
+        content: [{
+          type: 'text',
+          text: `### Polyglot Compiler Gate: \u274C FAILED (ENTRYPOINT NOT FOUND)\n**Project**: \`${projectPath}\` | **Ecosystem**: \`${ecosystem}\` | **Config**: \`${config}\`\n\n${reason}. Skipped \`node --check\` without poisoning execution receipts.`
+        }]
+      });
+    }
     cmd = process.execPath || 'node';
     cmdArgs = ['--check', targetJs];
   } else {
@@ -3416,6 +3507,11 @@ function runCompilerGate(args, callback) {
         passed_count: 0,
         failed_count: 1,
         extra_flags: [`COMPILER_GATE_FAILED (${ecosystem})`]
+      });
+    } else if (isSuccess && projectPath) {
+      writeExecutionReceipt(projectPath, {
+        command: `compiler_gate:${ecosystem}`,
+        clear_failure_only: true
       });
     }
 
@@ -4391,7 +4487,7 @@ function runPreCommitGate(args, callback) {
       if (dbPath && fs.existsSync(dbPath)) {
         let roDb = null;
         try {
-          roDb = new NodeDatabaseSync(dbPath, { readOnly: true });
+          roDb = openPlansDbReadOnlyForAudit(dbPath);
           const rcpTbl = roDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'receipts'").get();
           if (rcpTbl) {
             const candRoots = Array.from(new Set([
@@ -7353,31 +7449,83 @@ function collectBatchedSvnAddedLines(vcsRoot) {
   }
 }
 
+function normalizeLaneIdForXplan(raw) {
+  if (raw === null || raw === undefined) return 'default';
+  const cleaned = String(raw)
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '')
+    .slice(0, 64)
+    .replace(/^[-_]+|[-_]+$/g, '');
+  return cleaned || 'default';
+}
+
+function resolveLanePartitionContext(workspaceRoot, opts = {}) {
+  const wsNormLower = path.resolve(String(workspaceRoot || '.')).replace(/\\/g, '/').toLowerCase();
+  const computedBaseHash = crypto.createHash('sha256').update(wsNormLower).digest('hex').slice(0, 16);
+  const explicitHash = opts && opts.workspaceHash ? String(opts.workspaceHash).trim() : '';
+  const sepIdx = explicitHash.indexOf('--');
+  const uriBaseHash = sepIdx > 0 ? explicitHash.slice(0, sepIdx) : '';
+  const uriLane = sepIdx > 0 ? normalizeLaneIdForXplan(explicitHash.slice(sepIdx + 2)) : '';
+  const rawLaneOpt = opts && (opts.laneId || opts.lane_id || opts.lane);
+  const optLane = (rawLaneOpt !== undefined && rawLaneOpt !== null && String(rawLaneOpt).trim())
+    ? normalizeLaneIdForXplan(rawLaneOpt)
+    : '';
+  const laneId = optLane || uriLane || 'default';
+  const baseWsHash = uriBaseHash || (explicitHash && sepIdx < 0 ? explicitHash : computedBaseHash);
+  let partitionKey;
+  if (explicitHash && sepIdx > 0) {
+    partitionKey = explicitHash;
+  } else if (explicitHash) {
+    partitionKey = laneId === 'default' ? explicitHash : `${explicitHash}--${laneId}`;
+  } else {
+    partitionKey = laneId === 'default' ? computedBaseHash : `${computedBaseHash}--${laneId}`;
+  }
+  const isNamedLane = laneId !== 'default' || partitionKey.includes('--');
+  return {
+    wsNormLower,
+    baseWsHash,
+    laneId,
+    partitionKey,
+    explicitHash,
+    isNamedLane
+  };
+}
+
+function openPlansDbReadOnlyForAudit(dbPath) {
+  const db = new NodeDatabaseSync(dbPath, { readOnly: true });
+  try {
+    db.exec('PRAGMA busy_timeout = 2000; PRAGMA query_only = ON;');
+  } catch (err) {
+    void err;
+  }
+  return db;
+}
+
 function readSprintManifestFromPlansDb(workspaceRoot, opts = {}) {
   if (!NodeDatabaseSync) return null;
   const dbPath = getPlansDbPathForReadOnly(opts && opts.dbPath);
   if (!dbPath || !fs.existsSync(dbPath)) return null;
   let roDb = null;
   try {
-    roDb = new NodeDatabaseSync(dbPath, { readOnly: true });
+    roDb = openPlansDbReadOnlyForAudit(dbPath);
     const tbl = roDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sprint_manifests'").get();
     if (!tbl) return null;
-    const explicitHash = opts && opts.workspaceHash ? String(opts.workspaceHash).trim() : '';
-    let row = null;
-    if (explicitHash) {
+    const ctx = resolveLanePartitionContext(workspaceRoot, opts);
+    let row = roDb.prepare(`
+      SELECT manifest_json FROM sprint_manifests
+      WHERE workspace_hash = ?
+      LIMIT 1
+    `).get(ctx.partitionKey);
+    if (!row && !ctx.explicitHash && !ctx.isNamedLane) {
       row = roDb.prepare(`
         SELECT manifest_json FROM sprint_manifests
-        WHERE workspace_hash = ?
+        WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ?
+          AND workspace_hash NOT LIKE '%--%'
         LIMIT 1
-      `).get(explicitHash);
-    } else {
-      const wsNormLower = path.resolve(String(workspaceRoot || '.')).replace(/\\/g, '/').toLowerCase();
-      const wsHash = crypto.createHash('sha256').update(wsNormLower).digest('hex').slice(0, 16);
-      row = roDb.prepare(`
-        SELECT manifest_json FROM sprint_manifests
-        WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
-        LIMIT 1
-      `).get(wsHash, wsNormLower);
+      `).get(ctx.wsNormLower);
     }
     if (!row || !row.manifest_json) return null;
     const parsed = JSON.parse(row.manifest_json);
@@ -7395,25 +7543,22 @@ function listWaveManifestsFromPlansDb(workspaceRoot, opts = {}) {
   if (!dbPath || !fs.existsSync(dbPath)) return [];
   let roDb = null;
   try {
-    roDb = new NodeDatabaseSync(dbPath, { readOnly: true });
+    roDb = openPlansDbReadOnlyForAudit(dbPath);
     const tbl = roDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'wave_manifests'").get();
     if (!tbl) return [];
-    const explicitHash = opts && opts.workspaceHash ? String(opts.workspaceHash).trim() : '';
-    let rows = [];
-    if (explicitHash) {
+    const ctx = resolveLanePartitionContext(workspaceRoot, opts);
+    let rows = roDb.prepare(`
+      SELECT wave_num, manifest_json, archived_at FROM wave_manifests
+      WHERE workspace_hash = ?
+      ORDER BY wave_num ASC
+    `).all(ctx.partitionKey);
+    if (rows.length === 0 && !ctx.explicitHash && !ctx.isNamedLane) {
       rows = roDb.prepare(`
         SELECT wave_num, manifest_json, archived_at FROM wave_manifests
-        WHERE workspace_hash = ?
+        WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ?
+          AND workspace_hash NOT LIKE '%--%'
         ORDER BY wave_num ASC
-      `).all(explicitHash);
-    } else {
-      const wsNormLower = path.resolve(String(workspaceRoot || '.')).replace(/\\/g, '/').toLowerCase();
-      const wsHash = crypto.createHash('sha256').update(wsNormLower).digest('hex').slice(0, 16);
-      rows = roDb.prepare(`
-        SELECT wave_num, manifest_json, archived_at FROM wave_manifests
-        WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
-        ORDER BY wave_num ASC
-      `).all(wsHash, wsNormLower);
+      `).all(ctx.wsNormLower);
     }
     const out = [];
     for (const r of rows) {
@@ -7442,28 +7587,25 @@ function listArchivedFilesFromPlansDb(workspaceRoot, opts = {}) {
   if (!dbPath || !fs.existsSync(dbPath)) return [];
   let roDb = null;
   try {
-    roDb = new NodeDatabaseSync(dbPath, { readOnly: true });
+    roDb = openPlansDbReadOnlyForAudit(dbPath);
     const tbl = roDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'plan_archives'").get();
     if (!tbl) return [];
     const arcCols = new Set(
       roDb.prepare('PRAGMA table_info(plan_archives)').all().map(c => String((c && c.name) || '').toLowerCase())
     );
     if (!arcCols.has('coverage_json') || !arcCols.has('status')) return [];
-    const explicitHash = opts && opts.workspaceHash ? String(opts.workspaceHash).trim() : '';
-    let rows = [];
-    if (explicitHash) {
+    const ctx = resolveLanePartitionContext(workspaceRoot, opts);
+    let rows = roDb.prepare(`
+      SELECT coverage_json FROM plan_archives
+      WHERE workspace_hash = ? AND status IN ('XPLAN_PASSED', 'SUPERSEDED')
+    `).all(ctx.partitionKey);
+    if (rows.length === 0 && !ctx.explicitHash && !ctx.isNamedLane) {
       rows = roDb.prepare(`
         SELECT coverage_json FROM plan_archives
-        WHERE workspace_hash = ? AND status IN ('XPLAN_PASSED', 'SUPERSEDED')
-      `).all(explicitHash);
-    } else {
-      const wsNormLower = path.resolve(String(workspaceRoot || '.')).replace(/\\/g, '/').toLowerCase();
-      const wsHash = crypto.createHash('sha256').update(wsNormLower).digest('hex').slice(0, 16);
-      rows = roDb.prepare(`
-        SELECT coverage_json FROM plan_archives
-        WHERE (workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?)
+        WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ?
+          AND workspace_hash NOT LIKE '%--%'
           AND status IN ('XPLAN_PASSED', 'SUPERSEDED')
-      `).all(wsHash, wsNormLower);
+      `).all(ctx.wsNormLower);
     }
     const out = [];
     for (const r of rows) {
@@ -7495,6 +7637,60 @@ function listArchivedFilesFromPlansDb(workspaceRoot, opts = {}) {
   }
 }
 
+function listSiblingLaneLeasedFilesFromPlansDb(workspaceRoot, opts = {}) {
+  const leasedMap = new Map();
+  if (!NodeDatabaseSync) return leasedMap;
+  const dbPath = getPlansDbPathForReadOnly(opts && opts.dbPath);
+  if (!dbPath || !fs.existsSync(dbPath)) return leasedMap;
+  let roDb = null;
+  try {
+    roDb = openPlansDbReadOnlyForAudit(dbPath);
+    const tbl = roDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'workspace_lanes'").get();
+    if (!tbl) return leasedMap;
+    const ctx = resolveLanePartitionContext(workspaceRoot, opts);
+    const wsRootResolved = path.resolve(String(workspaceRoot || '.'));
+    const rows = roDb.prepare(`
+      SELECT lane_id, partition_key, leased_files_json
+      FROM workspace_lanes
+      WHERE status = 'ACTIVE'
+        AND (workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?)
+    `).all(ctx.baseWsHash, ctx.wsNormLower);
+    for (const row of rows) {
+      if (!row) continue;
+      const rowLaneId = normalizeLaneIdForXplan(row.lane_id);
+      const rowPartKey = String(row.partition_key || '').trim();
+      if (rowLaneId === ctx.laneId || (rowPartKey && rowPartKey === ctx.partitionKey)) {
+        continue;
+      }
+      if (!row.leased_files_json) continue;
+      let parsed = null;
+      try {
+        parsed = JSON.parse(String(row.leased_files_json));
+      } catch (_) {
+        parsed = null;
+      }
+      if (!Array.isArray(parsed)) continue;
+      for (const rawFile of parsed) {
+        const cleaned = String(rawFile || '').trim().replace(/^['"`]+|['"`]+$/g, '').trim();
+        if (!cleaned) continue;
+        const absNorm = (path.isAbsolute(cleaned) ? path.resolve(cleaned) : path.resolve(wsRootResolved, cleaned)).toLowerCase();
+        if (!leasedMap.has(absNorm)) {
+          leasedMap.set(absNorm, rowLaneId);
+        }
+      }
+    }
+    return leasedMap;
+  } catch (_) {
+    return leasedMap;
+  } finally {
+    if (roDb) {
+      try {
+        roDb.close();
+      } catch (closeErr) { void closeErr; }
+    }
+  }
+}
+
 function compareOpCodeOrder(a, b) {
   const partsA = String((a && a.op_code) || '').replace(/^OP_/i, '').split('.').map(n => parseInt(n, 10));
   const partsB = String((b && b.op_code) || '').replace(/^OP_/i, '').split('.').map(n => parseInt(n, 10));
@@ -7513,22 +7709,24 @@ function readPlannedOpsFromPlansDb(workspaceRoot, opts = {}) {
   if (!dbPath || !fs.existsSync(dbPath)) return null;
   let roDb = null;
   try {
-    roDb = new NodeDatabaseSync(dbPath, { readOnly: true });
+    roDb = openPlansDbReadOnlyForAudit(dbPath);
     const tblRows = roDb.prepare(
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('programs', 'waves', 'steps', 'ops', 'step_companions', 'sprint_manifests', 'wave_manifests', 'plan_archives')"
     ).all();
     const tables = new Set(tblRows.map(r => r && r.name).filter(Boolean));
 
-    const explicitHash = opts && opts.workspaceHash ? String(opts.workspaceHash).trim() : '';
+    const ctx = resolveLanePartitionContext(workspaceRoot, opts);
+    const explicitHash = ctx.explicitHash;
     const requestedPlanNonce = opts && opts.planNonce ? String(opts.planNonce).trim() : '';
-    const wsNormLower = path.resolve(String(workspaceRoot || '.')).replace(/\\/g, '/').toLowerCase();
-    const wsHash = explicitHash || crypto.createHash('sha256').update(wsNormLower).digest('hex').slice(0, 16);
+    const wsNormLower = ctx.wsNormLower;
+    const wsHash = ctx.partitionKey;
 
     const readPostVacuumFallback = () => {
       if (requestedPlanNonce && tables.has('sprint_manifests')) {
-        const smRow = explicitHash
-          ? roDb.prepare('SELECT workspace_hash, manifest_json FROM sprint_manifests WHERE workspace_hash = ? ORDER BY updated_at DESC LIMIT 1').get(explicitHash)
-          : roDb.prepare("SELECT workspace_hash, manifest_json FROM sprint_manifests WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ? ORDER BY updated_at DESC LIMIT 1").get(wsHash, wsNormLower);
+        let smRow = roDb.prepare('SELECT workspace_hash, manifest_json FROM sprint_manifests WHERE workspace_hash = ? ORDER BY updated_at DESC LIMIT 1').get(wsHash);
+        if (!smRow && !explicitHash && !ctx.isNamedLane) {
+          smRow = roDb.prepare("SELECT workspace_hash, manifest_json FROM sprint_manifests WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ? AND workspace_hash NOT LIKE '%--%' ORDER BY updated_at DESC LIMIT 1").get(wsNormLower);
+        }
         if (smRow && smRow.manifest_json) {
           try {
             const parsedSm = JSON.parse(String(smRow.manifest_json));
@@ -7567,14 +7765,16 @@ function readPlannedOpsFromPlansDb(workspaceRoot, opts = {}) {
           : 0;
         let wmRow = null;
         if (reqWave > 0) {
-          wmRow = explicitHash
-            ? roDb.prepare('SELECT workspace_hash, wave_num, manifest_json FROM wave_manifests WHERE workspace_hash = ? AND wave_num = ? ORDER BY archived_at DESC LIMIT 1').get(explicitHash, reqWave)
-            : roDb.prepare("SELECT workspace_hash, wave_num, manifest_json FROM wave_manifests WHERE (workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?) AND wave_num = ? ORDER BY archived_at DESC LIMIT 1").get(wsHash, wsNormLower, reqWave);
+          wmRow = roDb.prepare('SELECT workspace_hash, wave_num, manifest_json FROM wave_manifests WHERE workspace_hash = ? AND wave_num = ? ORDER BY archived_at DESC LIMIT 1').get(wsHash, reqWave);
+          if (!wmRow && !explicitHash && !ctx.isNamedLane) {
+            wmRow = roDb.prepare("SELECT workspace_hash, wave_num, manifest_json FROM wave_manifests WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ? AND workspace_hash NOT LIKE '%--%' AND wave_num = ? ORDER BY archived_at DESC LIMIT 1").get(wsNormLower, reqWave);
+          }
         }
         if (!wmRow) {
-          wmRow = explicitHash
-            ? roDb.prepare('SELECT workspace_hash, wave_num, manifest_json FROM wave_manifests WHERE workspace_hash = ? ORDER BY wave_num DESC, archived_at DESC LIMIT 1').get(explicitHash)
-            : roDb.prepare("SELECT workspace_hash, wave_num, manifest_json FROM wave_manifests WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ? ORDER BY wave_num DESC, archived_at DESC LIMIT 1").get(wsHash, wsNormLower);
+          wmRow = roDb.prepare('SELECT workspace_hash, wave_num, manifest_json FROM wave_manifests WHERE workspace_hash = ? ORDER BY wave_num DESC, archived_at DESC LIMIT 1').get(wsHash);
+          if (!wmRow && !explicitHash && !ctx.isNamedLane) {
+            wmRow = roDb.prepare("SELECT workspace_hash, wave_num, manifest_json FROM wave_manifests WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ? AND workspace_hash NOT LIKE '%--%' ORDER BY wave_num DESC, archived_at DESC LIMIT 1").get(wsNormLower);
+          }
         }
         if (wmRow && wmRow.manifest_json) {
           try {
@@ -7615,9 +7815,10 @@ function readPlannedOpsFromPlansDb(workspaceRoot, opts = {}) {
           roDb.prepare('PRAGMA table_info(plan_archives)').all().map(c => String((c && c.name) || '').toLowerCase())
         );
         if (arcCols.has('coverage_json')) {
-          const arcRow = explicitHash
-            ? roDb.prepare('SELECT workspace_hash, wave_num, steps_total, coverage_json FROM plan_archives WHERE workspace_hash = ? ORDER BY archived_at DESC LIMIT 1').get(explicitHash)
-            : roDb.prepare("SELECT workspace_hash, wave_num, steps_total, coverage_json FROM plan_archives WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ? ORDER BY archived_at DESC LIMIT 1").get(wsHash, wsNormLower);
+          let arcRow = roDb.prepare('SELECT workspace_hash, wave_num, steps_total, coverage_json FROM plan_archives WHERE workspace_hash = ? ORDER BY archived_at DESC LIMIT 1').get(wsHash);
+          if (!arcRow && !explicitHash && !ctx.isNamedLane) {
+            arcRow = roDb.prepare("SELECT workspace_hash, wave_num, steps_total, coverage_json FROM plan_archives WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ? AND workspace_hash NOT LIKE '%--%' ORDER BY archived_at DESC LIMIT 1").get(wsNormLower);
+          }
           if (arcRow && arcRow.coverage_json) {
             try {
               const cov = JSON.parse(String(arcRow.coverage_json));
@@ -7662,19 +7863,18 @@ function readPlannedOpsFromPlansDb(workspaceRoot, opts = {}) {
       ? 'SELECT wave_id, wave_num, status, plan_nonce FROM waves'
       : 'SELECT wave_id, wave_num, status FROM waves';
 
-    let progRow = null;
-    if (explicitHash) {
+    let progRow = roDb.prepare(`
+      ${progSelect}
+      WHERE workspace_hash = ?
+      LIMIT 1
+    `).get(wsHash);
+    if (!progRow && !explicitHash && !ctx.isNamedLane) {
       progRow = roDb.prepare(`
         ${progSelect}
-        WHERE workspace_hash = ?
+        WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ?
+          AND workspace_hash NOT LIKE '%--%'
         LIMIT 1
-      `).get(explicitHash);
-    } else {
-      progRow = roDb.prepare(`
-        ${progSelect}
-        WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
-        LIMIT 1
-      `).get(wsHash, wsNormLower);
+      `).get(wsNormLower);
     }
     if (!progRow || !progRow.program_id) return readPostVacuumFallback();
 
@@ -7799,13 +7999,15 @@ function runXplanAudit(args, callback) {
 
   let manifest = null;
   let manifestError = null;
+  const requestedLane = (args && typeof args.lane === 'string' && args.lane.trim()) ? args.lane.trim() : '';
   const rawManifestPath = args && args.sprint_manifest_path ? String(args.sprint_manifest_path).trim() : '';
   const sprintUriMatch = /^sqlite:\/\/sprint_manifests(?:\/([^/?#]+))?\/?$/i.exec(rawManifestPath);
+  const explicitSprintHash = (sprintUriMatch && sprintUriMatch[1]) ? String(sprintUriMatch[1]).trim() : '';
   if (sprintUriMatch) {
-    const explicitSprintHash = sprintUriMatch[1] ? String(sprintUriMatch[1]).trim() : '';
     manifest = readSprintManifestFromPlansDb(wsRoot, {
       dbPath: args && args.plans_db_path,
-      ...(explicitSprintHash ? { workspaceHash: explicitSprintHash } : {})
+      ...(explicitSprintHash ? { workspaceHash: explicitSprintHash } : {}),
+      ...(requestedLane ? { laneId: requestedLane } : {})
     });
     if (!manifest) {
       manifestError = `MANIFEST_NOT_FOUND(${explicitSprintHash || 'sqlite://sprint_manifests'})`;
@@ -7829,7 +8031,10 @@ function runXplanAudit(args, callback) {
       }
     }
   } else {
-    manifest = readSprintManifestFromPlansDb(wsRoot, { dbPath: args && args.plans_db_path });
+    manifest = readSprintManifestFromPlansDb(wsRoot, {
+      dbPath: args && args.plans_db_path,
+      ...(requestedLane ? { laneId: requestedLane } : {})
+    });
   }
 
   const allWaves = Boolean(args && args.all_waves === true);
@@ -7838,8 +8043,12 @@ function runXplanAudit(args, callback) {
   const isSqliteWaveUri = Boolean(waveUriMatch) || /^sqlite:\/\//i.test(rawWaveDir);
   const explicitWaveHash = (waveUriMatch && waveUriMatch[1]) ? String(waveUriMatch[1]).trim() : '';
   const explicitWaveNum = (waveUriMatch && waveUriMatch[2]) ? parseInt(waveUriMatch[2], 10) : 0;
-  const normalizedWs = path.resolve(wsRoot).toLowerCase().replace(/\\/g, '/');
-  const wsHash = crypto.createHash('sha256').update(normalizedWs).digest('hex').slice(0, 16);
+  const manifestLaneId = (manifest && typeof manifest.lane_id === 'string' && manifest.lane_id.trim()) ? manifest.lane_id.trim() : '';
+  const laneCtx = resolveLanePartitionContext(wsRoot, {
+    laneId: requestedLane || manifestLaneId,
+    workspaceHash: explicitSprintHash || explicitWaveHash
+  });
+  const wsHash = laneCtx.partitionKey;
   let waveDir = '';
   if (allWaves && !isSqliteWaveUri) {
     if (rawWaveDir) {
@@ -7880,7 +8089,8 @@ function runXplanAudit(args, callback) {
     let dbWaveManifests = (!isSqliteWaveUri || waveUriMatch)
       ? listWaveManifestsFromPlansDb(wsRoot, {
         dbPath: args && args.plans_db_path,
-        ...(explicitWaveHash ? { workspaceHash: explicitWaveHash } : {})
+        ...(explicitWaveHash ? { workspaceHash: explicitWaveHash } : {}),
+        ...(laneCtx.laneId !== 'default' ? { laneId: laneCtx.laneId } : {})
       })
       : [];
     if (explicitWaveNum > 0) {
@@ -7992,6 +8202,10 @@ function runXplanAudit(args, callback) {
     (manifest && Array.isArray(manifest.mutated_files) && manifest.mutated_files.length > 0) ||
     hasWaveMutatedFiles
   );
+  const allowDirtyScopeAbsorption = !hasScopedTargets && !laneCtx.isNamedLane;
+  if (laneCtx.isNamedLane && !manifest && waveManifests.length === 0 && !hasScopedTargets) {
+    manifestError = manifestError || ('MANIFEST_NOT_FOUND(lane=' + laneCtx.laneId + ')');
+  }
 
   const rawUnversionedEntries = [];
   const svnModifiedNormSet = new Set();
@@ -8028,7 +8242,7 @@ function runXplanAudit(args, callback) {
           if (!isDir) {
             vcsTrackedDirtyMap.set(absNorm, { full, rel });
           }
-          if ((code === 'M' || code === 'A') && !hasScopedTargets) {
+          if ((code === 'M' || code === 'A') && allowDirtyScopeAbsorption) {
             if (fs.existsSync(full) && fs.statSync(full).isFile()) addResolvedTarget(full);
           }
         }
@@ -8063,7 +8277,7 @@ function runXplanAudit(args, callback) {
             vcsTrackedDirtyMap.set(absNorm, { full, rel });
           }
         }
-        if (/[MA]/.test(xy) && !hasScopedTargets) {
+        if (/[MA]/.test(xy) && allowDirtyScopeAbsorption) {
           const full = path.resolve(vcsRoot, rel);
           if (fs.existsSync(full) && fs.statSync(full).isFile()) addResolvedTarget(full);
         }
@@ -8135,6 +8349,7 @@ function runXplanAudit(args, callback) {
   const explicitPlanPath = args && args.plan_path ? String(args.plan_path).trim() : '';
   const rawPlanPath = explicitPlanPath || (manifest && manifest.plan_path) || '';
   const sqlitePlanMatch = /^sqlite:\/\/plans\.db(?:\/([^/?#]+))?(?:\?.*)?$/i.exec(rawPlanPath);
+  const sqlitePlanHash = (sqlitePlanMatch && sqlitePlanMatch[1]) ? String(sqlitePlanMatch[1]).trim() : '';
   const isOtherSqlitePlanUri = Boolean(!sqlitePlanMatch && /^sqlite:\/\//i.test(rawPlanPath));
   if (manifestError) {
     planParity = manifestError.startsWith('MANIFEST_NOT_FOUND') ? 'MANIFEST_NOT_FOUND' : 'MANIFEST_PARSE_ERROR';
@@ -8143,7 +8358,6 @@ function runXplanAudit(args, callback) {
     planParity = 'PLAN_NOT_FOUND';
     findings.push(`PLAN_NOT_FOUND(${rawPlanPath})`);
   } else if (sqlitePlanMatch || !rawPlanPath) {
-    const sqlitePlanHash = (sqlitePlanMatch && sqlitePlanMatch[1]) ? String(sqlitePlanMatch[1]).trim() : '';
     const requestedWaveNum = (args && Number.isFinite(Number(args.wave_num)) && Number(args.wave_num) > 0)
       ? Math.trunc(Number(args.wave_num))
       : ((manifest && Number.isFinite(Number(manifest.wave_num)) && Number(manifest.wave_num) > 0)
@@ -8152,7 +8366,8 @@ function runXplanAudit(args, callback) {
     const manifestPlanNonce = (manifest && manifest.plan_nonce) ? String(manifest.plan_nonce).trim() : '';
     const sqlitePlan = readPlannedOpsFromPlansDb(wsRoot, {
       dbPath: args && args.plans_db_path,
-      ...(sqlitePlanHash ? { workspaceHash: sqlitePlanHash } : {}),
+      ...(sqlitePlanHash ? { workspaceHash: sqlitePlanHash } : (explicitSprintHash ? { workspaceHash: explicitSprintHash } : {})),
+      ...(laneCtx.laneId !== 'default' ? { laneId: laneCtx.laneId } : {}),
       ...(requestedWaveNum ? { waveNum: requestedWaveNum } : {}),
       ...(manifestPlanNonce ? { planNonce: manifestPlanNonce } : {})
     });
@@ -8222,13 +8437,42 @@ function runXplanAudit(args, callback) {
   if (allWaves) {
     const archivedFiles = listArchivedFilesFromPlansDb(wsRoot, {
       dbPath: args && args.plans_db_path,
-      ...(explicitWaveHash ? { workspaceHash: explicitWaveHash } : {})
+      ...(explicitWaveHash ? { workspaceHash: explicitWaveHash } : (explicitSprintHash ? { workspaceHash: explicitSprintHash } : {})),
+      ...(laneCtx.laneId !== 'default' ? { laneId: laneCtx.laneId } : {})
     });
     for (const relOrAbs of archivedFiles) {
       const resolvedArc = path.isAbsolute(relOrAbs) ? path.resolve(relOrAbs) : path.resolve(wsRoot, relOrAbs);
       auditedScopeNormSet.add(resolvedArc.toLowerCase());
     }
   }
+  const siblingLaneLeasedMap = listSiblingLaneLeasedFilesFromPlansDb(wsRoot, {
+    dbPath: args && args.plans_db_path,
+    laneId: laneCtx.laneId,
+    workspaceHash: laneCtx.partitionKey
+  });
+  const hasActiveLaneScope = Boolean(
+    (requestedLane && normalizeLaneIdForXplan(requestedLane) !== 'default') ||
+    (manifestLaneId && normalizeLaneIdForXplan(manifestLaneId) !== 'default') ||
+    (explicitSprintHash && explicitSprintHash.includes('--')) ||
+    (explicitWaveHash && explicitWaveHash.includes('--')) ||
+    (sqlitePlanHash && sqlitePlanHash.includes('--')) ||
+    siblingLaneLeasedMap.size > 0
+  );
+  const siblingLaneLeasedFiles = [];
+  const siblingLaneLeasedEntries = [];
+  const siblingLaneLeasedSeen = new Set();
+  const recordSiblingLaneFile = (absNorm, relFromWs) => {
+    if (!siblingLaneLeasedMap.has(absNorm)) return false;
+    if (!siblingLaneLeasedSeen.has(absNorm)) {
+      siblingLaneLeasedSeen.add(absNorm);
+      siblingLaneLeasedFiles.push(relFromWs);
+      siblingLaneLeasedEntries.push({
+        path: relFromWs,
+        lane_id: siblingLaneLeasedMap.get(absNorm)
+      });
+    }
+    return true;
+  };
   const wsRootNorm = path.resolve(wsRoot).toLowerCase();
   const vcsRootNorm = path.resolve(vcsRoot).toLowerCase();
   const sprintTouchedDirs = new Set();
@@ -8247,6 +8491,7 @@ function runXplanAudit(args, callback) {
     const relFromWs = path.relative(wsRoot, info.full).replace(/\\/g, '/');
     if (!relFromWs || relFromWs.startsWith('..')) continue;
     if (hasIgnoredDirSegment(relFromWs, false)) continue;
+    if (recordSiblingLaneFile(absNorm, relFromWs)) continue;
     uncoveredDirtyFiles.push(relFromWs);
   }
   const collectNestedFiles = (dirPath, depth = 0, out = []) => {
@@ -8273,6 +8518,10 @@ function runXplanAudit(args, callback) {
     const relFromWs = path.relative(wsRoot, fullFile).replace(/\\/g, '/');
     if (!relFromWs || relFromWs.startsWith('..')) return;
     if (hasIgnoredDirSegment(relFromWs, false)) return;
+    if (recordSiblingLaneFile(absNorm, relFromWs)) {
+      seenUnv.add(absNorm);
+      return;
+    }
     seenUnv.add(absNorm);
     if (!relFromWs.includes('/')) {
       unversionedRoot.push(relFromWs);
@@ -8680,7 +8929,10 @@ function runXplanAudit(args, callback) {
   let gateRegressionStatus = 'OK';
   const priorWaveSource = waveManifests.length > 0
     ? waveManifests
-    : listWaveManifestsFromPlansDb(wsRoot, { dbPath: args && args.plans_db_path });
+    : listWaveManifestsFromPlansDb(wsRoot, {
+      dbPath: args && args.plans_db_path,
+      ...(laneCtx.laneId !== 'default' ? { laneId: laneCtx.laneId } : {})
+    });
   if (Array.isArray(priorWaveSource) && priorWaveSource.length > 0) {
     const currentWaveNum = (manifest && Number.isFinite(Number(manifest.wave_num)) && Number(manifest.wave_num) > 0)
       ? Math.trunc(Number(manifest.wave_num))
@@ -8759,6 +9011,7 @@ function runXplanAudit(args, callback) {
   if (unversionedRoot.length > 0) findings.push(`UNVERSIONED_ROOT: ${unversionedRoot.join(', ')}`);
   if (unversionedNested.length > 0) findings.push(`UNVERSIONED_NESTED: ${unversionedNested.join(', ')}`);
   if (uncoveredDirtyFiles.length > 0) findings.push(`UNCOVERED_DIRTY_FILES=${uncoveredDirtyFiles.length} (${uncoveredDirtyFiles.slice(0, 10).join(', ')})`);
+  if (siblingLaneLeasedFiles.length > 0) findings.push(`SIBLING_LANE_LEASED=${siblingLaneLeasedFiles.length} (${siblingLaneLeasedEntries.slice(0, 10).map(e => `${e.path}@${e.lane_id}`).join(', ')})`);
 
   const hasFailure = Boolean(
     manifestError ||
@@ -8775,7 +9028,8 @@ function runXplanAudit(args, callback) {
     testDiffStatus !== 'OK' ||
     gateRegressionStatus !== 'OK' ||
     unversionedRoot.length > 0 ||
-    unversionedNested.length > 0
+    unversionedNested.length > 0 ||
+    (hasActiveLaneScope && uncoveredDirtyFiles.length > 0)
   );
   const verdict = hasFailure ? 'FAIL' : (planParity === 'SKIP_MANIFEST_PARITY' ? 'SKIP_MANIFEST_PARITY' : 'PASS');
   const elapsed = Date.now() - startTime;
@@ -8791,6 +9045,8 @@ function runXplanAudit(args, callback) {
       unversioned: unversionedStatus,
       uncovered_dirty_files: uncoveredDirtyFiles.length,
       ...(uncoveredDirtyFiles.length > 0 ? { uncovered_dirty_paths: uncoveredDirtyFiles } : {}),
+      sibling_lane_leased_files: siblingLaneLeasedFiles.length,
+      ...(siblingLaneLeasedFiles.length > 0 ? { sibling_lane_leased_paths: siblingLaneLeasedFiles, sibling_lane_leases: siblingLaneLeasedEntries } : {}),
       verdict,
       waves_audited: wavesAudited,
       files_audited: sprintFiles.length,
@@ -8810,7 +9066,8 @@ function runXplanAudit(args, callback) {
   const waveSegment = (allWaves || wavesAudited > 0) ? ` | WAVES=${wavesAudited}` : '';
   const gateRegSegment = gateRegressionStatus !== 'OK' ? ` | GATE_REGRESSION=${gateRegressionStatus}` : '';
   const uncoveredSegment = uncoveredDirtyFiles.length > 0 ? ` | UNCOVERED_DIRTY_FILES=${uncoveredDirtyFiles.length}` : '';
-  let text = `[XPLAN_AUDIT | PLAN_PARITY=${planParity} | DIFF_LINT=${diffLintStatus} | HYGIENE=${hygieneStatus} | FRESHNESS=${freshnessStatus} | TEST_DIFF=${testDiffStatus}${gateRegSegment} | UNVERSIONED=${unversionedStatus}${uncoveredSegment} | VERDICT=${verdict}${waveSegment} | FILES=${sprintFiles.length} | ${elapsed}ms]`;
+  const siblingLeaseSegment = siblingLaneLeasedFiles.length > 0 ? ` | SIBLING_LANE_LEASED=${siblingLaneLeasedFiles.length}` : '';
+  let text = `[XPLAN_AUDIT | PLAN_PARITY=${planParity} | DIFF_LINT=${diffLintStatus} | HYGIENE=${hygieneStatus} | FRESHNESS=${freshnessStatus} | TEST_DIFF=${testDiffStatus}${gateRegSegment} | UNVERSIONED=${unversionedStatus}${uncoveredSegment}${siblingLeaseSegment} | VERDICT=${verdict}${waveSegment} | FILES=${sprintFiles.length} | ${elapsed}ms]`;
   if (findings.length > 0) {
     text += `\n[XPLAN_FINDINGS: ${findings.join(' || ')}]`;
   }
@@ -8920,22 +9177,42 @@ function handleToolCall(toolName, toolArgs, handleResult) {
   }
 }
 
-let activeModuleMtime = 0;
+const CONTEXT_TELEMETRY_PATH = path.join(__dirname, 'context_telemetry.js');
+
+function getWatchedEngineMtime() {
+  let maxMtime = 0;
+  for (const watchedPath of [__filename, CONTEXT_TELEMETRY_PATH]) {
+    try {
+      const mtime = fs.statSync(watchedPath).mtimeMs;
+      if (mtime > maxMtime) maxMtime = mtime;
+    } catch (err) {
+      void err;
+    }
+  }
+  return maxMtime;
+}
+
+let activeModuleMtime = getWatchedEngineMtime();
 let activeReloadedEngine = null;
-try {
-  activeModuleMtime = fs.statSync(__filename).mtimeMs;
-} catch (_) {}
 
 function getActiveEngine() {
   try {
-    const currentMtime = fs.statSync(__filename).mtimeMs;
+    const currentMtime = getWatchedEngineMtime();
     if (currentMtime > activeModuleMtime) {
-      activeModuleMtime = currentMtime;
+      try {
+        const resolvedTelemetry = require.resolve(CONTEXT_TELEMETRY_PATH);
+        delete require.cache[resolvedTelemetry];
+      } catch (err) {
+        void err;
+      }
       const resolvedSelf = require.resolve(__filename);
       delete require.cache[resolvedSelf];
       activeReloadedEngine = require(resolvedSelf);
+      activeModuleMtime = currentMtime;
     }
-  } catch (_) {}
+  } catch (err) {
+    void err;
+  }
   return activeReloadedEngine;
 }
 
@@ -9258,6 +9535,8 @@ if (typeof module !== 'undefined') {
     getPlansDbPathForReadOnly,
     readSprintManifestFromPlansDb,
     listWaveManifestsFromPlansDb,
+    listArchivedFilesFromPlansDb,
+    listSiblingLaneLeasedFilesFromPlansDb,
     readPlannedOpsFromPlansDb
   };
 }

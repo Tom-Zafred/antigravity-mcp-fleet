@@ -2198,9 +2198,9 @@ runGate('1.25 RFC-003 v3.4.0 ANIR-Plan v4.0 Compiler, ccplan 4-Gate Linter & Int
         plan_content: [
           '[ANIR_PLAN | VER: 4.0 | PROFILE: HYDROGEN]',
           '[STEP_1 | MODEL: HYDROGEN_XHIGH | FILES: 1]',
-          '[OP_1.1: EDIT notes.md #L1-L1]',
+          '[OP_1.1: EDIT notes.md #L1-L1 | ANCHOR: "initial"]',
           '[STEP_2 | MODEL: HYDROGEN_HIGH | FILES: 1]',
-          '[OP_2.1: EDIT notes.md #L1-L1]',
+          '[OP_2.1: EDIT notes.md #L1-L1 | ANCHOR: "initial"]',
           '[BLINDSPOT_COUNTERMEASURES]'
         ].join('\n'),
         transcript_path: childTranscript,
@@ -3457,6 +3457,7 @@ runGate('1.28 RFC-003 v3.7.0 ANIR-Plan v4.1, Quick-Fix Fast-Path, Hygiene/Sweep 
         steps: ['Step 1: MODEL: HYDROGEN_HIGH | FILES: 0 | TITLE: No-op'],
         skip_preflight_audit: true,
         bypass_model_gate: true,
+        lane: 'default',
         workspace_path: convWs
       });
       assert.ok(cplanBBlocked.isError && cplanBBlocked.content[0].text.includes('BLOCKED_BY_CONCURRENT_ACTIVE_SPRINT'), 'Concurrent cplan from different conversation during active Stage 2 sprint must trigger BLOCKED_BY_CONCURRENT_ACTIVE_SPRINT');
@@ -3469,6 +3470,7 @@ runGate('1.28 RFC-003 v3.7.0 ANIR-Plan v4.1, Quick-Fix Fast-Path, Hygiene/Sweep 
         skip_preflight_audit: true,
         bypass_model_gate: true,
         force_takeover: true,
+        lane: 'default',
         workspace_path: convWs
       });
       assert.ok(!cplanBForced.isError, 'Concurrent cplan with force_takeover: true must succeed');
@@ -3680,6 +3682,7 @@ runGate('1.28 RFC-003 v3.7.0 ANIR-Plan v4.1, Quick-Fix Fast-Path, Hygiene/Sweep 
           steps: ['Step 1: MODEL: HYDROGEN_HIGH | FILES: 0 | TITLE: No-op'],
           skip_preflight_audit: true,
           bypass_model_gate: true,
+          lane: 'default',
           workspace_path: convWs
         });
         assert.ok(cplanB2Blocked.isError && cplanB2Blocked.content[0].text.includes('BLOCKED_BY_CONCURRENT_AWAITING_APPROVAL'), 'Unrelated sibling cplan during fresh AWAITING_APPROVAL (even with pre-plan stale EXPORT) must trigger BLOCKED_BY_CONCURRENT_AWAITING_APPROVAL');
@@ -3698,6 +3701,7 @@ runGate('1.28 RFC-003 v3.7.0 ANIR-Plan v4.1, Quick-Fix Fast-Path, Hygiene/Sweep 
           steps: ['Step 1: MODEL: HYDROGEN_HIGH | FILES: 0 | TITLE: No-op'],
           skip_preflight_audit: true,
           bypass_model_gate: true,
+          lane: 'default',
           workspace_path: convWs
         });
         assert.ok(cplanX2Blocked.isError && cplanX2Blocked.content[0].text.includes('BLOCKED_BY_CONCURRENT_AWAITING_APPROVAL'), 'Unrelated third-party Conv X must remain blocked once named RESUME claims the handoff');
@@ -3710,6 +3714,7 @@ runGate('1.28 RFC-003 v3.7.0 ANIR-Plan v4.1, Quick-Fix Fast-Path, Hygiene/Sweep 
           steps: ['Step 1: MODEL: HYDROGEN_HIGH | FILES: 0 | TITLE: No-op'],
           skip_preflight_audit: true,
           bypass_model_gate: true,
+          lane: 'default',
           workspace_path: convWs
         });
         assert.ok(!cplanC2Handoff.isError && cplanC2Handoff.content[0].text.includes('SESSION_HANDOFF_TAKEOVER'), `Verified /migrate -> /resume successor must inherit fresh AWAITING_APPROVAL blueprint (got: ${cplanC2Handoff.content[0].text})`);
@@ -3724,6 +3729,7 @@ runGate('1.28 RFC-003 v3.7.0 ANIR-Plan v4.1, Quick-Fix Fast-Path, Hygiene/Sweep 
           steps: ['Step 1: MODEL: HYDROGEN_HIGH | FILES: 0 | TITLE: No-op'],
           skip_preflight_audit: true,
           bypass_model_gate: true,
+          lane: 'default',
           workspace_path: convWs
         });
         assert.ok(!cplanE2Export.isError && cplanE2Export.content[0].text.includes('owner_migrated_export'), `Unclaimed post-plan EXPORT must permit handoff via owner_migrated_export (got: ${cplanE2Export.content[0].text})`);
@@ -3738,6 +3744,7 @@ runGate('1.28 RFC-003 v3.7.0 ANIR-Plan v4.1, Quick-Fix Fast-Path, Hygiene/Sweep 
           skip_preflight_audit: true,
           bypass_model_gate: true,
           force_takeover: true,
+          lane: 'default',
           workspace_path: convWs
         });
         assert.ok(!cplanD2Forced.isError && cplanD2Forced.content[0].text.includes('CONCURRENT_PLAN_TAKEOVER_ADVISORY'), 'force_takeover: true must override fresh AWAITING_APPROVAL blueprint');
@@ -4125,6 +4132,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
       plan_path: path.join(mockWs, '.gemini', 'antigravity', 'brain', convC, 'implementation_plan.md'),
       plan_content: twoStepPlan,
       bypass_model_gate: true,
+      lane: 'default',
       transcript_path: tC,
       workspace_path: mockWs
     });
@@ -8365,7 +8373,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     assert.strictEqual(pkg42.version, '5.3.0', `Expected package.json version 5.3.0, got ${pkg42.version}`);
     assert.strictEqual(srv42.SERVER_VERSION, '5.3.0', 'server.js SERVER_VERSION must be 5.3.0');
     assert.strictEqual(pgState42.SERVER_VERSION, '5.3.0', 'pg_state.js SERVER_VERSION must be 5.3.0');
-    assert.strictEqual(pgDb42.PLANS_DB_SCHEMA_VERSION, 5, 'PLANS_DB_SCHEMA_VERSION must be 5');
+    assert.strictEqual(pgDb42.PLANS_DB_SCHEMA_VERSION, 6, 'PLANS_DB_SCHEMA_VERSION must be 6');
     assert.strictEqual(srv42.TOOLS.length, 13, `Expected 13 tools, got ${srv42.TOOLS.length}`);
     assert.strictEqual(Object.keys(srv42).length, 112, `Expected 112 exports, got ${Object.keys(srv42).length}`);
 
@@ -8796,7 +8804,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     v4SeedDb.close();
 
     const v5MigRes = pgDb44.ensurePlansDbMigrated(tmpV4MigDb44);
-    assert.strictEqual(v5MigRes.ok && v5MigRes.migrated && v5MigRes.userVersion === 5, true, `v4->v5 migration must upgrade to v5: ${JSON.stringify(v5MigRes)}`);
+    assert.strictEqual(v5MigRes.ok && v5MigRes.migrated && v5MigRes.userVersion === pgDb44.PLANS_DB_SCHEMA_VERSION, true, `v4->latest migration must upgrade to v${pgDb44.PLANS_DB_SCHEMA_VERSION}: ${JSON.stringify(v5MigRes)}`);
     const v5IdemRes = pgDb44.ensurePlansDbMigrated(tmpV4MigDb44);
     assert.strictEqual(v5IdemRes.ok && !v5IdemRes.migrated && v5IdemRes.alreadyCurrent, true, 'Second v5 migration call must be idempotent no-op');
 
@@ -9527,6 +9535,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
         feature: 'Foreign Hijack Attempt',
         mode: 'draft_start',
         conversation_id: convForeign45,
+        lane: 'default',
         workspace_defaults: { verify_timeout_ms: 123456, extras: { vcs: 'FORGED' } },
         steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Hijack', verify: 'node --check src/rem.js' }],
         ir_ops: [{ seq: '1.1', step: 1, verb: 'EDIT', file: 'src/rem.js', locator: '@sym:remFn', spec: 'Hijack' }],
@@ -9548,6 +9557,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
         feature: 'Foreign Stage 2 Hijack',
         mode: 'draft_start',
         conversation_id: convForeign45,
+        lane: 'default',
         workspace_defaults: { verify_timeout_ms: 199999, extras: { vcs: 'STAGE2_FORGED' } },
         steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Hijack 2', verify: 'node --check src/rem.js' }],
         ir_ops: [{ seq: '1.1', step: 1, verb: 'EDIT', file: 'src/rem.js', locator: '@sym:remFn', spec: 'Hijack 2' }],
@@ -10342,6 +10352,7 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
         { step: 2, seq: '2.1', verb: 'EDIT', file: 'src/mod_b.js', locator: 'const b = 1;', target: 'const b = 1;', replacement: 'const b = 2;' }
       ],
       blind_spots: ['BS_01: fresh pass with step deps and W2 XPLAN_PASSED'],
+      auto_ccplan: false,
       bypass_model_gate: true
     });
     assert.ok(!cplanDeps46B.isError && cplanDeps46B.content[0].text.includes('[SQLITE_PLAN: SYNCED') && cplanDeps46B.content[0].text.includes('DEPS=1'), `Pass 12 cplan with step deps and W2=XPLAN_PASSED must sync cleanly, got: ${cplanDeps46B.content[0].text}`);
@@ -10676,11 +10687,18 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
 
     // (9) DEF-8c3edb6a: estimateSymbolEndLine tracks signature parenDepth, multi-line templates, and regex literals
     const pgDir47 = __dirname;
+    const findSymLine47 = (fileName, fnName) => {
+      const lns = fs.readFileSync(path.join(pgDir47, fileName), 'utf8').split(/\r?\n/);
+      const idx = lns.findIndex(l => new RegExp(`^function\\s+${fnName}\\s*\\(`).test(l));
+      return idx >= 0 ? idx + 1 : 1;
+    };
+    const cplanStart47 = findSymLine47('pg_handlers.js', 'handleCplan');
+    const draftStart47 = findSymLine47('pg_db.js', 'savePlanDraftInSqlite');
     const realSymMd47 = pgCompiler47.compileIrOpsToAnirPlan({
       steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Large handler and db @sym spans', contract: 'Verify deep body lines pass', verify: 'node --check pg_handlers.js' }],
       ir_ops: [
-        { step: 1, seq: '1.1', verb: 'EDIT', file: 'pg_handlers.js', locator: '@sym:handleCplan', lines: 'L1700-1790', spec: 'Patch deep inside handleCplan' },
-        { step: 1, seq: '1.2', verb: 'EDIT', file: 'pg_db.js', locator: '@sym:savePlanDraftInSqlite', lines: 'L5980-6060', spec: 'Patch deep inside savePlanDraftInSqlite with opts = {}' }
+        { step: 1, seq: '1.1', verb: 'EDIT', file: 'pg_handlers.js', locator: '@sym:handleCplan', lines: `L${cplanStart47 + 60}-${cplanStart47 + 150}`, spec: 'Patch deep inside handleCplan' },
+        { step: 1, seq: '1.2', verb: 'EDIT', file: 'pg_db.js', locator: '@sym:savePlanDraftInSqlite', lines: `L${draftStart47 + 15}-${draftStart47 + 95}`, spec: 'Patch deep inside savePlanDraftInSqlite with opts = {}' }
       ]
     }, 'G47 Real Large @sym Spans', { workspace: pgDir47 });
     const verReal47 = pgVerifier47.verifyBlueprintDeterministic(realSymMd47, pgDir47);
@@ -11798,6 +11816,16 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     assert.strictEqual(badJsTxt50.includes('pg_handlers.js'), false, `vm.Script error must not leak pg_handlers.js stack (got: ${badJsTxt50})`);
 
     fs.writeFileSync(path.join(wsBad50, 'src', 'bad_js.js'), 'const a = 1;\nconst b = 2;\nconst broken = 3;\n', 'utf8');
+    const okJsRes50 = srv50.handleToolCall('planning_step_complete', {
+      workspace_path: wsBad50,
+      step_number: 1,
+      step_summary: 'Pass fixed js',
+      auto_verify: true,
+      verify_tree_change: false,
+      skip_delta_check: true,
+      bypass_model_gate: true
+    });
+    assert.ok(!okJsRes50.isError, `Fixed JS must complete Step 1 cleanly (got: ${okJsRes50.content[0].text})`);
     const badJsonRes50 = srv50.handleToolCall('planning_step_complete', {
       workspace_path: wsBad50,
       step_number: 2,
@@ -11810,6 +11838,18 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
     assert.ok(badJsonRes50.isError && badJsonRes50.content[0].text.includes('src/bad_cfg.json: JSON SyntaxError:'), `Expected in-process JSON SyntaxError (got: ${badJsonRes50.content[0].text})`);
     assert.strictEqual(fs.existsSync(path.join(wsBad50, 'should_not_exist.txt')), false, 'In-process JSON check must block before spawning child command');
 
+    fs.writeFileSync(path.join(wsBad50, 'src', 'bad_cfg.json'), '{"ok": 1}\n', 'utf8');
+    const okJsonRes50 = srv50.handleToolCall('planning_step_complete', {
+      workspace_path: wsBad50,
+      step_number: 2,
+      step_summary: 'Pass fixed json',
+      auto_verify: true,
+      verify_cmd: 'node -e "process.exit(0)"',
+      verify_tree_change: false,
+      skip_delta_check: true,
+      bypass_model_gate: true
+    });
+    assert.ok(!okJsonRes50.isError, `Fixed JSON must complete Step 2 cleanly (got: ${okJsonRes50.content[0].text})`);
     pgDb50.upsertWorkspaceDefaultsInSqlite(wsBad50, { hygiene: '!BOM | !EMDASH | !NONASCII' }, { dbPath: tmpDb50 });
     const badHygRes50 = srv50.handleToolCall('planning_step_complete', {
       workspace_path: wsBad50,
@@ -12653,6 +12693,666 @@ runGate('1.29 RFC-003 v3.8.0 SWEEP/NO_COLLISION, Precision Compiler, Lineage, Di
       if (fs.existsSync(sf52)) fs.unlinkSync(sf52);
     } catch (sfErr52) { void sfErr52; }
     try { if (fs.existsSync(tmpBase52)) fs.rmSync(tmpBase52, { recursive: true, force: true }); } catch (rmErr52) { void rmErr52; }
+  }
+  }
+
+  // Gate 53: Wave 3 Multi-Chat Lane Decoupling, Target Leases, Scoped Hash & Recovery
+  if (shouldRunGate('1.53')) {
+  total++;
+  const g53Start = Date.now();
+  const g53Name = '1.53 Wave 3 Multi-Chat Lane Decoupling: SQLite v6, Auto-Lanes, Target Leases, Scoped Tree Hash & Stale Recovery';
+  const os53 = require('node:os');
+  const srv53 = require(SERVER_PATH);
+  const pgState53 = require(path.join(__dirname, 'pg_state.js'));
+  const pgDb53 = require(path.join(__dirname, 'pg_db.js'));
+  const tmpBase53 = fs.mkdtempSync(path.join(os53.tmpdir(), 'pg_g53_'));
+  const tmpDb53 = path.join(tmpBase53, 'plans53.db');
+  const migDb53 = path.join(tmpBase53, 'mig_v5_to_v6.db');
+  const wsMulti53 = path.join(tmpBase53, 'ws_multi_53');
+  const svnRepo53 = path.join(tmpBase53, 'svn_repo_53');
+  const wsSvn53 = path.join(tmpBase53, 'ws_svn_53');
+  const prevPlansDb53 = process.env.PLANNING_GUARD_PLANS_DB;
+  const prevSqliteOnly53 = process.env.PLANNING_GUARD_SQLITE_ONLY;
+  const trackedLanes53 = ['default'];
+  process.env.PLANNING_GUARD_PLANS_DB = tmpDb53;
+  process.env.PLANNING_GUARD_SQLITE_ONLY = '1';
+  try {
+    // 1. v5 -> v6 schema migration creating workspace_lanes and conversation_lanes
+    const DbSync53 = pgDb53.getDatabaseSync();
+    const v5Seed = new DbSync53(migDb53);
+    v5Seed.exec(`
+      CREATE TABLE programs (program_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, feature TEXT, active_wave INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'DISCUSSION', executor_profile TEXT DEFAULT 'hydrogen', plan_path TEXT, plan_view_path TEXT, plan_nonce TEXT, working_tree_hash TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE workspace_state (workspace_hash TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, stage TEXT NOT NULL DEFAULT 'STAGE_1_DISCUSSION', workflow_phase TEXT NOT NULL DEFAULT 'DISCUSSION', active_feature TEXT, plan_nonce TEXT, next_step INTEGER, next_step_model TEXT, execution_mode TEXT, working_tree_hash TEXT, state_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+      PRAGMA user_version = 5;
+    `);
+    v5Seed.close();
+    const migRes53 = pgDb53.ensurePlansDbMigrated(migDb53);
+    assert.ok(migRes53 && migRes53.ok && migRes53.migrated && migRes53.userVersion === 6, `Expected v5 -> v6 migration (got: ${JSON.stringify(migRes53)})`);
+    const v6CheckDb = pgDb53.openPlansDb({ dbPath: migDb53, readonly: true });
+    const v6Tables = v6CheckDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('workspace_lanes', 'conversation_lanes')").all().map(r => r.name);
+    pgDb53.closePlansDb(v6CheckDb);
+    assert.strictEqual(v6Tables.sort().join(','), 'conversation_lanes,workspace_lanes', 'v6 migration must create workspace_lanes and conversation_lanes');
+
+    // 2. 3+ concurrent chats auto-allocating 'default' and '<feature-slug>-<conv4>' lanes plus soft-cap 12 enforcement
+    fs.mkdirSync(path.join(wsMulti53, 'src'), { recursive: true });
+    for (const fname of ['a.js', 'b.js', 'c.js', 'overlap.js']) {
+      fs.writeFileSync(path.join(wsMulti53, 'src', fname), `const v = 1;\nmodule.exports = { v };\n`, 'utf8');
+    }
+    const conv1 = '11111111-1111-4111-8111-111111111111';
+    const conv2 = '22222222-2222-4222-8222-222222222222';
+    const conv3 = '33333333-3333-4333-8333-333333333333';
+    const conv4 = '44444444-4444-4444-8444-444444444444';
+
+    const c1 = srv53.handleToolCall('planning_cplan', {
+      workspace_path: wsMulti53,
+      conversation_id: conv1,
+      feature: 'Lane One Core',
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Edit a', verify: 'node --check src/a.js' }],
+      ir_ops: [{ step: 1, seq: '1.1', verb: 'EDIT', file: 'src/a.js', locator: 'const v = 1;', lines: 'L1-2', spec: 'Update a' }],
+      bypass_model_gate: true
+    });
+    assert.ok(!c1.isError && c1.content[0].text.includes('[LANE: default | ACTIVE_LANES: 1/12]'), `Chat 1 must bind to default lane: ${c1.content[0].text}`);
+
+    const c2 = srv53.handleToolCall('planning_cplan', {
+      workspace_path: wsMulti53,
+      conversation_id: conv2,
+      feature: 'Auth Fix',
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Edit b', verify: 'node --check src/b.js' }],
+      ir_ops: [{ step: 1, seq: '1.1', verb: 'EDIT', file: 'src/b.js', locator: 'const v = 1;', lines: 'L1-2', spec: 'Update b' }],
+      bypass_model_gate: true
+    });
+    assert.ok(!c2.isError && c2.content[0].text.includes('[LANE: auth-fix-2222 | ACTIVE_LANES: 2/12]'), `Chat 2 must auto-allocate auth-fix-2222: ${c2.content[0].text}`);
+    trackedLanes53.push('auth-fix-2222');
+
+    const c3 = srv53.handleToolCall('planning_cplan', {
+      workspace_path: wsMulti53,
+      conversation_id: conv3,
+      feature: 'UI Polish',
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Edit c', verify: 'node --check src/c.js' }],
+      ir_ops: [{ step: 1, seq: '1.1', verb: 'EDIT', file: 'src/c.js', locator: 'const v = 1;', lines: 'L1-2', spec: 'Update c' }],
+      bypass_model_gate: true
+    });
+    assert.ok(!c3.isError && c3.content[0].text.includes('[LANE: ui-polish-3333 | ACTIVE_LANES: 3/12]'), `Chat 3 must auto-allocate ui-polish-3333: ${c3.content[0].text}`);
+    trackedLanes53.push('ui-polish-3333');
+
+    // Fill active lanes up to 12 and verify 13th chat triggers BLOCKED_BY_LANE_CAP
+    for (let li = 4; li <= 12; li++) {
+      const capLane = `extra-lane-${li}`;
+      trackedLanes53.push(capLane);
+      pgDb53.upsertWorkspaceLaneInSqlite(wsMulti53, {
+        lane_id: capLane,
+        feature: `Cap ${li}`,
+        stage: 'AWAITING_APPROVAL',
+        owner_conversation_id: `cap-conv-${li}`,
+        leased_files: []
+      }, { dbPath: tmpDb53 });
+    }
+    const cCap = srv53.handleToolCall('planning_cplan', {
+      workspace_path: wsMulti53,
+      conversation_id: conv4,
+      feature: 'Thirteenth Chat',
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Edit overlap', verify: 'node --check src/overlap.js' }],
+      ir_ops: [{ step: 1, seq: '1.1', verb: 'EDIT', file: 'src/overlap.js', locator: 'const v = 1;', lines: 'L1-2', spec: 'Update overlap' }],
+      bypass_model_gate: true
+    });
+    assert.ok(cCap.isError && cCap.content[0].text.includes('BLOCKED_BY_LANE_CAP'), `13th active lane must trigger BLOCKED_BY_LANE_CAP: ${cCap.content[0].text}`);
+    for (let li = 4; li <= 12; li++) {
+      srv53.handleToolCall('planning_archive', { action: 'release_lane', lane: `extra-lane-${li}`, workspace_path: wsMulti53 });
+    }
+
+    // 3. Target-file overlap warning vs sibling AWAITING_APPROVAL and hard-block BLOCKED_BY_TARGET_FILE_CONFLICT at cplan & approve_execution
+    const cOverlapWarn = srv53.handleToolCall('planning_cplan', {
+      workspace_path: wsMulti53,
+      conversation_id: conv4,
+      feature: 'Overlap Warn',
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Edit b overlap', verify: 'node --check src/b.js' }],
+      ir_ops: [{ step: 1, seq: '1.1', verb: 'EDIT', file: 'src/b.js', locator: 'const v = 1;', lines: 'L1-2', spec: 'Overlap b' }],
+      bypass_model_gate: true
+    });
+    assert.ok(!cOverlapWarn.isError && cOverlapWarn.content[0].text.includes('[TARGET_FILE_OVERLAP_WARNING:') && cOverlapWarn.content[0].text.includes('auth-fix-2222'), `Expected TARGET_FILE_OVERLAP_WARNING vs sibling AWAITING_APPROVAL: ${cOverlapWarn.content[0].text}`);
+    trackedLanes53.push('overlap-warn-4444');
+
+    const approveLane2 = srv53.handleToolCall('planning_approve_execution', {
+      workspace_path: wsMulti53,
+      conversation_id: conv2,
+      developer_confirmation: 'sprint',
+      apply_compiled_patches: false,
+      bypass_model_gate: true
+    });
+    assert.ok(!approveLane2.isError && approveLane2.content[0].text.includes('[LANE: auth-fix-2222 |'), `Lane 2 unlock failed: ${approveLane2.content[0].text}`);
+
+    const approveOverlapBlocked = srv53.handleToolCall('planning_approve_execution', {
+      workspace_path: wsMulti53,
+      conversation_id: conv4,
+      developer_confirmation: 'sprint',
+      apply_compiled_patches: false,
+      bypass_model_gate: true
+    });
+    assert.ok(approveOverlapBlocked.isError && approveOverlapBlocked.content[0].text.includes('BLOCKED_BY_TARGET_FILE_CONFLICT'), `Unlocking overlapping lane during active Stage 2 must block: ${approveOverlapBlocked.content[0].text}`);
+
+    const conv5 = '55555555-5555-4555-8555-555555555555';
+    const cplanConflictBlocked = srv53.handleToolCall('planning_cplan', {
+      workspace_path: wsMulti53,
+      conversation_id: conv5,
+      feature: 'Conflict At Cplan',
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Edit b direct', verify: 'node --check src/b.js' }],
+      ir_ops: [{ step: 1, seq: '1.1', verb: 'EDIT', file: 'src/b.js', locator: 'const v = 1;', lines: 'L1-2', spec: 'Direct conflict' }],
+      bypass_model_gate: true
+    });
+    assert.ok(cplanConflictBlocked.isError && cplanConflictBlocked.content[0].text.includes('BLOCKED_BY_TARGET_FILE_CONFLICT'), `cplan overlapping active Stage 2 sibling must hard-block: ${cplanConflictBlocked.content[0].text}`);
+
+    // 4. Lane-scoped working_tree_hash & verify_tree_change isolation in real SVN sandbox when Lane B mutates disjoint fileB.js
+    cp.execFileSync('svnadmin', ['create', svnRepo53], { stdio: 'ignore', timeout: 20000, windowsHide: true });
+    const svnUrl53 = require('node:url').pathToFileURL(svnRepo53).href;
+    cp.execFileSync('svn', ['checkout', svnUrl53, wsSvn53], { stdio: 'ignore', timeout: 20000, windowsHide: true });
+    fs.mkdirSync(path.join(wsSvn53, 'src'), { recursive: true });
+    const fileA53 = path.join(wsSvn53, 'src', 'fileA.js');
+    const fileB53 = path.join(wsSvn53, 'src', 'fileB.js');
+    fs.writeFileSync(fileA53, 'const aVal = 1;\nmodule.exports = { aVal };\n', 'utf8');
+    fs.writeFileSync(fileB53, 'const bVal = 1;\nmodule.exports = { bVal };\n', 'utf8');
+    cp.execFileSync('svn', ['add', 'src'], { cwd: wsSvn53, stdio: 'ignore', timeout: 20000, windowsHide: true });
+    cp.execFileSync('svn', ['commit', '-m', 'init'], { cwd: wsSvn53, stdio: 'ignore', timeout: 20000, windowsHide: true });
+
+    const convA53 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const convB53 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const cplanA53 = srv53.handleToolCall('planning_cplan', {
+      workspace_path: wsSvn53,
+      conversation_id: convA53,
+      feature: 'Lane A Feature',
+      steps: [
+        { step: 1, model: 'HYDROGEN_HIGH', title: 'Update fileA step 1', verify: 'node --check src/fileA.js' },
+        { step: 2, model: 'HYDROGEN_HIGH', title: 'Finalize fileA step 2', verify: 'node --check src/fileA.js' }
+      ],
+      ir_ops: [
+        { step: 1, seq: '1.1', verb: 'EDIT', file: 'src/fileA.js', locator: 'const aVal = 1;', lines: 'L1-2', spec: 'Update fileA step 1' },
+        { step: 2, seq: '2.1', verb: 'EDIT', file: 'src/fileA.js', locator: 'module.exports', lines: 'L1-2', spec: 'Finalize fileA step 2' }
+      ],
+      bypass_model_gate: true
+    });
+    assert.ok(!cplanA53.isError, `Lane A cplan failed: ${cplanA53.content[0].text}`);
+    const cplanB53 = srv53.handleToolCall('planning_cplan', {
+      workspace_path: wsSvn53,
+      conversation_id: convB53,
+      feature: 'Lane B Feature',
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Update fileB', verify: 'node --check src/fileB.js' }],
+      ir_ops: [{ step: 1, seq: '1.1', verb: 'EDIT', file: 'src/fileB.js', locator: 'const bVal = 1;', lines: 'L1-2', spec: 'Update fileB' }],
+      bypass_model_gate: true
+    });
+    assert.ok(!cplanB53.isError && cplanB53.content[0].text.includes('[LANE: lane-b-feature-bbbb |'), `Lane B auto-decouple failed: ${cplanB53.content[0].text}`);
+    trackedLanes53.push('lane-b-feature-bbbb');
+
+    assert.ok(!srv53.handleToolCall('planning_approve_execution', {
+      workspace_path: wsSvn53, conversation_id: convA53, developer_confirmation: 'sprint', apply_compiled_patches: false, bypass_model_gate: true
+    }).isError);
+    assert.ok(!srv53.handleToolCall('planning_approve_execution', {
+      workspace_path: wsSvn53, conversation_id: convB53, developer_confirmation: 'sprint', apply_compiled_patches: false, bypass_model_gate: true
+    }).isError);
+
+    // Mutate fileB.js only; Lane A placebo check must still catch unchanged fileA.js despite dirty repo tree
+    fs.writeFileSync(fileB53, 'const bVal = 2;\nmodule.exports = { bVal };\n', 'utf8');
+    const placeboA53 = srv53.handleToolCall('planning_step_complete', {
+      workspace_path: wsSvn53,
+      conversation_id: convA53,
+      step_number: 1,
+      step_summary: 'Verified fileA updates',
+      verify_tree_change: true,
+      skip_delta_check: true,
+      bypass_model_gate: true
+    });
+    assert.ok(placeboA53.isError && placeboA53.content[0].text.includes('BLOCKED_BY_PLACEBO_STEP_GATE'), `Lane A unchanged fileA.js must trigger BLOCKED_BY_PLACEBO_STEP_GATE even after Lane B edits fileB.js: ${placeboA53.content[0].text}`);
+
+    // Now Lane A mutates fileA.js; step_complete succeeds without failing scope fence on sibling fileB.js
+    fs.writeFileSync(fileA53, 'const aVal = 2;\nmodule.exports = { aVal };\n', 'utf8');
+    const doneA53 = srv53.handleToolCall('planning_step_complete', {
+      workspace_path: wsSvn53,
+      conversation_id: convA53,
+      step_number: 1,
+      step_summary: 'Updated fileA cleanly',
+      auto_verify: true,
+      verify_cmd: 'node --check src/fileA.js',
+      verify_tree_change: true,
+      bypass_model_gate: true
+    });
+    assert.ok(!doneA53.isError && doneA53.content[0].text.includes('[VERIFY:PASS'), `Lane A step_complete must succeed while sibling fileB.js is dirty: ${doneA53.content[0].text}`);
+
+    // 5 & 7. Stale >30m [STALE_LANE_LEASE], planning_get_status lane list + [STALE], and release_lane recovery leaving Lane A intact
+    const staleIso53 = new Date(Date.now() - 45 * 60 * 1000).toISOString();
+    const staleDb53 = pgDb53.openPlansDb({ dbPath: tmpDb53 });
+    staleDb53.prepare('UPDATE workspace_lanes SET last_activity_at = ?, updated_at = ? WHERE lane_id = ?').run(staleIso53, staleIso53, 'lane-b-feature-bbbb');
+    pgDb53.closePlansDb(staleDb53);
+
+    const statusB53 = srv53.handleToolCall('planning_get_status', { workspace_path: wsSvn53, conversation_id: convB53 });
+    assert.ok(!statusB53.isError, `Status check failed: ${statusB53.content[0].text}`);
+    assert.ok(statusB53.content[0].text.includes('[LANE: lane-b-feature-bbbb | ACTIVE_LANES: 2/12]'), `Status must report [LANE: ... | ACTIVE_LANES: 2/12]: ${statusB53.content[0].text}`);
+    assert.ok(statusB53.content[0].text.includes('[STALE]'), `Status must mark idle >30m lane as [STALE]: ${statusB53.content[0].text}`);
+
+    const convC53 = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const staleConflict53 = srv53.handleToolCall('planning_cplan', {
+      workspace_path: wsSvn53,
+      conversation_id: convC53,
+      feature: 'Takeover FileB',
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Edit fileB', verify: 'node --check src/fileB.js' }],
+      ir_ops: [{ step: 1, seq: '1.1', verb: 'EDIT', file: 'src/fileB.js', locator: 'const bVal = 2;', lines: 'L1-2', spec: 'Edit fileB' }],
+      bypass_model_gate: true
+    });
+    assert.ok(staleConflict53.isError && staleConflict53.content[0].text.includes('BLOCKED_BY_TARGET_FILE_CONFLICT') && staleConflict53.content[0].text.includes('[STALE_LANE_LEASE'), `Conflict vs >30m idle sibling must emit [STALE_LANE_LEASE]: ${staleConflict53.content[0].text}`);
+
+    const relB53 = srv53.handleToolCall('planning_archive', { action: 'release_lane', lane: 'lane-b-feature-bbbb', workspace_path: wsSvn53 });
+    assert.ok(!relB53.isError && relB53.content[0].text.includes('LANE_RELEASED') && relB53.content[0].text.includes('active_lanes=1/12'), `release_lane must free only target lane: ${relB53.content[0].text}`);
+
+    // Re-open Lane C on fileB.js so active sibling exists for xplan PASS assertion
+    const cplanC53 = srv53.handleToolCall('planning_cplan', {
+      workspace_path: wsSvn53,
+      conversation_id: convC53,
+      feature: 'Lane C Active Sibling',
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Edit fileB', verify: 'node --check src/fileB.js' }],
+      ir_ops: [{ step: 1, seq: '1.1', verb: 'EDIT', file: 'src/fileB.js', locator: 'const bVal = 2;', lines: 'L1-2', spec: 'Edit fileB' }],
+      bypass_model_gate: true
+    });
+    assert.ok(!cplanC53.isError && cplanC53.content[0].text.includes('[LANE: lane-c-active-sibling-cccc |'), `Lane C must acquire fileB.js cleanly after release_lane: ${cplanC53.content[0].text}`);
+    trackedLanes53.push('lane-c-active-sibling-cccc');
+
+    const doneA53S2 = srv53.handleToolCall('planning_step_complete', {
+      workspace_path: wsSvn53,
+      conversation_id: convA53,
+      step_number: 2,
+      step_summary: 'Finalized fileA cleanly',
+      auto_verify: true,
+      verify_cmd: 'node --check src/fileA.js',
+      verify_tree_change: false,
+      skip_delta_check: true,
+      bypass_model_gate: true
+    });
+    assert.ok(!doneA53S2.isError, `Lane A Step 2 must complete cleanly: ${doneA53S2.content[0].text}`);
+
+    // 6. mark_xplan_verdict:'PASS' auto-releases finished Lane A slot and emits [SIBLING_LANES_ACTIVE] + file-scoped svn commit
+    const xplanPassA53 = srv53.handleToolCall('planning_get_status', {
+      workspace_path: wsSvn53,
+      conversation_id: convA53,
+      mark_xplan_verdict: 'PASS',
+      bypass_model_gate: true
+    });
+    assert.ok(!xplanPassA53.isError, `mark_xplan_verdict PASS failed: ${xplanPassA53.content[0].text}`);
+    assert.ok(xplanPassA53.content[0].text.includes('[SIBLING_LANES_ACTIVE:'), `xplan PASS with active sibling must emit [SIBLING_LANES_ACTIVE:]: ${xplanPassA53.content[0].text}`);
+    assert.ok(xplanPassA53.content[0].text.includes('svn commit src/fileA.js') && !xplanPassA53.content[0].text.includes('src/fileB.js'), `xplan PASS commit hint must scope strictly to src/fileA.js: ${xplanPassA53.content[0].text}`);
+    const lanesAfterPass53 = pgDb53.listWorkspaceLanesInSqlite(wsSvn53, { dbPath: tmpDb53, status: 'ACTIVE' });
+    assert.strictEqual(lanesAfterPass53.activeCount, 1, `Only Lane C must remain active after Lane A xplan PASS (got ${JSON.stringify(lanesAfterPass53.lanes)})`);
+    assert.strictEqual(lanesAfterPass53.lanes[0].lane_id, 'lane-c-active-sibling-cccc');
+
+    // 8. Regression: non-refinement planning_cplan and planning_reset_discussion both clear stale state.step_file_baselines
+    const relC53 = srv53.handleToolCall('planning_archive', { action: 'release_lane', lane: 'lane-c-active-sibling-cccc', workspace_path: wsSvn53 });
+    assert.ok(!relC53.isError, `Release Lane C failed before baseline reset check: ${relC53.content[0].text}`);
+
+    const convR53 = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const cplanBroad53 = srv53.handleToolCall('planning_cplan', {
+      workspace_path: wsSvn53,
+      conversation_id: convR53,
+      feature: 'Broad Baseline Plan',
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Edit fileA and fileB', verify: 'node --check src/fileA.js' }],
+      ir_ops: [
+        { step: 1, seq: '1.1', verb: 'EDIT', file: 'src/fileA.js', locator: 'const aVal', lines: 'L1-2', spec: 'Edit fileA' },
+        { step: 1, seq: '1.2', verb: 'EDIT', file: 'src/fileB.js', locator: 'const bVal', lines: 'L1-2', spec: 'Edit fileB' }
+      ],
+      bypass_model_gate: true
+    });
+    assert.ok(!cplanBroad53.isError, `Broad Baseline Plan cplan failed: ${cplanBroad53.content[0].text}`);
+    const approveBroad53 = srv53.handleToolCall('planning_approve_execution', {
+      workspace_path: wsSvn53,
+      conversation_id: convR53,
+      developer_confirmation: 'sprint',
+      apply_compiled_patches: false,
+      bypass_model_gate: true
+    });
+    assert.ok(!approveBroad53.isError, `Broad Baseline Plan approve failed: ${approveBroad53.content[0].text}`);
+
+    const cplanNarrow53 = srv53.handleToolCall('planning_cplan', {
+      workspace_path: wsSvn53,
+      conversation_id: convR53,
+      feature: 'Narrow FileA Remediation',
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Edit fileA only', verify: 'node --check src/fileA.js' }],
+      ir_ops: [{ step: 1, seq: '1.1', verb: 'EDIT', file: 'src/fileA.js', locator: 'const aVal', lines: 'L1-2', spec: 'Edit fileA only' }],
+      bypass_model_gate: true
+    });
+    assert.ok(!cplanNarrow53.isError, `Narrow FileA cplan failed: ${cplanNarrow53.content[0].text}`);
+
+    fs.writeFileSync(fileB53, 'const bVal = 3;\nmodule.exports = { bVal };\n', 'utf8');
+    const approveNarrow53 = srv53.handleToolCall('planning_approve_execution', {
+      workspace_path: wsSvn53,
+      conversation_id: convR53,
+      developer_confirmation: 'sprint',
+      apply_compiled_patches: false,
+      bypass_model_gate: true
+    });
+    assert.ok(!approveNarrow53.isError && approveNarrow53.content[0].text.includes('EXECUTION GATE UNLOCKED'), `Narrow cplan approve must not trip on stale step_file_baselines: ${approveNarrow53.content[0].text}`);
+
+    const resetR53 = srv53.handleToolCall('planning_reset_discussion', {
+      workspace_path: wsSvn53,
+      conversation_id: convR53
+    });
+    assert.ok(!resetR53.isError, `planning_reset_discussion failed: ${resetR53.content[0].text}`);
+    const stateAfterReset53 = pgState53.getWorkspaceEntry({ workspace_path: wsSvn53, conversation_id: convR53 }).state;
+    assert.deepStrictEqual(stateAfterReset53.step_file_baselines, {}, 'planning_reset_discussion must reset step_file_baselines to {}');
+
+    const cplanFileBOnly53 = srv53.handleToolCall('planning_cplan', {
+      workspace_path: wsSvn53,
+      conversation_id: convR53,
+      feature: 'Narrow FileB Remediation',
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Edit fileB only', verify: 'node --check src/fileB.js' }],
+      ir_ops: [{ step: 1, seq: '1.1', verb: 'EDIT', file: 'src/fileB.js', locator: 'const bVal', lines: 'L1-2', spec: 'Edit fileB only' }],
+      bypass_model_gate: true
+    });
+    assert.ok(!cplanFileBOnly53.isError, `Narrow FileB cplan failed: ${cplanFileBOnly53.content[0].text}`);
+
+    fs.writeFileSync(fileA53, 'const aVal = 3;\nmodule.exports = { aVal };\n', 'utf8');
+    const approveFileBOnly53 = srv53.handleToolCall('planning_approve_execution', {
+      workspace_path: wsSvn53,
+      conversation_id: convR53,
+      developer_confirmation: 'sprint',
+      apply_compiled_patches: false,
+      bypass_model_gate: true
+    });
+    assert.ok(!approveFileBOnly53.isError && approveFileBOnly53.content[0].text.includes('EXECUTION GATE UNLOCKED'), `Post-reset narrow cplan approve must not trip on stale step_file_baselines: ${approveFileBOnly53.content[0].text}`);
+
+    // 9. Regression (RFC-003): After xplan PASS / release_lane leaves 0 active lanes, planning_get_status must emit consistent 0/12 counts
+    fs.writeFileSync(fileB53, 'const bVal = 4;\nmodule.exports = { bVal };\n', 'utf8');
+    const doneR53 = srv53.handleToolCall('planning_step_complete', {
+      workspace_path: wsSvn53,
+      conversation_id: convR53,
+      step_number: 1,
+      step_summary: 'Updated fileB cleanly for zero-lane status parity check',
+      auto_verify: true,
+      verify_cmd: 'node --check src/fileB.js',
+      verify_tree_change: true,
+      bypass_model_gate: true
+    });
+    assert.ok(!doneR53.isError, `convR53 step_complete failed: ${doneR53.content[0].text}`);
+
+    const xplanPassR53 = srv53.handleToolCall('planning_get_status', {
+      workspace_path: wsSvn53,
+      conversation_id: convR53,
+      mark_xplan_verdict: 'PASS',
+      bypass_model_gate: true
+    });
+    assert.ok(!xplanPassR53.isError, `convR53 mark_xplan_verdict PASS failed: ${xplanPassR53.content[0].text}`);
+    assert.ok(xplanPassR53.content[0].text.includes('[LANE: default | ACTIVE_LANES: 0/12]'), `xplan PASS with 0 remaining active lanes must report ACTIVE_LANES: 0/12, got: ${xplanPassR53.content[0].text}`);
+    assert.ok(xplanPassR53.content[0].text.includes('(0/12 active)'), `xplan PASS with 0 remaining active lanes must report (0/12 active), got: ${xplanPassR53.content[0].text}`);
+    assert.strictEqual(xplanPassR53.content[0].text.includes('ACTIVE_LANES: 1/12'), false, `xplan PASS must not emit contradictory ACTIVE_LANES: 1/12, got: ${xplanPassR53.content[0].text}`);
+
+    const postPassStatusR53 = srv53.handleToolCall('planning_get_status', {
+      workspace_path: wsSvn53,
+      conversation_id: convR53
+    });
+    assert.ok(!postPassStatusR53.isError, `Post-PASS planning_get_status failed: ${postPassStatusR53.content[0].text}`);
+    assert.ok(postPassStatusR53.content[0].text.includes('[LANE: default | ACTIVE_LANES: 0/12]'), `Post-PASS status must report ACTIVE_LANES: 0/12, got: ${postPassStatusR53.content[0].text}`);
+    assert.ok(postPassStatusR53.content[0].text.includes('(0/12 active)'), `Post-PASS status must report (0/12 active), got: ${postPassStatusR53.content[0].text}`);
+
+    const relDefaultR53 = srv53.handleToolCall('planning_archive', { action: 'release_lane', lane: 'default', workspace_path: wsSvn53 });
+    assert.ok(!relDefaultR53.isError && relDefaultR53.content[0].text.includes('active_lanes=0/12'), `release_lane default must report active_lanes=0/12: ${relDefaultR53.content[0].text}`);
+    const idleStatus53 = srv53.handleToolCall('planning_get_status', { workspace_path: wsSvn53 });
+    assert.ok(!idleStatus53.isError, `Idle planning_get_status failed: ${idleStatus53.content[0].text}`);
+    assert.ok(idleStatus53.content[0].text.includes('[LANE: default | ACTIVE_LANES: 0/12]'), `Idle status with 0 active lanes must report ACTIVE_LANES: 0/12, got: ${idleStatus53.content[0].text}`);
+    assert.ok(idleStatus53.content[0].text.includes('(0/12 active)'), `Idle status with 0 active lanes must report (0/12 active), got: ${idleStatus53.content[0].text}`);
+
+    const g53Elapsed = Date.now() - g53Start;
+    results.push({ name: g53Name, status: 'PASSED', elapsed: g53Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${g53Name}... PASSED [OK] (${g53Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const g53Elapsed = Date.now() - g53Start;
+    results.push({ name: g53Name, status: 'FAILED', elapsed: g53Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${g53Name}... FAILED [ERR] (${g53Elapsed}ms): ${err.message}`);
+  } finally {
+    try { pgDb53.closeAllPlansDbs(); } catch (cErr53) { void cErr53; }
+    if (prevPlansDb53 === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+    else process.env.PLANNING_GUARD_PLANS_DB = prevPlansDb53;
+    if (prevSqliteOnly53 === undefined) delete process.env.PLANNING_GUARD_SQLITE_ONLY;
+    else process.env.PLANNING_GUARD_SQLITE_ONLY = prevSqliteOnly53;
+    for (const wDir of [wsMulti53, wsSvn53]) {
+      try { pgState53.invalidateTreeHashCache(wDir); } catch (invErr53) { void invErr53; }
+      for (const lId of trackedLanes53) {
+        try { srv53.clearWorkspaceBackups(wDir, lId); } catch (bkErr53) { void bkErr53; }
+        try {
+          const sf = pgState53.resolveWorkspaceStateFile({ workspace_path: wDir, lane: lId }).filePath;
+          pgState53.workspaceCache.delete(sf);
+          if (fs.existsSync(sf)) fs.unlinkSync(sf);
+        } catch (sfErr53) { void sfErr53; }
+        try {
+          const mf = pgState53.getSprintManifestPath(wDir, lId);
+          if (mf && fs.existsSync(mf)) fs.unlinkSync(mf);
+        } catch (mfErr53) { void mfErr53; }
+        try {
+          const rd = pgState53.getWorkspaceRunnerDir(wDir, lId);
+          if (rd && fs.existsSync(rd)) fs.rmSync(rd, { recursive: true, force: true });
+        } catch (rdErr53) { void rdErr53; }
+      }
+    }
+    try { if (fs.existsSync(tmpBase53)) fs.rmSync(tmpBase53, { recursive: true, force: true }); } catch (rmErr53) { void rmErr53; }
+  }
+  }
+
+  // Gate 54: Fleet Live Interop Audit Remediation (DEF-1..DEF-3)
+  if (shouldRunGate('1.54')) {
+  total++;
+  const g54Start = Date.now();
+  const g54Name = '1.54 DEF-1..DEF-3 Regressions: Failed auto_ccplan Lock, Out-Of-Order Step Bypass Block & Named Lane Reset Release';
+  const os54 = require('node:os');
+  const srv54 = require(SERVER_PATH);
+  const pgState54 = require(path.join(__dirname, 'pg_state.js'));
+  const pgDb54 = require(path.join(__dirname, 'pg_db.js'));
+  const tmpBase54 = fs.mkdtempSync(path.join(os54.tmpdir(), 'pg_g54_'));
+  const tmpDb54 = path.join(tmpBase54, 'plans54.db');
+  const wsDef1_54 = path.join(tmpBase54, 'ws_def1');
+  const wsDef2_54 = path.join(tmpBase54, 'ws_def2');
+  const wsDef3_54 = path.join(tmpBase54, 'ws_def3');
+  const prevPlansDb54 = process.env.PLANNING_GUARD_PLANS_DB;
+  const prevSqliteOnly54 = process.env.PLANNING_GUARD_SQLITE_ONLY;
+  const trackedLanes54 = ['default'];
+  process.env.PLANNING_GUARD_PLANS_DB = tmpDb54;
+  process.env.PLANNING_GUARD_SQLITE_ONLY = '1';
+  try {
+    // 1. DEF-1: auto_ccplan failure blocks planning_approve_execution until remediated & promoted
+    fs.mkdirSync(path.join(wsDef1_54, 'src'), { recursive: true });
+    const fDef1 = path.join(wsDef1_54, 'src', 'a.js');
+    fs.writeFileSync(fDef1, 'const a = 1;\nmodule.exports = { a };\n', 'utf8');
+    const planDef1 = path.join(tmpBase54, 'plan_def1.md');
+    const cleanDef1Lines = [
+      '[ANIR_PLAN | VER: 4.2 | PROFILE: HYDROGEN | GROUNDING: VERIFIED]',
+      '[BLIND_SPOTS: BS_01: Keep export intact]',
+      '[STEP_1 | MODEL: HYDROGEN_HIGH | TITLE: Update a]',
+      '[OP_1.1: EDIT src/a.js #L1-L2 | ANCHOR: "const a = 1;" | SPEC: Bump a to 2]',
+      '[VERIFY_1: node --check src/a.js]'
+    ];
+    fs.writeFileSync(planDef1, '\uFEFF' + cleanDef1Lines.join('\n').replace('Bump a to 2', 'Bump a \u2014 to 2') + '\n', 'utf8');
+    const cplanFail54 = srv54.handleToolCall('planning_cplan', {
+      workspace_path: wsDef1_54,
+      feature: 'DEF1 Failed AutoCcplan Gate',
+      plan_path: planDef1,
+      auto_ccplan: true,
+      bypass_model_gate: true
+    });
+    assert.ok(!cplanFail54.isError && cplanFail54.content[0].text.includes('FAILED deterministic verification'), `Expected failed auto_ccplan banner: ${cplanFail54.content[0].text}`);
+
+    const approveBlocked54 = srv54.handleToolCall('planning_approve_execution', {
+      workspace_path: wsDef1_54,
+      developer_confirmation: 'sprint',
+      apply_compiled_patches: false,
+      bypass_model_gate: true
+    });
+    assert.ok(approveBlocked54.isError && approveBlocked54.content[0].text.includes('BLOCKED_BY_FAILED_CCPLAN'), `Failed auto_ccplan must block planning_approve_execution: ${approveBlocked54.content[0].text}`);
+
+    fs.writeFileSync(planDef1, cleanDef1Lines.join('\n') + '\n', 'utf8');
+    const cplanPass54 = srv54.handleToolCall('planning_cplan', {
+      workspace_path: wsDef1_54,
+      feature: 'DEF1 Failed AutoCcplan Gate',
+      plan_path: planDef1,
+      auto_ccplan: true,
+      bypass_model_gate: true
+    });
+    assert.ok(!cplanPass54.isError && cplanPass54.content[0].text.includes('CCPLAN_PASSED'), `Remediated blueprint must promote to CCPLAN_PASSED: ${cplanPass54.content[0].text}`);
+    const approveOk54 = srv54.handleToolCall('planning_approve_execution', {
+      workspace_path: wsDef1_54,
+      developer_confirmation: 'sprint',
+      apply_compiled_patches: false,
+      bypass_model_gate: true
+    });
+    assert.ok(!approveOk54.isError && approveOk54.content[0].text.includes('EXECUTION GATE UNLOCKED'), `Promoted blueprint must unlock cleanly: ${approveOk54.content[0].text}`);
+
+    // 2. DEF-2: Under go 1 on 2-step plan, step 2 before step 1 is blocked without bypassing Ghost Edit Gate
+    fs.mkdirSync(path.join(wsDef2_54, 'src'), { recursive: true });
+    const fDef2A = path.join(wsDef2_54, 'src', 's1.js');
+    const fDef2B = path.join(wsDef2_54, 'src', 's2.js');
+    fs.writeFileSync(fDef2A, 'const s1 = 1;\nmodule.exports = { s1 };\n', 'utf8');
+    fs.writeFileSync(fDef2B, 'const s2 = 1;\nmodule.exports = { s2 };\n', 'utf8');
+    const cplanDef2 = srv54.handleToolCall('planning_cplan', {
+      workspace_path: wsDef2_54,
+      feature: 'DEF2 Out Of Order Guard',
+      steps: [
+        { step: 1, model: 'HYDROGEN_HIGH', title: 'Edit s1', verify: 'node --check src/s1.js' },
+        { step: 2, model: 'HYDROGEN_HIGH', title: 'Edit s2', verify: 'node --check src/s2.js' }
+      ],
+      ir_ops: [
+        { step: 1, seq: '1.1', verb: 'EDIT', file: 'src/s1.js', locator: 'const s1 = 1;', lines: 'L1-2', spec: 'Bump s1' },
+        { step: 2, seq: '2.1', verb: 'EDIT', file: 'src/s2.js', locator: 'const s2 = 1;', lines: 'L1-2', spec: 'Bump s2' }
+      ],
+      bypass_model_gate: true
+    });
+    assert.ok(!cplanDef2.isError && cplanDef2.content[0].text.includes('CCPLAN_PASSED'), `DEF2 cplan failed: ${cplanDef2.content[0].text}`);
+    const go1Def2 = srv54.handleToolCall('planning_approve_execution', {
+      workspace_path: wsDef2_54,
+      developer_confirmation: 'go 1',
+      apply_compiled_patches: false,
+      bypass_model_gate: true
+    });
+    assert.ok(!go1Def2.isError, `DEF2 go 1 failed: ${go1Def2.content[0].text}`);
+
+    const skipStep2 = srv54.handleToolCall('planning_step_complete', {
+      workspace_path: wsDef2_54,
+      step_number: 2,
+      step_summary: 'Attempted step 2 skip',
+      auto_verify: true,
+      verify_tree_change: false,
+      bypass_model_gate: true
+    });
+    assert.ok(skipStep2.isError && skipStep2.content[0].text.includes('BLOCKED_BY_STEP_OUT_OF_ORDER'), `Out-of-order Step 2 must return BLOCKED_BY_STEP_OUT_OF_ORDER: ${skipStep2.content[0].text}`);
+
+    const ghostS1 = srv54.handleToolCall('planning_step_complete', {
+      workspace_path: wsDef2_54,
+      step_number: 1,
+      step_summary: 'Ghost step 1 check',
+      auto_verify: true,
+      verify_tree_change: false,
+      bypass_model_gate: true
+    });
+    assert.ok(ghostS1.isError && ghostS1.content[0].text.includes('BLOCKED_BY_GHOST_EDIT_GATE'), `Step 1 Ghost Edit Gate must remain intact after blocked Step 2 skip: ${ghostS1.content[0].text}`);
+
+    fs.writeFileSync(fDef2A, 'const s1 = 2;\nmodule.exports = { s1 };\n', 'utf8');
+    const doneS1 = srv54.handleToolCall('planning_step_complete', {
+      workspace_path: wsDef2_54,
+      step_number: 1,
+      step_summary: 'Completed step 1 cleanly',
+      auto_verify: true,
+      verify_tree_change: false,
+      bypass_model_gate: true
+    });
+    assert.ok(!doneS1.isError, `Step 1 completion failed: ${doneS1.content[0].text}`);
+
+    const reUnlockDef2 = srv54.handleToolCall('planning_approve_execution', {
+      workspace_path: wsDef2_54,
+      developer_confirmation: 'go',
+      apply_compiled_patches: false,
+      bypass_model_gate: true
+    });
+    assert.ok(!reUnlockDef2.isError, `DEF2 re-unlock for Step 1 idempotent check failed: ${reUnlockDef2.content[0].text}`);
+
+    const dupS1 = srv54.handleToolCall('planning_step_complete', {
+      workspace_path: wsDef2_54,
+      step_number: 1,
+      step_summary: 'Idempotent step 1 update',
+      auto_verify: true,
+      verify_tree_change: false,
+      bypass_model_gate: true
+    });
+    assert.ok(!dupS1.isError && dupS1.content[0].text.includes('IDEMPOTENT UPDATE'), `Idempotent Step 1 update must keep working: ${dupS1.content[0].text}`);
+
+    // 3. DEF-3: planning_reset_discussion on named lane sets workspace_lanes.status=RELEASED & decrements ACTIVE_LANES
+    fs.mkdirSync(path.join(wsDef3_54, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(wsDef3_54, 'src', 'l1.js'), 'const l1 = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(wsDef3_54, 'src', 'l2.js'), 'const l2 = 1;\n', 'utf8');
+    const convDef3A = '12121212-1212-4121-8121-121212121212';
+    const convDef3B = '34343434-3434-4343-8343-343434343434';
+    const cDef3A = srv54.handleToolCall('planning_cplan', {
+      workspace_path: wsDef3_54,
+      conversation_id: convDef3A,
+      feature: 'Lane Base Alpha',
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Edit l1', verify: 'node --check src/l1.js' }],
+      ir_ops: [{ step: 1, seq: '1.1', verb: 'EDIT', file: 'src/l1.js', locator: 'const l1 = 1;', lines: 'L1-1', spec: 'Update l1' }],
+      bypass_model_gate: true
+    });
+    assert.ok(!cDef3A.isError && cDef3A.content[0].text.includes('[LANE: default | ACTIVE_LANES: 1/12]'), `First chat must acquire default lane: ${cDef3A.content[0].text}`);
+
+    const cDef3B = srv54.handleToolCall('planning_cplan', {
+      workspace_path: wsDef3_54,
+      conversation_id: convDef3B,
+      feature: 'Named Lane Beta',
+      steps: [{ step: 1, model: 'HYDROGEN_HIGH', title: 'Edit l2', verify: 'node --check src/l2.js' }],
+      ir_ops: [{ step: 1, seq: '1.1', verb: 'EDIT', file: 'src/l2.js', locator: 'const l2 = 1;', lines: 'L1-1', spec: 'Update l2' }],
+      bypass_model_gate: true
+    });
+    assert.ok(!cDef3B.isError && cDef3B.content[0].text.includes('[LANE: named-lane-beta-3434 | ACTIVE_LANES: 2/12]'), `Second chat must acquire named-lane-beta-3434: ${cDef3B.content[0].text}`);
+    trackedLanes54.push('named-lane-beta-3434');
+
+    const resetDef3B = srv54.handleToolCall('planning_reset_discussion', {
+      workspace_path: wsDef3_54,
+      lane: 'named-lane-beta-3434'
+    });
+    assert.ok(!resetDef3B.isError && resetDef3B.content[0].text.includes('STAGE_1_DISCUSSION'), `planning_reset_discussion failed: ${resetDef3B.content[0].text}`);
+
+    const lanesDb54 = pgDb54.openPlansDb({ dbPath: tmpDb54, readonly: true });
+    const wsHash54 = pgState54.computeWorkspaceHash(wsDef3_54);
+    const betaRow54 = lanesDb54.prepare('SELECT status FROM workspace_lanes WHERE workspace_hash = ? AND lane_id = ?').get(wsHash54, 'named-lane-beta-3434');
+    pgDb54.closePlansDb(lanesDb54);
+    assert.strictEqual(betaRow54 && betaRow54.status, 'RELEASED', `workspace_lanes.status must be RELEASED after planning_reset_discussion (got: ${JSON.stringify(betaRow54)})`);
+
+    const statusDef3A = srv54.handleToolCall('planning_get_status', {
+      workspace_path: wsDef3_54,
+      conversation_id: convDef3A
+    });
+    assert.ok(!statusDef3A.isError && statusDef3A.content[0].text.includes('[LANE: default | ACTIVE_LANES: 1/12]'), `ACTIVE_LANES must decrement to 1/12 after named lane reset: ${statusDef3A.content[0].text}`);
+
+    const g54Elapsed = Date.now() - g54Start;
+    results.push({ name: g54Name, status: 'PASSED', elapsed: g54Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${g54Name}... PASSED [OK] (${g54Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const g54Elapsed = Date.now() - g54Start;
+    results.push({ name: g54Name, status: 'FAILED', elapsed: g54Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${g54Name}... FAILED [ERR] (${g54Elapsed}ms): ${err.message}`);
+  } finally {
+    try { pgDb54.closeAllPlansDbs(); } catch (cErr54) { void cErr54; }
+    if (prevPlansDb54 === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+    else process.env.PLANNING_GUARD_PLANS_DB = prevPlansDb54;
+    if (prevSqliteOnly54 === undefined) delete process.env.PLANNING_GUARD_SQLITE_ONLY;
+    else process.env.PLANNING_GUARD_SQLITE_ONLY = prevSqliteOnly54;
+    for (const wDir of [wsDef1_54, wsDef2_54, wsDef3_54]) {
+      try { pgState54.invalidateTreeHashCache(wDir); } catch (invErr54) { void invErr54; }
+      for (const lId of trackedLanes54) {
+        try { srv54.clearWorkspaceBackups(wDir, lId); } catch (bkErr54) { void bkErr54; }
+        try {
+          const sf = pgState54.resolveWorkspaceStateFile({ workspace_path: wDir, lane: lId }).filePath;
+          pgState54.workspaceCache.delete(sf);
+          if (fs.existsSync(sf)) fs.unlinkSync(sf);
+        } catch (sfErr54) { void sfErr54; }
+        try {
+          const mf = pgState54.getSprintManifestPath(wDir, lId);
+          if (mf && fs.existsSync(mf)) fs.unlinkSync(mf);
+        } catch (mfErr54) { void mfErr54; }
+        try {
+          const rd = pgState54.getWorkspaceRunnerDir(wDir, lId);
+          if (rd && fs.existsSync(rd)) fs.rmSync(rd, { recursive: true, force: true });
+        } catch (rdErr54) { void rdErr54; }
+      }
+    }
+    try { if (fs.existsSync(tmpBase54)) fs.rmSync(tmpBase54, { recursive: true, force: true }); } catch (rmErr54) { void rmErr54; }
   }
   }
 

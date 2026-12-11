@@ -5913,13 +5913,24 @@ function filterRulesByContext(familyId, options = {}) {
 }
 
 function generateCompactDigest(familyId, options = {}) {
-  let fid = familyId;
+  let fid = familyId || null;
   if (!fid && options.workspacePath) {
     const res = resolveFamily(options.workspacePath);
-    fid = (res && res.familyId) ? res.familyId : 'enterprise-core';
+    fid = (res && res.familyId) ? res.familyId : null;
   } else if (!fid) {
     const res = resolveFamily(process.cwd());
-    fid = (res && res.familyId) ? res.familyId : 'agentic-platform';
+    fid = (res && res.familyId) ? res.familyId : null;
+  }
+
+  const registry = loadRegistry();
+  if (!fid || !registry.families || !registry.families[fid]) {
+    return {
+      familyId: null,
+      totalRules: 0,
+      digestLines: 0,
+      estimatedTokens: 0,
+      digest: ''
+    };
   }
 
   const rules = filterRulesByContext(fid, { ...options, includeGlobal: options.includeGlobal === true });

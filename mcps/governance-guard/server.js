@@ -452,8 +452,8 @@ function handleInspectWorkspace(args) {
     const anir = `[GOV|WS:${wsState}|FAM:${resolved ? resolved.familyId : 'NONE'}|LINK:${linkCode}|M:${modelTier}${modelAudit.compliant ? '' : '|BLOCK:RETIRED_MODEL'}${staleCheck.stale ? '|STALE_MCP' : ''}]`;
 
     let compactDigest = null;
-    if (args.compact_digest) {
-      compactDigest = engine.generateCompactDigest(resolved ? resolved.familyId : null, {
+    if (args.compact_digest && isRegistered && !isUnmanaged && resolved && resolved.familyId) {
+      compactDigest = engine.generateCompactDigest(resolved.familyId, {
         workspacePath: ws,
         maxTokens: args.max_tokens || 800
       });
@@ -486,7 +486,7 @@ function handleInspectWorkspace(args) {
     if (linkIntegrity && !linkIntegrity.isLinked) {
       payload.linkIntegrity = linkIntegrity;
     }
-    if (compactDigest) {
+    if (args.compact_digest) {
       payload.compactDigest = compactDigest;
     }
     if (args.verbose === true) {

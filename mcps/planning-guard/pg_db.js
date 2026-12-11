@@ -10,7 +10,9 @@ const crypto = require('node:crypto');
 const zlib = require('node:zlib');
 const pgState = require('./pg_state');
 
-const PLANS_DB_SCHEMA_VERSION = 5;
+const PLANS_DB_SCHEMA_VERSION = 6;
+const MAX_ACTIVE_LANES_PER_WORKSPACE = 12;
+const STALE_LANE_IDLE_MS = 30 * 60 * 1000;
 const AUDIT_CHAIN_GENESIS_HASH = '0'.repeat(64);
 const openConnPool = new Map();
 const pooledDbSet = new WeakSet();
@@ -70,8 +72,54 @@ function computeWorkspaceHash(workspaceRoot) {
   return crypto.createHash('sha256').update(norm).digest('hex').slice(0, 16);
 }
 
-function computeProgramId(workspaceRoot) {
-  return `PRG-${computeWorkspaceHash(workspaceRoot)}`;
+function normalizeLaneId(raw) {
+  if (raw === null || raw === undefined) return 'default';
+  const cleaned = String(raw)
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '')
+    .slice(0, 64)
+    .replace(/^[-_]+|[-_]+$/g, '');
+  return cleaned || 'default';
+}
+
+function deriveReadableLaneId(feature, convId) {
+  const slug = sanitiseAscii(feature || 'lane')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 36)
+    .replace(/-+$/g, '') || 'lane';
+  const rawConv = String(convId || '').trim().toLowerCase();
+  const alnum = rawConv.replace(/[^a-z0-9]/g, '');
+  let conv4 = '';
+  if (!alnum) {
+    conv4 = crypto.randomBytes(2).toString('hex');
+  } else if (/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(rawConv)) {
+    conv4 = alnum.slice(0, 4);
+  } else {
+    conv4 = alnum.slice(-4);
+  }
+  return normalizeLaneId(`${slug}-${conv4}`);
+}
+
+function resolveLaneOpt(opts, fallbackObj) {
+  const o = (opts && typeof opts === 'object') ? opts : {};
+  const f = (fallbackObj && typeof fallbackObj === 'object') ? fallbackObj : {};
+  const raw = o.laneId || o.lane_id || o.lane || o.channel_name || f.laneId || f.lane_id || f.lane || f.channel_name || '';
+  return normalizeLaneId(raw);
+}
+
+function computeLanePartitionKey(workspaceRoot, laneId) {
+  const wsHash = computeWorkspaceHash(workspaceRoot);
+  const safeLane = normalizeLaneId(laneId);
+  return safeLane === 'default' ? wsHash : `${wsHash}--${safeLane}`;
+}
+
+function computeProgramId(workspaceRoot, laneId) {
+  return `PRG-${computeLanePartitionKey(workspaceRoot, laneId)}`;
 }
 
 function sanitiseAscii(str) {
@@ -1190,6 +1238,56 @@ function ensureV5SqliteNativePlanningTables(db) {
   }
 }
 
+function hasV6MultiChatLanes(db) {
+  try {
+    const wl = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'workspace_lanes'").get();
+    const cl = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'conversation_lanes'").get();
+    if (!wl || !cl) return false;
+    if (!/\bSTRICT\b/i.test(String(wl.sql || '')) || !/\bSTRICT\b/i.test(String(cl.sql || ''))) return false;
+    const idx = db.prepare(
+      "SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'index' AND name IN ('idx_workspace_lanes_ws_status', 'idx_conversation_lanes_ws')"
+    ).get();
+    return Boolean(idx && Number(idx.cnt) >= 2);
+  } catch (_) {
+    return false;
+  }
+}
+
+function ensureV6MultiChatLanes(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS workspace_lanes (
+      workspace_hash TEXT NOT NULL,
+      lane_id TEXT NOT NULL,
+      partition_key TEXT NOT NULL UNIQUE,
+      workspace_root TEXT NOT NULL,
+      feature TEXT,
+      stage TEXT NOT NULL DEFAULT 'STAGE_1_DISCUSSION',
+      workflow_phase TEXT NOT NULL DEFAULT 'DISCUSSION',
+      owner_conversation_id TEXT,
+      origin_conversation_id TEXT,
+      plan_path TEXT,
+      leased_files_json TEXT,
+      status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'RELEASED', 'ARCHIVED')),
+      last_activity_at TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (workspace_hash, lane_id)
+    ) STRICT;
+
+    CREATE TABLE IF NOT EXISTS conversation_lanes (
+      conversation_id TEXT PRIMARY KEY,
+      workspace_hash TEXT NOT NULL,
+      lane_id TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    ) STRICT;
+
+    CREATE INDEX IF NOT EXISTS idx_workspace_lanes_ws_status
+      ON workspace_lanes(workspace_hash, status);
+    CREATE INDEX IF NOT EXISTS idx_conversation_lanes_ws
+      ON conversation_lanes(workspace_hash, lane_id);
+  `);
+}
+
 function ensureSchema(db) {
   db.exec('PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;');
   const verRow = db.prepare('PRAGMA user_version').get();
@@ -1203,6 +1301,7 @@ function ensureSchema(db) {
     ensureV5EngineTurboAndMigrations(db);
     ensureV5AuditChain(db);
     ensureV5SqliteNativePlanningTables(db);
+    ensureV6MultiChatLanes(db);
     ensureWaveScopedSnapshotsAndTriggers(db);
     return;
   }
@@ -1415,6 +1514,7 @@ function ensureSchema(db) {
   ensureV5EngineTurboAndMigrations(db);
   ensureV5AuditChain(db);
   ensureV5SqliteNativePlanningTables(db);
+  ensureV6MultiChatLanes(db);
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_step_deps_dep ON step_deps(depends_on_step_id);
     CREATE INDEX IF NOT EXISTS idx_defect_history_ws ON defect_history(workspace_hash, status);
@@ -1538,6 +1638,7 @@ function isPlansDbCurrent(db) {
     hasReceiptsSyntaxOnlyCheck(db) &&
     hasV5EngineTurbo(db) &&
     hasV5AuditChain(db) &&
+    hasV6MultiChatLanes(db) &&
     verifyKernelTriggersIntact({ db }).intact
   );
 }
@@ -1895,7 +1996,7 @@ function collectCompanionsForStep(opsList = [], stepCmds = []) {
   return out;
 }
 
-function resolveSiblingPlanViewPath(planPath, workspaceRoot, dbPath) {
+function resolveSiblingPlanViewPath(planPath, workspaceRoot, dbPath, laneId) {
   if (planPath && typeof planPath === 'string' && planPath !== 'None') {
     const clean = planPath.trim().replace(/^file:\/\/\//i, '');
     if (clean && !/^sqlite:\/\//i.test(clean)) {
@@ -1906,7 +2007,9 @@ function resolveSiblingPlanViewPath(planPath, workspaceRoot, dbPath) {
   }
   const resolvedDbPath = dbPath || (typeof getPlansDbPath === 'function' ? getPlansDbPath() : '');
   if (resolvedDbPath) {
-    return path.join(path.dirname(resolvedDbPath), 'plan_view.md');
+    const safeLane = normalizeLaneId(laneId);
+    const viewName = safeLane === 'default' ? 'plan_view.md' : `plan_view--${safeLane}.md`;
+    return path.join(path.dirname(resolvedDbPath), viewName);
   }
   return '';
 }
@@ -1914,7 +2017,9 @@ function resolveSiblingPlanViewPath(planPath, workspaceRoot, dbPath) {
 function upsertProgramStub(db, workspaceRoot, overrides = {}) {
   const nowIso = new Date().toISOString();
   const wsNorm = normaliseWorkspaceRoot(workspaceRoot);
-  const wsHash = computeWorkspaceHash(workspaceRoot);
+  const laneId = resolveLaneOpt(overrides);
+  const baseWsHash = computeWorkspaceHash(workspaceRoot);
+  const wsHash = computeLanePartitionKey(workspaceRoot, laneId);
   const programId = `PRG-${wsHash}`;
   const existing = db.prepare('SELECT * FROM programs WHERE program_id = ?').get(programId);
   const feature = sanitiseAscii(overrides.feature || (existing && existing.feature) || 'Active Program');
@@ -1952,7 +2057,7 @@ function upsertProgramStub(db, workspaceRoot, overrides = {}) {
     programId, wsHash, wsNorm, feature, planPath, planViewPath,
     planNonce, planVersion, profile, treeHash, phase, activeWave, createdAt, nowIso
   );
-  return { programId, wsHash, wsNorm, nowIso };
+  return { programId, wsHash, baseWsHash, laneId, wsNorm, nowIso };
 }
 
 function upsertDefectHistoryEntry(db, wsHash, rec, nowIso) {
@@ -2015,8 +2120,10 @@ function syncDefectsToSqlite(workspaceRoot, defectsList = [], opts = {}) {
   if (!db) return { ok: false, available: false, synced: 0, openCount: 0 };
 
   try {
-    const { programId, wsHash, wsNorm, nowIso } = upsertProgramStub(db, workspaceRoot, {
-      feature: opts.feature
+    const laneId = resolveLaneOpt(opts);
+    const { programId, wsHash, baseWsHash, wsNorm, nowIso } = upsertProgramStub(db, workspaceRoot, {
+      feature: opts.feature,
+      laneId
     });
     const list = Array.isArray(defectsList) ? defectsList : (defectsList ? [defectsList] : []);
     const stmt = db.prepare(`
@@ -2045,7 +2152,7 @@ function syncDefectsToSqlite(workspaceRoot, defectsList = [], opts = {}) {
         `).run(opts.resolution || 'XPLAN_PASS', nowIso, programId);
         const resolvedRows = db.prepare("SELECT * FROM defects WHERE program_id = ? AND status = 'RESOLVED'").all(programId);
         for (const r of resolvedRows) {
-          upsertDefectHistoryEntry(db, wsHash, { ...r, workspace_root: wsNorm }, nowIso);
+          upsertDefectHistoryEntry(db, baseWsHash, { ...r, workspace_root: wsNorm }, nowIso);
         }
       }
       if (opts.resolveId) {
@@ -2056,7 +2163,7 @@ function syncDefectsToSqlite(workspaceRoot, defectsList = [], opts = {}) {
         `).run(opts.resolution || 'RESOLVED', nowIso, resId, wsHash);
         const resRow = db.prepare('SELECT * FROM defects WHERE defect_id = ? AND workspace_hash = ?').get(resId, wsHash);
         if (resRow) {
-          upsertDefectHistoryEntry(db, wsHash, { ...resRow, workspace_root: wsNorm }, nowIso);
+          upsertDefectHistoryEntry(db, baseWsHash, { ...resRow, workspace_root: wsNorm }, nowIso);
         }
       }
       let synced = 0;
@@ -2065,8 +2172,11 @@ function syncDefectsToSqlite(workspaceRoot, defectsList = [], opts = {}) {
         const rawObj = typeof item === 'string' ? { summary: item } : item;
         const summary = sanitiseAscii(rawObj.summary || rawObj.description || rawObj.message || '').trim();
         if (!summary) continue;
+        const hashSeed = laneId === 'default'
+          ? `${wsHash.slice(0, 12)}|${summary}`
+          : `${wsHash}|${summary}`;
         const defectId = rawObj.id || rawObj.defect_id ||
-          ('DEF-' + crypto.createHash('sha256').update(`${wsHash.slice(0, 12)}|${summary}`).digest('hex').slice(0, 8));
+          ('DEF-' + crypto.createHash('sha256').update(hashSeed).digest('hex').slice(0, 8));
         const severity = /^P[012]$/i.test(String(rawObj.severity || '')) ? String(rawObj.severity).toUpperCase() : 'P1';
         const status = String(rawObj.status || 'OPEN').toUpperCase() === 'RESOLVED' ? 'RESOLVED' : 'OPEN';
         const rawWaveVal = rawObj.wave_num !== undefined ? rawObj.wave_num : rawObj.waveNum;
@@ -2084,7 +2194,7 @@ function syncDefectsToSqlite(workspaceRoot, defectsList = [], opts = {}) {
           defectId, programId, wsHash, severity, status, waveNum, stepNum,
           targetFile, summary, source, remOpId, resolution, createdAt, resolvedAt
         );
-        upsertDefectHistoryEntry(db, wsHash, {
+        upsertDefectHistoryEntry(db, baseWsHash, {
           defect_id: defectId,
           workspace_root: wsNorm,
           severity,
@@ -2129,7 +2239,7 @@ function linkDefectToOp(workspaceRoot, defectId, opIdOrCode, opts = {}) {
   const db = opts.db || openPlansDb(opts.dbPath);
   if (!db) return { ok: false, available: false, linked: false };
   try {
-    const programId = computeProgramId(workspaceRoot);
+    const programId = computeProgramId(workspaceRoot, resolveLaneOpt(opts));
     const rawOp = String(opIdOrCode || '').trim();
     const normCode = rawOp.replace(/^OP_/i, '');
     const opRow = db.prepare(
@@ -2152,7 +2262,7 @@ function countOpenDefectsInSqlite(workspaceRoot, opts = {}) {
   const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
   if (!db) return 0;
   try {
-    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const wsHash = computeLanePartitionKey(workspaceRoot, resolveLaneOpt(opts));
     const row = db.prepare("SELECT COUNT(*) AS cnt FROM defects WHERE workspace_hash = ? AND status = 'OPEN'").get(wsHash);
     return row ? Number(row.cnt) : 0;
   } catch (_) {
@@ -2289,7 +2399,8 @@ function syncPlanToSqlite(workspaceRoot, stateOrPlan, opts = {}) {
     const profile = planObj.executor_profile || input.executorProfile || 'hydrogen';
     const parsed = parsePlanMarkdownLightweight(planText, profile);
     const dbPath = getPlansDbPath(opts.dbPath);
-    const viewPath = opts.viewPath || resolveSiblingPlanViewPath(planPath, workspaceRoot, dbPath);
+    const laneId = resolveLaneOpt(opts, stateObj.lane_id ? stateObj : (planObj.lane_id ? planObj : input));
+    const viewPath = opts.viewPath || resolveSiblingPlanViewPath(planPath, workspaceRoot, dbPath, laneId);
     const waveProgram = stateObj.wave_program || input.wave_program || null;
     const activeWaveNum = Number(planObj.wave_num || (waveProgram && waveProgram.active_wave) || input.waveNum || 1) || 1;
     const feature = stateObj.active_feature || input.feature || 'Untitled Blueprint';
@@ -2328,6 +2439,7 @@ function syncPlanToSqlite(workspaceRoot, stateOrPlan, opts = {}) {
 
     const runSync = () => {
       const { programId, wsHash, nowIso } = upsertProgramStub(db, workspaceRoot, {
+        laneId,
         feature,
         plan_path: planPath,
         plan_view_path: viewPath || null,
@@ -2644,7 +2756,7 @@ function syncPlanToSqlite(workspaceRoot, stateOrPlan, opts = {}) {
       }
 
       if (Array.isArray(opts.openDefects) && opts.openDefects.length > 0) {
-        syncDefectsToSqlite(workspaceRoot, opts.openDefects, { db, feature });
+        syncDefectsToSqlite(workspaceRoot, opts.openDefects, { db, feature, laneId });
       }
 
       // Auto-link any OPEN defects matching op target_file, step_num, or defect_id in op spec
@@ -2678,13 +2790,15 @@ function syncPlanToSqlite(workspaceRoot, stateOrPlan, opts = {}) {
       runSync();
     }
 
-    const defectCount = countOpenDefectsInSqlite(workspaceRoot, { db });
+    const defectCount = countOpenDefectsInSqlite(workspaceRoot, { db, laneId });
     return {
       ok: true,
       available: true,
       dbPath,
       viewPath,
-      programId: computeProgramId(workspaceRoot),
+      laneId,
+      partitionKey: computeLanePartitionKey(workspaceRoot, laneId),
+      programId: computeProgramId(workspaceRoot, laneId),
       waveNum: activeWaveNum,
       stepCount,
       opCount,
@@ -2705,7 +2819,8 @@ function renderPlanViewMarkdown(workspaceRoot, opts = {}) {
   const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
   if (!db) return { ok: false, available: false, viewPath: '' };
   try {
-    const programId = computeProgramId(workspaceRoot);
+    const laneId = resolveLaneOpt(opts);
+    const programId = computeProgramId(workspaceRoot, laneId);
     const prog = db.prepare('SELECT * FROM programs WHERE program_id = ?').get(programId);
     if (!prog) return { ok: false, available: true, viewPath: '', reason: 'PROGRAM_NOT_FOUND' };
 
@@ -2799,7 +2914,7 @@ function renderPlanViewMarkdown(workspaceRoot, opts = {}) {
     }
 
     const asciiContent = sanitiseAscii(lines.join('\n'));
-    const viewPath = opts.viewPath || prog.plan_view_path || resolveSiblingPlanViewPath(prog.plan_path, workspaceRoot, getPlansDbPath(opts.dbPath));
+    const viewPath = opts.viewPath || prog.plan_view_path || resolveSiblingPlanViewPath(prog.plan_path, workspaceRoot, getPlansDbPath(opts.dbPath), laneId);
     if (viewPath && opts.writeFile !== false) {
       fs.mkdirSync(path.dirname(viewPath), { recursive: true });
       fs.writeFileSync(viewPath, asciiContent, { encoding: 'utf8' });
@@ -2915,7 +3030,8 @@ function getStepMicroPayload(workspaceRoot, stepNum, opts = {}) {
 
   try {
     if (db) {
-      const programId = computeProgramId(workspaceRoot);
+      const laneId = resolveLaneOpt(opts, opts.state);
+      const programId = computeProgramId(workspaceRoot, laneId);
       const prog = db.prepare('SELECT active_wave, plan_nonce FROM programs WHERE program_id = ?').get(programId);
       const activeWave = prog ? Number(prog.active_wave || 1) : 1;
       const stateWaveRaw = opts.state && opts.state.plan && opts.state.plan.wave_num;
@@ -3126,7 +3242,7 @@ function markStepStatusInSqlite(workspaceRoot, stepNum, status, meta = {}, opts 
   const db = opts.db || openPlansDb(opts.dbPath);
   if (!db) return { ok: false, available: false };
   try {
-    const programId = computeProgramId(workspaceRoot);
+    const programId = computeProgramId(workspaceRoot, resolveLaneOpt(opts, meta));
     const sNum = Math.max(1, parseInt(stepNum, 10) || 1);
     const normStatus = String(status || 'COMPLETED').toUpperCase();
     const nowIso = meta.completed_at || new Date().toISOString();
@@ -3175,7 +3291,7 @@ function markWaveStatusInSqlite(workspaceRoot, waveNum, status, opts = {}) {
   const db = opts.db || openPlansDb(opts.dbPath);
   if (!db) return { ok: false, available: false };
   try {
-    const programId = computeProgramId(workspaceRoot);
+    const programId = computeProgramId(workspaceRoot, resolveLaneOpt(opts));
     const wNum = Math.max(1, parseInt(waveNum, 10) || 1);
     const normStatus = String(status || 'ACTIVE').toUpperCase();
     const nowIso = new Date().toISOString();
@@ -3203,7 +3319,8 @@ function syncWaveProgramToSqlite(workspaceRoot, waveProgram, opts = {}) {
   const validStatuses = new Set(['PENDING', 'ACTIVE', 'REMEDIATING', 'EXECUTED_UNAUDITED', 'XPLAN_PASSED', 'FAILED', 'SKIPPED']);
   const resetWaves = Boolean(opts.resetWaves === true || opts.reset_waves === true || waveProgram.reset_waves === true);
   try {
-    const { programId, nowIso } = upsertProgramStub(db, workspaceRoot, { feature: opts.feature });
+    const laneId = resolveLaneOpt(opts, waveProgram);
+    const { programId, nowIso } = upsertProgramStub(db, workspaceRoot, { feature: opts.feature, laneId });
     const activeWave = Math.max(1, parseInt(waveProgram.active_wave, 10) || 1);
     let synced = 0;
     let pruned = 0;
@@ -3302,7 +3419,8 @@ function captureStepSnapshotsToSqlite(workspaceRoot, stepNum, targetFiles = [], 
   try {
     const sNum = Math.max(1, parseInt(stepNum, 10) || 1);
     const wsAbs = path.resolve(workspaceRoot || '.');
-    const { programId, nowIso } = upsertProgramStub(db, workspaceRoot, { feature: opts.feature });
+    const laneId = resolveLaneOpt(opts);
+    const { programId, nowIso } = upsertProgramStub(db, workspaceRoot, { feature: opts.feature, laneId });
     const prog = db.prepare('SELECT active_wave FROM programs WHERE program_id = ?').get(programId);
     const activeWave = prog ? Number(prog.active_wave || 1) : 1;
     const hasWaveOpt = opts.waveNum !== null && opts.waveNum !== undefined && String(opts.waveNum).trim() !== '' && Number.isFinite(Number(opts.waveNum));
@@ -3529,7 +3647,8 @@ function restoreStepSnapshotsFromSqlite(workspaceRoot, stepNum, opts = {}) {
   try {
     const sNum = Math.max(1, parseInt(stepNum, 10) || 1);
     const wsAbs = path.resolve(workspaceRoot || '.');
-    const programId = computeProgramId(workspaceRoot);
+    const laneId = resolveLaneOpt(opts);
+    const programId = computeProgramId(workspaceRoot, laneId);
     const prog = db.prepare('SELECT active_wave FROM programs WHERE program_id = ?').get(programId);
     const activeWave = prog ? Number(prog.active_wave || 1) : 1;
     const hasWaveOpt = opts.waveNum !== undefined && opts.waveNum !== null && String(opts.waveNum).trim() !== '' && Number.isFinite(Number(opts.waveNum));
@@ -3558,7 +3677,7 @@ function restoreStepSnapshotsFromSqlite(workspaceRoot, stepNum, opts = {}) {
     }
 
     if (opts.resetStatus !== false) {
-      markStepStatusInSqlite(workspaceRoot, sNum, 'PENDING', { summary: null }, { db, waveNum: targetWave });
+      markStepStatusInSqlite(workspaceRoot, sNum, 'PENDING', { summary: null }, { db, waveNum: targetWave, laneId });
     }
     return {
       ok: true,
@@ -3591,7 +3710,8 @@ function rollbackToStepInSqlite(workspaceRoot, targetStepNum, opts = {}) {
   try {
     const tNum = Math.max(1, parseInt(targetStepNum, 10) || 1);
     const wsAbs = path.resolve(workspaceRoot || '.');
-    const programId = computeProgramId(workspaceRoot);
+    const laneId = resolveLaneOpt(opts);
+    const programId = computeProgramId(workspaceRoot, laneId);
     const prog = db.prepare('SELECT active_wave FROM programs WHERE program_id = ?').get(programId);
     const activeWave = prog ? Number(prog.active_wave || 1) : 1;
     const hasWaveOpt = opts.waveNum !== undefined && opts.waveNum !== null && String(opts.waveNum).trim() !== '' && Number.isFinite(Number(opts.waveNum));
@@ -3661,12 +3781,13 @@ function rollbackToStepInSqlite(workspaceRoot, targetStepNum, opts = {}) {
     const invalidatedSet = new Set();
     const applyResetAndInvalidate = () => {
       for (const sNum of orderedStepsDesc) {
-        markStepStatusInSqlite(workspaceRoot, sNum, 'PENDING', { summary: null }, { db, waveNum: targetWave });
+        markStepStatusInSqlite(workspaceRoot, sNum, 'PENDING', { summary: null }, { db, waveNum: targetWave, laneId });
       }
       for (const sNum of orderedStepsDesc) {
         const invRes = invalidateDownstreamStepsInSqlite(workspaceRoot, sNum, {
           db,
           waveNum: targetWave,
+          laneId,
           reason: opts.reason || `Upstream S${sNum} rolled back`
         });
         if (invRes && invRes.ok && Array.isArray(invRes.invalidatedSteps)) {
@@ -3711,7 +3832,7 @@ function auditPlanCollisionsInSqlite(workspaceRoot, opts = {}) {
   const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
   if (!db) return { ok: true, available: false, overlaps: [], fileCapBreaches: [] };
   try {
-    const programId = computeProgramId(workspaceRoot);
+    const programId = computeProgramId(workspaceRoot, resolveLaneOpt(opts));
     const prog = db.prepare('SELECT active_wave FROM programs WHERE program_id = ?').get(programId);
     const hasWaveOpt = opts.waveNum !== null && opts.waveNum !== undefined && String(opts.waveNum).trim() !== '' && Number.isFinite(Number(opts.waveNum));
     const targetWave = hasWaveOpt
@@ -3799,7 +3920,7 @@ function hasSliceInCache(workspaceRoot, sessionKey, opts = {}) {
   const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
   if (!db) return false;
   try {
-    const programId = computeProgramId(workspaceRoot);
+    const programId = computeProgramId(workspaceRoot, resolveLaneOpt(opts));
     const sessionScope = normaliseSliceSessionScope(opts);
     const scopedKey = sessionScope ? `${sessionScope}::${keyStr}` : keyStr;
     const fullKey = `${programId}|${scopedKey}`;
@@ -3820,11 +3941,12 @@ function recordSliceInCache(workspaceRoot, metaOrKey, opts = {}) {
   const db = opts.db || openPlansDb(opts.dbPath);
   if (!db) return { ok: false, available: false };
   try {
-    const programId = computeProgramId(workspaceRoot);
+    const laneId = resolveLaneOpt(opts, meta);
+    const programId = computeProgramId(workspaceRoot, laneId);
     const existingProg = db.prepare('SELECT 1 FROM programs WHERE program_id = ?').get(programId);
     const nowIso = new Date().toISOString();
     if (!existingProg) {
-      upsertProgramStub(db, workspaceRoot, { feature: opts.feature });
+      upsertProgramStub(db, workspaceRoot, { feature: opts.feature, laneId });
     }
     const sessionScope = normaliseSliceSessionScope(opts, meta);
     const scopedKey = sessionScope ? `${sessionScope}::${keyStr}` : keyStr;
@@ -3858,7 +3980,7 @@ function clearSliceCacheInSqlite(workspaceRoot, opts = {}) {
   const db = opts.db || openPlansDb(dbPath);
   if (!db) return { ok: false, available: false, cleared: 0 };
   try {
-    const programId = computeProgramId(workspaceRoot);
+    const programId = computeProgramId(workspaceRoot, resolveLaneOpt(opts));
     const sessionScope = normaliseSliceSessionScope(opts);
     let info;
     if (sessionScope) {
@@ -3878,7 +4000,8 @@ function recordReceiptInSqlite(workspaceRoot, receiptObj = {}, opts = {}) {
   const db = opts.db || openPlansDb(opts.dbPath);
   if (!db) return { ok: false, available: false };
   try {
-    const { programId, nowIso } = upsertProgramStub(db, workspaceRoot, {});
+    const laneId = resolveLaneOpt(opts, receiptObj);
+    const { programId, nowIso } = upsertProgramStub(db, workspaceRoot, { laneId });
     const sNum = Math.max(1, parseInt(receiptObj.step_num ?? receiptObj.step ?? 1, 10) || 1);
     const prog = db.prepare('SELECT active_wave FROM programs WHERE program_id = ?').get(programId);
     const activeWave = prog ? Number(prog.active_wave || 1) : 1;
@@ -3999,7 +4122,7 @@ function upgradeCollectionToBrotliInSqlite(workspaceRoot, collectionName, opts =
   const db = opts.db || openPlansDb(opts.dbPath);
   if (!db) return { ok: false, available: false, upgraded: 0, thresholdMet: false };
   try {
-    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const wsHash = computeLanePartitionKey(workspaceRoot, resolveLaneOpt(opts));
     const rows = prep(db, `
       SELECT archive_id, compression_codec, raw_bytes, stored_bytes, payload_sha256, payload_blob
       FROM plan_archives
@@ -4055,7 +4178,7 @@ function purgeExpiredRollingArchives(workspaceRoot, opts = {}) {
           AND expires_at <= ?
       `).run(nowIso);
     } else {
-      const wsHash = computeWorkspaceHash(workspaceRoot);
+      const wsHash = computeLanePartitionKey(workspaceRoot, resolveLaneOpt(opts));
       res = prep(db, `
         DELETE FROM plan_archives
         WHERE workspace_hash = ?
@@ -4096,11 +4219,12 @@ function archiveActivePlanInSqlite(workspaceRoot, opts = {}) {
   if (!db) return { ok: false, available: false, archived: false };
   try {
     const wsRoot = normaliseWorkspaceRoot(workspaceRoot);
-    const wsHash = computeWorkspaceHash(wsRoot);
+    const snap = (opts.stateSnapshot && typeof opts.stateSnapshot === 'object') ? opts.stateSnapshot : null;
+    const laneId = resolveLaneOpt(opts, snap);
+    const wsHash = computeLanePartitionKey(wsRoot, laneId);
     const programId = `PRG-${wsHash}`;
     const nowIso = opts.nowIso || new Date().toISOString();
     const nowMs = Date.parse(nowIso) || Date.now();
-    const snap = (opts.stateSnapshot && typeof opts.stateSnapshot === 'object') ? opts.stateSnapshot : null;
 
     const progRow = prep(db, 'SELECT * FROM programs WHERE program_id = ?').get(programId);
     const waveRows = prep(db, 'SELECT * FROM waves WHERE program_id = ? ORDER BY wave_num ASC').all(programId);
@@ -4283,9 +4407,9 @@ function archiveActivePlanInSqlite(workspaceRoot, opts = {}) {
 
     let brotliUpgrade = null;
     if (retentionMode === 'permanent' && collectionName) {
-      brotliUpgrade = upgradeCollectionToBrotliInSqlite(wsRoot, collectionName, { db, nowIso });
+      brotliUpgrade = upgradeCollectionToBrotliInSqlite(wsRoot, collectionName, { db, nowIso, laneId });
     }
-    const purgeRes = purgeExpiredRollingArchives(wsRoot, { db, nowIso });
+    const purgeRes = purgeExpiredRollingArchives(wsRoot, { db, nowIso, laneId });
     let finalCodec = comp.codec;
     let finalStoredBytes = comp.storedBytes;
     if (brotliUpgrade && brotliUpgrade.upgraded > 0) {
@@ -4384,7 +4508,9 @@ function cleanupCompletedJob(workspaceRoot, opts = {}) {
     };
   }
   try {
-    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const laneId = resolveLaneOpt(opts, opts.stateSnapshot);
+    const baseWsHash = computeWorkspaceHash(workspaceRoot);
+    const wsHash = computeLanePartitionKey(workspaceRoot, laneId);
     const programId = `PRG-${wsHash}`;
     let cleanedRows = 0;
     let gcBlobsDeleted = 0;
@@ -4403,7 +4529,7 @@ function cleanupCompletedJob(workspaceRoot, opts = {}) {
       const archNow = new Date().toISOString();
       const defRows = prep(db, 'SELECT * FROM defects WHERE program_id = ?').all(programId);
       for (const d of defRows) {
-        if (upsertDefectHistoryEntry(db, wsHash, { ...d, workspace_root: archWsRoot }, archNow)) {
+        if (upsertDefectHistoryEntry(db, baseWsHash, { ...d, workspace_root: archWsRoot }, archNow)) {
           archivedDefects++;
         }
       }
@@ -4412,6 +4538,7 @@ function cleanupCompletedJob(workspaceRoot, opts = {}) {
         const snapColl = opts.stateSnapshot && (opts.stateSnapshot.collection || opts.stateSnapshot.collection_name);
         archivedPlan = archiveActivePlanInSqlite(archWsRoot, {
           db,
+          laneId,
           nowIso: archNow,
           status: opts.archiveStatus || 'XPLAN_PASSED',
           collectionName: opts.collectionName != null ? opts.collectionName : (snapColl || null),
@@ -4498,24 +4625,28 @@ function cleanupCompletedJob(workspaceRoot, opts = {}) {
           table: 'defect_history',
           pkCol: 'id',
           orderBy: 'archived_at DESC, id DESC',
+          capWsHash: baseWsHash,
           cap: resolveRetentionCap(opts.maxDefectHistory, DEFAULT_MAX_DEFECT_HISTORY_PER_WS)
         },
         {
           table: 'job_metrics',
           pkCol: 'metric_id',
           orderBy: 'completed_at DESC, metric_id DESC',
+          capWsHash: baseWsHash,
           cap: resolveRetentionCap(opts.maxJobMetrics, DEFAULT_MAX_JOB_METRICS_PER_WS)
         },
         {
           table: 'wave_manifests',
           pkCol: 'wave_num',
           orderBy: 'archived_at DESC, wave_num DESC',
+          capWsHash: wsHash,
           cap: resolveRetentionCap(opts.maxWaveManifests, DEFAULT_MAX_WAVE_MANIFESTS_PER_WS)
         },
         {
           table: 'file_risk_stats',
           pkCol: 'target_file',
           orderBy: 'last_event_at DESC, target_file DESC',
+          capWsHash: baseWsHash,
           cap: resolveRetentionCap(opts.maxFileRiskStats, DEFAULT_MAX_FILE_RISK_STATS_PER_WS)
         }
       ];
@@ -4531,7 +4662,7 @@ function cleanupCompletedJob(workspaceRoot, opts = {}) {
               ORDER BY ${spec.orderBy}
               LIMIT -1 OFFSET ?
             )
-        `).run(wsHash, wsHash, spec.cap);
+        `).run(spec.capWsHash, spec.capWsHash, spec.cap);
         const deleted = Number(capDel && capDel.changes) || 0;
         prunedHistoryRows += deleted;
         cleanedRows += deleted;
@@ -4592,13 +4723,15 @@ function saveWorkspaceStateToSqlite(workspaceRoot, stateOrEntry, opts = {}) {
       : ((stateOrEntry && typeof stateOrEntry === 'object') ? stateOrEntry : {});
     const wsRootRaw = rawState.workspace_root || workspaceRoot;
     const wsNorm = normaliseWorkspaceRoot(wsRootRaw);
-    const wsHash = computeWorkspaceHash(wsRootRaw);
+    const laneId = resolveLaneOpt(opts, rawState);
+    const wsHash = computeLanePartitionKey(wsRootRaw, laneId);
     const updatedAt = rawState.updated_at || new Date().toISOString();
     const completedStepsCount = Array.isArray(rawState.completed_steps)
       ? rawState.completed_steps.filter(s => s && s.status !== 'FAILED').length
       : 0;
     const stateToPersist = {
       ...rawState,
+      lane_id: laneId,
       stage: String(rawState.stage || 'STAGE_1_DISCUSSION'),
       workflow_phase: String(rawState.workflow_phase || 'DISCUSSION'),
       workspace_root: rawState.workspace_root || path.resolve(String(wsRootRaw || '.')),
@@ -4663,7 +4796,7 @@ function saveWorkspaceStateToSqlite(workspaceRoot, stateOrEntry, opts = {}) {
         updatedAt
       );
     }
-    return { ok: true, available: true, workspaceHash: wsHash, workspaceRoot: wsNorm, updatedAt };
+    return { ok: true, available: true, workspaceHash: wsHash, laneId, workspaceRoot: wsNorm, updatedAt };
   } finally {
     if (localDb) closePlansDb(db);
   }
@@ -4714,6 +4847,7 @@ function purgeSyntheticTestWorkspacesInSqlite(opts = {}) {
     );
     const rootBearingTables = [
       'workspace_state',
+      'workspace_lanes',
       'programs',
       'plan_archives',
       'sprint_manifests',
@@ -4725,7 +4859,7 @@ function purgeSyntheticTestWorkspacesInSqlite(opts = {}) {
       'module_invariants',
       'ui_baselines'
     ];
-    const hashOnlyTables = ['file_hash_cache', 'file_risk_stats', 'verify_timings'];
+    const hashOnlyTables = ['file_hash_cache', 'file_risk_stats', 'verify_timings', 'conversation_lanes'];
     const purgeHashTables = [
       ...rootBearingTables.filter(t => t !== 'programs'),
       ...hashOnlyTables,
@@ -4743,7 +4877,11 @@ function purgeSyntheticTestWorkspacesInSqlite(opts = {}) {
         const wsNormLower = normaliseWorkspaceRoot(wsRoot).toLowerCase();
         if (keepNorm && wsNormLower === keepNorm) continue;
         if (isSyntheticTestWorkspaceRow(wsRoot)) {
-          if (r.workspace_hash) syntheticHashes.add(String(r.workspace_hash));
+          if (r.workspace_hash) {
+            const hStr = String(r.workspace_hash);
+            syntheticHashes.add(hStr);
+            if (hStr.includes('--')) syntheticHashes.add(hStr.split('--')[0]);
+          }
           if (wsRoot) syntheticRoots.add(wsRoot);
         }
       }
@@ -4818,7 +4956,8 @@ function loadWorkspaceHudFromSqlite(workspaceRoot, opts = {}) {
 
     if (hasHudCols) {
       const wsNormLower = normaliseWorkspaceRoot(workspaceRoot).toLowerCase();
-      const wsHash = computeWorkspaceHash(workspaceRoot);
+      const laneId = resolveLaneOpt(opts);
+      const wsHash = computeLanePartitionKey(workspaceRoot, laneId);
       const stepCountSelect = hasStepCountCols ? ', total_steps, completed_steps_count' : '';
       const selectSql = `
         SELECT
@@ -4827,21 +4966,23 @@ function loadWorkspaceHudFromSqlite(workspaceRoot, opts = {}) {
         FROM workspace_state
       `;
       let row = prep(db, `${selectSql} WHERE workspace_hash = ? LIMIT 1`).get(wsHash);
-      if (!row) {
-        row = prep(db, `${selectSql} WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ? LIMIT 1`).get(wsNormLower);
+      if (!row && laneId === 'default') {
+        row = prep(db, `${selectSql} WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ? AND INSTR(workspace_hash, '--') = 0 LIMIT 1`).get(wsNormLower);
       }
       if (!row) {
-        return { ok: true, available: true, found: false, hud: null, source: 'sqlite_hud' };
+        return { ok: true, available: true, found: false, hud: null, source: 'sqlite_hud', laneId };
       }
       return {
         ok: true,
         available: true,
         found: true,
         source: 'sqlite_hud',
+        laneId,
         workspaceHash: row.workspace_hash,
         workspaceRoot: row.workspace_root,
         updatedAt: row.updated_at,
         hud: {
+          lane_id: laneId,
           stage: row.stage || 'STAGE_1_DISCUSSION',
           workflow_phase: row.workflow_phase || 'DISCUSSION',
           active_feature: row.active_feature || null,
@@ -4857,7 +4998,7 @@ function loadWorkspaceHudFromSqlite(workspaceRoot, opts = {}) {
       };
     }
 
-    const fb = loadWorkspaceStateFromSqlite(workspaceRoot, { db });
+    const fb = loadWorkspaceStateFromSqlite(workspaceRoot, { ...opts, db });
     if (!fb || !fb.found || !fb.state) {
       return { ok: true, available: true, found: false, hud: null, source: 'pre_v5_fallback' };
     }
@@ -4867,10 +5008,12 @@ function loadWorkspaceHudFromSqlite(workspaceRoot, opts = {}) {
       available: true,
       found: true,
       source: 'pre_v5_fallback',
+      laneId: fb.laneId || resolveLaneOpt(opts),
       workspaceHash: fb.workspaceHash,
       workspaceRoot: fb.workspaceRoot,
       updatedAt: fb.updatedAt,
       hud: {
+        lane_id: fb.laneId || st.lane_id || 'default',
         stage: st.stage || 'STAGE_1_DISCUSSION',
         workflow_phase: st.workflow_phase || 'DISCUSSION',
         active_feature: st.active_feature || null,
@@ -4899,23 +5042,36 @@ function loadWorkspaceStateFromSqlite(workspaceRoot, opts = {}) {
   if (!db) return { ok: false, available: false, found: false, state: null };
   try {
     const wsNormLower = normaliseWorkspaceRoot(workspaceRoot).toLowerCase();
-    const wsHash = computeWorkspaceHash(workspaceRoot);
-    const row = prep(db, `
+    const laneId = resolveLaneOpt(opts);
+    const wsHash = computeLanePartitionKey(workspaceRoot, laneId);
+    let row = prep(db, `
       SELECT * FROM workspace_state
-      WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
+      WHERE workspace_hash = ?
       LIMIT 1
-    `).get(wsHash, wsNormLower);
+    `).get(wsHash);
+    if (!row && laneId === 'default') {
+      row = prep(db, `
+        SELECT * FROM workspace_state
+        WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ?
+          AND INSTR(workspace_hash, '--') = 0
+        LIMIT 1
+      `).get(wsNormLower);
+    }
     if (!row || !row.state_json) {
-      return { ok: true, available: true, found: false, state: null };
+      return { ok: true, available: true, found: false, laneId, state: null };
     }
     const parsed = JSON.parse(row.state_json);
     if (parsed && parsed.allowed_steps === null && parsed.execution_mode === 'BATCH_EXECUTION') {
       parsed.allowed_steps = Infinity;
     }
+    if (parsed && typeof parsed === 'object' && !parsed.lane_id) {
+      parsed.lane_id = laneId;
+    }
     return {
       ok: true,
       available: true,
       found: true,
+      laneId,
       workspaceHash: row.workspace_hash,
       workspaceRoot: row.workspace_root,
       updatedAt: row.updated_at,
@@ -4933,7 +5089,7 @@ function detectStepCyclesInSqlite(workspaceRoot, opts = {}) {
   const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
   if (!db) return { ok: true, available: false, hasCycle: false, cycles: [] };
   try {
-    const programId = computeProgramId(workspaceRoot);
+    const programId = computeProgramId(workspaceRoot, resolveLaneOpt(opts));
     const prog = db.prepare('SELECT active_wave FROM programs WHERE program_id = ?').get(programId);
     const hasWaveOpt = opts.waveNum !== undefined && opts.waveNum !== null && String(opts.waveNum).trim() !== '' && Number.isFinite(Number(opts.waveNum));
     const targetWave = hasWaveOpt
@@ -5008,7 +5164,7 @@ function invalidateDownstreamStepsInSqlite(workspaceRoot, originStepNum, opts = 
   if (!db) return { ok: false, available: false, invalidatedSteps: [], invalidatedStepIds: [] };
   try {
     const sNum = Math.max(1, parseInt(originStepNum, 10) || 1);
-    const programId = computeProgramId(workspaceRoot);
+    const programId = computeProgramId(workspaceRoot, resolveLaneOpt(opts));
     const prog = db.prepare('SELECT active_wave FROM programs WHERE program_id = ?').get(programId);
     const hasWaveOpt = opts.waveNum !== undefined && opts.waveNum !== null && String(opts.waveNum).trim() !== '' && Number.isFinite(Number(opts.waveNum));
     const targetWave = hasWaveOpt
@@ -5098,7 +5254,7 @@ function getReadyStepsInSqlite(workspaceRoot, opts = {}) {
     };
   }
   try {
-    const programId = computeProgramId(workspaceRoot);
+    const programId = computeProgramId(workspaceRoot, resolveLaneOpt(opts, opts.state));
     const prog = db.prepare('SELECT active_wave FROM programs WHERE program_id = ?').get(programId);
     const hasWaveOpt = opts.waveNum !== undefined && opts.waveNum !== null && String(opts.waveNum).trim() !== '' && Number.isFinite(Number(opts.waveNum));
     const targetWave = hasWaveOpt
@@ -5284,7 +5440,7 @@ function getDagScheduleInSqlite(workspaceRoot, opts = {}) {
     };
   }
   try {
-    const programId = computeProgramId(workspaceRoot);
+    const programId = computeProgramId(workspaceRoot, resolveLaneOpt(opts));
     const prog = db.prepare('SELECT active_wave FROM programs WHERE program_id = ?').get(programId);
     const hasWaveOpt = opts.waveNum !== undefined && opts.waveNum !== null && String(opts.waveNum).trim() !== '' && Number.isFinite(Number(opts.waveNum));
     const targetWave = hasWaveOpt
@@ -5875,13 +6031,15 @@ function loadPlanDraftFromSqlite(workspaceRoot, opts = {}) {
   try {
     const tbl = prep(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'plan_drafts'").get();
     if (!tbl) return { ok: true, available: true, found: false, draft: null };
-    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const laneId = resolveLaneOpt(opts);
+    const wsHash = computeLanePartitionKey(workspaceRoot, laneId);
     const row = prep(db, 'SELECT * FROM plan_drafts WHERE workspace_hash = ?').get(wsHash);
-    if (!row) return { ok: true, available: true, found: false, draft: null };
+    if (!row) return { ok: true, available: true, found: false, draft: null, laneId };
     return {
       ok: true,
       available: true,
       found: true,
+      laneId,
       workspaceHash: wsHash,
       draft: {
         draft_id: row.draft_id,
@@ -5916,9 +6074,10 @@ function deletePlanDraftFromSqlite(workspaceRoot, opts = {}) {
   if (!db) return { ok: false, available: false, deleted: false };
   try {
     ensureV5SqliteNativePlanningTables(db);
-    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const laneId = resolveLaneOpt(opts);
+    const wsHash = computeLanePartitionKey(workspaceRoot, laneId);
     const info = prep(db, 'DELETE FROM plan_drafts WHERE workspace_hash = ?').run(wsHash);
-    return { ok: true, available: true, deleted: Number(info && info.changes) > 0, workspaceHash: wsHash };
+    return { ok: true, available: true, deleted: Number(info && info.changes) > 0, workspaceHash: wsHash, laneId };
   } catch (err) {
     return { ok: false, available: false, deleted: false, error: String((err && err.message) || err) };
   } finally {
@@ -5932,11 +6091,12 @@ function savePlanDraftInSqlite(workspaceRoot, payload = {}, opts = {}) {
   if (!db) return { ok: false, available: false, error: 'SQLite DatabaseSync unavailable' };
   try {
     ensureV5SqliteNativePlanningTables(db);
-    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const laneId = resolveLaneOpt(opts, payload);
+    const wsHash = computeLanePartitionKey(workspaceRoot, laneId);
     const wsNorm = normaliseWorkspaceRoot(workspaceRoot);
     const nowIso = opts.nowIso || new Date().toISOString();
     const mode = String(opts.mode || payload.mode || 'draft_start').toLowerCase();
-    const existingRes = loadPlanDraftFromSqlite(workspaceRoot, { db });
+    const existingRes = loadPlanDraftFromSqlite(workspaceRoot, { db, laneId });
     const prev = (existingRes && existingRes.found) ? existingRes.draft : null;
 
     if ((mode === 'draft_append' || mode === 'patch_step' || mode === 'patch_op') && !prev) {
@@ -6304,6 +6464,7 @@ function savePlanDraftInSqlite(workspaceRoot, payload = {}, opts = {}) {
       available: true,
       draftId: nextDraft.draft_id,
       workspaceHash: wsHash,
+      laneId,
       mode,
       chunkCount: nextDraft.chunk_count,
       stepCount: nextDraft.steps.filter(Boolean).length,
@@ -6499,7 +6660,9 @@ function ingestIrOpsToSqlite(workspaceRoot, irSpecOrOps, opts = {}) {
     if (noCollisionByStep[i] && !Array.isArray(noCollisionByStep[i])) noCollisionByStep[i] = normaliseGuardList(noCollisionByStep[i]);
   }
 
+  const laneId = resolveLaneOpt(opts, specObj);
   const syntheticState = {
+    lane_id: laneId,
     active_feature: opts.feature || specObj.feature || 'Structured ANIR-ISA v5.0 Plan',
     plan_nonce: opts.planNonce || specObj.planNonce || null,
     workflow_phase: opts.workflowPhase || specObj.workflowPhase || 'CCPLAN_PASSED',
@@ -6533,12 +6696,13 @@ function ingestIrOpsToSqlite(workspaceRoot, irSpecOrOps, opts = {}) {
 
   const syncRes = syncPlanToSqlite(workspaceRoot, syntheticState, {
     ...opts,
+    laneId,
     planText: opts.planText || '',
     irOps: rawOps,
     stepDeps: stepDepsRaw
   });
   const cycleCheck = (syncRes && syncRes.ok)
-    ? detectStepCyclesInSqlite(workspaceRoot, { db: opts.db, dbPath: opts.dbPath, waveNum: syncRes.waveNum })
+    ? detectStepCyclesInSqlite(workspaceRoot, { db: opts.db, dbPath: opts.dbPath, waveNum: syncRes.waveNum, laneId })
     : { ok: false, hasCycle: false, cycles: [] };
   return {
     ...syncRes,
@@ -6923,9 +7087,9 @@ function listPlanArchivesInSqlite(workspaceRoot, opts = {}) {
       };
     }
     if (!readonly && opts.skipPurge !== true) {
-      try { purgeExpiredRollingArchives(workspaceRoot, { db, nowIso: opts.nowIso }); } catch (_) {}
+      try { purgeExpiredRollingArchives(workspaceRoot, { db, nowIso: opts.nowIso, laneId: resolveLaneOpt(opts) }); } catch (err) { void err; }
     }
-    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const wsHash = computeLanePartitionKey(workspaceRoot, resolveLaneOpt(opts));
     const clauses = ['workspace_hash = ?'];
     const params = [wsHash];
     if (opts.collection) {
@@ -7050,7 +7214,7 @@ function getPlanArchiveInSqlite(workspaceRoot, archiveId, opts = {}) {
     if (!hasWave2Tables(db)) {
       return { ok: false, available: true, error: 'ARCHIVE_NOT_FOUND', archiveId: cleanId };
     }
-    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const wsHash = computeLanePartitionKey(workspaceRoot, resolveLaneOpt(opts));
     const row = opts.anyWorkspace === true
       ? prep(db, 'SELECT * FROM plan_archives WHERE archive_id = ?').get(cleanId)
       : prep(db, 'SELECT * FROM plan_archives WHERE archive_id = ? AND workspace_hash = ?').get(cleanId, wsHash);
@@ -7124,7 +7288,8 @@ function pinPlanArchiveInSqlite(workspaceRoot, archiveId, collectionName, opts =
   const db = opts.db || openPlansDb(opts.dbPath);
   if (!db) return { ok: false, available: false, error: 'DB_UNAVAILABLE' };
   try {
-    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const laneId = resolveLaneOpt(opts);
+    const wsHash = computeLanePartitionKey(workspaceRoot, laneId);
     const existing = prep(db, 'SELECT archive_id, compression_codec, stored_bytes, raw_bytes FROM plan_archives WHERE archive_id = ? AND workspace_hash = ?').get(cleanId, wsHash);
     if (!existing) {
       return { ok: false, available: true, error: 'ARCHIVE_NOT_FOUND', archiveId: cleanId };
@@ -7140,7 +7305,7 @@ function pinPlanArchiveInSqlite(workspaceRoot, archiveId, collectionName, opts =
       WHERE archive_id = ? AND workspace_hash = ?
     `).run(cleanColl, nowIso, cleanId, wsHash);
 
-    const brotliUpgrade = upgradeCollectionToBrotliInSqlite(workspaceRoot, cleanColl, { db, nowIso, force: opts.forceBrotli === true });
+    const brotliUpgrade = upgradeCollectionToBrotliInSqlite(workspaceRoot, cleanColl, { db, nowIso, laneId, force: opts.forceBrotli === true });
     const updated = prep(db, 'SELECT compression_codec, stored_bytes, raw_bytes FROM plan_archives WHERE archive_id = ? AND workspace_hash = ?').get(cleanId, wsHash);
     return {
       ok: true,
@@ -7170,7 +7335,7 @@ function deletePlanArchiveInSqlite(workspaceRoot, opts = {}) {
   const db = opts.db || openPlansDb(opts.dbPath);
   if (!db) return { ok: false, available: false, error: 'DB_UNAVAILABLE' };
   try {
-    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const wsHash = computeLanePartitionKey(workspaceRoot, resolveLaneOpt(opts));
     const rows = cleanId
       ? prep(db, `
           SELECT archive_id, collection_name, feature, wave_num, status, retention_mode, stored_bytes, archived_at
@@ -7829,7 +7994,7 @@ function buildPrecisionBrowserPlanInSqlite(workspaceRoot, opts = {}) {
         detail: 'No archived plans available yet (Wave 2 tables not initialised).'
       };
     }
-    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const wsHash = computeLanePartitionKey(workspaceRoot, resolveLaneOpt(opts));
     const cleanId = opts.archiveId ? sanitiseAscii(opts.archiveId).trim() : '';
     const cleanColl = opts.collection ? sanitiseAscii(opts.collection).trim() : '';
 
@@ -8157,6 +8322,12 @@ function invalidateFileHashCacheInSqlite(workspaceRoot, opts = {}) {
 if (pgState && typeof pgState.registerSqliteStateLoader === 'function') {
   pgState.registerSqliteStateLoader(loadWorkspaceStateFromSqlite);
 }
+if (pgState && typeof pgState.registerSqliteLaneResolver === 'function') {
+  pgState.registerSqliteLaneResolver((convId, wsRoot) => resolveConversationLaneInSqlite(convId, wsRoot));
+}
+if (pgState && typeof pgState.registerSqliteLaneUpserter === 'function') {
+  pgState.registerSqliteLaneUpserter((wsRoot, laneInfo, opts) => upsertWorkspaceLaneInSqlite(wsRoot, laneInfo, opts));
+}
 
 if (pgState && typeof pgState.registerFileHashCacheBackend === 'function') {
   pgState.registerFileHashCacheBackend({
@@ -8356,10 +8527,11 @@ function getLatestReceiptFromSqlite(workspaceRoot, opts = {}) {
     const roots = Array.isArray(opts.candidateRoots) && opts.candidateRoots.length > 0
       ? opts.candidateRoots
       : [workspaceRoot];
+    const laneId = resolveLaneOpt(opts);
     const progIds = [];
     for (const r of roots) {
       if (!r) continue;
-      const pid = computeProgramId(r);
+      const pid = computeProgramId(r, laneId);
       if (!progIds.includes(pid)) progIds.push(pid);
     }
     for (const pid of progIds) {
@@ -8408,7 +8580,8 @@ function listOpenDefectsFromSqlite(wsOrOpts = {}, maybeOpts = {}) {
   try {
     const defTbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'defects'").get();
     if (!defTbl) return [];
-    const filterWsHash = opts.workspaceHash || (opts.workspaceRoot ? computeWorkspaceHash(opts.workspaceRoot) : null);
+    const laneId = resolveLaneOpt(opts);
+    const filterWsHash = opts.workspaceHash || (opts.workspaceRoot ? computeLanePartitionKey(opts.workspaceRoot, laneId) : null);
     const rows = filterWsHash
       ? prep(db, `
           SELECT d.*, p.workspace_root
@@ -8456,7 +8629,8 @@ function resolveDefectInSqlite(defectId, opts = {}) {
   const db = opts.db || openPlansDb(opts.dbPath);
   if (!db) return { ok: false, available: false, resolved: false, id: cleanId, reason: 'DB_UNAVAILABLE' };
   try {
-    const filterWsHash = opts.workspaceHash || (opts.workspaceRoot ? computeWorkspaceHash(opts.workspaceRoot) : null);
+    const laneId = resolveLaneOpt(opts);
+    const filterWsHash = opts.workspaceHash || (opts.workspaceRoot ? computeLanePartitionKey(opts.workspaceRoot, laneId) : null);
     const existing = filterWsHash
       ? prep(db, 'SELECT d.*, p.workspace_root FROM defects d LEFT JOIN programs p ON p.program_id = d.program_id WHERE d.defect_id = ? AND d.workspace_hash = ? LIMIT 1').get(cleanId, filterWsHash)
       : prep(db, 'SELECT d.*, p.workspace_root FROM defects d LEFT JOIN programs p ON p.program_id = d.program_id WHERE d.defect_id = ? LIMIT 1').get(cleanId);
@@ -8472,7 +8646,10 @@ function resolveDefectInSqlite(defectId, opts = {}) {
       .run(resolution, nowIso, cleanId, existing.workspace_hash);
     const updated = prep(db, 'SELECT * FROM defects WHERE defect_id = ? AND workspace_hash = ?').get(cleanId, existing.workspace_hash);
     if (updated) {
-      upsertDefectHistoryEntry(db, existing.workspace_hash, { ...updated, workspace_root: existing.workspace_root || null }, nowIso);
+      const baseWsHash = existing.workspace_root
+        ? computeWorkspaceHash(existing.workspace_root)
+        : String(existing.workspace_hash || '').split('--')[0];
+      upsertDefectHistoryEntry(db, baseWsHash, { ...updated, workspace_root: existing.workspace_root || null }, nowIso);
     }
     return { ok: true, available: true, resolved: true, id: cleanId, alreadyResolved: false };
   } finally {
@@ -8488,14 +8665,17 @@ function saveSprintManifestToSqlite(workspaceRoot, manifest = {}, opts = {}) {
     if (!hasV4ManifestTables(db)) ensureV4ManifestTables(db);
     const wsRaw = (manifest && manifest.workspace_root) ? manifest.workspace_root : workspaceRoot;
     const wsNorm = normaliseWorkspaceRoot(wsRaw);
-    const wsHash = computeWorkspaceHash(wsRaw);
+    const laneId = resolveLaneOpt(opts, manifest);
+    const wsHash = computeLanePartitionKey(wsRaw, laneId);
     const updatedAt = new Date().toISOString();
     const payload = {
       ...(manifest && typeof manifest === 'object' ? manifest : {}),
+      lane_id: laneId,
       workspace_root: (manifest && manifest.workspace_root) || path.resolve(String(wsRaw || '.')),
       updated_at: updatedAt
     };
     if (manifest && typeof manifest === 'object') {
+      manifest.lane_id = laneId;
       manifest.updated_at = updatedAt;
     }
     prep(db, `
@@ -8519,6 +8699,7 @@ function saveSprintManifestToSqlite(workspaceRoot, manifest = {}, opts = {}) {
     return {
       ok: true,
       available: true,
+      laneId,
       workspaceHash: wsHash,
       workspaceRoot: wsNorm,
       updatedAt,
@@ -8538,12 +8719,21 @@ function readSprintManifestFromSqlite(workspaceRoot, opts = {}) {
       return { ok: true, available: true, found: false, manifest: null };
     }
     const wsNormLower = normaliseWorkspaceRoot(workspaceRoot).toLowerCase();
-    const wsHash = computeWorkspaceHash(workspaceRoot);
-    const row = prep(db, `
+    const laneId = resolveLaneOpt(opts);
+    const wsHash = computeLanePartitionKey(workspaceRoot, laneId);
+    let row = prep(db, `
       SELECT * FROM sprint_manifests
-      WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
+      WHERE workspace_hash = ?
       LIMIT 1
-    `).get(wsHash, wsNormLower);
+    `).get(wsHash);
+    if (!row && laneId === 'default') {
+      row = prep(db, `
+        SELECT * FROM sprint_manifests
+        WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ?
+          AND INSTR(workspace_hash, '--') = 0
+        LIMIT 1
+      `).get(wsNormLower);
+    }
     if (!row || !row.manifest_json) {
       return { ok: true, available: true, found: false, manifest: null };
     }
@@ -8572,12 +8762,14 @@ function saveWaveManifestToSqlite(workspaceRoot, manifest = {}, opts = {}) {
     if (!hasV4ManifestTables(db)) ensureV4ManifestTables(db);
     const wsRaw = (manifest && manifest.workspace_root) ? manifest.workspace_root : workspaceRoot;
     const wsNorm = normaliseWorkspaceRoot(wsRaw);
-    const wsHash = computeWorkspaceHash(wsRaw);
+    const laneId = resolveLaneOpt(opts, manifest);
+    const wsHash = computeLanePartitionKey(wsRaw, laneId);
     const rawWave = (manifest && (manifest.wave_num !== undefined ? manifest.wave_num : manifest.waveNum)) ?? opts.waveNum ?? 1;
     const waveNum = Math.max(1, parseInt(rawWave, 10) || 1);
     const archivedAt = (manifest && manifest.archived_at) || new Date().toISOString();
     const payload = {
       ...(manifest && typeof manifest === 'object' ? manifest : {}),
+      lane_id: laneId,
       workspace_root: (manifest && manifest.workspace_root) || path.resolve(String(wsRaw || '.')),
       wave_num: waveNum,
       archived_at: archivedAt
@@ -8604,6 +8796,7 @@ function saveWaveManifestToSqlite(workspaceRoot, manifest = {}, opts = {}) {
     return {
       ok: true,
       available: true,
+      laneId,
       workspaceHash: wsHash,
       workspaceRoot: wsNorm,
       waveNum,
@@ -8624,13 +8817,23 @@ function listWaveManifestsFromSqlite(workspaceRoot, opts = {}) {
       return { ok: true, available: true, manifests: [] };
     }
     const wsNormLower = normaliseWorkspaceRoot(workspaceRoot).toLowerCase();
-    const wsHash = computeWorkspaceHash(workspaceRoot);
-    const rows = prep(db, `
+    const laneId = resolveLaneOpt(opts);
+    const wsHash = computeLanePartitionKey(workspaceRoot, laneId);
+    let rows = prep(db, `
       SELECT workspace_hash, wave_num, manifest_json
       FROM wave_manifests
-      WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
+      WHERE workspace_hash = ?
       ORDER BY wave_num ASC
-    `).all(wsHash, wsNormLower);
+    `).all(wsHash);
+    if (rows.length === 0 && laneId === 'default') {
+      rows = prep(db, `
+        SELECT workspace_hash, wave_num, manifest_json
+        FROM wave_manifests
+        WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ?
+          AND INSTR(workspace_hash, '--') = 0
+        ORDER BY wave_num ASC
+      `).all(wsNormLower);
+    }
     const manifests = [];
     for (const r of rows) {
       try {
@@ -8677,7 +8880,7 @@ function appendAuditChainEventInSqlite(workspaceRoot, eventObj = {}, opts = {}) 
     const ev = (eventObj && typeof eventObj === 'object') ? eventObj : {};
     const wsNorm = normaliseWorkspaceRoot(workspaceRoot);
     const wsHash = computeWorkspaceHash(workspaceRoot);
-    const programId = ev.programId || ev.program_id || computeProgramId(workspaceRoot);
+    const programId = ev.programId || ev.program_id || computeProgramId(workspaceRoot, ev.laneId || ev.lane_id || resolveLaneOpt(opts));
     const rawWave = ev.waveNum ?? ev.wave_num;
     const parsedWave = (rawWave !== undefined && rawWave !== null && String(rawWave).trim() !== '') ? Number(rawWave) : NaN;
     const waveNum = Number.isFinite(parsedWave) ? Math.trunc(parsedWave) : null;
@@ -9079,8 +9282,476 @@ function buildCoreStrictRebuildSpecs() {
   ];
 }
 
+function normalizeLaneTargetFiles(workspaceRoot, rawFiles) {
+  const list = Array.isArray(rawFiles) ? rawFiles : [];
+  const seen = new Set();
+  const out = [];
+  for (const rf of list) {
+    const norm = normaliseRiskTargetFile(workspaceRoot, rf);
+    if (!norm) continue;
+    const key = norm.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(norm);
+  }
+  return out.sort();
+}
+
+function upsertWorkspaceLaneInSqlite(workspaceRoot, laneInfo = {}, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb(opts.dbPath);
+  if (!db) return { ok: false, available: false };
+  try {
+    ensureV6MultiChatLanes(db);
+    const wsNorm = normaliseWorkspaceRoot(workspaceRoot);
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const info = (laneInfo && typeof laneInfo === 'object') ? laneInfo : {};
+    const laneId = normalizeLaneId(info.laneId || info.lane_id || info.lane || opts.laneId || opts.lane);
+    const partitionKey = computeLanePartitionKey(workspaceRoot, laneId);
+    const nowIso = opts.nowIso || info.updated_at || new Date().toISOString();
+    const lastActivityAt = info.last_activity_at || info.lastActivityAt || nowIso;
+    const rawStatus = String(info.status || info.lane_status || opts.status || 'ACTIVE').toUpperCase();
+    let status = (rawStatus === 'RELEASED' || rawStatus === 'ARCHIVED') ? rawStatus : 'ACTIVE';
+
+    if (opts.preserveTerminalStatus === true && !info.status && !opts.status) {
+      const existingStatusRow = prep(db, 'SELECT status FROM workspace_lanes WHERE workspace_hash = ? AND lane_id = ?').get(wsHash, laneId);
+      if (existingStatusRow && (existingStatusRow.status === 'RELEASED' || existingStatusRow.status === 'ARCHIVED')) {
+        status = existingStatusRow.status;
+      }
+    }
+
+    const rawFeature = info.feature !== undefined ? info.feature : info.active_feature;
+    const feature = rawFeature ? sanitiseAscii(rawFeature).slice(0, 240) : null;
+    const stage = String(info.stage || 'STAGE_1_DISCUSSION');
+    const workflowPhase = String(info.workflow_phase || info.workflowPhase || 'DISCUSSION');
+    const ownerConvId = info.owner_conversation_id || info.ownerConversationId || null;
+    const originConvId = info.origin_conversation_id || info.originConversationId || null;
+    const planPath = info.plan_path || info.planPath || (info.plan && info.plan.plan_path) || null;
+    const rawLeased = info.leasedFiles !== undefined
+      ? info.leasedFiles
+      : (info.leased_files !== undefined ? info.leased_files : undefined);
+    let leasedFilesJson = null;
+    if (Array.isArray(rawLeased)) {
+      leasedFilesJson = JSON.stringify(normalizeLaneTargetFiles(workspaceRoot, rawLeased));
+    } else if (typeof info.leased_files_json === 'string') {
+      leasedFilesJson = info.leased_files_json;
+    }
+
+    prep(db, `
+      INSERT INTO workspace_lanes (
+        workspace_hash, lane_id, partition_key, workspace_root, feature,
+        stage, workflow_phase, owner_conversation_id, origin_conversation_id,
+        plan_path, leased_files_json, status, last_activity_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(workspace_hash, lane_id) DO UPDATE SET
+        partition_key = excluded.partition_key,
+        workspace_root = excluded.workspace_root,
+        feature = COALESCE(excluded.feature, workspace_lanes.feature),
+        stage = excluded.stage,
+        workflow_phase = excluded.workflow_phase,
+        owner_conversation_id = COALESCE(excluded.owner_conversation_id, workspace_lanes.owner_conversation_id),
+        origin_conversation_id = COALESCE(excluded.origin_conversation_id, workspace_lanes.origin_conversation_id),
+        plan_path = COALESCE(excluded.plan_path, workspace_lanes.plan_path),
+        leased_files_json = COALESCE(excluded.leased_files_json, workspace_lanes.leased_files_json),
+        status = excluded.status,
+        last_activity_at = excluded.last_activity_at,
+        updated_at = excluded.updated_at
+    `).run(
+      wsHash,
+      laneId,
+      partitionKey,
+      wsNorm,
+      feature,
+      stage,
+      workflowPhase,
+      ownerConvId ? String(ownerConvId) : null,
+      originConvId ? String(originConvId) : null,
+      planPath ? sanitiseAscii(planPath) : null,
+      leasedFilesJson,
+      status,
+      lastActivityAt,
+      info.created_at || nowIso,
+      nowIso
+    );
+
+    return {
+      ok: true,
+      available: true,
+      workspaceHash: wsHash,
+      laneId,
+      partitionKey,
+      status,
+      updatedAt: nowIso
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function listWorkspaceLanesInSqlite(workspaceRoot, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
+  const wsHash = computeWorkspaceHash(workspaceRoot);
+  if (!db) {
+    return {
+      ok: false,
+      available: false,
+      workspaceHash: wsHash,
+      activeCount: 0,
+      maxLanes: MAX_ACTIVE_LANES_PER_WORKSPACE,
+      lanes: []
+    };
+  }
+  try {
+    const tbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'workspace_lanes'").get();
+    if (!tbl) {
+      return {
+        ok: true,
+        available: true,
+        workspaceHash: wsHash,
+        activeCount: 0,
+        maxLanes: MAX_ACTIVE_LANES_PER_WORKSPACE,
+        lanes: []
+      };
+    }
+    const wantAll = opts.all === true || opts.includeInactive === true || String(opts.status || '').toUpperCase() === 'ALL';
+    const statusFilter = String(opts.status || 'ACTIVE').toUpperCase();
+    const rows = wantAll
+      ? prep(db, `
+          SELECT * FROM workspace_lanes
+          WHERE workspace_hash = ?
+          ORDER BY CASE WHEN lane_id = 'default' THEN 0 ELSE 1 END, last_activity_at DESC, lane_id ASC
+        `).all(wsHash)
+      : prep(db, `
+          SELECT * FROM workspace_lanes
+          WHERE workspace_hash = ? AND status = ?
+          ORDER BY CASE WHEN lane_id = 'default' THEN 0 ELSE 1 END, last_activity_at DESC, lane_id ASC
+        `).all(wsHash, statusFilter);
+
+    const nowMs = Number.isFinite(Number(opts.nowMs)) ? Number(opts.nowMs) : Date.now();
+    const lanes = rows.map(r => {
+      let leasedFiles = [];
+      if (r.leased_files_json) {
+        try {
+          const parsed = JSON.parse(r.leased_files_json);
+          if (Array.isArray(parsed)) leasedFiles = parsed;
+        } catch (err) { void err; }
+      }
+      const actMs = Date.parse(r.last_activity_at || r.updated_at || '');
+      const idleMs = Number.isFinite(actMs) ? Math.max(0, nowMs - actMs) : 0;
+      return {
+        workspace_hash: r.workspace_hash,
+        lane_id: r.lane_id,
+        partition_key: r.partition_key,
+        workspace_root: r.workspace_root,
+        feature: r.feature || null,
+        stage: r.stage || 'STAGE_1_DISCUSSION',
+        workflow_phase: r.workflow_phase || 'DISCUSSION',
+        owner_conversation_id: r.owner_conversation_id || null,
+        origin_conversation_id: r.origin_conversation_id || null,
+        plan_path: r.plan_path || null,
+        leased_files: leasedFiles,
+        status: r.status || 'ACTIVE',
+        last_activity_at: r.last_activity_at,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+        idle_ms: idleMs,
+        is_stale: idleMs > STALE_LANE_IDLE_MS
+      };
+    });
+    const activeCount = lanes.filter(l => l.status === 'ACTIVE').length;
+    return {
+      ok: true,
+      available: true,
+      workspaceHash: wsHash,
+      activeCount,
+      maxLanes: MAX_ACTIVE_LANES_PER_WORKSPACE,
+      lanes
+    };
+  } catch (_) {
+    return {
+      ok: true,
+      available: false,
+      workspaceHash: wsHash,
+      activeCount: 0,
+      maxLanes: MAX_ACTIVE_LANES_PER_WORKSPACE,
+      lanes: []
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function resolveConversationLaneInSqlite(conversationId, workspaceRoot, opts = {}) {
+  const convId = String(conversationId || '').trim();
+  if (!convId) {
+    return { ok: true, available: true, found: false, laneId: 'default', isActive: false };
+  }
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
+  if (!db) {
+    return { ok: false, available: false, found: false, laneId: 'default', isActive: false };
+  }
+  try {
+    const clTbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'conversation_lanes'").get();
+    if (!clTbl) {
+      return { ok: true, available: true, found: false, laneId: 'default', isActive: false };
+    }
+    const wlTbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'workspace_lanes'").get();
+    const wsHash = workspaceRoot ? computeWorkspaceHash(workspaceRoot) : null;
+    let row = null;
+    if (wlTbl) {
+      row = wsHash
+        ? prep(db, `
+            SELECT cl.conversation_id, cl.workspace_hash, cl.lane_id, cl.updated_at, wl.status AS lane_status
+            FROM conversation_lanes cl
+            LEFT JOIN workspace_lanes wl
+              ON wl.workspace_hash = cl.workspace_hash AND wl.lane_id = cl.lane_id
+            WHERE cl.conversation_id = ? AND cl.workspace_hash = ?
+            LIMIT 1
+          `).get(convId, wsHash)
+        : prep(db, `
+            SELECT cl.conversation_id, cl.workspace_hash, cl.lane_id, cl.updated_at, wl.status AS lane_status
+            FROM conversation_lanes cl
+            LEFT JOIN workspace_lanes wl
+              ON wl.workspace_hash = cl.workspace_hash AND wl.lane_id = cl.lane_id
+            WHERE cl.conversation_id = ?
+            LIMIT 1
+          `).get(convId);
+    } else {
+      row = wsHash
+        ? prep(db, 'SELECT conversation_id, workspace_hash, lane_id, updated_at FROM conversation_lanes WHERE conversation_id = ? AND workspace_hash = ? LIMIT 1').get(convId, wsHash)
+        : prep(db, 'SELECT conversation_id, workspace_hash, lane_id, updated_at FROM conversation_lanes WHERE conversation_id = ? LIMIT 1').get(convId);
+    }
+    if (!row) {
+      return { ok: true, available: true, found: false, laneId: 'default', isActive: false };
+    }
+    const laneStatus = row.lane_status ? String(row.lane_status).toUpperCase() : 'ACTIVE';
+    const isActive = laneStatus === 'ACTIVE';
+    return {
+      ok: true,
+      available: true,
+      found: true,
+      conversationId: row.conversation_id,
+      workspaceHash: row.workspace_hash,
+      laneId: normalizeLaneId(row.lane_id),
+      laneStatus,
+      isActive,
+      updatedAt: row.updated_at
+    };
+  } catch (_) {
+    return { ok: true, available: false, found: false, laneId: 'default', isActive: false };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function bindConversationToLaneInSqlite(conversationId, workspaceRoot, laneId, opts = {}) {
+  const convId = String(conversationId || '').trim();
+  if (!convId || !workspaceRoot) {
+    return { ok: false, available: true, bound: false };
+  }
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb(opts.dbPath);
+  if (!db) return { ok: false, available: false, bound: false };
+  try {
+    ensureV6MultiChatLanes(db);
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const safeLane = normalizeLaneId(laneId);
+    const nowIso = opts.nowIso || new Date().toISOString();
+    prep(db, `
+      INSERT INTO conversation_lanes (conversation_id, workspace_hash, lane_id, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(conversation_id) DO UPDATE SET
+        workspace_hash = excluded.workspace_hash,
+        lane_id = excluded.lane_id,
+        updated_at = excluded.updated_at
+    `).run(convId, wsHash, safeLane, nowIso);
+    return {
+      ok: true,
+      available: true,
+      bound: true,
+      conversationId: convId,
+      workspaceHash: wsHash,
+      laneId: safeLane,
+      updatedAt: nowIso
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function releaseWorkspaceLaneInSqlite(workspaceRoot, laneId, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb(opts.dbPath);
+  if (!db) return { ok: false, available: false, released: false };
+  try {
+    ensureV6MultiChatLanes(db);
+    const wsHash = computeWorkspaceHash(workspaceRoot);
+    const safeLane = normalizeLaneId(laneId);
+    const nowIso = opts.nowIso || new Date().toISOString();
+    const rawStatus = String(opts.status || 'RELEASED').toUpperCase();
+    const nextStatus = rawStatus === 'ARCHIVED' ? 'ARCHIVED' : 'RELEASED';
+    const updInfo = prep(db, `
+      UPDATE workspace_lanes
+      SET status = ?, leased_files_json = '[]', updated_at = ?
+      WHERE workspace_hash = ? AND lane_id = ?
+    `).run(nextStatus, nowIso, wsHash, safeLane);
+    const delConv = prep(db, `
+      DELETE FROM conversation_lanes
+      WHERE workspace_hash = ? AND lane_id = ?
+    `).run(wsHash, safeLane);
+    return {
+      ok: true,
+      available: true,
+      released: Number(updInfo && updInfo.changes) > 0,
+      unboundConversations: Number(delConv && delConv.changes) || 0,
+      workspaceHash: wsHash,
+      laneId: safeLane,
+      status: nextStatus,
+      updatedAt: nowIso
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function findTargetFileConflictsInSqlite(workspaceRoot, currentLaneId, targetFiles = [], opts = {}) {
+  const normTargets = normalizeLaneTargetFiles(workspaceRoot, targetFiles);
+  if (normTargets.length === 0) {
+    return {
+      ok: true,
+      available: true,
+      hasConflicts: false,
+      hardConflicts: [],
+      softOverlaps: [],
+      conflicts: []
+    };
+  }
+  const targetMap = new Map();
+  for (const tf of normTargets) targetMap.set(tf.toLowerCase(), tf);
+
+  const lanesRes = listWorkspaceLanesInSqlite(workspaceRoot, {
+    db: opts.db,
+    dbPath: opts.dbPath,
+    status: 'ACTIVE',
+    nowMs: opts.nowMs
+  });
+  const curLane = normalizeLaneId(currentLaneId);
+  const hardConflicts = [];
+  const softOverlaps = [];
+
+  for (const lane of (lanesRes.lanes || [])) {
+    if (lane.lane_id === curLane) continue;
+    const laneStage = String(lane.stage || 'STAGE_1_DISCUSSION').toUpperCase();
+    if (laneStage !== 'STAGE_2_EXECUTION' && laneStage !== 'AWAITING_APPROVAL') {
+      if (opts.includeDiscussion !== true) continue;
+    }
+    const leasedNorm = normalizeLaneTargetFiles(workspaceRoot, lane.leased_files);
+    const overlapFiles = [];
+    for (const lf of leasedNorm) {
+      const k = lf.toLowerCase();
+      if (targetMap.has(k)) overlapFiles.push(targetMap.get(k));
+    }
+    if (overlapFiles.length === 0) continue;
+
+    const entry = {
+      lane_id: lane.lane_id,
+      partition_key: lane.partition_key,
+      stage: laneStage,
+      workflow_phase: lane.workflow_phase,
+      feature: lane.feature,
+      owner_conversation_id: lane.owner_conversation_id,
+      overlapping_files: overlapFiles,
+      last_activity_at: lane.last_activity_at,
+      idle_ms: lane.idle_ms,
+      is_stale: lane.is_stale
+    };
+    if (laneStage === 'STAGE_2_EXECUTION') {
+      hardConflicts.push(entry);
+    } else {
+      softOverlaps.push(entry);
+    }
+  }
+
+  return {
+    ok: hardConflicts.length === 0,
+    available: lanesRes.available !== false,
+    hasConflicts: (hardConflicts.length + softOverlaps.length) > 0,
+    hardConflicts,
+    softOverlaps,
+    conflicts: [...hardConflicts, ...softOverlaps]
+  };
+}
+
+function listSiblingLeasedFilesInSqlite(workspaceRoot, currentLaneId, opts = {}) {
+  const lanesRes = listWorkspaceLanesInSqlite(workspaceRoot, {
+    db: opts.db,
+    dbPath: opts.dbPath,
+    status: 'ACTIVE',
+    nowMs: opts.nowMs
+  });
+  const curLane = normalizeLaneId(currentLaneId);
+  const allowedStages = Array.isArray(opts.stages) && opts.stages.length > 0
+    ? new Set(opts.stages.map(s => String(s).toUpperCase()))
+    : null;
+  const wsAbs = path.resolve(String(workspaceRoot || '.'));
+  const fileSet = new Set();
+  const files = [];
+  const laneByRelLower = Object.create(null);
+  const laneByAbsLower = Object.create(null);
+  const lanes = [];
+
+  for (const lane of (lanesRes.lanes || [])) {
+    if (lane.lane_id === curLane) continue;
+    const laneStage = String(lane.stage || 'STAGE_1_DISCUSSION').toUpperCase();
+    if (allowedStages && !allowedStages.has(laneStage)) continue;
+    const leasedNorm = normalizeLaneTargetFiles(workspaceRoot, lane.leased_files);
+    if (leasedNorm.length === 0) continue;
+    lanes.push({
+      lane_id: lane.lane_id,
+      stage: laneStage,
+      is_stale: lane.is_stale,
+      files: leasedNorm
+    });
+    for (const rel of leasedNorm) {
+      const relLower = rel.toLowerCase();
+      const absLower = path.resolve(wsAbs, rel).replace(/\\/g, '/').toLowerCase();
+      if (!fileSet.has(relLower)) {
+        fileSet.add(relLower);
+        files.push(rel);
+      }
+      if (!laneByRelLower[relLower]) laneByRelLower[relLower] = lane.lane_id;
+      if (!laneByAbsLower[absLower]) laneByAbsLower[absLower] = lane.lane_id;
+    }
+  }
+
+  return {
+    ok: true,
+    available: lanesRes.available !== false,
+    files: files.sort(),
+    laneByRelLower,
+    laneByAbsLower,
+    lanes
+  };
+}
+
 module.exports = {
   PLANS_DB_SCHEMA_VERSION,
+  MAX_ACTIVE_LANES_PER_WORKSPACE,
+  STALE_LANE_IDLE_MS,
+  normalizeLaneId,
+  deriveReadableLaneId,
+  computeLanePartitionKey,
+  computeWorkspaceHash,
+  computeProgramId,
+  upsertWorkspaceLaneInSqlite,
+  listWorkspaceLanesInSqlite,
+  resolveConversationLaneInSqlite,
+  bindConversationToLaneInSqlite,
+  releaseWorkspaceLaneInSqlite,
+  findTargetFileConflictsInSqlite,
+  listSiblingLeasedFilesInSqlite,
   SHARED_ADVERSARIAL_DOM_AUDIT_VIEWPORTS,
   SHARED_ADVERSARIAL_DOM_AUDIT_RUBRIC,
   SHARED_ADVERSARIAL_DOM_AUDIT_PROBE,

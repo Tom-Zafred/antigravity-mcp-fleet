@@ -3204,6 +3204,555 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
     try { fs.rmSync(tmp28, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
   }
 
+  // Gate 29: Wave 3 Multi-Lane Sibling Lease Classification (SIBLING_LANE_LEASED) & Partitioned Manifest Lookup
+  total++;
+  const gate29Name = '1.29 Wave 3 Multi-Lane Sibling Lease Classification (SIBLING_LANE_LEASED) & Lane Partition Parity';
+  const gate29Start = Date.now();
+  const tmp29 = fs.mkdtempSync(path.join(os.tmpdir(), 'wbg-gate29-'));
+  let db29 = null;
+  try {
+    const { execFileSync: execFileSync29 } = require('child_process');
+    const { DatabaseSync: SqliteSync29 } = require('node:sqlite');
+    const crypto29 = require('crypto');
+    const srv29 = require(SERVER_PATH);
+    const callTool29 = (toolName, toolArgs) => new Promise((resolve) => {
+      srv29.handleToolCall(toolName, toolArgs, resolve);
+    });
+
+    const ws29 = path.join(tmp29, 'ws_29_multilane');
+    fs.mkdirSync(path.join(ws29, 'src'), { recursive: true });
+    const laneAFile29 = path.join(ws29, 'src', 'laneA_file.js');
+    const laneBFile29 = path.join(ws29, 'src', 'laneB_target.js');
+    const siblingCaseFile29 = path.join(ws29, 'src', 'SiblingCaseFile.js');
+    const strayDirtyFile29 = path.join(ws29, 'src', 'stray_dirty.js');
+    fs.writeFileSync(laneAFile29, 'function laneAFn() { return 1; }\nmodule.exports = { laneAFn };\n', 'utf8');
+    fs.writeFileSync(laneBFile29, 'function laneBFn() { return 1; }\nmodule.exports = { laneBFn };\n', 'utf8');
+    fs.writeFileSync(siblingCaseFile29, 'function siblingFn() { return 1; }\nmodule.exports = { siblingFn };\n', 'utf8');
+    fs.writeFileSync(strayDirtyFile29, 'function strayFn() { return 1; }\nmodule.exports = { strayFn };\n', 'utf8');
+
+    execFileSync29('git', ['init'], { cwd: ws29, stdio: 'ignore', windowsHide: true });
+    execFileSync29('git', ['config', 'user.email', 'verify-harness-local'], { cwd: ws29, stdio: 'ignore', windowsHide: true });
+    execFileSync29('git', ['config', 'user.name', 'Test'], { cwd: ws29, stdio: 'ignore', windowsHide: true });
+    execFileSync29('git', ['add', 'src/laneA_file.js', 'src/laneB_target.js', 'src/SiblingCaseFile.js', 'src/stray_dirty.js'], { cwd: ws29, stdio: 'ignore', windowsHide: true });
+    execFileSync29('git', ['commit', '-m', 'init29'], { cwd: ws29, stdio: 'ignore', windowsHide: true });
+
+    const ws29Norm = path.resolve(ws29).replace(/\\/g, '/');
+    const ws29Hash = crypto29.createHash('sha256').update(ws29Norm.toLowerCase()).digest('hex').slice(0, 16);
+    const partKeyA29 = `${ws29Hash}--lane-a`;
+    const partKeyB29 = `${ws29Hash}--lane-b`;
+    const plansDb29 = path.join(tmp29, 'plans29.db');
+    db29 = new SqliteSync29(plansDb29);
+    db29.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE programs (program_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL UNIQUE, workspace_root TEXT NOT NULL, feature TEXT NOT NULL, plan_path TEXT, active_wave INTEGER DEFAULT 1, updated_at TEXT);
+      CREATE TABLE waves (wave_id TEXT PRIMARY KEY, program_id TEXT NOT NULL, wave_num INTEGER NOT NULL, label TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE', updated_at TEXT);
+      CREATE TABLE steps (step_id TEXT PRIMARY KEY, wave_id TEXT NOT NULL, program_id TEXT NOT NULL, step_num INTEGER NOT NULL, title TEXT NOT NULL, verify_cmd TEXT, fast_verify_cmd TEXT, probe_text TEXT, cmds_json TEXT);
+      CREATE TABLE ops (op_id TEXT PRIMARY KEY, step_id TEXT NOT NULL, program_id TEXT NOT NULL, op_code TEXT NOT NULL, verb TEXT NOT NULL, target_file TEXT NOT NULL);
+      CREATE TABLE sprint_manifests (workspace_hash TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, manifest_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE wave_manifests (wave_manifest_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER NOT NULL, xplan_verdict TEXT, archived_at TEXT NOT NULL, manifest_json TEXT NOT NULL);
+      CREATE TABLE plan_archives (archive_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER, steps_total INTEGER, archived_at TEXT NOT NULL, coverage_json TEXT);
+      CREATE TABLE workspace_lanes (
+        workspace_hash TEXT NOT NULL,
+        lane_id TEXT NOT NULL,
+        partition_key TEXT NOT NULL UNIQUE,
+        workspace_root TEXT NOT NULL,
+        feature TEXT,
+        stage TEXT DEFAULT 'STAGE_2_EXECUTION',
+        workflow_phase TEXT DEFAULT 'EXECUTING',
+        owner_conversation_id TEXT,
+        origin_conversation_id TEXT,
+        plan_path TEXT,
+        leased_files_json TEXT,
+        status TEXT DEFAULT 'ACTIVE',
+        last_activity_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (workspace_hash, lane_id)
+      ) STRICT;
+    `);
+
+    const now29 = '2026-12-10T12:00:00.000Z';
+    db29.prepare(`
+      INSERT INTO workspace_lanes (
+        workspace_hash, lane_id, partition_key, workspace_root, feature, stage, workflow_phase,
+        leased_files_json, status, last_activity_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 'STAGE_2_EXECUTION', 'EXECUTING', ?, 'ACTIVE', ?, ?, ?)
+    `).run(ws29Hash, 'lane-a', partKeyA29, ws29Norm, 'Lane A Feature', JSON.stringify(['src/laneA_file.js']), now29, now29, now29);
+    db29.prepare(`
+      INSERT INTO workspace_lanes (
+        workspace_hash, lane_id, partition_key, workspace_root, feature, stage, workflow_phase,
+        leased_files_json, status, last_activity_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 'STAGE_2_EXECUTION', 'EXECUTING', ?, 'ACTIVE', ?, ?, ?)
+    `).run(ws29Hash, 'lane-b', partKeyB29, ws29Norm, 'Lane B Feature', JSON.stringify(['src/SiblingCaseFile.js']), now29, now29, now29);
+
+    const manifestA29 = {
+      version: '5.3.0',
+      lane_id: 'lane-a',
+      workspace_root: ws29Norm,
+      wave_num: 1,
+      total_steps: 1,
+      mutated_files: ['src/laneA_file.js'],
+      steps: [{ step: 1, summary: 'Lane A edit', auto_verify: false }]
+    };
+    const manifestB29 = {
+      version: '5.3.0',
+      lane_id: 'lane-b',
+      workspace_root: ws29Norm,
+      wave_num: 1,
+      total_steps: 1,
+      mutated_files: ['src/laneB_target.js'],
+      steps: [{ step: 1, summary: 'Lane B edit', auto_verify: false }]
+    };
+    db29.prepare('INSERT INTO sprint_manifests (workspace_hash, workspace_root, manifest_json, updated_at) VALUES (?, ?, ?, ?)')
+      .run(partKeyA29, ws29Norm, JSON.stringify(manifestA29), now29);
+    db29.prepare('INSERT INTO sprint_manifests (workspace_hash, workspace_root, manifest_json, updated_at) VALUES (?, ?, ?, ?)')
+      .run(partKeyB29, ws29Norm, JSON.stringify(manifestB29), now29);
+
+    db29.prepare('INSERT INTO programs (program_id, workspace_hash, workspace_root, feature, plan_path, active_wave, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(`PRG-${partKeyA29}`, partKeyA29, ws29Norm, 'Lane A Feature', null, 1, now29);
+    db29.prepare('INSERT INTO waves (wave_id, program_id, wave_num, label, status, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('WAV-29-A', `PRG-${partKeyA29}`, 1, 'W1', 'ACTIVE', now29);
+    db29.prepare('INSERT INTO steps (step_id, wave_id, program_id, step_num, title) VALUES (?, ?, ?, ?, ?)')
+      .run('STP-29-A1', 'WAV-29-A', `PRG-${partKeyA29}`, 1, 'Lane A Step 1');
+    db29.prepare('INSERT INTO ops (op_id, step_id, program_id, op_code, verb, target_file) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('OP-29-A1', 'STP-29-A1', `PRG-${partKeyA29}`, 'OP_1.1', 'EDIT', 'src/laneA_file.js');
+
+    db29.prepare('INSERT INTO programs (program_id, workspace_hash, workspace_root, feature, plan_path, active_wave, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(`PRG-${partKeyB29}`, partKeyB29, ws29Norm, 'Lane B Feature', null, 1, now29);
+    db29.prepare('INSERT INTO waves (wave_id, program_id, wave_num, label, status, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('WAV-29-B', `PRG-${partKeyB29}`, 1, 'W1', 'ACTIVE', now29);
+    db29.prepare('INSERT INTO steps (step_id, wave_id, program_id, step_num, title) VALUES (?, ?, ?, ?, ?)')
+      .run('STP-29-B1', 'WAV-29-B', `PRG-${partKeyB29}`, 1, 'Lane B Step 1');
+    db29.prepare('INSERT INTO ops (op_id, step_id, program_id, op_code, verb, target_file) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('OP-29-B1', 'STP-29-B1', `PRG-${partKeyB29}`, 'OP_1.1', 'EDIT', 'src/laneB_target.js');
+
+    // (3) Lane-partitioned sqlite://sprint_manifests/<wsHash>--<laneId> lookup resolves the exact lane manifest
+    const laneBManifestDirect = srv29.readSprintManifestFromPlansDb(ws29, { dbPath: plansDb29, workspaceHash: partKeyB29 });
+    assert.ok(laneBManifestDirect && laneBManifestDirect.lane_id === 'lane-b', `Expected lane-b manifest, got: ${JSON.stringify(laneBManifestDirect)}`);
+    assert.deepStrictEqual(laneBManifestDirect.mutated_files, ['src/laneB_target.js']);
+
+    const laneBUriRes = await callTool29('workbench_xplan_audit', {
+      workspace_path: ws29,
+      sprint_manifest_path: `sqlite://sprint_manifests/${partKeyB29}`,
+      plans_db_path: plansDb29,
+      format: 'json'
+    });
+    const laneBUriJson = JSON.parse(laneBUriRes.content[0].text);
+    assert.strictEqual(laneBUriJson.verdict, 'PASS', `Exact lane-b URI audit must PASS, got: ${laneBUriRes.content[0].text}`);
+    assert.strictEqual(laneBUriJson.files_audited, 1);
+
+    // (1) Dirty tracked file leased by active sibling lane is classified as SIBLING_LANE_LEASED and verdict stays PASS
+    fs.writeFileSync(laneAFile29, 'function laneAFn() { return 2; }\nmodule.exports = { laneAFn };\n', 'utf8');
+    fs.writeFileSync(siblingCaseFile29, 'function siblingFn() { return 2; }\nmodule.exports = { siblingFn };\n', 'utf8');
+
+    const sibJsonRes29 = await callTool29('workbench_xplan_audit', {
+      workspace_path: ws29,
+      sprint_manifest_path: `sqlite://sprint_manifests/${partKeyA29}`,
+      plans_db_path: plansDb29,
+      lane: 'lane-a',
+      format: 'json'
+    });
+    const sibJson29 = JSON.parse(sibJsonRes29.content[0].text);
+    assert.strictEqual(sibJson29.verdict, 'PASS', `Sibling-leased dirty file must not fail audit, got: ${sibJsonRes29.content[0].text}`);
+    assert.strictEqual(sibJson29.uncovered_dirty_files, 0, `Sibling-leased dirty file must not count as uncovered_dirty_files, got: ${sibJsonRes29.content[0].text}`);
+    assert.strictEqual(sibJson29.sibling_lane_leased_files, 1, `Expected sibling_lane_leased_files=1, got: ${sibJsonRes29.content[0].text}`);
+    assert.ok(Array.isArray(sibJson29.sibling_lane_leased_paths) && sibJson29.sibling_lane_leased_paths.includes('src/SiblingCaseFile.js'), `Expected original-case POSIX path src/SiblingCaseFile.js in sibling_lane_leased_paths, got: ${JSON.stringify(sibJson29.sibling_lane_leased_paths)}`);
+
+    const sibAnirRes29 = await callTool29('workbench_xplan_audit', {
+      workspace_path: ws29,
+      sprint_manifest_path: `sqlite://sprint_manifests/${partKeyA29}`,
+      plans_db_path: plansDb29,
+      lane: 'lane-a',
+      format: 'anir'
+    });
+    assert.ok(sibAnirRes29.content[0].text.includes('SIBLING_LANE_LEASED=1') && sibAnirRes29.content[0].text.includes('VERDICT=PASS'), `Expected SIBLING_LANE_LEASED=1 and VERDICT=PASS in ANIR, got: ${sibAnirRes29.content[0].text}`);
+
+    // (2) Dirty tracked file neither in current lane manifest nor leased by any sibling lane triggers FAIL with UNCOVERED_DIRTY_FILES
+    fs.writeFileSync(strayDirtyFile29, 'function strayFn() { return 99; }\nmodule.exports = { strayFn };\n', 'utf8');
+
+    const strayJsonRes29 = await callTool29('workbench_xplan_audit', {
+      workspace_path: ws29,
+      sprint_manifest_path: `sqlite://sprint_manifests/${partKeyA29}`,
+      plans_db_path: plansDb29,
+      lane: 'lane-a',
+      format: 'json'
+    });
+    const strayJson29 = JSON.parse(strayJsonRes29.content[0].text);
+    assert.strictEqual(strayJson29.verdict, 'FAIL', `Unleased stray dirty file in lane audit must FAIL, got: ${strayJsonRes29.content[0].text}`);
+    assert.strictEqual(strayJson29.uncovered_dirty_files, 1, `Expected uncovered_dirty_files=1, got: ${strayJsonRes29.content[0].text}`);
+    assert.ok(Array.isArray(strayJson29.uncovered_dirty_paths) && strayJson29.uncovered_dirty_paths.includes('src/stray_dirty.js'), `Expected src/stray_dirty.js in uncovered_dirty_paths, got: ${JSON.stringify(strayJson29.uncovered_dirty_paths)}`);
+    assert.strictEqual(strayJson29.sibling_lane_leased_files, 1, 'Sibling-leased count must remain isolated from stray uncovered file');
+
+    const strayAnirRes29 = await callTool29('workbench_xplan_audit', {
+      workspace_path: ws29,
+      sprint_manifest_path: `sqlite://sprint_manifests/${partKeyA29}`,
+      plans_db_path: plansDb29,
+      lane: 'lane-a',
+      format: 'anir'
+    });
+    assert.ok(strayAnirRes29.content[0].text.includes('VERDICT=FAIL') && strayAnirRes29.content[0].text.includes('UNCOVERED_DIRTY_FILES=1') && strayAnirRes29.content[0].text.includes('SIBLING_LANE_LEASED=1'), `Expected VERDICT=FAIL, UNCOVERED_DIRTY_FILES=1, and SIBLING_LANE_LEASED=1 in ANIR, got: ${strayAnirRes29.content[0].text}`);
+
+    // (4) Single-lane 'default' manifest with zero active sibling lanes must remain backward-compatible (PASS on prior-wave dirty file when all_waves=false)
+    db29.prepare("UPDATE workspace_lanes SET status = 'RELEASED' WHERE workspace_hash = ?").run(ws29Hash);
+    const manifestDefault29 = {
+      version: '5.3.0',
+      lane_id: 'default',
+      workspace_root: ws29Norm,
+      wave_num: 1,
+      total_steps: 1,
+      mutated_files: ['src/laneA_file.js'],
+      steps: [{ step: 1, summary: 'Default lane edit', auto_verify: false }]
+    };
+    db29.prepare('INSERT INTO sprint_manifests (workspace_hash, workspace_root, manifest_json, updated_at) VALUES (?, ?, ?, ?)')
+      .run(ws29Hash, ws29Norm, JSON.stringify(manifestDefault29), now29);
+    db29.prepare('INSERT INTO programs (program_id, workspace_hash, workspace_root, feature, plan_path, active_wave, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(`PRG-${ws29Hash}`, ws29Hash, ws29Norm, 'Default Single-Lane Feature', null, 1, now29);
+    db29.prepare('INSERT INTO waves (wave_id, program_id, wave_num, label, status, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('WAV-29-DEF', `PRG-${ws29Hash}`, 1, 'W1', 'ACTIVE', now29);
+    db29.prepare('INSERT INTO steps (step_id, wave_id, program_id, step_num, title) VALUES (?, ?, ?, ?, ?)')
+      .run('STP-29-DEF1', 'WAV-29-DEF', `PRG-${ws29Hash}`, 1, 'Default Step 1');
+    db29.prepare('INSERT INTO ops (op_id, step_id, program_id, op_code, verb, target_file) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('OP-29-DEF1', 'STP-29-DEF1', `PRG-${ws29Hash}`, 'OP_1.1', 'EDIT', 'src/laneA_file.js');
+
+    const defaultSingleRes29 = await callTool29('workbench_xplan_audit', {
+      workspace_path: ws29,
+      sprint_manifest_path: `sqlite://sprint_manifests/${ws29Hash}`,
+      plans_db_path: plansDb29,
+      lane: 'default',
+      all_waves: false,
+      format: 'json'
+    });
+    const defaultSingleJson29 = JSON.parse(defaultSingleRes29.content[0].text);
+    assert.strictEqual(defaultSingleJson29.verdict, 'PASS', `Single-lane default manifest with zero active siblings must PASS with prior-wave dirty file when all_waves=false, got: ${defaultSingleRes29.content[0].text}`);
+
+    // Re-activating sibling lane-b switches default lane into multi-lane mode so unleased stray dirty file fails
+    db29.prepare("UPDATE workspace_lanes SET status = 'ACTIVE' WHERE workspace_hash = ? AND lane_id = 'lane-b'").run(ws29Hash);
+    const defaultWithSiblingRes29 = await callTool29('workbench_xplan_audit', {
+      workspace_path: ws29,
+      sprint_manifest_path: `sqlite://sprint_manifests/${ws29Hash}`,
+      plans_db_path: plansDb29,
+      lane: 'default',
+      all_waves: false,
+      format: 'json'
+    });
+    const defaultWithSiblingJson29 = JSON.parse(defaultWithSiblingRes29.content[0].text);
+    assert.strictEqual(defaultWithSiblingJson29.verdict, 'FAIL', `Default manifest with active sibling lane must FAIL on unleased stray dirty file, got: ${defaultWithSiblingRes29.content[0].text}`);
+    assert.strictEqual(defaultWithSiblingJson29.uncovered_dirty_files, 1, `Expected uncovered_dirty_files=1 with active sibling lane, got: ${defaultWithSiblingRes29.content[0].text}`);
+
+    const gate29Elapsed = Date.now() - gate29Start;
+    results.push({ name: gate29Name, status: 'PASSED', elapsed: gate29Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${gate29Name}... PASSED [OK] (${gate29Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const gate29Elapsed = Date.now() - gate29Start;
+    results.push({ name: gate29Name, status: 'FAILED', elapsed: gate29Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${gate29Name}... FAILED [ERR] (${gate29Elapsed}ms): ${err.message}`);
+  } finally {
+    if (db29) { try { db29.close(); } catch (closeErr) { void closeErr; } }
+    try { fs.rmSync(tmp29, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+  }
+
+  // Gate 30: RFC-001 Compiler-Gate Receipt Recovery, Empty Node Entrypoint, Named-Lane XPLAN Isolation & Hot-Reload Parity
+  total++;
+  const gate30Name = '1.30 RFC-001 Compiler-Gate Recovery, Node Entrypoint Guard, Named-Lane Isolation & Hot-Reload';
+  const gate30Start = Date.now();
+  const tmp30 = fs.mkdtempSync(path.join(os.tmpdir(), 'wbg-gate30-'));
+  let db30 = null;
+  const srv30 = require(SERVER_PATH);
+  const receiptKeysToClean30 = [];
+  const tempModulesToEvict30 = [];
+  try {
+    const { execFileSync: execFileSync30 } = require('child_process');
+    const { DatabaseSync: SqliteSync30 } = require('node:sqlite');
+    const crypto30 = require('crypto');
+    const callTool30 = (toolName, toolArgs) => new Promise((resolve) => {
+      srv30.handleToolCall(toolName, toolArgs, resolve);
+    });
+
+    // (1) workbench_verify_compiler_gate failure -> fix -> pass clears unresolvedFailures and restores clean workbench_run_tests pass
+    const ws30 = path.join(tmp30, 'ws_30_compiler');
+    fs.mkdirSync(path.join(ws30, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(ws30, 'test'), { recursive: true });
+    const app30 = path.join(ws30, 'src', 'app.js');
+    const test30 = path.join(ws30, 'test', 'sample.test.js');
+    fs.writeFileSync(app30, 'function ok30() { return 1; }\nmodule.exports = { ok30 };\n', 'utf8');
+    fs.writeFileSync(test30, "const assert = require('assert');\nassert.strictEqual(1 + 1, 2);\nconsole.log('1 passed');\n", 'utf8');
+
+    execFileSync30('git', ['init'], { cwd: ws30, stdio: 'ignore', windowsHide: true });
+    execFileSync30('git', ['config', 'user.email', 'verify-harness-local'], { cwd: ws30, stdio: 'ignore', windowsHide: true });
+    execFileSync30('git', ['config', 'user.name', 'Test'], { cwd: ws30, stdio: 'ignore', windowsHide: true });
+    execFileSync30('git', ['add', 'src/app.js', 'test/sample.test.js'], { cwd: ws30, stdio: 'ignore', windowsHide: true });
+    execFileSync30('git', ['commit', '-m', 'init30'], { cwd: ws30, stdio: 'ignore', windowsHide: true });
+
+    const ws30Key = path.resolve(ws30).toLowerCase().replace(/\\/g, '/');
+    receiptKeysToClean30.push(ws30Key);
+
+    const basePassRes30 = await callTool30('workbench_run_tests', {
+      command: 'node test/sample.test.js',
+      cwd: ws30,
+      compact_pass: true
+    });
+    assert.strictEqual(Boolean(basePassRes30 && !basePassRes30.isError), true, `Initial workbench_run_tests must pass, got: ${JSON.stringify(basePassRes30)}`);
+
+    // Introduce syntax error and trigger failed compiler gate
+    fs.writeFileSync(app30, 'function broken30( { return 1; }\n', 'utf8');
+    const failCompRes30 = await callTool30('workbench_verify_compiler_gate', {
+      project_path: app30,
+      ecosystem: 'node'
+    });
+    assert.strictEqual(Boolean(failCompRes30 && failCompRes30.isError), true, 'Broken syntax must fail workbench_verify_compiler_gate');
+    const storeAfterFail30 = JSON.parse(fs.readFileSync(srv30.RECEIPTS_FILE, 'utf8'));
+    const recAfterFail30 = storeAfterFail30[ws30Key];
+    assert.ok(recAfterFail30 && recAfterFail30.status === 'VERIFIED_FAIL', `Expected VERIFIED_FAIL receipt, got: ${JSON.stringify(recAfterFail30)}`);
+    assert.ok(recAfterFail30.unresolved_failures && recAfterFail30.unresolved_failures['compiler_gate:node'], 'Expected unresolved_failures["compiler_gate:node"]');
+    assert.strictEqual(recAfterFail30.baselines['node test/sample.test.js'], 1, 'Prior VERIFIED_PASS test baseline must be preserved');
+
+    // Running tests while compiler_gate:node is unresolved hits CROSS_SUITE_FAILURE_WASHOUT_BLOCKED
+    const blockedTestsRes30 = await callTool30('workbench_run_tests', {
+      command: 'node test/sample.test.js',
+      cwd: ws30
+    });
+    assert.ok(blockedTestsRes30 && blockedTestsRes30.content[0].text.includes('CROSS_SUITE_FAILURE_WASHOUT_BLOCKED'), `Expected CROSS_SUITE_FAILURE_WASHOUT_BLOCKED while unresolved, got: ${blockedTestsRes30 && blockedTestsRes30.content[0].text}`);
+
+    // Fix syntax and re-run compiler gate -> clears unresolvedFailures and recalculates receipt cleanly
+    fs.writeFileSync(app30, 'function ok30() { return 2; }\nmodule.exports = { ok30 };\n', 'utf8');
+    const passCompRes30 = await callTool30('workbench_verify_compiler_gate', {
+      project_path: app30,
+      ecosystem: 'node'
+    });
+    assert.strictEqual(Boolean(passCompRes30 && !passCompRes30.isError), true, `Fixed syntax must pass workbench_verify_compiler_gate, got: ${JSON.stringify(passCompRes30)}`);
+    const storeAfterRecover30 = JSON.parse(fs.readFileSync(srv30.RECEIPTS_FILE, 'utf8'));
+    const recAfterRecover30 = storeAfterRecover30[ws30Key];
+    assert.ok(recAfterRecover30, 'Recovered receipt must exist');
+    assert.strictEqual(Boolean(recAfterRecover30.unresolved_failures && recAfterRecover30.unresolved_failures['compiler_gate:node']), false, 'Recovery must clear unresolved_failures["compiler_gate:node"]');
+    assert.strictEqual(recAfterRecover30.status, 'VERIFIED_PASS', `Recalculated receipt status after clearing washout must be VERIFIED_PASS, got: ${JSON.stringify(recAfterRecover30)}`);
+    assert.strictEqual(recAfterRecover30.baselines['node test/sample.test.js'], 1, 'Test baseline must remain preserved after compiler_gate recovery');
+    assert.strictEqual(recAfterRecover30.falsification_flags.some(f => f.includes('VACUOUS_TEST_RUN_DETECTED')), false, 'Recovery must not trigger VACUOUS_TEST_RUN_DETECTED');
+
+    // Also test direct compiler_gate failure -> direct compiler_gate recovery -> clean workbench_run_tests
+    fs.writeFileSync(app30, 'function brokenAgain30( { return 1; }\n', 'utf8');
+    await callTool30('workbench_verify_compiler_gate', { project_path: app30, ecosystem: 'node' });
+    fs.writeFileSync(app30, 'function okAgain30() { return 3; }\nmodule.exports = { okAgain30 };\n', 'utf8');
+    const recoverDirect30 = await callTool30('workbench_verify_compiler_gate', { project_path: app30, ecosystem: 'node' });
+    assert.strictEqual(Boolean(recoverDirect30 && !recoverDirect30.isError), true, 'Direct recovery compiler_gate must pass');
+    const storeDirect30 = JSON.parse(fs.readFileSync(srv30.RECEIPTS_FILE, 'utf8'));
+    const recDirect30 = storeDirect30[ws30Key];
+    assert.strictEqual(recDirect30.status, 'SYNTAX_ONLY', `Direct compiler_gate recovery receipt must be SYNTAX_ONLY, got: ${JSON.stringify(recDirect30)}`);
+    assert.strictEqual(recDirect30.falsification_flags.length, 0, `Direct recovery must clear COMPILER_GATE_FAILED without VACUOUS_TEST_RUN_DETECTED, got: ${JSON.stringify(recDirect30.falsification_flags)}`);
+
+    const postRecoverTestRes30 = await callTool30('workbench_run_tests', {
+      command: 'node test/sample.test.js',
+      cwd: ws30,
+      compact_pass: true
+    });
+    assert.strictEqual(Boolean(postRecoverTestRes30 && !postRecoverTestRes30.isError), true, 'Subsequent workbench_run_tests must pass');
+    assert.ok(postRecoverTestRes30.content[0].text.includes('RECEIPT: VERIFIED_PASS'), `Subsequent workbench_run_tests must emit VERIFIED_PASS without washout block, got: ${postRecoverTestRes30.content[0].text}`);
+
+    // (1b) Clearing compiler_gate:node via clear_failure_only when prevReceipt is a zero-assertion syntax-only command preserves SYNTAX_ONLY
+    fs.writeFileSync(app30, 'function brokenSyntax30( { return 1; }\n', 'utf8');
+    const failCompSyntax30 = await callTool30('workbench_verify_compiler_gate', {
+      project_path: app30,
+      ecosystem: 'node'
+    });
+    assert.strictEqual(Boolean(failCompSyntax30 && failCompSyntax30.isError), true, 'Broken syntax must fail compiler_gate before syntax-only run');
+    fs.writeFileSync(app30, 'function okSyntax30() { return 4; }\nmodule.exports = { okSyntax30 };\n', 'utf8');
+    const syntaxOnlyRun30 = await callTool30('workbench_run_tests', {
+      command: 'node --check src/app.js',
+      cwd: ws30
+    });
+    assert.ok(syntaxOnlyRun30 && syntaxOnlyRun30.content[0].text.includes('CROSS_SUITE_FAILURE_WASHOUT_BLOCKED'), `Zero-assertion syntax run while compiler_gate unresolved must hit washout block, got: ${syntaxOnlyRun30 && syntaxOnlyRun30.content[0].text}`);
+    const clearAfterSyntax30 = await callTool30('workbench_verify_compiler_gate', {
+      project_path: app30,
+      ecosystem: 'node'
+    });
+    assert.strictEqual(Boolean(clearAfterSyntax30 && !clearAfterSyntax30.isError), true, 'Clearing compiler_gate after syntax-only command must pass');
+    const storeSyntaxClear30 = JSON.parse(fs.readFileSync(srv30.RECEIPTS_FILE, 'utf8'));
+    const recSyntaxClear30 = storeSyntaxClear30[ws30Key];
+    assert.ok(recSyntaxClear30, 'Receipt after clearing compiler_gate over syntax-only prevReceipt must exist');
+    assert.strictEqual(recSyntaxClear30.command, 'node --check src/app.js', `Expected prevReceipt command node --check src/app.js, got: ${recSyntaxClear30.command}`);
+    assert.strictEqual(recSyntaxClear30.status, 'SYNTAX_ONLY', `Clearing compiler_gate over zero-assertion syntax-only command must preserve SYNTAX_ONLY (not VERIFIED_PASS), got: ${JSON.stringify(recSyntaxClear30)}`);
+    assert.strictEqual(recSyntaxClear30.falsification_flags.length, 0, `Expected zero falsification flags after syntax-only recovery, got: ${JSON.stringify(recSyntaxClear30.falsification_flags)}`);
+    assert.strictEqual(Boolean(recSyntaxClear30.unresolved_failures && recSyntaxClear30.unresolved_failures['compiler_gate:node']), false, 'unresolved_failures["compiler_gate:node"] must be cleared');
+
+    // (2) node compiler_gate on package.json lacking main/index.js/server.js returns clean error without poisoning receipts
+    const wsPkgNoEntry30 = path.join(tmp30, 'ws_30_pkg_no_entry');
+    fs.mkdirSync(wsPkgNoEntry30, { recursive: true });
+    const pkgNoEntry30 = path.join(wsPkgNoEntry30, 'package.json');
+    fs.writeFileSync(pkgNoEntry30, JSON.stringify({ name: 'no-entry-30', version: '1.0.0' }, null, 2), 'utf8');
+    const pkgKey30 = path.resolve(pkgNoEntry30).toLowerCase().replace(/\\/g, '/');
+    const wsPkgKey30 = path.resolve(wsPkgNoEntry30).toLowerCase().replace(/\\/g, '/');
+    receiptKeysToClean30.push(pkgKey30, wsPkgKey30);
+
+    const noEntryRes30 = await callTool30('workbench_verify_compiler_gate', {
+      project_path: pkgNoEntry30,
+      ecosystem: 'node'
+    });
+    assert.strictEqual(Boolean(noEntryRes30 && noEntryRes30.isError), true, 'package.json without main/index.js/server.js must return isError: true');
+    assert.ok(noEntryRes30.content[0].text.includes('ENTRYPOINT NOT FOUND'), `Expected ENTRYPOINT NOT FOUND message, got: ${noEntryRes30.content[0].text}`);
+    const storeNoEntry30 = fs.existsSync(srv30.RECEIPTS_FILE) ? JSON.parse(fs.readFileSync(srv30.RECEIPTS_FILE, 'utf8')) : {};
+    assert.strictEqual(Boolean(storeNoEntry30[pkgKey30] || storeNoEntry30[wsPkgKey30]), false, 'Missing Node entrypoint must not write a failed compiler_gate receipt');
+
+    // (3) workbench_xplan_audit on a named lane with missing sprint_manifest fails closed with MANIFEST_NOT_FOUND rather than absorbing dirty sibling/stray files
+    const wsXplan30 = path.join(tmp30, 'ws_30_named_lane');
+    fs.mkdirSync(path.join(wsXplan30, 'src'), { recursive: true });
+    const sibFile30 = path.join(wsXplan30, 'src', 'sibling_leased.js');
+    const strayFile30 = path.join(wsXplan30, 'src', 'unleased_stray.js');
+    fs.writeFileSync(sibFile30, 'function sib30() { return 1; }\nmodule.exports = { sib30 };\n', 'utf8');
+    fs.writeFileSync(strayFile30, 'function stray30() { return 1; }\nmodule.exports = { stray30 };\n', 'utf8');
+
+    execFileSync30('git', ['init'], { cwd: wsXplan30, stdio: 'ignore', windowsHide: true });
+    execFileSync30('git', ['config', 'user.email', 'verify-harness-local'], { cwd: wsXplan30, stdio: 'ignore', windowsHide: true });
+    execFileSync30('git', ['config', 'user.name', 'Test'], { cwd: wsXplan30, stdio: 'ignore', windowsHide: true });
+    execFileSync30('git', ['add', 'src/sibling_leased.js', 'src/unleased_stray.js'], { cwd: wsXplan30, stdio: 'ignore', windowsHide: true });
+    execFileSync30('git', ['commit', '-m', 'init_xplan30'], { cwd: wsXplan30, stdio: 'ignore', windowsHide: true });
+
+    fs.writeFileSync(sibFile30, 'function sib30() { return 2; }\nmodule.exports = { sib30 };\n', 'utf8');
+    fs.writeFileSync(strayFile30, 'function stray30() { return 2; }\nmodule.exports = { stray30 };\n', 'utf8');
+
+    const wsXplanNorm30 = path.resolve(wsXplan30).replace(/\\/g, '/');
+    const wsXplanHash30 = crypto30.createHash('sha256').update(wsXplanNorm30.toLowerCase()).digest('hex').slice(0, 16);
+    const plansDb30 = path.join(tmp30, 'plans30.db');
+    db30 = new SqliteSync30(plansDb30);
+    db30.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE programs (program_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL UNIQUE, workspace_root TEXT NOT NULL, feature TEXT NOT NULL, plan_path TEXT, active_wave INTEGER DEFAULT 1, updated_at TEXT);
+      CREATE TABLE waves (wave_id TEXT PRIMARY KEY, program_id TEXT NOT NULL, wave_num INTEGER NOT NULL, label TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE', updated_at TEXT);
+      CREATE TABLE steps (step_id TEXT PRIMARY KEY, wave_id TEXT NOT NULL, program_id TEXT NOT NULL, step_num INTEGER NOT NULL, title TEXT NOT NULL, verify_cmd TEXT, fast_verify_cmd TEXT, probe_text TEXT, cmds_json TEXT);
+      CREATE TABLE ops (op_id TEXT PRIMARY KEY, step_id TEXT NOT NULL, program_id TEXT NOT NULL, op_code TEXT NOT NULL, verb TEXT NOT NULL, target_file TEXT NOT NULL);
+      CREATE TABLE sprint_manifests (workspace_hash TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, manifest_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE wave_manifests (wave_manifest_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER NOT NULL, xplan_verdict TEXT, archived_at TEXT NOT NULL, manifest_json TEXT NOT NULL);
+      CREATE TABLE plan_archives (archive_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER, steps_total INTEGER, archived_at TEXT NOT NULL, coverage_json TEXT);
+      CREATE TABLE workspace_lanes (
+        workspace_hash TEXT NOT NULL,
+        lane_id TEXT NOT NULL,
+        partition_key TEXT NOT NULL UNIQUE,
+        workspace_root TEXT NOT NULL,
+        feature TEXT,
+        stage TEXT DEFAULT 'STAGE_2_EXECUTION',
+        workflow_phase TEXT DEFAULT 'EXECUTING',
+        owner_conversation_id TEXT,
+        origin_conversation_id TEXT,
+        plan_path TEXT,
+        leased_files_json TEXT,
+        status TEXT DEFAULT 'ACTIVE',
+        last_activity_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (workspace_hash, lane_id)
+      ) STRICT;
+    `);
+    const now30 = '2026-12-10T13:00:00.000Z';
+    db30.prepare(`
+      INSERT INTO workspace_lanes (
+        workspace_hash, lane_id, partition_key, workspace_root, feature, stage, workflow_phase,
+        leased_files_json, status, last_activity_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 'STAGE_2_EXECUTION', 'EXECUTING', ?, 'ACTIVE', ?, ?, ?)
+    `).run(wsXplanHash30, 'lane-sib', `${wsXplanHash30}--lane-sib`, wsXplanNorm30, 'Sibling Lane', JSON.stringify(['src/sibling_leased.js']), now30, now30, now30);
+
+    const namedMissingRes30 = await callTool30('workbench_xplan_audit', {
+      workspace_path: wsXplan30,
+      plans_db_path: plansDb30,
+      lane: 'lane-missing',
+      format: 'json'
+    });
+    const namedMissingJson30 = JSON.parse(namedMissingRes30.content[0].text);
+    assert.strictEqual(namedMissingJson30.verdict, 'FAIL', `Missing named-lane manifest must FAIL, got: ${namedMissingRes30.content[0].text}`);
+    assert.strictEqual(namedMissingJson30.plan_parity, 'MANIFEST_NOT_FOUND', `Expected MANIFEST_NOT_FOUND, got: ${namedMissingRes30.content[0].text}`);
+    assert.ok(namedMissingJson30.findings.some(f => f.includes('MANIFEST_NOT_FOUND(lane=lane-missing)')), `Expected MANIFEST_NOT_FOUND(lane=lane-missing) finding, got: ${JSON.stringify(namedMissingJson30.findings)}`);
+    assert.strictEqual(namedMissingJson30.files_audited, 0, 'Must not absorb arbitrary dirty files into files_audited when named-lane manifest is missing');
+    assert.strictEqual(namedMissingJson30.uncovered_dirty_files, 1, 'Unleased dirty file must remain flagged as uncovered_dirty_files=1');
+    assert.strictEqual(namedMissingJson30.sibling_lane_leased_files, 1, 'Sibling-leased dirty file must remain classified as sibling_lane_leased_files=1');
+
+    // (3b) workbench_xplan_audit on a named lane whose sprint_manifest exists with mutated_files: [] avoids false MANIFEST_NOT_FOUND while blocking dirty-file absorption
+    db30.prepare(`
+      INSERT INTO sprint_manifests (workspace_hash, workspace_root, manifest_json, updated_at)
+      VALUES (?, ?, ?, ?)
+    `).run(
+      `${wsXplanHash30}--lane-empty`,
+      wsXplanNorm30,
+      JSON.stringify({ lane_id: 'lane-empty', mutated_files: [], planned_files: [] }),
+      now30
+    );
+    const namedEmptyRes30 = await callTool30('workbench_xplan_audit', {
+      workspace_path: wsXplan30,
+      plans_db_path: plansDb30,
+      lane: 'lane-empty',
+      format: 'json'
+    });
+    const namedEmptyJson30 = JSON.parse(namedEmptyRes30.content[0].text);
+    assert.notStrictEqual(namedEmptyJson30.plan_parity, 'MANIFEST_NOT_FOUND', `Existing 0-file named-lane manifest must not report MANIFEST_NOT_FOUND, got: ${namedEmptyRes30.content[0].text}`);
+    assert.strictEqual(namedEmptyJson30.findings.some(f => f.includes('MANIFEST_NOT_FOUND')), false, `Existing 0-file named-lane manifest must not emit MANIFEST_NOT_FOUND finding, got: ${JSON.stringify(namedEmptyJson30.findings)}`);
+    assert.strictEqual(namedEmptyJson30.files_audited, 0, '0-file named-lane manifest must still block dirty-file absorption into files_audited');
+    assert.strictEqual(namedEmptyJson30.uncovered_dirty_files, 1, 'Unleased dirty file must remain flagged as uncovered_dirty_files=1 for 0-file named lane');
+    assert.strictEqual(namedEmptyJson30.sibling_lane_leased_files, 1, 'Sibling-leased dirty file must remain classified as sibling_lane_leased_files=1 for 0-file named lane');
+
+    // (4) getActiveEngine watches and evicts context_telemetry.js
+    const hotDir30 = path.join(tmp30, 'hot_reload_30');
+    fs.mkdirSync(hotDir30, { recursive: true });
+    const hotServer30 = path.join(hotDir30, 'server.js');
+    const hotTelemetry30 = path.join(hotDir30, 'context_telemetry.js');
+    fs.copyFileSync(SERVER_PATH, hotServer30);
+    fs.writeFileSync(hotTelemetry30, 'module.exports = { marker: "v1" };\n', 'utf8');
+    tempModulesToEvict30.push(hotServer30, hotTelemetry30);
+
+    const modBefore30 = require(hotServer30);
+    assert.strictEqual(require(hotTelemetry30).marker, 'v1', 'Initial context_telemetry marker must be v1');
+    assert.strictEqual(modBefore30.getActiveEngine(), null, 'getActiveEngine must return null before any file change');
+
+    const bumpedTime30 = new Date(Date.now() + 5000);
+    fs.writeFileSync(hotTelemetry30, 'module.exports = { marker: "v2" };\n', 'utf8');
+    fs.utimesSync(hotTelemetry30, bumpedTime30, bumpedTime30);
+
+    const reloadedMod30 = modBefore30.getActiveEngine();
+    assert.ok(reloadedMod30 && typeof reloadedMod30.handleToolCall === 'function', 'getActiveEngine must reload server.js when context_telemetry.js mtime advances');
+    assert.strictEqual(require(hotTelemetry30).marker, 'v2', 'getActiveEngine must evict context_telemetry.js from require.cache');
+
+    // (4b) getActiveEngine must not advance activeModuleMtime when a transient syntax error breaks require(resolvedSelf), and must reload once fixed at the same mtime
+    const originalHotServer30 = fs.readFileSync(hotServer30, 'utf8');
+    const brokenTime30 = new Date(Date.now() + 10000);
+    fs.writeFileSync(hotServer30, 'module.exports = { broken: ( };\n', 'utf8');
+    fs.utimesSync(hotServer30, brokenTime30, brokenTime30);
+    const failedReloadMod30 = modBefore30.getActiveEngine();
+    assert.strictEqual(failedReloadMod30, reloadedMod30, 'Failed reload on transient syntax error must keep previous activeReloadedEngine');
+
+    fs.writeFileSync(hotServer30, originalHotServer30, 'utf8');
+    fs.writeFileSync(hotTelemetry30, 'module.exports = { marker: "v3" };\n', 'utf8');
+    fs.utimesSync(hotServer30, brokenTime30, brokenTime30);
+    fs.utimesSync(hotTelemetry30, brokenTime30, brokenTime30);
+    const recoveredReloadMod30 = modBefore30.getActiveEngine();
+    assert.ok(recoveredReloadMod30 && typeof recoveredReloadMod30.handleToolCall === 'function', 'getActiveEngine must reload once transient syntax error is fixed');
+    assert.notStrictEqual(recoveredReloadMod30, reloadedMod30, 'Recovered reload must return a fresh module instance proving activeModuleMtime was not prematurely advanced');
+    assert.strictEqual(require(hotTelemetry30).marker, 'v3', 'Recovered reload must evict context_telemetry.js and load v3');
+
+    const gate30Elapsed = Date.now() - gate30Start;
+    results.push({ name: gate30Name, status: 'PASSED', elapsed: gate30Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${gate30Name}... PASSED [OK] (${gate30Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const gate30Elapsed = Date.now() - gate30Start;
+    results.push({ name: gate30Name, status: 'FAILED', elapsed: gate30Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${gate30Name}... FAILED [ERR] (${gate30Elapsed}ms): ${err.message}`);
+  } finally {
+    for (const modPath of tempModulesToEvict30) {
+      try {
+        delete require.cache[require.resolve(modPath)];
+      } catch (cacheErr) {
+        void cacheErr;
+      }
+    }
+    try {
+      if (srv30.RECEIPTS_FILE && fs.existsSync(srv30.RECEIPTS_FILE)) {
+        const store = JSON.parse(fs.readFileSync(srv30.RECEIPTS_FILE, 'utf8'));
+        for (const k of receiptKeysToClean30) delete store[k];
+        fs.writeFileSync(srv30.RECEIPTS_FILE, JSON.stringify(store, null, 2), 'utf8');
+      }
+    } catch (cleanReceiptErr) {
+      void cleanReceiptErr;
+    }
+    if (db30) { try { db30.close(); } catch (closeErr) { void closeErr; } }
+    try { fs.rmSync(tmp30, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+  }
+
   console.log('\n================================================================================');
   console.log(`TOTAL GATES: ${total} | PASSED: ${passed} | FAILED: ${total - passed} | SUCCESS RATE: ${((passed / total) * 100).toFixed(1)}%`);
   console.log('Sponsored by Biomed Systems Limited (UK) - Enterprise MCP Advisory (ENQ-AUDIT | ENQ-MCP | ENQ-FLEET)');

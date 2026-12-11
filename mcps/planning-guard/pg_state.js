@@ -127,19 +127,50 @@ function isSyntheticTestWorkspace(wsRoot) {
   return false;
 }
 
-function getStepBackupDir(workspaceRoot, stepNum) {
-  if (!PLANNING_GUARD_HOME_DIR || !workspaceRoot) return '';
-  const normalized = path.resolve(workspaceRoot).toLowerCase().replace(/\\/g, '/');
-  const wsHash = crypto.createHash('sha256').update(normalized).digest('hex').substring(0, 16);
-  return path.join(PLANNING_GUARD_HOME_DIR, 'backups', wsHash, `step-${stepNum}`);
+function normalizeLaneId(raw) {
+  if (raw === null || raw === undefined) return 'default';
+  const cleaned = String(raw)
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '')
+    .slice(0, 64)
+    .replace(/^[-_]+|[-_]+$/g, '');
+  return cleaned || 'default';
 }
 
-function clearWorkspaceBackups(workspaceRoot) {
+function computeLanePartitionKey(workspaceRoot, laneIdOrOpts) {
+  if (!workspaceRoot) return '';
+  const baseHash = computeWorkspaceHash(workspaceRoot);
+  if (!baseHash) return '';
+  const rawLane = (laneIdOrOpts && typeof laneIdOrOpts === 'object')
+    ? (laneIdOrOpts.laneId || laneIdOrOpts.lane_id || laneIdOrOpts.lane || laneIdOrOpts.channel_name)
+    : laneIdOrOpts;
+  const safeLane = normalizeLaneId(rawLane);
+  return safeLane === 'default' ? baseHash : `${baseHash}--${safeLane}`;
+}
+
+function resolveLaneOptLocal(laneIdOrOpts) {
+  if (!laneIdOrOpts) return 'default';
+  if (typeof laneIdOrOpts === 'string') return normalizeLaneId(laneIdOrOpts);
+  if (typeof laneIdOrOpts === 'object') {
+    return normalizeLaneId(laneIdOrOpts.laneId || laneIdOrOpts.lane_id || laneIdOrOpts.lane || laneIdOrOpts.channel_name);
+  }
+  return 'default';
+}
+
+function getStepBackupDir(workspaceRoot, stepNum, laneIdOrOpts) {
+  if (!PLANNING_GUARD_HOME_DIR || !workspaceRoot) return '';
+  const partitionKey = computeLanePartitionKey(workspaceRoot, laneIdOrOpts);
+  return path.join(PLANNING_GUARD_HOME_DIR, 'backups', partitionKey, `step-${stepNum}`);
+}
+
+function clearWorkspaceBackups(workspaceRoot, laneIdOrOpts) {
   if (!PLANNING_GUARD_HOME_DIR || !workspaceRoot) return;
   try {
-    const normalized = path.resolve(workspaceRoot).toLowerCase().replace(/\\/g, '/');
-    const wsHash = crypto.createHash('sha256').update(normalized).digest('hex').substring(0, 16);
-    const wsBackupRoot = path.join(PLANNING_GUARD_HOME_DIR, 'backups', wsHash);
+    const partitionKey = computeLanePartitionKey(workspaceRoot, laneIdOrOpts);
+    const wsBackupRoot = path.join(PLANNING_GUARD_HOME_DIR, 'backups', partitionKey);
     if (fs.existsSync(wsBackupRoot)) fs.rmSync(wsBackupRoot, { recursive: true, force: true });
   } catch (cleanupErr) {
     void cleanupErr;
@@ -177,12 +208,13 @@ function extractStepTargetRelPaths(stepOps = [], compiledPatches = [], stepNum =
   return out;
 }
 
-function backupStepTargetFiles(workspaceRoot, stepNum, stepOpsOrFiles = [], compiledPatches = []) {
+function backupStepTargetFiles(workspaceRoot, stepNum, stepOpsOrFiles = [], compiledPatches = [], opts = {}) {
   if (!workspaceRoot) return { ok: false, backupDir: '', count: 0 };
+  const laneId = resolveLaneOptLocal(opts);
   const relFiles = extractStepTargetRelPaths(stepOpsOrFiles, compiledPatches, stepNum);
   if (isSqliteOnlyMode() && sqliteSnapshotBridge && typeof sqliteSnapshotBridge.capture === 'function') {
     try {
-      const capRes = sqliteSnapshotBridge.capture(workspaceRoot, stepNum, relFiles);
+      const capRes = sqliteSnapshotBridge.capture(workspaceRoot, stepNum, relFiles, { ...opts, laneId });
       if (capRes && capRes.ok) {
         return {
           ok: true,
@@ -193,7 +225,7 @@ function backupStepTargetFiles(workspaceRoot, stepNum, stepOpsOrFiles = [], comp
       }
     } catch (_) {}
   }
-  const backupDir = getStepBackupDir(workspaceRoot, stepNum);
+  const backupDir = getStepBackupDir(workspaceRoot, stepNum, laneId);
   if (!backupDir) return { ok: false, backupDir: '', count: 0 };
   try {
     if (fs.existsSync(backupDir)) fs.rmSync(backupDir, { recursive: true, force: true });
@@ -219,26 +251,28 @@ function backupStepTargetFiles(workspaceRoot, stepNum, stepOpsOrFiles = [], comp
   }
 }
 
-function hasStepBackup(workspaceRoot, stepNum) {
+function hasStepBackup(workspaceRoot, stepNum, opts = {}) {
+  const laneId = resolveLaneOptLocal(opts);
   if (isSqliteOnlyMode() && sqliteSnapshotBridge && typeof sqliteSnapshotBridge.hasBackup === 'function') {
     try {
-      if (sqliteSnapshotBridge.hasBackup(workspaceRoot, stepNum)) return true;
+      if (sqliteSnapshotBridge.hasBackup(workspaceRoot, stepNum, { ...opts, laneId })) return true;
     } catch (_) {}
   }
-  const backupDir = getStepBackupDir(workspaceRoot, stepNum);
+  const backupDir = getStepBackupDir(workspaceRoot, stepNum, laneId);
   return Boolean(backupDir && fs.existsSync(path.join(backupDir, 'manifest.json')));
 }
 
-function restoreStepTargetFiles(workspaceRoot, stepNum) {
+function restoreStepTargetFiles(workspaceRoot, stepNum, opts = {}) {
+  const laneId = resolveLaneOptLocal(opts);
   if (isSqliteOnlyMode() && sqliteSnapshotBridge && typeof sqliteSnapshotBridge.restore === 'function') {
     try {
-      const sqlRes = sqliteSnapshotBridge.restore(workspaceRoot, stepNum);
+      const sqlRes = sqliteSnapshotBridge.restore(workspaceRoot, stepNum, { ...opts, laneId });
       if (sqlRes && (sqlRes.ok === false || sqlRes.hasSnapshots)) {
         return sqlRes;
       }
     } catch (_) {}
   }
-  const backupDir = getStepBackupDir(workspaceRoot, stepNum);
+  const backupDir = getStepBackupDir(workspaceRoot, stepNum, laneId);
   const manifestPath = backupDir ? path.join(backupDir, 'manifest.json') : '';
   if (!manifestPath || !fs.existsSync(manifestPath)) {
     return { ok: true, restored: [], removed: [], skipped: true };
@@ -935,6 +969,31 @@ function resolveWorkspaceStateFile(argsOrPath) {
   const root = resolveDefaultWorkspaceRoot(argsOrPath);
   const normalized = root.toLowerCase().replace(/\\/g, '/');
   const hash = crypto.createHash('sha256').update(normalized).digest('hex').substring(0, 16);
+  const args = (argsOrPath && typeof argsOrPath === 'object' && !Array.isArray(argsOrPath)) ? argsOrPath : {};
+
+  let laneId = 'default';
+  const explicitLane = args.lane || args.lane_id || args.channel_name;
+  if (typeof explicitLane === 'string' && explicitLane.trim()) {
+    laneId = normalizeLaneId(explicitLane);
+  } else if (typeof sqliteLaneResolver === 'function') {
+    let convId = args.conversation_id ? String(args.conversation_id).trim() : '';
+    if (!convId && typeof args.transcript_path === 'string' && args.transcript_path.trim()) {
+      const uuidMatch = args.transcript_path.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+      if (uuidMatch) convId = uuidMatch[1];
+    }
+    if (convId) {
+      try {
+        const res = sqliteLaneResolver(convId, root);
+        if (typeof res === 'string' && res.trim()) {
+          laneId = normalizeLaneId(res);
+        } else if (res && typeof res === 'object' && res.found && res.isActive !== false && res.laneId) {
+          laneId = normalizeLaneId(res.laneId);
+        }
+      } catch (err) { void err; }
+    }
+  }
+
+  const partitionKey = laneId === 'default' ? hash : `${hash}--${laneId}`;
 
   if (WORKSPACE_STATES_DIR) {
     try {
@@ -942,9 +1001,11 @@ function resolveWorkspaceStateFile(argsOrPath) {
         fs.mkdirSync(WORKSPACE_STATES_DIR, { recursive: true });
       }
       return {
-        filePath: path.join(WORKSPACE_STATES_DIR, `workspace-${hash}.json`),
+        filePath: path.join(WORKSPACE_STATES_DIR, `workspace-${partitionKey}.json`),
         workspaceRoot: root,
-        hash
+        hash,
+        laneId,
+        partitionKey
       };
     } catch (e) {
       // Fallback to local directory
@@ -952,9 +1013,11 @@ function resolveWorkspaceStateFile(argsOrPath) {
   }
 
   return {
-    filePath: path.join(__dirname, 'state.json'),
+    filePath: path.join(__dirname, laneId === 'default' ? 'state.json' : `state--${laneId}.json`),
     workspaceRoot: root,
-    hash: 'global'
+    hash: 'global',
+    laneId,
+    partitionKey: laneId === 'default' ? 'global' : `global--${laneId}`
   };
 }
 
@@ -962,6 +1025,8 @@ let sqliteStateHydrator = null;
 let sqliteStateSaver = null;
 let sqliteManifestBridge = null;
 let sqliteSnapshotBridge = null;
+let sqliteLaneResolver = null;
+let sqliteLaneUpserter = null;
 
 function isSqliteOnlyMode() {
   if (process.env.PLANNING_GUARD_LEGACY_JSON_MIRROR === '1') return false;
@@ -988,8 +1053,16 @@ function registerSqliteSnapshotBridge(bridge) {
   sqliteSnapshotBridge = (bridge && typeof bridge === 'object') ? bridge : null;
 }
 
+function registerSqliteLaneResolver(fn) {
+  sqliteLaneResolver = (typeof fn === 'function') ? fn : null;
+}
+
+function registerSqliteLaneUpserter(fn) {
+  sqliteLaneUpserter = (typeof fn === 'function') ? fn : null;
+}
+
 function getWorkspaceEntry(argsOrPath) {
-  const { filePath, workspaceRoot, hash } = resolveWorkspaceStateFile(argsOrPath);
+  const { filePath, workspaceRoot, hash, laneId, partitionKey } = resolveWorkspaceStateFile(argsOrPath);
 
   let entry = workspaceCache.get(filePath);
   if (!entry) {
@@ -1017,7 +1090,7 @@ function getWorkspaceEntry(argsOrPath) {
     }
     if ((preferSqliteAuthoritative || jsonReadFailed) && typeof sqliteStateHydrator === 'function') {
       try {
-        const sqlRes = sqliteStateHydrator(workspaceRoot);
+        const sqlRes = sqliteStateHydrator(workspaceRoot, { laneId, partitionKey });
         if (sqlRes && sqlRes.ok && sqlRes.found && sqlRes.state && typeof sqlRes.state === 'object') {
           if (!loaded) {
             loaded = sqlRes.state;
@@ -1034,6 +1107,7 @@ function getWorkspaceEntry(argsOrPath) {
 
     if (!loaded || typeof loaded !== 'object') {
       loaded = {
+        lane_id: laneId,
         stage: 'STAGE_1_DISCUSSION',
         workflow_phase: 'DISCUSSION',
         ccplan_passed_nonce: null,
@@ -1057,6 +1131,7 @@ function getWorkspaceEntry(argsOrPath) {
         updated_at: new Date().toISOString()
       };
     } else {
+      if (!loaded.lane_id) loaded.lane_id = laneId;
       if (!Array.isArray(loaded.completed_steps)) loaded.completed_steps = [];
       if (typeof loaded.executed_steps !== 'number') loaded.executed_steps = 0;
       if (loaded.allowed_steps === null && loaded.execution_mode === 'BATCH_EXECUTION') {
@@ -1080,6 +1155,8 @@ function getWorkspaceEntry(argsOrPath) {
       filePath,
       workspaceRoot,
       hash,
+      laneId,
+      partitionKey,
       state: loaded,
       version: 1,
       memoizedStatusCompact: null,
@@ -1107,6 +1184,11 @@ function getWorkspaceEntry(argsOrPath) {
 }
 
 function saveWorkspaceState(entry) {
+  const laneId = normalizeLaneId(entry.laneId || (entry.state && entry.state.lane_id));
+  const partitionKey = entry.partitionKey || computeLanePartitionKey(entry.workspaceRoot, laneId);
+  entry.laneId = laneId;
+  entry.partitionKey = partitionKey;
+  entry.state.lane_id = laneId;
   entry.state.updated_at = new Date().toISOString();
   entry.version++;
   entry.memoizedStatusCompact = null;
@@ -1115,9 +1197,15 @@ function saveWorkspaceState(entry) {
   let sqliteOk = false;
   if (typeof sqliteStateSaver === 'function' && entry.workspaceRoot && entry.state) {
     try {
-      const sqlRes = sqliteStateSaver(entry.workspaceRoot, entry.state);
+      const sqlRes = sqliteStateSaver(entry.workspaceRoot, entry.state, { laneId, partitionKey });
       sqliteOk = Boolean(sqlRes && sqlRes.ok);
     } catch (_) {}
+  }
+
+  if (typeof sqliteLaneUpserter === 'function' && entry.workspaceRoot && entry.state && !entry.state._skipLaneHeartbeat) {
+    try {
+      sqliteLaneUpserter(entry.workspaceRoot, { ...entry.state, lane_id: laneId }, { laneId, partitionKey, preserveTerminalStatus: true });
+    } catch (err) { void err; }
   }
 
   if (sqliteOk && isSqliteOnlyMode()) {
@@ -1147,10 +1235,42 @@ function saveWorkspaceState(entry) {
       const completedList = entry.state.completed_steps || [];
       const completedCount = completedList.filter(s => s.status !== 'FAILED').length;
       const plannedSteps = (entry.state.plan && entry.state.plan.steps) || [];
+      let lanesMap = {};
+      try {
+        if (fs.existsSync(ACTIVE_STATUS_FILE)) {
+          const prevSnap = JSON.parse(fs.readFileSync(ACTIVE_STATUS_FILE, 'utf8'));
+          if (prevSnap && prevSnap.workspaceHash === entry.hash && prevSnap.lanes && typeof prevSnap.lanes === 'object') {
+            lanesMap = { ...prevSnap.lanes };
+          }
+        }
+      } catch (err) { void err; }
+      if (entry.state.lane_status === 'RELEASED' || entry.state.lane_status === 'ARCHIVED') {
+        delete lanesMap[laneId];
+      } else {
+        lanesMap[laneId] = {
+          lane_id: laneId,
+          partition_key: partitionKey,
+          workspace_root: entry.workspaceRoot,
+          feature: entry.state.active_feature || null,
+          stage: entry.state.stage,
+          workflow_phase: entry.state.workflow_phase || 'DISCUSSION',
+          owner_conversation_id: entry.state.owner_conversation_id || null,
+          origin_conversation_id: entry.state.origin_conversation_id || null,
+          plan_path: (entry.state.plan && entry.state.plan.plan_path) || null,
+          leased_files: Array.isArray(entry.state.leased_files)
+            ? entry.state.leased_files
+            : (Array.isArray(entry.state.blast_radius && entry.state.blast_radius.affected_files) ? entry.state.blast_radius.affected_files : []),
+          status: entry.state.lane_status || 'ACTIVE',
+          last_activity_at: entry.state.updated_at,
+          updated_at: entry.state.updated_at
+        };
+      }
       const activeSnap = {
         version: SERVER_VERSION,
         workspaceHash: entry.hash,
         workspaceRoot: entry.workspaceRoot,
+        laneId,
+        partitionKey,
         stage: entry.state.stage,
         activeFeature: entry.state.active_feature || null,
         executionMode: entry.state.execution_mode || null,
@@ -1159,6 +1279,7 @@ function saveWorkspaceState(entry) {
         nextStep: entry.state.next_step || null,
         nextStepModel: entry.state.next_step_model || null,
         planPath: (entry.state.plan && entry.state.plan.plan_path) || null,
+        lanes: lanesMap,
         updatedAt: entry.state.updated_at,
         timestamp: Date.now()
       };
@@ -1802,19 +1923,19 @@ function detectUnversionedRootFiles(workspaceRoot) {
   return found.sort();
 }
 
-function getSprintManifestPath(workspaceRoot) {
+function getSprintManifestPath(workspaceRoot, laneIdOrOpts) {
   if (!MANIFESTS_DIR || !workspaceRoot) return '';
-  const normalized = path.resolve(workspaceRoot).toLowerCase().replace(/\\/g, '/');
-  const wsHash = crypto.createHash('sha256').update(normalized).digest('hex').substring(0, 16);
-  return path.join(MANIFESTS_DIR, `${wsHash}.json`);
+  const partitionKey = computeLanePartitionKey(workspaceRoot, laneIdOrOpts);
+  return path.join(MANIFESTS_DIR, `${partitionKey}.json`);
 }
 
-function readSprintManifest(workspaceRoot) {
-  const fp = getSprintManifestPath(workspaceRoot);
+function readSprintManifest(workspaceRoot, opts = {}) {
+  const laneId = resolveLaneOptLocal(opts);
+  const fp = getSprintManifestPath(workspaceRoot, laneId);
   const preferSqlite = isSqliteOnlyMode();
   if (preferSqlite && sqliteManifestBridge && typeof sqliteManifestBridge.readSprintManifest === 'function') {
     try {
-      const sqlRes = sqliteManifestBridge.readSprintManifest(workspaceRoot);
+      const sqlRes = sqliteManifestBridge.readSprintManifest(workspaceRoot, { laneId });
       if (sqlRes && sqlRes.ok && sqlRes.found && sqlRes.manifest && typeof sqlRes.manifest === 'object') {
         return sqlRes.manifest;
       }
@@ -1829,7 +1950,7 @@ function readSprintManifest(workspaceRoot) {
   }
   if (!preferSqlite && sqliteManifestBridge && typeof sqliteManifestBridge.readSprintManifest === 'function') {
     try {
-      const sqlRes = sqliteManifestBridge.readSprintManifest(workspaceRoot);
+      const sqlRes = sqliteManifestBridge.readSprintManifest(workspaceRoot, { laneId });
       if (sqlRes && sqlRes.ok && sqlRes.found && sqlRes.manifest && typeof sqlRes.manifest === 'object') {
         return sqlRes.manifest;
       }
@@ -1838,24 +1959,29 @@ function readSprintManifest(workspaceRoot) {
   return null;
 }
 
-function writeSprintManifest(workspaceRoot, manifest) {
+function writeSprintManifest(workspaceRoot, manifest, opts = {}) {
   if (!manifest || typeof manifest !== 'object') return '';
+  const laneId = normalizeLaneId(
+    (opts && (opts.laneId || opts.lane_id || opts.lane)) ||
+    manifest.lane_id
+  );
+  manifest.lane_id = laneId;
   manifest.updated_at = new Date().toISOString();
   let sqliteOk = false;
   let sqlitePath = '';
   if (sqliteManifestBridge && typeof sqliteManifestBridge.saveSprintManifest === 'function') {
     try {
-      const sqlRes = sqliteManifestBridge.saveSprintManifest(workspaceRoot, manifest);
+      const sqlRes = sqliteManifestBridge.saveSprintManifest(workspaceRoot, manifest, { laneId });
       if (sqlRes && sqlRes.ok) {
         sqliteOk = true;
-        sqlitePath = String(sqlRes.path || `sqlite://sprint_manifests/${computeWorkspaceHash(workspaceRoot)}`);
+        sqlitePath = String(sqlRes.path || `sqlite://sprint_manifests/${computeLanePartitionKey(workspaceRoot, laneId)}`);
       }
     } catch (_) {}
   }
   if (sqliteOk && isSqliteOnlyMode()) {
     return sqlitePath;
   }
-  const fp = getSprintManifestPath(workspaceRoot);
+  const fp = getSprintManifestPath(workspaceRoot, laneId);
   if (!fp) return sqlitePath || '';
   try {
     fs.mkdirSync(path.dirname(fp), { recursive: true });
@@ -1868,10 +1994,15 @@ function writeSprintManifest(workspaceRoot, manifest) {
   }
 }
 
-function initSprintManifest(workspaceRoot, state) {
+function initSprintManifest(workspaceRoot, state, opts = {}) {
   const nowIso = new Date().toISOString();
+  const laneId = normalizeLaneId(
+    (opts && (opts.laneId || opts.lane_id || opts.lane)) ||
+    (state && state.lane_id)
+  );
   const manifest = {
     version: SERVER_VERSION,
+    lane_id: laneId,
     workspace_root: path.resolve(workspaceRoot || '.'),
     feature: (state && state.active_feature) || 'Untitled',
     plan_path: (state && state.plan && state.plan.plan_path) || null,
@@ -1889,7 +2020,7 @@ function initSprintManifest(workspaceRoot, state) {
     hygiene_checks_passed: 0,
     sweep_checks_passed: 0
   };
-  return { manifest, path: writeSprintManifest(workspaceRoot, manifest) };
+  return { manifest, path: writeSprintManifest(workspaceRoot, manifest, { laneId }) };
 }
 
 function normalizeMutatedFilesList(...lists) {
@@ -1941,13 +2072,50 @@ function computeWorkspaceHash(workspaceRoot) {
   return crypto.createHash('sha256').update(normalized).digest('hex').substring(0, 16);
 }
 
-function getWorkspaceRunnerDir(workspaceRoot) {
-  if (!RUNNERS_DIR || !workspaceRoot) return '';
-  return path.join(RUNNERS_DIR, computeWorkspaceHash(workspaceRoot));
+function computeLaneScopedWorkingTreeHash(workspaceRoot, targetFiles = []) {
+  if (!workspaceRoot) return 'untracked';
+  const wsAbs = path.resolve(String(workspaceRoot));
+  const rawList = Array.isArray(targetFiles) ? targetFiles : [];
+  const entriesByLower = new Map();
+  for (const rawItem of rawList) {
+    if (!rawItem || typeof rawItem !== 'string') continue;
+    const cleaned = rawItem.trim().replace(/^['"`]+|['"`]+$/g, '');
+    if (!cleaned) continue;
+    const fullPath = path.isAbsolute(cleaned) ? path.resolve(cleaned) : path.resolve(wsAbs, cleaned);
+    const relPosix = path.relative(wsAbs, fullPath).replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!relPosix || relPosix.startsWith('..') || path.isAbsolute(relPosix)) continue;
+    const lowerKey = relPosix.toLowerCase();
+    if (!entriesByLower.has(lowerKey)) {
+      entriesByLower.set(lowerKey, { relPosix, fullPath });
+    }
+  }
+  const sortedKeys = Array.from(entriesByLower.keys()).sort();
+  const lines = [];
+  for (const key of sortedKeys) {
+    const item = entriesByLower.get(key);
+    let digest = 'MISSING';
+    try {
+      if (fs.existsSync(item.fullPath)) {
+        const st = fs.statSync(item.fullPath);
+        if (st.isFile()) {
+          digest = crypto.createHash('sha256').update(fs.readFileSync(item.fullPath)).digest('hex');
+        }
+      }
+    } catch (_) {
+      digest = 'MISSING';
+    }
+    lines.push(`${item.relPosix}|${digest}`);
+  }
+  return crypto.createHash('sha256').update(lines.join('\n'), 'utf8').digest('hex').substring(0, 16);
 }
 
-function listWorkspaceRunners(workspaceRoot) {
-  const dir = getWorkspaceRunnerDir(workspaceRoot);
+function getWorkspaceRunnerDir(workspaceRoot, laneIdOrOpts) {
+  if (!RUNNERS_DIR || !workspaceRoot) return '';
+  return path.join(RUNNERS_DIR, computeLanePartitionKey(workspaceRoot, laneIdOrOpts));
+}
+
+function listWorkspaceRunners(workspaceRoot, laneIdOrOpts) {
+  const dir = getWorkspaceRunnerDir(workspaceRoot, laneIdOrOpts);
   if (!dir || !fs.existsSync(dir)) return [];
   try {
     const out = [];
@@ -1966,18 +2134,22 @@ function listWorkspaceRunners(workspaceRoot) {
   }
 }
 
-function getWaveManifestDir(workspaceRoot) {
+function getWaveManifestDir(workspaceRoot, laneIdOrOpts) {
   if (!WAVE_MANIFESTS_DIR || !workspaceRoot) return '';
-  return path.join(WAVE_MANIFESTS_DIR, computeWorkspaceHash(workspaceRoot));
+  return path.join(WAVE_MANIFESTS_DIR, computeLanePartitionKey(workspaceRoot, laneIdOrOpts));
 }
 
 function archiveWaveManifest(workspaceRoot, manifestOrMeta = {}) {
-  const dir = getWaveManifestDir(workspaceRoot);
+  const laneId = normalizeLaneId(
+    (manifestOrMeta && (manifestOrMeta.laneId || manifestOrMeta.lane_id || manifestOrMeta.lane)) ||
+    (manifestOrMeta && manifestOrMeta.manifest && manifestOrMeta.manifest.lane_id)
+  );
+  const dir = getWaveManifestDir(workspaceRoot, laneId);
   if (!dir && !(sqliteManifestBridge && typeof sqliteManifestBridge.saveWaveManifest === 'function')) return '';
   try {
     const srcManifest = (manifestOrMeta && manifestOrMeta.manifest && typeof manifestOrMeta.manifest === 'object')
       ? manifestOrMeta.manifest
-      : (readSprintManifest(workspaceRoot) || {});
+      : (readSprintManifest(workspaceRoot, { laneId }) || {});
     const rawWave = (manifestOrMeta && (manifestOrMeta.wave_num !== undefined ? manifestOrMeta.wave_num : manifestOrMeta.waveNum))
       ?? srcManifest.wave_num
       ?? 1;
@@ -1986,7 +2158,7 @@ function archiveWaveManifest(workspaceRoot, manifestOrMeta = {}) {
     let existing = null;
     if (isSqliteOnlyMode() && sqliteManifestBridge && typeof sqliteManifestBridge.listWaveManifests === 'function') {
       try {
-        const sqlList = sqliteManifestBridge.listWaveManifests(workspaceRoot);
+        const sqlList = sqliteManifestBridge.listWaveManifests(workspaceRoot, { laneId });
         if (sqlList && sqlList.ok && Array.isArray(sqlList.manifests)) {
           existing = sqlList.manifests.find(w => w && Number(w.wave_num) === waveNum) || null;
         }
@@ -1997,7 +2169,7 @@ function archiveWaveManifest(workspaceRoot, manifestOrMeta = {}) {
     }
     if (!existing && !isSqliteOnlyMode() && sqliteManifestBridge && typeof sqliteManifestBridge.listWaveManifests === 'function') {
       try {
-        const sqlList = sqliteManifestBridge.listWaveManifests(workspaceRoot);
+        const sqlList = sqliteManifestBridge.listWaveManifests(workspaceRoot, { laneId });
         if (sqlList && sqlList.ok && Array.isArray(sqlList.manifests)) {
           existing = sqlList.manifests.find(w => w && Number(w.wave_num) === waveNum) || null;
         }
@@ -2029,6 +2201,7 @@ function archiveWaveManifest(workspaceRoot, manifestOrMeta = {}) {
       manifestOrMeta && manifestOrMeta.mutated_files
     );
     merged.version = SERVER_VERSION;
+    merged.lane_id = laneId;
     merged.workspace_root = path.resolve(workspaceRoot);
     merged.wave_num = waveNum;
     merged.conversation_id = (manifestOrMeta && manifestOrMeta.conversation_id) || baseSrc.conversation_id || (sameArchivePlan && existing && existing.conversation_id) || null;
@@ -2039,10 +2212,10 @@ function archiveWaveManifest(workspaceRoot, manifestOrMeta = {}) {
     let sqlitePath = '';
     if (sqliteManifestBridge && typeof sqliteManifestBridge.saveWaveManifest === 'function') {
       try {
-        const sqlSave = sqliteManifestBridge.saveWaveManifest(workspaceRoot, merged);
+        const sqlSave = sqliteManifestBridge.saveWaveManifest(workspaceRoot, merged, { laneId });
         if (sqlSave && sqlSave.ok) {
           sqliteOk = true;
-          sqlitePath = String(sqlSave.path || `sqlite://wave_manifests/${computeWorkspaceHash(workspaceRoot)}/wave-${waveNum}`);
+          sqlitePath = String(sqlSave.path || `sqlite://wave_manifests/${computeLanePartitionKey(workspaceRoot, laneId)}/wave-${waveNum}`);
         }
       } catch (_) {}
     }
@@ -2061,11 +2234,12 @@ function archiveWaveManifest(workspaceRoot, manifestOrMeta = {}) {
   }
 }
 
-function listWaveManifests(workspaceRoot) {
-  const dir = getWaveManifestDir(workspaceRoot);
+function listWaveManifests(workspaceRoot, opts = {}) {
+  const laneId = resolveLaneOptLocal(opts);
+  const dir = getWaveManifestDir(workspaceRoot, laneId);
   if (isSqliteOnlyMode() && sqliteManifestBridge && typeof sqliteManifestBridge.listWaveManifests === 'function') {
     try {
-      const sqlList = sqliteManifestBridge.listWaveManifests(workspaceRoot);
+      const sqlList = sqliteManifestBridge.listWaveManifests(workspaceRoot, { laneId });
       if (sqlList && sqlList.ok && Array.isArray(sqlList.manifests)) {
         if (sqlList.manifests.length > 0 || !dir || !fs.existsSync(dir)) {
           return sqlList.manifests;
@@ -2076,7 +2250,7 @@ function listWaveManifests(workspaceRoot) {
   if (!dir || !fs.existsSync(dir)) {
     if (sqliteManifestBridge && typeof sqliteManifestBridge.listWaveManifests === 'function') {
       try {
-        const sqlList = sqliteManifestBridge.listWaveManifests(workspaceRoot);
+        const sqlList = sqliteManifestBridge.listWaveManifests(workspaceRoot, { laneId });
         if (sqlList && sqlList.ok && Array.isArray(sqlList.manifests)) {
           return sqlList.manifests;
         }
@@ -2099,7 +2273,7 @@ function listWaveManifests(workspaceRoot) {
   } catch (_) {}
   if (out.length === 0 && sqliteManifestBridge && typeof sqliteManifestBridge.listWaveManifests === 'function') {
     try {
-      const sqlList = sqliteManifestBridge.listWaveManifests(workspaceRoot);
+      const sqlList = sqliteManifestBridge.listWaveManifests(workspaceRoot, { laneId });
       if (sqlList && sqlList.ok && Array.isArray(sqlList.manifests) && sqlList.manifests.length > 0) {
         return sqlList.manifests;
       }
@@ -2360,6 +2534,12 @@ module.exports = {
   registerSqliteStateSaver,
   registerSqliteManifestBridge,
   registerSqliteSnapshotBridge,
+  registerSqliteLaneResolver,
+  registerSqliteLaneUpserter,
+  normalizeLaneId,
+  computeLanePartitionKey,
+  computeWorkspaceHash,
+  computeLaneScopedWorkingTreeHash,
   saveWorkspaceState,
   harvestBlastRadiusFiles,
   syncPlanMarkdownStep,

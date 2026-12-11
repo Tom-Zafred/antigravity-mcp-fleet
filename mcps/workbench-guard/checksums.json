@@ -11,8 +11,8 @@
     "install.js": "aae6d1552f017efc23553aac6536415e75b44e80a85d2619d5482dc50da6613d",
     "instructions.md": "0ba28caf208e4aaee8e10d42ba2e9769d739d1187d5c385c6f12ab2abbc579bf",
     "package.json": "f4cd844c5356b44557212083af59a02d642ea5747d4e17c4ff897c5ed7597ce8",
-    "server.js": "decc27bd0f6a84497a7ee0b29a5bb2a6d85b49091b64ae5a7e64c3cf78b9a1ab",
+    "server.js": "c7236b4c1904a94ffe560da4e9f6adacd85bbd3261f94c20df3c4ea586168af8",
     "uninstall.js": "656f69eca8c635119976e0d2c10abca17a2a04ed7ac81ac0edd6a5e9504b180c",
-    "verify.js": "f1c20b91a36ca1a02aaee8834ab2aac60d5b16715b235b06c05d3c41ce033e8d"
+    "verify.js": "af7d1b5854219ace0aa5f67de34721782409a6480f80ee4886b02e32f7a28098"
   }
 }
