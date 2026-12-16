@@ -317,12 +317,37 @@ async function getFileContent(fileName, candidateLocalPaths) {
   return content;
 }
 
+function resolveWorkbenchProfileArg(argv = process.argv.slice(2)) {
+  const list = Array.isArray(argv) ? argv : [];
+  let profile = '';
+  for (let i = 0; i < list.length; i++) {
+    const arg = String(list[i] || '');
+    if (arg === '--profile') {
+      if (i + 1 >= list.length || String(list[i + 1]).startsWith('--')) {
+        throw new Error('Missing value for --profile. Expected "full", "core", or "facade".');
+      }
+      profile = String(list[++i]).trim().toLowerCase();
+    } else if (arg.startsWith('--profile=')) {
+      profile = arg.slice('--profile='.length).trim().toLowerCase();
+    }
+  }
+  if (!profile) return null;
+  if (profile !== 'full' && profile !== 'core' && profile !== 'facade') {
+    throw new Error(`Invalid workbench profile "${profile}". Expected "full", "core", or "facade".`);
+  }
+  return profile;
+}
+
 async function main() {
   console.log('================================================================');
   console.log(`       ANTIGRAVITY ${FRIENDLY_NAME.toUpperCase()} TURNKEY INSTALLER`);
   console.log('================================================================\n');
 
   const args = process.argv.slice(2);
+  const requestedProfile = resolveWorkbenchProfileArg(args);
+  const profileArgs = (requestedProfile === 'core' || requestedProfile === 'facade')
+    ? [`--profile=${requestedProfile}`]
+    : [];
   const isForceYes = args.includes('-y') || args.includes('--yes') || args.includes('--accept-licence');
 
   const _corpMail = 'https://biobanking.co.uk/contact';
@@ -384,13 +409,16 @@ async function main() {
   fs.mkdirSync(mcpServerDir, { recursive: true });
   fs.mkdirSync(toolSchemaDir, { recursive: true });
 
-  // 2. Deploy Server & Required Telemetry Companion
-  console.log('[2/4] Deploying server.js, context_telemetry.js, package.json, uninstall.js, install.js, verify.js, and README.md...');
+  // 2. Deploy Server & Required L0/L1 Runtime Modules
+  console.log('[2/4] Deploying server.js, context_telemetry.js, receipt_hmac.js, plans_db_contract.js, policy_predicates.js, wg_encyclopedia.js, wg_xplan_audit.js, package.json, uninstall.js, install.js, verify.js, and README.md...');
   const localCandidates = [__dirname, process.cwd()];
+  const requiredRuntimeModules = ['context_telemetry.js', 'receipt_hmac.js', 'plans_db_contract.js', 'policy_predicates.js', 'wg_encyclopedia.js', 'wg_xplan_audit.js'];
+  for (const modFile of requiredRuntimeModules) {
+    const modContent = await getFileContent(modFile, localCandidates.map(d => path.join(d, modFile)));
+    fs.writeFileSync(path.join(mcpServerDir, modFile), modContent, 'utf8');
+  }
   const serverContent = await getFileContent('server.js', localCandidates.map(d => path.join(d, 'server.js')));
   fs.writeFileSync(path.join(mcpServerDir, 'server.js'), serverContent, 'utf8');
-  const telemetryContent = await getFileContent('context_telemetry.js', localCandidates.map(d => path.join(d, 'context_telemetry.js')));
-  fs.writeFileSync(path.join(mcpServerDir, 'context_telemetry.js'), telemetryContent, 'utf8');
 
   for (const auxFile of ['package.json', 'uninstall.js', 'install.js', 'verify.js', 'README.md']) {
     try {
@@ -401,10 +429,11 @@ async function main() {
     }
   }
 
-  function extractServerToolsViaStdio(serverPath, timeoutMs = 4000) {
+  function extractServerToolsViaStdio(serverPath, timeoutMs = 4000, serverArgs = []) {
     const initReq = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {} } });
     const listReq = JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
-    const res = spawnSync(process.execPath, [serverPath], {
+    const spawnArgs = [serverPath, ...(Array.isArray(serverArgs) ? serverArgs : [])];
+    const res = spawnSync(process.execPath, spawnArgs, {
       input: `${initReq}\n${listReq}\n`,
       encoding: 'utf8',
       timeout: timeoutMs,
@@ -427,8 +456,14 @@ async function main() {
   // 3. Generate Tool Schema Manifests & Deploy Instructions
   console.log('[3/4] Generating lazy tool schema manifests...');
   try {
-    const tools = extractServerToolsViaStdio(path.join(mcpServerDir, 'server.js'), 4000);
+    const tools = extractServerToolsViaStdio(path.join(mcpServerDir, 'server.js'), 4000, profileArgs);
     if (Array.isArray(tools) && tools.length > 0) {
+      const expectedFiles = new Set(tools.map(t => `${t.name}.json`));
+      for (const existing of fs.readdirSync(toolSchemaDir)) {
+        if (existing.endsWith('.json') && !expectedFiles.has(existing)) {
+          try { fs.unlinkSync(path.join(toolSchemaDir, existing)); } catch (unlinkErr) { void unlinkErr; }
+        }
+      }
       for (const t of tools) {
         const schemaPath = path.join(toolSchemaDir, `${t.name}.json`);
         const schemaObj = {
@@ -465,9 +500,10 @@ async function main() {
         if (!mcpConfig.mcpServers) mcpConfig.mcpServers = {};
       } catch (_) {}
     }
+    const serverArgs = profileArgs.length > 0 ? [serverEntryPath, ...profileArgs] : [serverEntryPath];
     mcpConfig.mcpServers[SERVER_NAME] = {
       command: 'node',
-      args: [serverEntryPath]
+      args: serverArgs
     };
     fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
     fs.writeFileSync(cfgPath, JSON.stringify(mcpConfig, null, 2), 'utf8');
@@ -518,6 +554,7 @@ module.exports = {
   terminateTargetProcesses,
   isValidLoopbackAddress,
   refreshMcpServers,
+  resolveWorkbenchProfileArg,
   sha256NormalizedText,
   verifyRemoteChecksum,
   main

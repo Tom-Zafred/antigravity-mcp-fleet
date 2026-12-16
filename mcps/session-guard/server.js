@@ -26,6 +26,13 @@ const path = require("path");
 const readline = require("readline");
 const crypto = require("crypto");
 const { pathToFileURL } = require("url");
+let plansDbContract = null;
+try {
+  plansDbContract = require("./plans_db_contract");
+} catch (err) {
+  if (!err || err.code !== "MODULE_NOT_FOUND") throw err;
+}
+const { createPlansReader } = require("./sg_plans_reader");
 
 const SERVER_VERSION = "2.10.1";
 const PARENT_PID_AT_BOOT = process.ppid;
@@ -33,7 +40,7 @@ const HOST_MEMORY_TTL_MS = 60000;
 const HEAVY_CONTEXT_MIGRATE_BYTES = 160 * 1024;
 const HEAVY_HYDROGEN_UPSHIFT_BYTES = HEAVY_CONTEXT_MIGRATE_BYTES;
 
-const SG_STALE_WATCH_FILES = Object.freeze(["server.js", "context_telemetry.js"]);
+const SG_STALE_WATCH_FILES = Object.freeze(["server.js", "context_telemetry.js", "plans_db_contract.js", "sg_plans_reader.js"]);
 const sgBootSnapshotCache = new Map();
 
 function captureSgBootSnapshot(baseDir, moduleFiles) {
@@ -407,15 +414,9 @@ const MAX_ACTIVE_LANES_PER_WORKSPACE = 12;
 const STALE_LANE_IDLE_MS = 30 * 60 * 1000;
 
 function normalizeLaneId(raw) {
+  if (plansDbContract) return plansDbContract.normalizeLaneId(raw);
   if (raw === null || raw === undefined) return "default";
-  const cleaned = String(raw)
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, "-")
-    .replace(/-{2,}/g, "-")
-    .replace(/^[-_]+|[-_]+$/g, "")
-    .slice(0, 64)
-    .replace(/^[-_]+|[-_]+$/g, "");
+  const cleaned = String(raw).trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/-{2,}/g, "-").replace(/^[-_]+|[-_]+$/g, "").slice(0, 64).replace(/^[-_]+|[-_]+$/g, "");
   return cleaned || "default";
 }
 
@@ -433,6 +434,7 @@ function stripWorkspaceHashLanePrefix(raw, wsHash) {
 }
 
 function computeLanePartitionKey(wsPath, laneId) {
+  if (plansDbContract) return plansDbContract.computeLanePartitionKey(wsPath, laneId);
   const wsHash = hashWorkspacePath(wsPath);
   if (!wsHash) return "";
   const safeLane = normalizeLaneId(laneId);
@@ -3171,925 +3173,37 @@ function getSessionSqliteDatabaseSync() {
   return cachedSessionDatabaseSync;
 }
 
-function resolvePlansDbPath(opts = {}) {
-  const override = opts.plansDbPath || opts.dbPath || process.env.PLANNING_GUARD_PLANS_DB;
-  if (override && String(override).trim()) {
-    return path.resolve(String(override).trim());
-  }
-  if (process.env.PLANNING_GUARD_HOME_DIR && String(process.env.PLANNING_GUARD_HOME_DIR).trim()) {
-    return path.join(path.resolve(String(process.env.PLANNING_GUARD_HOME_DIR).trim()), "plans.db");
-  }
-  return USER_HOME ? path.join(USER_HOME, ".gemini", "antigravity", "planning-guard", "plans.db") : "";
-}
-
-function resolvePlanningGuardActiveStatusFile(opts = {}) {
-  if (opts.activeStatusPath && String(opts.activeStatusPath).trim()) {
-    return path.resolve(String(opts.activeStatusPath).trim());
-  }
-  if (process.env.PLANNING_GUARD_HOME_DIR && String(process.env.PLANNING_GUARD_HOME_DIR).trim()) {
-    return path.join(path.resolve(String(process.env.PLANNING_GUARD_HOME_DIR).trim()), "active_status.json");
-  }
-  const explicitDb = opts.plansDbPath || opts.dbPath || process.env.PLANNING_GUARD_PLANS_DB;
-  if (explicitDb && String(explicitDb).trim()) {
-    return path.join(path.dirname(path.resolve(String(explicitDb).trim())), "active_status.json");
-  }
-  return USER_HOME ? path.join(USER_HOME, ".gemini", "antigravity", "planning-guard", "active_status.json") : "";
-}
-
-function resolvePlanningGuardWorkspaceJsonCandidates(wsPath, partitionKey, opts = {}) {
-  const candidates = [];
-  if (!partitionKey) return candidates;
-  const seen = new Set();
-  const addHome = (homeDir) => {
-    if (!homeDir || !String(homeDir).trim()) return;
-    const fp = path.join(path.resolve(String(homeDir).trim()), "workspaces", `workspace-${partitionKey}.json`);
-    const key = path.resolve(fp).toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      candidates.push(fp);
-    }
-  };
-  if (opts.planningGuardHomeDir) addHome(opts.planningGuardHomeDir);
-  if (process.env.PLANNING_GUARD_HOME_DIR) addHome(process.env.PLANNING_GUARD_HOME_DIR);
-  const explicitDb = opts.plansDbPath || opts.dbPath || process.env.PLANNING_GUARD_PLANS_DB;
-  if (explicitDb && String(explicitDb).trim()) {
-    addHome(path.dirname(path.resolve(String(explicitDb).trim())));
-  }
-  if (USER_HOME) {
-    addHome(path.join(USER_HOME, ".gemini", "antigravity", "planning-guard"));
-  }
-  return candidates;
-}
-
-function resolveConversationLaneFromPlansDb(wsPath, conversationId, opts = {}) {
-  const convId = String(conversationId || "").trim();
-  if (!convId) return null;
-  const plansDbPath = resolvePlansDbPath(opts);
-  if (!plansDbPath || !fs.existsSync(plansDbPath)) return null;
-  const DatabaseSync = getSessionSqliteDatabaseSync();
-  if (!DatabaseSync) return null;
-  const wsHash = wsPath ? hashWorkspacePath(wsPath) : null;
-  let db = null;
-  try {
-    db = openPlansDbReadOnly(plansDbPath);
-    if (!db) return null;
-    const tbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'conversation_lanes'").get();
-    if (!tbl) return null;
-    const row = wsHash
-      ? db.prepare("SELECT lane_id FROM conversation_lanes WHERE conversation_id = ? AND workspace_hash = ? LIMIT 1").get(convId, wsHash)
-      : db.prepare("SELECT lane_id FROM conversation_lanes WHERE conversation_id = ? LIMIT 1").get(convId);
-    if (row && row.lane_id) {
-      return normalizeLaneId(row.lane_id);
-    }
-    return null;
-  } catch (_) {
-    return null;
-  } finally {
-    if (db) {
-      try { db.close(); } catch (err) { void err; }
-    }
-  }
-}
-
-function resolveEffectiveLaneId(wsPath, opts = {}) {
-  const safeOpts = (opts && typeof opts === "object") ? opts : {};
-  const wsHash = wsPath ? hashWorkspacePath(wsPath) : null;
-  const explicit = safeOpts.laneId || safeOpts.lane_id || safeOpts.lane || safeOpts.channel_name;
-  if (explicit && String(explicit).trim()) {
-    return normalizeLaneId(stripWorkspaceHashLanePrefix(explicit, wsHash));
-  }
-  const convId = safeOpts.conversationId || safeOpts.conversation_id;
-  if (convId && String(convId).trim()) {
-    const bound = resolveConversationLaneFromPlansDb(wsPath, convId, safeOpts);
-    if (bound) return bound;
-  }
-  return "default";
-}
-
-function bindConversationLaneInPlansDb(conversationId, wsPath, laneId, opts = {}) {
-  const convId = String(conversationId || "").trim();
-  if (!convId || convId === "active-successor-session" || !wsPath) return false;
-  const plansDbPath = resolvePlansDbPath(opts);
-  if (!plansDbPath || !fs.existsSync(plansDbPath)) return false;
-  const DatabaseSync = getSessionSqliteDatabaseSync();
-  if (!DatabaseSync) return false;
-  const wsHash = hashWorkspacePath(wsPath);
-  if (!wsHash) return false;
-  const safeLane = normalizeLaneId(laneId);
-  let db = null;
-  try {
-    db = new DatabaseSync(plansDbPath);
-    db.exec("PRAGMA busy_timeout = 1000;");
-    const tbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'conversation_lanes'").get();
-    if (!tbl) return false;
-    const nowIso = new Date().toISOString();
-    db.prepare(`
-      INSERT INTO conversation_lanes (conversation_id, workspace_hash, lane_id, updated_at)
-      VALUES (?, ?, ?, ?)
-      ON CONFLICT(conversation_id) DO UPDATE SET
-        workspace_hash = excluded.workspace_hash,
-        lane_id = excluded.lane_id,
-        updated_at = excluded.updated_at
-    `).run(convId, wsHash, safeLane, nowIso);
-    return true;
-  } catch (_) {
-    return false;
-  } finally {
-    if (db) {
-      try { db.close(); } catch (err) { void err; }
-    }
-  }
-}
-
-function readPlanningGuardWorkspaceLanes(wsPath, opts = {}) {
-  if (!wsPath || typeof wsPath !== "string") return [];
-  const wsHash = hashWorkspacePath(wsPath);
-  if (!wsHash) return [];
-  const nowMs = Number.isFinite(Number(opts && opts.nowMs)) ? Number(opts.nowMs) : Date.now();
-  const pendingHandoffs = listPendingWorkspaceHandoffs(wsPath);
-  const pendingLaneSet = new Set(pendingHandoffs.map(h => normalizeLaneId(h.lane_id)));
-
-  let rawLanes = [];
-  let hasWorkspaceLanesTable = false;
-  const convsByLane = new Map();
-
-  const plansDbPath = resolvePlansDbPath(opts);
-  if (plansDbPath && fs.existsSync(plansDbPath)) {
-    const DatabaseSync = getSessionSqliteDatabaseSync();
-    if (DatabaseSync) {
-      let db = null;
-      try {
-        db = openPlansDbReadOnly(plansDbPath);
-        if (db) {
-          const tblRows = db.prepare(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('workspace_lanes', 'conversation_lanes')"
-          ).all();
-          const tblSet = new Set(tblRows.map(r => String(r && r.name)));
-          if (tblSet.has("conversation_lanes")) {
-            const convRows = db.prepare(
-              "SELECT conversation_id, lane_id FROM conversation_lanes WHERE workspace_hash = ? ORDER BY updated_at DESC"
-            ).all(wsHash);
-            for (const cr of convRows) {
-              if (!cr || !cr.conversation_id) continue;
-              const lid = normalizeLaneId(cr.lane_id);
-              const list = convsByLane.get(lid) || [];
-              list.push(String(cr.conversation_id));
-              convsByLane.set(lid, list);
-            }
-          }
-          if (tblSet.has("workspace_lanes")) {
-            hasWorkspaceLanesTable = true;
-            const rows = db.prepare(`
-              SELECT workspace_hash, lane_id, partition_key, workspace_root, feature, stage, workflow_phase,
-                     owner_conversation_id, origin_conversation_id, plan_path, leased_files_json, status,
-                     last_activity_at, created_at, updated_at
-              FROM workspace_lanes
-              WHERE workspace_hash = ? AND status = 'ACTIVE'
-              ORDER BY CASE WHEN lane_id = 'default' THEN 0 ELSE 1 END, last_activity_at DESC, lane_id ASC
-            `).all(wsHash);
-            rawLanes = rows.map(r => {
-              let leasedFiles = [];
-              if (r.leased_files_json) {
-                try {
-                  const parsed = JSON.parse(r.leased_files_json);
-                  if (Array.isArray(parsed)) leasedFiles = parsed;
-                } catch (err) { void err; }
-              }
-              return {
-                workspace_hash: r.workspace_hash,
-                lane_id: normalizeLaneId(r.lane_id),
-                partition_key: r.partition_key || computeLanePartitionKey(wsPath, r.lane_id),
-                workspace_root: r.workspace_root || wsPath,
-                feature: r.feature || null,
-                stage: r.stage || "STAGE_1_DISCUSSION",
-                workflow_phase: r.workflow_phase || "DISCUSSION",
-                owner_conversation_id: r.owner_conversation_id || null,
-                origin_conversation_id: r.origin_conversation_id || null,
-                plan_path: r.plan_path || null,
-                leased_files: leasedFiles,
-                status: r.status || "ACTIVE",
-                last_activity_at: r.last_activity_at || r.updated_at || "",
-                created_at: r.created_at || "",
-                updated_at: r.updated_at || ""
-              };
-            });
-          }
-        }
-      } catch (err) { void err;
-      } finally {
-        if (db) {
-          try { db.close(); } catch (err) { void err; }
-        }
-      }
-    }
-  }
-
-  if (!hasWorkspaceLanesTable) {
-    const activeStatusFile = resolvePlanningGuardActiveStatusFile(opts);
-    if (activeStatusFile && fs.existsSync(activeStatusFile)) {
-      try {
-        const snap = JSON.parse(fs.readFileSync(activeStatusFile, "utf8"));
-        if (snap && snap.workspaceHash === wsHash && snap.lanes && typeof snap.lanes === "object") {
-          for (const [k, v] of Object.entries(snap.lanes)) {
-            if (!v || typeof v !== "object") continue;
-            const st = String(v.status || "ACTIVE").toUpperCase();
-            if (st !== "ACTIVE") continue;
-            const lid = normalizeLaneId(v.lane_id || k);
-            rawLanes.push({
-              workspace_hash: wsHash,
-              lane_id: lid,
-              partition_key: v.partition_key || computeLanePartitionKey(wsPath, lid),
-              workspace_root: v.workspace_root || snap.workspaceRoot || wsPath,
-              feature: v.feature || null,
-              stage: v.stage || "STAGE_1_DISCUSSION",
-              workflow_phase: v.workflow_phase || "DISCUSSION",
-              owner_conversation_id: v.owner_conversation_id || null,
-              origin_conversation_id: v.origin_conversation_id || null,
-              plan_path: v.plan_path || null,
-              leased_files: Array.isArray(v.leased_files) ? v.leased_files : [],
-              status: st,
-              last_activity_at: v.last_activity_at || v.updated_at || "",
-              created_at: v.created_at || "",
-              updated_at: v.updated_at || ""
-            });
-          }
-        }
-      } catch (err) { void err; }
-    }
-  }
-
-  return rawLanes.map(lane => {
-    const actMs = Date.parse(lane.last_activity_at || lane.updated_at || "");
-    const idleMs = Number.isFinite(actMs) ? Math.max(0, nowMs - actMs) : 0;
-    const isStale = idleMs > STALE_LANE_IDLE_MS;
-    const leasedFiles = Array.isArray(lane.leased_files) ? lane.leased_files : [];
-    const boundConvs = convsByLane.get(lane.lane_id) || [];
-    return {
-      ...lane,
-      leased_files: leasedFiles,
-      leased_files_count: leasedFiles.length,
-      bound_conversations: boundConvs,
-      idle_ms: idleMs,
-      stale: isStale,
-      is_stale: isStale,
-      pending_resumption: pendingLaneSet.has(lane.lane_id)
-    };
-  });
-}
-
-const plansDbHudSchemaCache = new Map();
-
-function openPlansDbReadOnly(plansDbPath) {
-  const DatabaseSync = getSessionSqliteDatabaseSync();
-  if (!DatabaseSync || !plansDbPath || !fs.existsSync(plansDbPath)) return null;
-  const db = new DatabaseSync(plansDbPath, { readOnly: true });
-  try {
-    db.exec('PRAGMA busy_timeout = 2000; PRAGMA query_only = ON;');
-  } catch (err) {
-    void err;
-  }
-  return db;
-}
-
-function getPlansDbHudSchemaMeta(db, plansDbPath) {
-  const resolved = path.resolve(plansDbPath);
-  const statSig = getPlansDbStatSignature({ plansDbPath: resolved });
-  const cached = plansDbHudSchemaCache.get(resolved);
-  if (cached && cached.statSig === statSig) {
-    return cached.meta;
-  }
-  const tblRows = db.prepare(
-    "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('workspace_state', 'programs', 'waves')"
-  ).all();
-  const tblSet = new Set(tblRows.map(r => String(r && r.name)));
-  const hasWaveTables = tblSet.has("programs") && tblSet.has("waves");
-  if (!tblSet.has("workspace_state")) {
-    const meta = { hasTable: false, hasHudCols: false, hasStepCountCols: false, hasWaveTables };
-    plansDbHudSchemaCache.set(resolved, { statSig, meta });
-    return meta;
-  }
-  const cols = db.prepare("PRAGMA table_xinfo(workspace_state)").all();
-  const colNames = new Set(cols.map(c => String(c && c.name).toLowerCase()));
-  const hasHudCols = ["stage", "workflow_phase", "active_feature", "plan_nonce", "next_step"]
-    .every(c => colNames.has(c));
-  const hasStepCountCols = colNames.has("total_steps") && colNames.has("completed_steps_count");
-  const meta = { hasTable: true, hasHudCols, hasStepCountCols, hasWaveTables };
-  plansDbHudSchemaCache.set(resolved, { statSig, meta });
-  return meta;
-}
-
-function readPlanningStateFromSqlite(wsPath, opts = {}) {
-  try {
-    if (!wsPath || typeof wsPath !== "string") return null;
-    const plansDbPath = resolvePlansDbPath(opts);
-    if (!plansDbPath || !fs.existsSync(plansDbPath)) return null;
-
-    const normLower = path.resolve(wsPath).toLowerCase().replace(/\\/g, "/");
-    const laneId = resolveEffectiveLaneId(wsPath, opts);
-    const partitionKey = opts.partitionKey || computeLanePartitionKey(wsPath, laneId);
-    let db = null;
-    try {
-      db = openPlansDbReadOnly(plansDbPath);
-      if (!db) return null;
-      const tbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'workspace_state'").get();
-      if (!tbl) return null;
-      let row = db.prepare(`
-        SELECT workspace_hash, workspace_root, state_json, updated_at
-        FROM workspace_state
-        WHERE workspace_hash = ?
-        LIMIT 1
-      `).get(partitionKey);
-      if (!row && laneId === "default") {
-        row = db.prepare(`
-          SELECT workspace_hash, workspace_root, state_json, updated_at
-          FROM workspace_state
-          WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ?
-          LIMIT 1
-        `).get(normLower);
-      }
-      if (!row || !row.state_json) return null;
-      const parsed = JSON.parse(row.state_json);
-      if (!parsed || typeof parsed !== "object") return null;
-      if (parsed.allowed_steps === null && parsed.execution_mode === "BATCH_EXECUTION") {
-        parsed.allowed_steps = Infinity;
-      }
-      const updatedAt = row.updated_at || parsed.updated_at || "";
-      const updatedAtMs = updatedAt ? (Date.parse(updatedAt) || 0) : 0;
-      return { state: parsed, updatedAt, updatedAtMs };
-    } finally {
-      if (db) {
-        try { db.close(); } catch (_) {}
-      }
-    }
-  } catch (_) {
-    return null;
-  }
-}
-
-function readPlanningHudFromSqlite(wsPath, opts = {}) {
-  try {
-    if (!wsPath || typeof wsPath !== "string") return null;
-    const plansDbPath = resolvePlansDbPath(opts);
-    if (!plansDbPath || !fs.existsSync(plansDbPath)) return null;
-
-    const normLower = path.resolve(wsPath).toLowerCase().replace(/\\/g, "/");
-    const laneId = resolveEffectiveLaneId(wsPath, opts);
-    const partitionKey = opts.partitionKey || computeLanePartitionKey(wsPath, laneId);
-    let db = null;
-    try {
-      db = openPlansDbReadOnly(plansDbPath);
-      if (!db) return null;
-      const schemaMeta = getPlansDbHudSchemaMeta(db, plansDbPath);
-      if (!schemaMeta.hasTable) return null;
-
-      if (!schemaMeta.hasHudCols) {
-        if (db) {
-          try { db.close(); } catch (_) {}
-          db = null;
-        }
-        const fb = readPlanningStateFromSqlite(wsPath, { ...opts, laneId, partitionKey });
-        return fb ? { ...fb, source: "pre_v5_fallback" } : null;
-      }
-
-      const stepCountSelect = schemaMeta.hasStepCountCols ? ", total_steps, completed_steps_count" : "";
-      const selectSql = `
-        SELECT workspace_hash, workspace_root, stage, workflow_phase, active_feature,
-               plan_nonce, next_step, next_step_model, execution_mode, working_tree_hash, updated_at${stepCountSelect}
-        FROM workspace_state
-      `;
-      let row = db.prepare(`${selectSql} WHERE workspace_hash = ? LIMIT 1`).get(partitionKey);
-      if (!row && laneId === "default") {
-        row = db.prepare(`${selectSql} WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ? LIMIT 1`).get(normLower);
-      }
-      if (!row) return null;
-
-      const updatedAt = row.updated_at || "";
-      const updatedAtMs = updatedAt ? (Date.parse(updatedAt) || 0) : 0;
-      const hudState = {
-        lane_id: laneId,
-        stage: row.stage || "STAGE_1_DISCUSSION",
-        workflow_phase: row.workflow_phase || "DISCUSSION",
-        active_feature: row.active_feature || null,
-        plan_nonce: row.plan_nonce || null,
-        next_step: row.next_step != null ? Number(row.next_step) : null,
-        next_step_model: row.next_step_model || null,
-        execution_mode: row.execution_mode || null,
-        working_tree_hash: row.working_tree_hash || null,
-        updated_at: updatedAt
-      };
-      if (schemaMeta.hasStepCountCols) {
-        hudState.total_steps = row.total_steps != null ? Number(row.total_steps) : 0;
-        hudState.completed_steps_count = row.completed_steps_count != null ? Number(row.completed_steps_count) : 0;
-      }
-      if (schemaMeta.hasWaveTables) {
-        try {
-          let progRow = db.prepare(
-            "SELECT program_id, active_wave FROM programs WHERE workspace_hash = ? LIMIT 1"
-          ).get(partitionKey);
-          if (!progRow && laneId === "default") {
-            progRow = db.prepare(
-              "SELECT program_id, active_wave FROM programs WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ? LIMIT 1"
-            ).get(normLower);
-          }
-          if (progRow && progRow.program_id) {
-            const waveRows = db.prepare(
-              "SELECT wave_num, label, status, remediation_pass_count FROM waves WHERE program_id = ? ORDER BY wave_num ASC"
-            ).all(progRow.program_id);
-            if (Array.isArray(waveRows) && waveRows.length > 0) {
-              hudState.wave_program = {
-                active_wave: Number(progRow.active_wave) || 1,
-                waves: waveRows.map(w => ({
-                  wave_num: Number(w.wave_num) || 1,
-                  label: w.label || `Wave ${Number(w.wave_num) || 1}`,
-                  status: w.status || "PENDING",
-                  remediation_pass_count: Number(w.remediation_pass_count) || 0
-                }))
-              };
-            }
-          }
-        } catch (_) {
-          // Non-fatal: partial/older wave schema
-        }
-      }
-      return {
-        state: hudState,
-        updatedAt,
-        updatedAtMs,
-        source: "sqlite_hud"
-      };
-    } finally {
-      if (db) {
-        try { db.close(); } catch (_) {}
-      }
-    }
-  } catch (_) {
-    return null;
-  }
-}
-
-function getPlansDbStatSignature(opts = {}) {
-  try {
-    const plansDbPath = resolvePlansDbPath(opts);
-    if (!plansDbPath) return "no_db_path";
-    let dbPart = "missing";
-    if (fs.existsSync(plansDbPath)) {
-      const st = fs.statSync(plansDbPath);
-      dbPart = `${st.mtimeMs}:${st.size}`;
-    }
-    const walPath = `${plansDbPath}-wal`;
-    let walPart = "no_wal";
-    if (fs.existsSync(walPath)) {
-      const wst = fs.statSync(walPath);
-      walPart = `${wst.mtimeMs}:${wst.size}`;
-    }
-    return `${dbPart}|${walPart}`;
-  } catch (_) {
-    return "stat_error";
-  }
-}
-
-function buildEmptyPlansAndArchives() {
-  return {
-    available: false,
-    activePlan: null,
-    waves: [],
-    openDefects: [],
-    archives: {
-      totalCount: 0,
-      pinnedCount: 0,
-      rollingCount: 0,
-      expiringSoonCount: 0,
-      collections: [],
-      rawBytesTotal: 0,
-      storedBytesTotal: 0,
-      savingsPct: 0,
-      rows: []
-    },
-    jobMetrics: {
-      totalJobs: 0,
-      avgFirstPassRatePct: 0,
-      totalRetries: 0,
-      totalDefectsCaught: 0,
-      totalDefectsResolved: 0,
-      recent: []
-    },
-    hotspots: [],
-    invariantsCount: 0,
-    baselinesCount: 0
-  };
-}
-
-function readCockpitPlansAndArchivesFromSqlite(wsPath, opts = {}) {
-  const out = buildEmptyPlansAndArchives();
-  try {
-    if (!wsPath || typeof wsPath !== "string") return out;
-    const plansDbPath = resolvePlansDbPath(opts);
-    if (!plansDbPath || !fs.existsSync(plansDbPath)) return out;
-    const DatabaseSync = getSessionSqliteDatabaseSync();
-    if (!DatabaseSync) return out;
-
-    const normLower = path.resolve(wsPath).toLowerCase().replace(/\\/g, "/");
-    const wsHash = hashWorkspacePath(wsPath);
-    if (!wsHash) return out;
-
-    let db = null;
-    try {
-      db = openPlansDbReadOnly(plansDbPath);
-      if (!db) return out;
-      const tblRows = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all();
-      const tables = new Set(tblRows.map(r => r && r.name).filter(Boolean));
-      if (tables.size === 0) return out;
-      out.available = true;
-
-      let prog = null;
-      if (tables.has("programs")) {
-        const laneId = resolveEffectiveLaneId(wsPath, opts);
-        const partitionKey = opts.partitionKey || computeLanePartitionKey(wsPath, laneId);
-        if (partitionKey) {
-          prog = db.prepare(`
-            SELECT program_id, workspace_hash, workspace_root, feature, plan_path, plan_nonce,
-                   plan_version, executor_profile, working_tree_hash, workflow_phase, active_wave, updated_at
-            FROM programs
-            WHERE workspace_hash = ?
-            ORDER BY updated_at DESC
-            LIMIT 1
-          `).get(partitionKey);
-        }
-        if (!prog) {
-          prog = db.prepare(`
-            SELECT program_id, workspace_hash, workspace_root, feature, plan_path, plan_nonce,
-                   plan_version, executor_profile, working_tree_hash, workflow_phase, active_wave, updated_at
-            FROM programs
-            WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
-            ORDER BY updated_at DESC
-            LIMIT 1
-          `).get(wsHash, normLower);
-        }
-      }
-
-      if (prog) {
-        const activeWave = Number(prog.active_wave || 1);
-        let stepRows = [];
-        if (tables.has("steps") && tables.has("waves")) {
-          stepRows = db.prepare(`
-            SELECT s.step_num, s.title, s.model_tier, s.status, s.completed_at
-            FROM steps s
-            JOIN waves w ON w.wave_id = s.wave_id
-            WHERE s.program_id = ? AND w.wave_num = ?
-            ORDER BY s.step_num ASC
-          `).all(prog.program_id, activeWave);
-        }
-        out.activePlan = {
-          programId: prog.program_id,
-          feature: prog.feature || "",
-          workflowPhase: prog.workflow_phase || "DISCUSSION",
-          executorProfile: prog.executor_profile || "hydrogen",
-          activeWave,
-          planVersion: prog.plan_version || "4.2",
-          planNonce: prog.plan_nonce || "",
-          workingTreeHash: prog.working_tree_hash || "",
-          planPath: prog.plan_path || "",
-          updatedAt: prog.updated_at || "",
-          stepsTotal: stepRows.length,
-          stepsCompleted: stepRows.filter(s => s && s.status === "COMPLETED").length,
-          steps: stepRows.map(s => ({
-            stepNum: Number(s.step_num || 0),
-            title: String(s.title || ""),
-            modelTier: String(s.model_tier || ""),
-            status: String(s.status || "PENDING")
-          }))
-        };
-
-        if (tables.has("waves")) {
-          const waveRows = db.prepare(`
-            SELECT wave_num, label, status, remediation_pass_count, plan_nonce, updated_at
-            FROM waves
-            WHERE program_id = ?
-            ORDER BY wave_num ASC
-          `).all(prog.program_id);
-          out.waves = waveRows.map(w => ({
-            waveNum: Number(w.wave_num || 1),
-            label: String(w.label || ""),
-            status: String(w.status || "PENDING"),
-            passCount: Number(w.remediation_pass_count || 0),
-            updatedAt: w.updated_at || ""
-          }));
-        }
-      }
-
-      if (tables.has("defects")) {
-        const defectRows = tables.has("programs")
-          ? db.prepare(`
-              SELECT d.defect_id, d.severity, d.status, d.wave_num, d.step_num, d.target_file, d.summary, d.source, d.created_at
-              FROM defects d
-              LEFT JOIN programs p ON p.program_id = d.program_id
-              WHERE d.status = 'OPEN'
-                AND (d.workspace_hash = ? OR LOWER(REPLACE(p.workspace_root, '\\', '/')) = ?)
-              ORDER BY d.severity ASC, d.created_at DESC
-              LIMIT 25
-            `).all(wsHash, normLower)
-          : db.prepare(`
-              SELECT defect_id, severity, status, wave_num, step_num, target_file, summary, source, created_at
-              FROM defects
-              WHERE status = 'OPEN' AND workspace_hash = ?
-              ORDER BY severity ASC, created_at DESC
-              LIMIT 25
-            `).all(wsHash);
-        out.openDefects = defectRows.map(d => ({
-          id: d.defect_id,
-          severity: d.severity || "P1",
-          status: d.status || "OPEN",
-          waveNum: d.wave_num != null ? Number(d.wave_num) : null,
-          stepNum: d.step_num != null ? Number(d.step_num) : null,
-          targetFile: d.target_file || "",
-          summary: d.summary || "",
-          source: d.source || "",
-          createdAt: d.created_at || ""
-        }));
-      }
-
-      if (tables.has("plan_archives")) {
-        const archRows = db.prepare(`
-          SELECT archive_id, collection_name, feature, wave_num, total_waves, status,
-                 retention_mode, ttl_days, expires_at, executor_profile,
-                 steps_total, steps_completed, defects_caught, defects_resolved,
-                 compression_codec, raw_bytes, stored_bytes, archived_at
-          FROM plan_archives
-          WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
-          ORDER BY archived_at DESC
-        `).all(wsHash, normLower);
-
-        let pinnedCount = 0;
-        let rollingCount = 0;
-        let expiringSoonCount = 0;
-        let rawBytesTotal = 0;
-        let storedBytesTotal = 0;
-        const collSet = new Set();
-        const soonCutoffMs = Date.now() + (7 * 86400000);
-        for (const r of archRows) {
-          if (!r) continue;
-          rawBytesTotal += Number(r.raw_bytes || 0);
-          storedBytesTotal += Number(r.stored_bytes || 0);
-          if (r.collection_name && String(r.collection_name).trim()) {
-            collSet.add(String(r.collection_name).trim());
-          }
-          if (r.retention_mode === "permanent") {
-            pinnedCount++;
-          } else {
-            rollingCount++;
-            if (r.expires_at) {
-              const expMs = Date.parse(r.expires_at);
-              if (Number.isFinite(expMs) && expMs <= soonCutoffMs) {
-                expiringSoonCount++;
-              }
-            }
-          }
-        }
-        const savingsPct = rawBytesTotal > 0
-          ? Math.max(0, Math.round(((rawBytesTotal - storedBytesTotal) / rawBytesTotal) * 100))
-          : 0;
-        out.archives = {
-          totalCount: archRows.length,
-          pinnedCount,
-          rollingCount,
-          expiringSoonCount,
-          collections: Array.from(collSet).sort(),
-          rawBytesTotal,
-          storedBytesTotal,
-          savingsPct,
-          rows: archRows.slice(0, 15).map(r => ({
-            archiveId: r.archive_id,
-            collectionName: r.collection_name || "",
-            feature: r.feature || "",
-            waveNum: Number(r.wave_num || 1),
-            totalWaves: Number(r.total_waves || 1),
-            status: r.status || "",
-            retentionMode: r.retention_mode || "rolling",
-            ttlDays: r.ttl_days != null ? Number(r.ttl_days) : null,
-            expiresAt: r.expires_at || null,
-            stepsTotal: Number(r.steps_total || 0),
-            stepsCompleted: Number(r.steps_completed || 0),
-            defectsCaught: Number(r.defects_caught || 0),
-            defectsResolved: Number(r.defects_resolved || 0),
-            codec: r.compression_codec || "raw",
-            rawBytes: Number(r.raw_bytes || 0),
-            storedBytes: Number(r.stored_bytes || 0),
-            archivedAt: r.archived_at || ""
-          }))
-        };
-      }
-
-      if (tables.has("job_metrics")) {
-        const agg = db.prepare(`
-          SELECT COUNT(*) AS total_jobs,
-                 COALESCE(SUM(steps_total), 0) AS steps_sum,
-                 COALESCE(SUM(first_pass_steps), 0) AS fp_sum,
-                 COALESCE(SUM(retry_count), 0) AS retries_sum,
-                 COALESCE(SUM(defects_caught), 0) AS caught_sum,
-                 COALESCE(SUM(defects_resolved), 0) AS resolved_sum
-          FROM job_metrics
-          WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
-        `).get(wsHash, normLower);
-        const recentRows = db.prepare(`
-          SELECT metric_id, feature, wave_num, executor_profile, steps_total, first_pass_steps,
-                 retry_count, amendments_count, remediation_passes, defects_caught, defects_resolved,
-                 slice_cache_hits, duration_ms, completed_at
-          FROM job_metrics
-          WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
-          ORDER BY completed_at DESC
-          LIMIT 10
-        `).all(wsHash, normLower);
-        const stepsSum = Number((agg && agg.steps_sum) || 0);
-        const fpSum = Number((agg && agg.fp_sum) || 0);
-        out.jobMetrics = {
-          totalJobs: Number((agg && agg.total_jobs) || 0),
-          avgFirstPassRatePct: stepsSum > 0 ? Math.round((fpSum / stepsSum) * 100) : 0,
-          totalRetries: Number((agg && agg.retries_sum) || 0),
-          totalDefectsCaught: Number((agg && agg.caught_sum) || 0),
-          totalDefectsResolved: Number((agg && agg.resolved_sum) || 0),
-          recent: recentRows.map(m => ({
-            metricId: m.metric_id,
-            feature: m.feature || "",
-            waveNum: Number(m.wave_num || 1),
-            executorProfile: m.executor_profile || "hydrogen",
-            stepsTotal: Number(m.steps_total || 0),
-            firstPassSteps: Number(m.first_pass_steps || 0),
-            retryCount: Number(m.retry_count || 0),
-            amendmentsCount: Number(m.amendments_count || 0),
-            remediationPasses: Number(m.remediation_passes || 0),
-            defectsCaught: Number(m.defects_caught || 0),
-            defectsResolved: Number(m.defects_resolved || 0),
-            sliceCacheHits: Number(m.slice_cache_hits || 0),
-            durationMs: Number(m.duration_ms || 0),
-            completedAt: m.completed_at || ""
-          }))
-        };
-      }
-
-      if (tables.has("file_risk_stats")) {
-        const hsFilteredRows = db.prepare(`
-          SELECT target_file, touch_count, retry_count, rollback_count, defect_count, last_defect_severity, last_event_at
-          FROM file_risk_stats
-          WHERE workspace_hash = ?
-            AND LOWER(REPLACE(target_file, '\\', '/')) != 'checksums.json'
-            AND LOWER(REPLACE(target_file, '\\', '/')) NOT LIKE '%/checksums.json'
-            AND LOWER(REPLACE(target_file, '\\', '/')) NOT LIKE '%.min.%'
-            AND LOWER(REPLACE(target_file, '\\', '/')) NOT LIKE '%-mini.%'
-          ORDER BY defect_count DESC, rollback_count DESC, retry_count DESC, touch_count DESC
-          LIMIT 5
-        `).all(wsHash);
-        out.hotspots = hsFilteredRows.map(h => ({
-          targetFile: h.target_file || "",
-          touchCount: Number(h.touch_count || 0),
-          retryCount: Number(h.retry_count || 0),
-          rollbackCount: Number(h.rollback_count || 0),
-          defectCount: Number(h.defect_count || 0),
-          lastDefectSeverity: h.last_defect_severity || null,
-          lastEventAt: h.last_event_at || ""
-        }));
-      }
-
-      if (tables.has("module_invariants")) {
-        const invRow = db.prepare(`
-          SELECT COUNT(*) AS cnt
-          FROM module_invariants
-          WHERE (workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?) AND active = 1
-        `).get(wsHash, normLower);
-        out.invariantsCount = Number((invRow && invRow.cnt) || 0);
-      }
-
-      if (tables.has("ui_baselines")) {
-        const baseRow = db.prepare(`
-          SELECT COUNT(*) AS cnt
-          FROM ui_baselines
-          WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
-        `).get(wsHash, normLower);
-        out.baselinesCount = Number((baseRow && baseRow.cnt) || 0);
-      }
-
-      return out;
-    } finally {
-      if (db) {
-        try { db.close(); } catch (_) {}
-      }
-    }
-  } catch (_) {
-    return out;
-  }
-}
-
-function readArchiveSummaryFromSqlite(wsPath, opts = {}) {
-  try {
-    if (!wsPath || typeof wsPath !== "string") return null;
-    const plansDbPath = resolvePlansDbPath(opts);
-    if (!plansDbPath || !fs.existsSync(plansDbPath)) return null;
-    const DatabaseSync = getSessionSqliteDatabaseSync();
-    if (!DatabaseSync) return null;
-
-    const normLower = path.resolve(wsPath).toLowerCase().replace(/\\/g, "/");
-    const wsHash = hashWorkspacePath(wsPath);
-    let db = null;
-    try {
-      db = openPlansDbReadOnly(plansDbPath);
-      if (!db) return null;
-      const tbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'plan_archives'").get();
-      if (!tbl) return null;
-      const rows = db.prepare(`
-        SELECT collection_name, retention_mode, expires_at
-        FROM plan_archives
-        WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
-      `).all(wsHash, normLower);
-      if (!Array.isArray(rows) || rows.length === 0) return null;
-
-      let pinnedCount = 0;
-      let rollingCount = 0;
-      let expiringSoonCount = 0;
-      const collSet = new Set();
-      const soonCutoffMs = Date.now() + (7 * 86400000);
-      for (const r of rows) {
-        if (r && r.retention_mode === "permanent") {
-          pinnedCount++;
-          if (r.collection_name && String(r.collection_name).trim()) {
-            collSet.add(String(r.collection_name).trim());
-          }
-        } else {
-          rollingCount++;
-          if (r && r.expires_at) {
-            const expMs = Date.parse(r.expires_at);
-            if (Number.isFinite(expMs) && expMs <= soonCutoffMs) {
-              expiringSoonCount++;
-            }
-          }
-        }
-      }
-      return {
-        totalCount: rows.length,
-        pinnedCount,
-        rollingCount,
-        collections: Array.from(collSet).sort(),
-        expiringSoonCount
-      };
-    } finally {
-      if (db) {
-        try { db.close(); } catch (_) {}
-      }
-    }
-  } catch (_) {
-    return null;
-  }
-}
-
-function loadPlanningGuardWorkspaceState(wsPath, opts = {}) {
-  const safeOpts = (opts && typeof opts === "object") ? opts : {};
-  const laneId = resolveEffectiveLaneId(wsPath, safeOpts);
-  const partitionKey = safeOpts.partitionKey || computeLanePartitionKey(wsPath, laneId);
-  const scopedOpts = { ...safeOpts, laneId, partitionKey };
-  const useHudReader = Boolean(scopedOpts.hudOnly === true || scopedOpts.preferHud === true);
-  if (useHudReader) {
-    const hudRes = readPlanningHudFromSqlite(wsPath, scopedOpts);
-    if (hudRes && hudRes.state) {
-      return hudRes.state;
-    }
-  }
-
-  let jsonState = null;
-  let jsonUpdatedMs = 0;
-  let jsonMtimeMs = 0;
-  try {
-    const jsonCandidates = resolvePlanningGuardWorkspaceJsonCandidates(wsPath, partitionKey, scopedOpts);
-    for (const pgFile of jsonCandidates) {
-      if (!pgFile || !fs.existsSync(pgFile)) continue;
-      const st = fs.statSync(pgFile);
-      jsonMtimeMs = Number(st.mtimeMs) || 0;
-      const parsed = JSON.parse(fs.readFileSync(pgFile, "utf8"));
-      if (parsed && typeof parsed === "object") {
-        jsonState = parsed;
-        jsonUpdatedMs = parsed.updated_at ? (Date.parse(parsed.updated_at) || 0) : jsonMtimeMs;
-        break;
-      }
-    }
-  } catch (_) {
-    jsonState = null;
-  }
-
-  // Initial HUD lookup already ran above when useHudReader is true; fall back directly to full SQLite state.
-  const sqlRes = readPlanningStateFromSqlite(wsPath, scopedOpts);
-  if (sqlRes && sqlRes.state) {
-    if (!jsonState) return sqlRes.state;
-    const sqlTs = sqlRes.updatedAtMs || 0;
-    const jsonRefTs = Math.max(jsonUpdatedMs, jsonMtimeMs > sqlTs + 100 ? jsonMtimeMs : 0);
-    if (sqlTs >= jsonRefTs) {
-      return sqlRes.state;
-    }
-  }
-  return jsonState;
-}
-
-function buildSprintReadyTag(sr) {
-  if (!sr || typeof sr !== "object") return "";
-  const feat = sanitizeAnirToken(sr.active_feature || "SPRINT", 6);
-  return `[SPRINT_READY: FEATURE := ${feat} | STAGE := ${sr.stage || "STAGE_2_EXECUTION"} | STEP := ${sr.next_step}/${sr.total_steps} | MODEL := ${sr.recommended_dropdown || "Gemini 4 Hydrogen (XHigh)"} | PLAN := ${sr.plan_path || "NONE"} | TREE := ${sr.working_tree_hash || "untracked"} | NONCE := ${sr.plan_nonce || "none"} | READY_CMD := sprint]`;
-}
+const {
+  normalisePlansDbQueryArg,
+  resolvePlansDbPath,
+  resolvePlanningGuardActiveStatusFile,
+  resolvePlanningGuardWorkspaceJsonCandidates,
+  resolveConversationLaneFromPlansDb,
+  resolveEffectiveLaneId,
+  bindConversationLaneInPlansDb,
+  readPlanningGuardWorkspaceLanes,
+  openPlansDbReadOnly,
+  getPlansDbHudSchemaMeta,
+  readPlanningStateFromSqlite,
+  readPlanningHudFromSqlite,
+  getPlansDbStatSignature,
+  buildEmptyPlansAndArchives,
+  readCockpitPlansAndArchivesFromSqlite,
+  readArchiveSummaryFromSqlite,
+  loadPlanningGuardWorkspaceState,
+  buildSprintReadyTag
+} = createPlansReader({
+  plansDbContract,
+  USER_HOME,
+  STALE_LANE_IDLE_MS,
+  getSessionSqliteDatabaseSync,
+  hashWorkspacePath,
+  normalizeLaneId,
+  stripWorkspaceHashLanePrefix,
+  computeLanePartitionKey,
+  listPendingWorkspaceHandoffs,
+  sanitizeAnirToken
+});
 
 function compileToAnirTuples(packet) {
   const mod = sanitizeAnirToken(packet.module_name || "GENERAL", 4);
@@ -4762,6 +3876,7 @@ function handleExportState(args, callback) {
       let actionCard;
       if (format === "json") {
         actionCard = [
+          `**NEXT MODEL DROPDOWN: ${nextDropdown}**`,
           `================================================================================`,
           `                 SESSION HAND-OFF PACKET EXPORTED SUCCESSFULLY (v${SERVER_VERSION})         `,
           `================================================================================`,
@@ -4784,6 +3899,7 @@ function handleExportState(args, callback) {
         ].join("\n");
       } else {
         actionCard = [
+          `**NEXT MODEL DROPDOWN: ${nextDropdown}**`,
           `SESSION HAND-OFF PACKET EXPORTED (v${SERVER_VERSION} ANIR)`,
           `Stored: ${targetFile} (${Buffer.byteLength(serialized)}B | ${elapsed}ms | ${wsHash ? `workspaces/${wsHash}.json` : "global"})`,
           `${laneTag}`,
@@ -4909,8 +4025,9 @@ function handleResumeState(args, callback) {
       });
     }
 
+    const laneBindStatus = { busyDeferred: false };
     if (evalWsPath && resumedSessionId && resumedSessionId !== "active-successor-session") {
-      bindConversationLaneInPlansDb(resumedSessionId, evalWsPath, pktLaneId);
+      bindConversationLaneInPlansDb(resumedSessionId, evalWsPath, pktLaneId, { statusOut: laneBindStatus });
     }
 
     const elapsed = Date.now() - start;
@@ -4960,6 +4077,9 @@ function handleResumeState(args, callback) {
     // BS-07 + v2.4.3 embedded [PG_GATE] verification against current planning-guard state & working tree
     const pgGateTag = buildPgGateTag(pgState, nextDropdown);
     let sprintNotice = `\n${pgGateTag}`;
+    if (laneBindStatus.busyDeferred === true) {
+      sprintNotice += `\n[LANE_BIND_DEFERRED: lane=${pktLaneId} | reason=SQLITE_BUSY]`;
+    }
     const liveWorkflowPhase = (pgState && pgState.workflow_phase) ? String(pgState.workflow_phase).toUpperCase() : "";
     const isSprintClosedByLivePhase = liveWorkflowPhase === "AWAITING_XPLAN" || liveWorkflowPhase === "XPLAN_PASSED";
     const rawSprint = packet.sprint_ready || (pgState && pgState.stage === "STAGE_2_EXECUTION" && pgState.plan ? {
@@ -5040,6 +4160,7 @@ function handleResumeState(args, callback) {
     } else {
       resumeCard = [
         `TURN 1 CONTEXT REHYDRATION: ANIR HIGH-DENSITY (v${SERVER_VERSION})`,
+        `**REQUIRED MODEL: ${nextDropdown}**`,
         `Parent: [${packet.parent_conversation_id}](${packet.deep_link}) | Workspace: ${packet.workspace_path}`,
         `Status: ${isAlreadyConsumed ? `CONSUMED (Already hydrated at ${packet.consumed_at})` : "CONSUMED (State locked)"} | Model: ${nextDropdown} | Latency: ${elapsed}ms${conflictNotice}${sprintNotice}`,
         `${anirBlock}`,
@@ -5733,6 +4854,85 @@ function handleRefreshCockpit(args, callback) {
 
 let rl = null;
 if (require.main === module) {
+  if (process.argv.includes("--self-test")) {
+    const assert = require("node:assert");
+    const osMod = require("node:os");
+    assert.ok(plansDbContract, "plans_db_contract.js must be loaded");
+    assert.strictEqual(TOOLS.length, 7, `Expected 7 tools, got ${TOOLS.length}`);
+    assert.deepStrictEqual(
+      [...SG_STALE_WATCH_FILES],
+      ["server.js", "context_telemetry.js", "plans_db_contract.js", "sg_plans_reader.js"],
+      "SG_STALE_WATCH_FILES must watch server.js, context_telemetry.js, plans_db_contract.js, and sg_plans_reader.js"
+    );
+    const stalenessRes = checkMcpProcessStaleness();
+    assert.strictEqual(stalenessRes.stale, false, `Expected fresh boot snapshot, got drifted: ${stalenessRes.driftedFiles.join(",")}`);
+    assert.strictEqual(normalizeLaneId("  Wave 6! "), plansDbContract.normalizeLaneId("  Wave 6! "));
+    const sampleWinWorkspace = [["X", ":"].join(""), "Workspace", "SampleRepo"].join("\\");
+    assert.strictEqual(
+      computeLanePartitionKey(sampleWinWorkspace, "Wave 6"),
+      plansDbContract.computeLanePartitionKey(sampleWinWorkspace, "Wave 6")
+    );
+    const tmpSelfDir = fs.mkdtempSync(path.join(osMod.tmpdir(), "sg-srv-selftest-"));
+    const tmpDbPath = path.join(tmpSelfDir, "plans.db");
+    let rwDb = null;
+    let roDb = null;
+    try {
+      const DatabaseSync = plansDbContract.getNodeDatabaseSync();
+      assert.ok(DatabaseSync, "node:sqlite DatabaseSync must be available");
+      rwDb = new DatabaseSync(tmpDbPath);
+      rwDb.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+      rwDb.exec("CREATE TABLE IF NOT EXISTS workspace_lanes (workspace_hash TEXT NOT NULL, lane_id TEXT NOT NULL, PRIMARY KEY (workspace_hash, lane_id)) STRICT;");
+      rwDb.prepare("INSERT INTO workspace_lanes (workspace_hash, lane_id) VALUES (?, ?)").run("0011223344556677", "default");
+      const shaFile = (fp) => (fs.existsSync(fp) ? crypto.createHash("sha256").update(fs.readFileSync(fp)).digest("hex") : "MISSING");
+      const preDbSha = shaFile(tmpDbPath);
+      const preWalSha = shaFile(`${tmpDbPath}-wal`);
+      assert.strictEqual(resolvePlansDbPath({ plansDbPath: tmpDbPath }), path.resolve(tmpDbPath));
+      assert.strictEqual(resolvePlansDbPath(tmpDbPath), path.resolve(tmpDbPath));
+      assert.ok(getPlansDbStatSignature({ plansDbPath: tmpDbPath }).includes("|"));
+      assert.strictEqual(getPlansDbStatSignature(tmpDbPath), getPlansDbStatSignature({ plansDbPath: tmpDbPath }));
+      const prevPgDbEnv = process.env.PLANNING_GUARD_PLANS_DB;
+      const prevPgHomeEnv = process.env.PLANNING_GUARD_HOME_DIR;
+      const prevUserProfileEnv = process.env.USERPROFILE;
+      try {
+        delete process.env.PLANNING_GUARD_PLANS_DB;
+        delete process.env.PLANNING_GUARD_HOME_DIR;
+        const customHome = path.join(tmpSelfDir, "caller-home");
+        assert.strictEqual(
+          resolvePlansDbPath({ userHome: customHome }),
+          path.join(customHome, ".gemini", "antigravity", "planning-guard", "plans.db")
+        );
+        const envHome = path.join(tmpSelfDir, "env-home");
+        process.env.USERPROFILE = envHome;
+        assert.strictEqual(
+          resolvePlansDbPath(),
+          path.join(envHome, ".gemini", "antigravity", "planning-guard", "plans.db")
+        );
+      } finally {
+        if (prevPgDbEnv === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+        else process.env.PLANNING_GUARD_PLANS_DB = prevPgDbEnv;
+        if (prevPgHomeEnv === undefined) delete process.env.PLANNING_GUARD_HOME_DIR;
+        else process.env.PLANNING_GUARD_HOME_DIR = prevPgHomeEnv;
+        if (prevUserProfileEnv === undefined) delete process.env.USERPROFILE;
+        else process.env.USERPROFILE = prevUserProfileEnv;
+      }
+      roDb = openPlansDbReadOnly(tmpDbPath);
+      assert.ok(roDb, "openPlansDbReadOnly must open active WAL database");
+      assert.strictEqual(Number(roDb.prepare("PRAGMA query_only").get().query_only), 1, "Read-only handle must enforce query_only=1");
+      assert.strictEqual(roDb.prepare("SELECT COUNT(*) AS cnt FROM workspace_lanes").get().cnt, 1);
+      roDb.close();
+      roDb = null;
+      assert.strictEqual(shaFile(tmpDbPath), preDbSha, "Read-only open must not mutate main DB file");
+      assert.strictEqual(shaFile(`${tmpDbPath}-wal`), preWalSha, "Read-only open must cause zero WAL mutation");
+      rwDb.close();
+      rwDb = null;
+      console.log(`[SG_SERVER_SELF_TEST|PASS|TOOLS:${TOOLS.length}|WATCH:${SG_STALE_WATCH_FILES.length}|WAL_CONTRACT:OK]`);
+    } finally {
+      if (roDb) { try { roDb.close(); } catch (err) { void err; } }
+      if (rwDb) { try { rwDb.close(); } catch (err) { void err; } }
+      try { fs.rmSync(tmpSelfDir, { recursive: true, force: true }); } catch (err) { void err; }
+    }
+    process.exit(0);
+  }
   cleanupStaleTmpFilesSync(HEALTH_STATUS_DIR);
   cleanupStaleTmpFilesSync(getConfigDir());
   let activeModule = {
@@ -5749,7 +4949,12 @@ if (require.main === module) {
     handleRefreshCockpit,
     captureLsExitTailSync
   };
-  const hotWatchFiles = [__filename, path.join(__dirname, "context_telemetry.js")];
+  const hotWatchFiles = [
+    __filename,
+    path.join(__dirname, "context_telemetry.js"),
+    path.join(__dirname, "plans_db_contract.js"),
+    path.join(__dirname, "sg_plans_reader.js")
+  ];
   function getHotWatchedMtimeMs() {
     let maxMtime = 0;
     for (const watchedPath of hotWatchFiles) {
@@ -5768,11 +4973,13 @@ if (require.main === module) {
     try {
       const currentMtime = getHotWatchedMtimeMs();
       if (currentMtime > lastLoadedMtimeMs) {
-        try {
-          const ctResolved = require.resolve(path.join(__dirname, "context_telemetry.js"));
-          delete require.cache[ctResolved];
-        } catch (err) {
-          void err;
+        for (const watchDep of ["context_telemetry.js", "plans_db_contract.js", "sg_plans_reader.js"]) {
+          try {
+            const depResolved = require.resolve(path.join(__dirname, watchDep));
+            delete require.cache[depResolved];
+          } catch (err) {
+            void err;
+          }
         }
         delete require.cache[require.resolve(__filename)];
         const reloaded = require(__filename);

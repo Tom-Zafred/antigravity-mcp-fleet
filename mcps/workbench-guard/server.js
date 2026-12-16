@@ -22,6 +22,36 @@ let NodeDatabaseSync = null;
 try {
   NodeDatabaseSync = require('node:sqlite').DatabaseSync;
 } catch (_) {}
+let receiptHmac = null;
+try {
+  receiptHmac = require('./receipt_hmac');
+} catch (err) {
+  if (!err || err.code !== 'MODULE_NOT_FOUND') throw err;
+}
+let plansDbContract = null;
+try {
+  plansDbContract = require('./plans_db_contract');
+} catch (err) {
+  if (!err || err.code !== 'MODULE_NOT_FOUND') throw err;
+}
+let wgEncyclopediaMod = null;
+try {
+  wgEncyclopediaMod = require('./wg_encyclopedia');
+} catch (err) {
+  if (!err || err.code !== 'MODULE_NOT_FOUND') throw err;
+}
+let wgXplanAuditMod = null;
+try {
+  wgXplanAuditMod = require('./wg_xplan_audit');
+} catch (err) {
+  if (!err || err.code !== 'MODULE_NOT_FOUND') throw err;
+}
+let policyPredicates = null;
+try {
+  policyPredicates = require('./policy_predicates');
+} catch (err) {
+  if (!err || err.code !== 'MODULE_NOT_FOUND') throw err;
+}
 
 const SERVER_INFO = { name: 'workbench-guard', version: '1.12.0' };
 
@@ -29,6 +59,12 @@ const SERVER_INFO = { name: 'workbench-guard', version: '1.12.0' };
 const USER_HOME = process.env.USERPROFILE || process.env.HOME || '';
 
 function getPlansDbPathForReadOnly(dbPathOverride) {
+  if (plansDbContract) {
+    if (dbPathOverride && String(dbPathOverride).trim()) {
+      return plansDbContract.resolvePlansDbPath(String(dbPathOverride).trim());
+    }
+    return plansDbContract.resolvePlansDbPath({ userHome: USER_HOME });
+  }
   if (dbPathOverride && String(dbPathOverride).trim()) {
     return path.resolve(String(dbPathOverride).trim());
   }
@@ -195,64 +231,32 @@ function computeContentTreeHash(workspaceRoot) {
   } catch (_) { return 'untracked'; }
 }
 
-let _ephemeralReceiptKeyFallback = null;
-
-function getReceiptSecretKey() {
-  const envKey = String(process.env.AGY_RECEIPT_KEY || '').trim();
-  if (envKey) return envKey;
+function resolveEffectiveReceiptOpts(opts = {}) {
   const homeDir = process.env.USERPROFILE || process.env.HOME || USER_HOME || '';
-  if (!homeDir) {
-    if (!_ephemeralReceiptKeyFallback) _ephemeralReceiptKeyFallback = crypto.randomBytes(32).toString('hex');
-    return _ephemeralReceiptKeyFallback;
-  }
-  const keyFile = path.join(homeDir, '.gemini', 'antigravity', 'spine', '.receipt_key');
-  try {
-    if (fs.existsSync(keyFile)) {
-      const existing = fs.readFileSync(keyFile, 'utf8').trim();
-      if (existing) return existing;
-    }
-    fs.mkdirSync(path.dirname(keyFile), { recursive: true, mode: 0o700 });
-    const generated = crypto.randomBytes(32).toString('hex');
-    try {
-      const fd = fs.openSync(keyFile, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
-      try {
-        fs.writeSync(fd, generated + '\n', 0, 'utf8');
-      } finally {
-        fs.closeSync(fd);
-      }
-      try { fs.chmodSync(keyFile, 0o600); } catch (_) {}
-      return generated;
-    } catch (createErr) {
-      if (createErr && createErr.code === 'EEXIST') {
-        const winning = fs.readFileSync(keyFile, 'utf8').trim();
-        if (winning) return winning;
-      }
-      throw createErr;
-    }
-  } catch (_) {
-    if (!_ephemeralReceiptKeyFallback) _ephemeralReceiptKeyFallback = crypto.randomBytes(32).toString('hex');
-    return _ephemeralReceiptKeyFallback;
-  }
+  return { homeDir, ...opts };
+}
+
+function getReceiptSecretKey(opts = {}) {
+  if (!receiptHmac) throw new Error('receipt_hmac.js is required');
+  return receiptHmac.getReceiptSecretKey(resolveEffectiveReceiptOpts(opts));
 }
 
 function timingSafeHexEqual(actualHex, expectedHex) {
-  if (typeof actualHex !== 'string' || typeof expectedHex !== 'string') return false;
-  if (!/^[0-9a-f]{64}$/i.test(actualHex) || !/^[0-9a-f]{64}$/i.test(expectedHex)) return false;
-  const a = Buffer.from(actualHex.toLowerCase(), 'hex');
-  const b = Buffer.from(expectedHex.toLowerCase(), 'hex');
-  if (a.length !== b.length || a.length !== 32) return false;
-  return crypto.timingSafeEqual(a, b);
+  if (!receiptHmac) throw new Error('receipt_hmac.js is required');
+  return receiptHmac.timingSafeHexEqual(actualHex, expectedHex);
 }
 
-function computeReceiptSignature(wsKey, treeHash, status, exitCode, passed, failed, cmdKey, overridesUsed, timestamp = '') {
-  const key = getReceiptSecretKey();
-  const ovSuffix = Array.isArray(overridesUsed) && overridesUsed.length > 0 ? `|${overridesUsed.join(',')}` : '';
-  const tsTrimmed = String(timestamp || '').trim();
-  const tsSuffix = tsTrimmed ? `|ts=${tsTrimmed}` : '';
-  const payload = `AGY_RECEIPT_V2|${wsKey}|${treeHash}|${status}|${exitCode}|${passed}|${failed}|${cmdKey}${ovSuffix}${tsSuffix}`;
-  return crypto.createHmac('sha256', key)
-    .update(payload)
-    .digest('hex');
+function computeReceiptSignature(wsKey, treeHash, status, exitCode, passed, failed, cmdKey, overridesUsed, timestamp = '', opts = {}) {
+  if (!receiptHmac) throw new Error('receipt_hmac.js is required');
+  return receiptHmac.computeReceiptSignature(
+    wsKey, treeHash, status, exitCode, passed, failed, cmdKey, overridesUsed, timestamp,
+    resolveEffectiveReceiptOpts(opts)
+  );
+}
+
+function verifyReceiptSignature(wsKey, receipt, opts = {}) {
+  if (!receiptHmac) throw new Error('receipt_hmac.js is required');
+  return receiptHmac.verifyReceiptSignature(wsKey, receipt, resolveEffectiveReceiptOpts(opts));
 }
 
 function auditTestSuiteMutations(workspaceRoot, rawDiffOverride) {
@@ -679,40 +683,47 @@ class LruSearchCache {
 
     const now = Date.now();
     const age = now - entry.timestamp;
-    if (age > this.ttlMs) {
+    const effectiveTtl = entry.isDir ? Math.min(this.ttlMs, 1500) : this.ttlMs;
+    if (age > effectiveTtl) {
       this.cache.delete(key);
       return null;
     }
 
-    // TTL-Gated Mtime & Size Verification:
-    // If entry is fresh (< 2000ms old), skip disk stat entirely!
-    // This drops cache hit latency from ~0.50ms down to < 0.02ms (< 20 microseconds)!
-    if (age >= 2000) {
-      try {
-        if (norm && fs.existsSync(norm)) {
+    // Always stat direct file targets (!entry.isDir) so immediate edits invalidate cache instantaneously,
+    // and verify directory/matchedFiles entries when present.
+    try {
+      if (norm) {
+        if (!fs.existsSync(norm)) {
+          if (entry.mtimeMs > 0 || entry.size > 0) {
+            this.cache.delete(key);
+            return null;
+          }
+        } else {
           const stats = fs.statSync(norm);
           if (stats.mtimeMs !== entry.mtimeMs || stats.size !== entry.size) {
             this.cache.delete(key);
             return null;
           }
         }
-        if (entry.matchedFiles && entry.matchedFiles.length > 0) {
-          for (let i = 0; i < entry.matchedFiles.length; i++) {
-            const mf = entry.matchedFiles[i];
-            if (!fs.existsSync(mf.file)) {
-              this.cache.delete(key);
-              return null;
-            }
-            const mStat = fs.statSync(mf.file);
-            if (mStat.mtimeMs !== mf.mtimeMs || mStat.size !== mf.size) {
-              this.cache.delete(key);
-              return null;
-            }
+      }
+      if (entry.matchedFiles && entry.matchedFiles.length > 0) {
+        for (let i = 0; i < entry.matchedFiles.length; i++) {
+          const mf = entry.matchedFiles[i];
+          if (!fs.existsSync(mf.file)) {
+            this.cache.delete(key);
+            return null;
+          }
+          const mStat = fs.statSync(mf.file);
+          if (mStat.mtimeMs !== mf.mtimeMs || mStat.size !== mf.size) {
+            this.cache.delete(key);
+            return null;
           }
         }
-      } catch (e) {
-        // Ignore stat error and use cached entry
       }
+    } catch (e) {
+      void e;
+      this.cache.delete(key);
+      return null;
     }
 
     // Refresh LRU order
@@ -726,13 +737,20 @@ class LruSearchCache {
     const key = this._getKey(type, query, norm, options);
     let mtimeMs = 0;
     let size = 0;
+    let isDir = false;
     try {
       if (norm && fs.existsSync(norm)) {
         const stats = fs.statSync(norm);
         mtimeMs = stats.mtimeMs;
         size = stats.size;
+        isDir = typeof stats.isDirectory === 'function' ? stats.isDirectory() : false;
       }
     } catch (e) {}
+
+    // Never cache 0-match directory-scoped rg searches (nested edits do not update root dir mtime)
+    if (type === 'rg' && isDir && (!Array.isArray(matchedFilePaths) || matchedFilePaths.length === 0)) {
+      return;
+    }
 
     let matchedFiles = null;
     if (Array.isArray(matchedFilePaths) && matchedFilePaths.length > 0) {
@@ -759,6 +777,7 @@ class LruSearchCache {
       timestamp: Date.now(),
       mtimeMs,
       size,
+      isDir,
       normPath: norm,
       matchedFiles
     });
@@ -1015,7 +1034,7 @@ function resolveWorkbenchProfile(argv = process.argv.slice(2), env = process.env
       cliProfile = arg.slice('--profile='.length);
     } else if (arg === '--profile') {
       if (i + 1 >= args.length || String(args[i + 1]).startsWith('--')) {
-        throw new Error('Missing value for --profile. Expected "full" or "core".');
+        throw new Error('Missing value for --profile. Expected "full", "core", or "facade".');
       }
       cliProfile = String(args[++i]);
     }
@@ -1026,8 +1045,8 @@ function resolveWorkbenchProfile(argv = process.argv.slice(2), env = process.env
   const raw = cliProfile !== null ? cliProfile : envProfile;
   if (raw === null) return 'full';
   const normalised = String(raw).trim().toLowerCase();
-  if (normalised !== 'full' && normalised !== 'core') {
-    throw new Error(`Invalid workbench profile "${raw}". Expected "full" or "core".`);
+  if (normalised !== 'full' && normalised !== 'core' && normalised !== 'facade') {
+    throw new Error(`Invalid workbench profile "${raw}". Expected "full", "core", or "facade".`);
   }
   return normalised;
 }
@@ -1037,8 +1056,154 @@ function getToolsForProfile(profile = 'full', toolsList = TOOLS) {
   const resolved = profile === undefined || profile === null ? 'full' : String(profile).trim().toLowerCase();
   if (resolved === 'full') return list;
   if (resolved === 'core') return list.filter(tool => tool && CORE_TOOL_NAMES.has(tool.name));
-  throw new Error(`Invalid workbench profile "${profile}". Expected "full" or "core".`);
+  if (resolved === 'facade') return FACADE_TOOLS;
+  throw new Error(`Invalid workbench profile "${profile}". Expected "full", "core", or "facade".`);
 }
+
+const FACADE_TOOLS = [
+  {
+    name: 'workbench_search',
+    _meta: { 'antigravity/alwaysLoad': true },
+    description: 'Search & inspection facade (fast_search, find_files, find_duplicates, inspect_changes, map_dependencies).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['fast_search', 'find_files', 'find_duplicates', 'inspect_changes', 'map_dependencies'],
+          description: 'Search or inspection action.'
+        },
+        query: { type: 'string', description: 'Literal or regex search query.' },
+        pattern: { type: 'string', description: 'Filename glob or substring.' },
+        path: { type: 'string', description: 'Target file or directory.' },
+        file_glob: { type: 'string', description: 'File glob filter.' },
+        extension: { type: 'string', description: 'File extension filter.' },
+        case_sensitive: { type: 'boolean', description: 'Case-sensitive search.' },
+        max_results: { type: 'integer', description: 'Maximum results.' },
+        max_depth: { type: 'integer', description: 'Maximum directory depth.' },
+        compact: { type: 'boolean', description: 'Compact file-level output.' },
+        min_lines: { type: 'integer', description: 'Minimum duplicate block lines.' },
+        stat_only: { type: 'boolean', description: 'Summary stats only for inspect_changes.' },
+        include_external: { type: 'boolean', description: 'Include external dependencies.' }
+      },
+      required: ['action']
+    }
+  },
+  {
+    name: 'workbench_symbols',
+    description: 'Symbol AST facade (extract_signatures, get_body, replace_body, analyze_impact, refactor).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['extract_signatures', 'get_body', 'replace_body', 'analyze_impact', 'refactor'],
+          description: 'Symbol operation.'
+        },
+        file_path: { type: 'string', description: 'Target source file.' },
+        path: { type: 'string', description: 'Target file or directory.' },
+        symbol_name: { type: 'string', description: 'Symbol name.' },
+        old_name: { type: 'string', description: 'Existing symbol name for refactor.' },
+        new_name: { type: 'string', description: 'New symbol name for refactor.' },
+        new_body: { type: 'string', description: 'Replacement symbol body.' },
+        include_comments: { type: 'boolean', description: 'Include leading comments.' },
+        dry_run: { type: 'boolean', description: 'Preview without writing.' },
+        file_glob: { type: 'string', description: 'Glob filter for refactor/impact.' }
+      },
+      required: ['action']
+    }
+  },
+  {
+    name: 'workbench_quality',
+    _meta: { 'antigravity/alwaysLoad': true },
+    description: 'Testing, linting, pre-commit, and audit facade (run_tests, compiler_gate, ast_lint, pre_commit_gate, xplan_audit, audit_delegation, prompt_telemetry).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['run_tests', 'compiler_gate', 'ast_lint', 'pre_commit_gate', 'xplan_audit', 'audit_delegation', 'prompt_telemetry'],
+          description: 'Quality gate action.'
+        },
+        command: { type: 'string', description: 'Test command.' },
+        cwd: { type: 'string', description: 'Working directory.' },
+        target_dir: { type: 'string', description: 'Test discovery directory.' },
+        test_pattern: { type: 'string', description: 'Test filename filter.' },
+        timeout_ms: { type: 'integer', description: 'Timeout in ms.' },
+        timeout_seconds: { type: 'integer', description: 'Timeout in seconds.' },
+        bail: { type: 'boolean', description: 'Stop on first failure.' },
+        allow_test_edits: { type: 'boolean', description: 'Allow test edits.' },
+        allow_empty_tests: { type: 'boolean', description: 'Allow 0 assertions.' },
+        compact_pass: { type: 'boolean', description: 'Terse PASS receipt.' },
+        reset_baseline: { type: 'boolean', description: 'Reset test mutation baseline.' },
+        project_path: { type: 'string', description: 'Project root path.' },
+        workspace_path: { type: 'string', description: 'Workspace root path.' },
+        target_path: { type: 'string', description: 'Target file or directory for AST lint.' },
+        files: { type: 'array', items: { type: 'string' }, description: 'Target file paths for pre_commit_gate.' },
+        staged_files: { type: 'array', items: { type: 'string' }, description: 'Alias for files in pre_commit_gate.' },
+        diff_only: { type: 'boolean', description: 'Scan added diff lines only.' },
+        commit_message: { type: 'string', description: 'Candidate commit message.' },
+        plan_path: { type: 'string', description: 'Plan path for xplan_audit.' },
+        wave_num: { type: 'integer', description: 'Wave number for xplan_audit.' },
+        all_waves: { type: 'boolean', description: 'Audit all waves in xplan_audit.' },
+        text: { type: 'string', description: 'Text to audit for delegation or telemetry.' },
+        prompt_text: { type: 'string', description: 'Prompt text for telemetry.' }
+      },
+      required: ['action']
+    }
+  },
+  {
+    name: 'workbench_encyclopedia',
+    description: 'Knowledge graph facade (query, learn, gaps).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['query', 'learn', 'gaps'],
+          description: 'Encyclopedia action.'
+        },
+        query: { type: 'string', description: 'Search query.' },
+        domain: { type: 'string', description: 'Knowledge domain.' },
+        slug: { type: 'string', description: 'Entry slug.' },
+        title: { type: 'string', description: 'Entry title.' },
+        summary: { type: 'string', description: 'Entry summary.' },
+        body: { type: 'string', description: 'Entry content.' },
+        tags: { type: 'array', items: { type: 'string' }, description: 'Entry tags.' },
+        source_files: { type: 'array', items: { type: 'string' }, description: 'Source file paths.' },
+        limit: { type: 'integer', description: 'Maximum results.' }
+      },
+      required: ['action']
+    }
+  },
+  {
+    name: 'workbench_ops',
+    description: 'Toolchain, build asset, and conversation maintenance facade (workspace_doctor, ensure_tool, check_tool_updates, asset_minimiser, archive_packer, prune_conversations, restore_conversation).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['workspace_doctor', 'ensure_tool', 'check_tool_updates', 'asset_minimiser', 'archive_packer', 'prune_conversations', 'restore_conversation'],
+          description: 'Operations action.'
+        },
+        workspace_path: { type: 'string', description: 'Workspace root path.' },
+        tool_name: { type: 'string', description: 'Binary tool name.' },
+        install_if_missing: { type: 'boolean', description: 'Install tool if missing.' },
+        input_path: { type: 'string', description: 'Asset input file or directory.' },
+        output_path: { type: 'string', description: 'Output file or archive path.' },
+        source_paths: { type: 'array', items: { type: 'string' }, description: 'Source paths for archive_packer.' },
+        days: { type: 'integer', description: 'Retention threshold in days.' },
+        dry_run: { type: 'boolean', description: 'Preview without mutating disk.' },
+        purge: { type: 'boolean', description: 'Permanent purge instead of cold archive.' },
+        include_brain: { type: 'boolean', description: 'Include brain/ folder cleanup.' },
+        exclude_ids: { type: 'array', items: { type: 'string' }, description: 'Pinned conversation UUIDs.' },
+        conversation_id: { type: 'string', description: 'Conversation UUID to restore.' }
+      },
+      required: ['action']
+    }
+  }
+];
 
 const TOOLS = [
   {
@@ -4298,6 +4463,11 @@ function parseUnifiedDiffAddedLines(diffOut) {
   return { addedText: addedLines.join('\n'), addedLineNumbers };
 }
 
+function resolveVcsRelativePath(vcsRoot, filePath) {
+  const absPath = path.resolve(filePath);
+  return vcsRoot ? path.relative(vcsRoot, absPath) : '';
+}
+
 function extractAddedDiffLinesForFile(filePath) {
   try {
     const absFile = path.resolve(filePath);
@@ -4331,7 +4501,9 @@ function extractAddedDiffLinesForFile(filePath) {
 // 5.10 workbench_verify_pre_commit_gate
 function runPreCommitGate(args, callback) {
   const singleFile = args.target_path || args.file_path || args.path;
-  const rawFiles = Array.isArray(args.files) ? args.files : (singleFile ? [singleFile] : []);
+  const rawFiles = Array.isArray(args.files)
+    ? args.files
+    : (Array.isArray(args.staged_files) ? args.staged_files : (singleFile ? [singleFile] : []));
   const files = rawFiles.map(f => resolveWorkspacePath(f));
   const projectPath = args.project_path ? resolveWorkspacePath(args.project_path) : '';
   const commitMsg = args.commit_message || '';
@@ -4343,6 +4515,7 @@ function runPreCommitGate(args, callback) {
     syntaxPassed: true,
     secretsPassed: true,
     compilerPassed: true,
+    policyWarnings: [],
     issues: []
   };
 
@@ -4459,6 +4632,39 @@ function runPreCommitGate(args, callback) {
   } catch (err) {
     results.governancePassed = false;
     results.issues.push(`Governance Audit Error: ${err.message}`);
+  }
+
+  // 4b. RFC-004 Policy-as-Code Verifier Predicates
+  results.policyPassed = true;
+  results.policyPredicatesChecked = 0;
+  results.policyWarnings = [];
+  if (policyPredicates) {
+    try {
+      const wsRootForPolicy = projectPath || resolveWorkspacePath('.');
+      const activePredicates = policyPredicates.loadActivePolicyPredicates(wsRootForPolicy);
+      if (activePredicates.length > 0) {
+        const evalRes = policyPredicates.evaluatePolicyPredicates({
+          predicates: activePredicates,
+          workspaceRoot: wsRootForPolicy,
+          files,
+          command: (args && args.commit_message) || ''
+        });
+        results.policyPredicatesChecked = evalRes.checked;
+        if (!evalRes.ok && Array.isArray(evalRes.violations)) {
+          for (const v of evalRes.violations) {
+            if ((v.severity || 'error') === 'warn') {
+              results.policyWarnings.push(`Policy-as-Code Warning [${v.predicateId}/${v.type}]: ${v.message}`);
+            } else {
+              results.policyPassed = false;
+              results.issues.push(`Policy-as-Code Violation [${v.predicateId}/${v.type}]: ${v.message}`);
+            }
+          }
+        }
+      }
+    } catch (err) {
+      results.policyPassed = false;
+      results.issues.push(`Policy-as-Code Evaluation Error: ${err.message}`);
+    }
   }
 
   function parseReceiptTimestampMs(ts) {
@@ -4593,7 +4799,7 @@ function runPreCommitGate(args, callback) {
   } catch (_) {}
 
   const finishReport = () => {
-    const isGatePassed = results.delegationPassed && results.syntaxPassed && results.secretsPassed && results.compilerPassed && results.governancePassed && results.receiptAndParityPassed;
+    const isGatePassed = results.delegationPassed && results.syntaxPassed && results.secretsPassed && results.compilerPassed && results.governancePassed && results.policyPassed && results.receiptAndParityPassed;
 
     let text = `### ${isGatePassed ? '\u2705 PRE-COMMIT GATE: PASSED' : '\u{1F6A8} PRE-COMMIT GATE: BLOCKED'}\n\n`;
     text += `- **Anti-Delegation Compliance**: ${results.delegationPassed ? '\u2705 PASS' : '\u274C VIOLATION'}\n`;
@@ -4601,7 +4807,18 @@ function runPreCommitGate(args, callback) {
     text += `- **Secret / PII / Path Sanitation**: ${results.secretsPassed ? '\u2705 PASS' : '\u274C VIOLATION'}\n`;
     text += `- **Compiler Build Verification**: ${results.compilerPassed ? '\u2705 PASS' : '\u274C VIOLATION'}\n`;
     text += `- **RFC-004 Governance & Link Integrity**: ${results.governancePassed ? '\u2705 PASS' : '\u274C VIOLATION'}\n`;
+    const policyWarnSuffix = results.policyWarnings.length > 0 ? `, ${results.policyWarnings.length} warning(s)` : '';
+    const policyMeta = results.policyPredicatesChecked > 0
+      ? ` (${results.policyPredicatesChecked} checked${policyWarnSuffix})`
+      : (policyWarnSuffix ? ` (${results.policyWarnings.length} warning(s))` : '');
+    text += `- **RFC-004 Policy-as-Code Predicates**: ${results.policyPassed ? '\u2705 PASS' : '\u274C VIOLATION'}${policyMeta}\n`;
     text += `- **Execution Receipt & Workstation Parity**: ${results.receiptAndParityPassed ? '\u2705 PASS' : '\u274C VIOLATION'}\n\n`;
+
+    if (results.policyWarnings.length > 0) {
+      text += `#### Policy Warnings (${results.policyWarnings.length})\n`;
+      results.policyWarnings.forEach(warning => { text += `- \u26A0\uFE0F ${warning}\n`; });
+      text += '\n';
+    }
 
     if (results.issues.length > 0) {
       text += `#### Blocking Issues (${results.issues.length})\n`;
@@ -6896,2197 +7113,146 @@ function runRunTests(args, callback) {
 }
 
 // --- 5.24 AIR-GAPPED 3-ZOOM SQLITE ENCYCLOPAEDIA (node:sqlite) ---
-const ENCYCLOPEDIA_TRUST_TIERS = { SOVEREIGN_PROVEN: 2.5, STACK_REFERENCE: 1.0, ARCHIVE_QUARANTINE: 0.0 };
-const ENCYCLOPEDIA_SCHEMA_DDL = `
-CREATE TABLE IF NOT EXISTS encyclopedia_entries (
-    entry_id TEXT PRIMARY KEY,
-    canonical_topic_key TEXT NOT NULL,
-    source_origin TEXT NOT NULL,
-    source_ref TEXT DEFAULT '',
-    domain_tags TEXT NOT NULL DEFAULT '',
-    title TEXT NOT NULL,
-    zoom0_gist TEXT NOT NULL,
-    zoom1_anir TEXT NOT NULL,
-    zoom2_body TEXT NOT NULL,
-    trust_tier TEXT NOT NULL DEFAULT 'STACK_REFERENCE',
-    visibility_scope TEXT NOT NULL DEFAULT 'INTERNAL_ONLY',
-    lifecycle_status TEXT NOT NULL DEFAULT 'ACTIVE',
-    superseded_by TEXT DEFAULT '',
-    version_pin TEXT DEFAULT '',
-    content_sha256 TEXT NOT NULL,
-    hit_count INTEGER NOT NULL DEFAULT 0,
-    last_hit_at TEXT DEFAULT '',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_enc_topic_status ON encyclopedia_entries(canonical_topic_key, lifecycle_status);
-CREATE INDEX IF NOT EXISTS idx_enc_sha256 ON encyclopedia_entries(content_sha256);
-CREATE INDEX IF NOT EXISTS idx_enc_vis_tier ON encyclopedia_entries(visibility_scope, trust_tier, lifecycle_status);
-CREATE VIRTUAL TABLE IF NOT EXISTS encyclopedia_fts USING fts5(
-    entry_id UNINDEXED,
-    canonical_topic_key,
-    domain_tags,
-    title,
-    zoom1_anir,
-    zoom2_body,
-    tokenize='porter unicode61'
-);
-DROP TRIGGER IF EXISTS trg_enc_ai;
-DROP TRIGGER IF EXISTS trg_enc_ad;
-DROP TRIGGER IF EXISTS trg_enc_au;
-CREATE TRIGGER trg_enc_ai AFTER INSERT ON encyclopedia_entries
-WHEN NEW.lifecycle_status = 'ACTIVE' AND NEW.trust_tier != 'ARCHIVE_QUARANTINE'
-BEGIN
-    DELETE FROM encyclopedia_fts WHERE entry_id = NEW.entry_id;
-    INSERT INTO encyclopedia_fts(entry_id, canonical_topic_key, domain_tags, title, zoom1_anir, zoom2_body)
-    VALUES (NEW.entry_id, NEW.canonical_topic_key, NEW.domain_tags, NEW.title, NEW.zoom1_anir, NEW.zoom2_body);
-END;
-CREATE TRIGGER trg_enc_ad AFTER DELETE ON encyclopedia_entries
-BEGIN
-    DELETE FROM encyclopedia_fts WHERE entry_id = OLD.entry_id;
-END;
-CREATE TRIGGER trg_enc_au AFTER UPDATE OF
-    canonical_topic_key, domain_tags, title, zoom1_anir, zoom2_body, trust_tier, lifecycle_status, visibility_scope
-ON encyclopedia_entries
-BEGIN
-    DELETE FROM encyclopedia_fts WHERE entry_id = OLD.entry_id OR entry_id = NEW.entry_id;
-    INSERT INTO encyclopedia_fts(entry_id, canonical_topic_key, domain_tags, title, zoom1_anir, zoom2_body)
-    SELECT NEW.entry_id, NEW.canonical_topic_key, NEW.domain_tags, NEW.title, NEW.zoom1_anir, NEW.zoom2_body
-    WHERE NEW.lifecycle_status = 'ACTIVE' AND NEW.trust_tier != 'ARCHIVE_QUARANTINE';
-END;
-CREATE TABLE IF NOT EXISTS encyclopedia_links (
-    src_entry_id TEXT NOT NULL,
-    dst_entry_id TEXT NOT NULL,
-    relation_type TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (src_entry_id, dst_entry_id, relation_type)
-);
-CREATE TABLE IF NOT EXISTS encyclopedia_query_gaps (
-    query_hash TEXT PRIMARY KEY,
-    raw_query TEXT NOT NULL,
-    domain_hint TEXT DEFAULT '',
-    miss_count INTEGER NOT NULL DEFAULT 1,
-    best_bm25 REAL DEFAULT 0.0,
-    first_seen_at TEXT NOT NULL,
-    last_seen_at TEXT NOT NULL,
-    resolved_entry_id TEXT DEFAULT ''
-);
-`;
-
-const bootstrappedEncPaths = new Set();
-
-function resolveEncyclopediaDbPath(overridePath) {
-  if (overridePath && String(overridePath).trim()) return path.resolve(String(overridePath).trim());
-  const envPath = (process.env.AGY_ENCYCLOPEDIA_DB || '').trim();
-  return envPath ? path.resolve(envPath) : path.join(SPINE_DIR, 'encyclopedia.db');
-}
-
-function withEncyclopediaDb(overridePath, fn) {
-  if (!NodeDatabaseSync) {
-    throw new Error('Built-in node:sqlite DatabaseSync requires Node.js 22.5+ runtime.');
-  }
-  const dbPath = resolveEncyclopediaDbPath(overridePath);
-  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-  const needInit = !bootstrappedEncPaths.has(dbPath) || !fs.existsSync(dbPath);
-  const db = new NodeDatabaseSync(dbPath);
-  try {
-    db.exec('PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000; PRAGMA mmap_size=67108864; PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;');
-    if (needInit) {
-      db.exec('PRAGMA journal_mode=WAL;');
-      db.exec(ENCYCLOPEDIA_SCHEMA_DDL);
-      bootstrappedEncPaths.add(dbPath);
-    }
-    return fn(db, dbPath);
-  } finally {
-    db.close();
-  }
-}
-
-function loadEncyclopediaConfig() {
-  try {
-    const cfgPath = path.join(USER_HOME, '.gemini', 'antigravity', 'spine', 'encyclopedia_config.json');
-    if (fs.existsSync(cfgPath)) {
-      return JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-    }
-  } catch (_) {}
-  return { default_partition: 'default', partitions: {}, alias_map: { deadlock: 'wal', lock: 'wal' } };
-}
-
-function resolveEncyclopediaPartitionDbPath(args, titleOrQuery, bodyText, domainTags) {
-  if (args && args.db_path) return args.db_path;
-  const rawPart = String((args && (args.partition || args.brain)) || 'auto').toLowerCase();
-  if (process.env.AGY_ENCYCLOPEDIA_DB && rawPart === 'auto') return undefined;
-  const cfg = loadEncyclopediaConfig();
-  let targetPart = rawPart;
-  if (targetPart === 'auto') {
-    if (cfg.auto_route_pattern && cfg.auto_route_partition) {
-      try {
-        const rx = new RegExp(cfg.auto_route_pattern, 'i');
-        if (rx.test(`${domainTags || ''} ${titleOrQuery || ''} ${String(bodyText || '').slice(0, 1500)}`)) {
-          targetPart = cfg.auto_route_partition;
-        }
-      } catch (_) {}
-    }
-    if (targetPart === 'auto') targetPart = cfg.default_partition || 'default';
-  }
-  const resolved = cfg.partitions && cfg.partitions[targetPart];
-  return (resolved && fs.existsSync(resolved)) ? resolved : undefined;
-}
-
-function compileEncFtsQuery(rawQuery) {
-  const stop = new Set(['and', 'or', 'not', 'near', 'the', 'for', 'with', 'from', 'that', 'this', 'into', 'what', 'how']);
-  const matches = String(rawQuery || '').match(/[A-Za-z0-9_]{2,}/g) || [];
-  const aliasMap = (loadEncyclopediaConfig().alias_map) || {};
-  const terms = [];
-  for (const tok of matches) {
-    const low = tok.toLowerCase();
-    if (!stop.has(low) && !terms.includes(low)) {
-      terms.push(low);
-      const alias = aliasMap[low];
-      if (alias && !terms.includes(alias) && terms.length < 10) terms.push(alias);
-    }
-    if (terms.length >= 10) break;
-  }
-  return terms.map(t => `"${t}"`).join(' OR ');
-}
-
-function decomposeEncThreeZooms(title, body) {
-  const cleanBody = String(body || '').replace(/\r\n?/g, '\n').trim();
-  let parseBody = cleanBody;
-  let fmDesc = '';
-  const fmMatch = cleanBody.match(/^---\n([\s\S]*?)\n---\n?/);
-  if (fmMatch) {
-    parseBody = cleanBody.slice(fmMatch[0].length).trim();
-    const descMatch = fmMatch[1].match(/^description:\s*(.+)$/m);
-    if (descMatch) fmDesc = descMatch[1].trim().replace(/^['"]|['"]$/g, '');
-  }
-  const lines = parseBody.split('\n');
-  const titleLow = String(title || '').trim().toLowerCase();
-  let firstPara = fmDesc;
-  if (!firstPara) {
-    for (const ln of lines) {
-      const s = ln.trim().replace(/^[#*\->\s]+/, '').trim();
-      if (s.length >= 20 && s.toLowerCase() !== titleLow) { firstPara = s; break; }
-    }
-  }
-  const zoom0 = (firstPara || String(title || 'Untitled Entry')).slice(0, 220);
-  const bullets = [];
-  if (fmDesc) bullets.push(`- DESCRIPTION: ${fmDesc.slice(0, 165)}`);
-  for (const ln of lines) {
-    const s = ln.trim();
-    if (!s || s.length < 12 || s.toLowerCase() === titleLow) continue;
-    if (s.startsWith('- ') || s.startsWith('* ') || s.startsWith('[') || /^#{2,3}\s+/.test(s) || /^\d+(?:\.\d+)*[.)]\s+\S/.test(s) || /ANIR|INVARIANT|PRAGMA|def |function |CREATE |SELECT /.test(s)) {
-      const bLine = (s.startsWith('- ') || s.startsWith('* ')) ? s.slice(0, 180) : `- ${s.replace(/^#+\s*/, '').slice(0, 178)}`;
-      if (!bullets.includes(bLine)) bullets.push(bLine);
-    }
-    if (bullets.length >= 12) break;
-  }
-  const slug = String(title || 'ENTRY').toUpperCase().replace(/[^A-Z0-9_]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48) || 'ENTRY';
-  const bulletText = bullets.length > 0 ? bullets.join('\n') : `- SUMMARY: ${zoom0}`;
-  const zoom1 = `### [ANIR_CONTRACT: ${slug}]\n- TITLE: ${title}\n${bulletText}`.slice(0, 1800);
-  return { zoom0, zoom1, zoom2: cleanBody };
-}
-
-function extractZoom2Window(body, query, maxChars = 10000) {
-  const text = String(body || '');
-  if (text.length <= maxChars) return text;
-  const qTerms = compileEncFtsQuery(query).split(' OR ').map(t => t.replace(/"/g, '').trim()).filter(Boolean);
-  const sections = text.split(/(?=^#{1,3}\s+)/m);
-  if (sections.length <= 1 || qTerms.length === 0) return text.slice(0, maxChars);
-  const scored = sections.map((sec, idx) => {
-    const low = sec.toLowerCase();
-    let hits = 0;
-    for (const t of qTerms) {
-      hits += (low.split(t).length - 1) * 3 + (low.slice(0, 160).includes(t) ? 10 : 0);
-    }
-    return { hits, idx, sec };
-  }).sort((a, b) => (b.hits - a.hits) || (a.idx - b.idx));
-  const selected = [];
-  let total = 0;
-  for (const item of scored) {
-    if (item.hits === 0 && selected.length > 0) break;
-    if (total + item.sec.length > maxChars) {
-      const rem = maxChars - total;
-      if (rem > 300) selected.push({ idx: item.idx, sec: item.sec.slice(0, rem) });
-      break;
-    }
-    selected.push(item);
-    total += item.sec.length + 2;
-  }
-  selected.sort((a, b) => a.idx - b.idx);
-  return (selected.length > 0 ? selected.map(s => s.sec).join('\n\n') : text).slice(0, maxChars);
-}
-
-function runEncyclopediaQuery(args, callback) {
-  const startNs = process.hrtime.bigint();
-  const query = String((args && args.query) || '').trim();
-  const zoom = [0, 1, 2].includes(Number(args && args.zoom)) ? Number(args.zoom) : 1;
-  const domain = String((args && args.domain) || '').trim();
-  const topK = Math.max(1, Math.min(Number((args && args.top_k) || 5), 25));
-  const fmt = String((args && args.format) || 'markdown').toLowerCase();
-  if (!query) {
-    return callback({ isError: true, content: [{ type: 'text', text: 'workbench_encyclopedia_query requires a non-empty `query` string.' }] });
-  }
-  try {
-    const resolvedDb = resolveEncyclopediaPartitionDbPath(args, query, query, domain);
-    const out = withEncyclopediaDb(resolvedDb, (db, dbPath) => {
-      const ftsQ = compileEncFtsQuery(query);
-      if (!ftsQ) return { query, zoom, db_path: dbPath, hits: [], gap_logged: false };
-      let sql = `
-        SELECT e.*, (-bm25(encyclopedia_fts, 2.0, 2.5, 3.0, 1.8, 1.0)) AS raw_score
-        FROM encyclopedia_fts
-        JOIN encyclopedia_entries e ON e.entry_id = encyclopedia_fts.entry_id
-        WHERE encyclopedia_fts MATCH ?
-          AND e.lifecycle_status = 'ACTIVE'
-          AND e.trust_tier != 'ARCHIVE_QUARANTINE'
-      `;
-      const params = [ftsQ];
-      if (domain) {
-        sql += " AND LOWER(e.domain_tags || ' ' || e.canonical_topic_key || ' ' || e.source_origin) LIKE ?";
-        params.push(`%${domain.toLowerCase()}%`);
-      }
-      sql += ' ORDER BY bm25(encyclopedia_fts, 2.0, 2.5, 3.0, 1.8, 1.0) ASC LIMIT ?;';
-      params.push(Math.max(topK * 6, 30));
-      const rawRows = db.prepare(sql).all(...params);
-      const seenEntryIds = new Set();
-      const rows = [];
-      for (const r of rawRows) {
-        if (!seenEntryIds.has(r.entry_id)) {
-          seenEntryIds.add(r.entry_id);
-          rows.push(r);
-        }
-      }
-      const scored = rows.map(r => {
-        const base = Math.max(Number(r.raw_score || 0), 0.001);
-        let mult = ENCYCLOPEDIA_TRUST_TIERS[r.trust_tier] !== undefined ? ENCYCLOPEDIA_TRUST_TIERS[r.trust_tier] : 1.0;
-        if (r.version_pin) mult *= 0.85;
-        const hitBoost = 1.0 + Math.min(0.25, 0.05 * Math.log1p(Math.max(0, Number(r.hit_count || 0))));
-        const score = Math.round(base * mult * hitBoost * 10000) / 10000;
-        const content = zoom === 0 ? r.zoom0_gist : (zoom === 1 ? r.zoom1_anir : extractZoom2Window(r.zoom2_body, query, 10000));
-        return {
-          entry_id: r.entry_id,
-          canonical_topic_key: r.canonical_topic_key,
-          title: r.title,
-          domain_tags: r.domain_tags,
-          trust_tier: r.trust_tier,
-          visibility_scope: r.visibility_scope,
-          score,
-          content
-        };
-      }).sort((a, b) => b.score - a.score).slice(0, topK);
-
-      const nowIso = new Date().toISOString();
-      let gapLogged = false;
-      const isRhetoricPartition = String(dbPath || '').toLowerCase().endsWith('rhetoric.db');
-      if (scored.length > 0) {
-        const upd = db.prepare('UPDATE encyclopedia_entries SET hit_count = hit_count + 1, last_hit_at = ? WHERE entry_id = ?;');
-        for (const h of scored) upd.run(nowIso, h.entry_id);
-      } else if (!isRhetoricPartition) {
-        const qHash = crypto.createHash('sha256').update(query.toLowerCase()).digest('hex').slice(0, 16);
-        const ex = db.prepare('SELECT miss_count, first_seen_at FROM encyclopedia_query_gaps WHERE query_hash = ?;').get(qHash);
-        const mc = ex ? Number(ex.miss_count) + 1 : 1;
-        const fsIso = ex ? ex.first_seen_at : nowIso;
-        db.prepare(`
-          INSERT OR REPLACE INTO encyclopedia_query_gaps
-          (query_hash, raw_query, domain_hint, miss_count, best_bm25, first_seen_at, last_seen_at, resolved_entry_id)
-          VALUES (?, ?, ?, ?, 0.0, ?, ?, '');
-        `).run(qHash, query.slice(0, 300), domain.slice(0, 80), mc, fsIso, nowIso);
-        gapLogged = true;
-      }
-      return { query, zoom, db_path: dbPath, hits: scored, gap_logged: gapLogged };
-    });
-    const elapsedMs = (Number(process.hrtime.bigint() - startNs) / 1e6).toFixed(2);
-    out.latency_ms = Number(elapsedMs);
-    if (fmt === 'json') {
-      return callback({ content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] });
-    }
-    let md = `### workbench_encyclopedia_query (Zoom-${zoom} | ${out.hits.length} hits in ${elapsedMs}ms)\n`;
-    if (out.hits.length === 0) {
-      md += `*Zero matching entries for \`${query}\` (gap logged: \`${out.gap_logged}\`).*`;
-    } else {
-      for (const h of out.hits) {
-        md += `\n#### [${h.score}] ${h.title} (\`${h.canonical_topic_key}\` | \`${h.trust_tier}\`)\n${h.content}\n`;
-      }
-    }
-    callback({ content: [{ type: 'text', text: md.trim() }] });
-  } catch (err) {
-    callback({ isError: true, content: [{ type: 'text', text: `Encyclopaedia query error: ${err.message}` }] });
-  }
-}
-
-function runEncyclopediaLearn(args, callback) {
-  const startNs = process.hrtime.bigint();
-  const title = String((args && args.title) || '').trim();
-  const body = String((args && args.body) || '').trim();
-  const fmt = String((args && args.format) || 'markdown').toLowerCase();
-  if (!title || !body) {
-    return callback({ isError: true, content: [{ type: 'text', text: 'workbench_encyclopedia_learn requires non-empty `title` and `body` strings.' }] });
-  }
-  const topicKey = (String((args && args.canonical_topic_key) || '').trim() ||
-    title.toLowerCase().replace(/[^a-z0-9_.:/-]+/g, '-').replace(/^-+|-+$/g, '')).slice(0, 120) || 'topic';
-  const domainTags = String((args && args.domain_tags) || 'sovereign').trim();
-  const tierRaw = String((args && args.trust_tier) || 'SOVEREIGN_PROVEN').toUpperCase();
-  const tier = Object.prototype.hasOwnProperty.call(ENCYCLOPEDIA_TRUST_TIERS, tierRaw) ? tierRaw : 'SOVEREIGN_PROVEN';
-  const visRaw = String((args && args.visibility_scope) || 'INTERNAL_ONLY').toUpperCase();
-  const vis = (visRaw === 'PUBLIC_SAFE' || visRaw === 'INTERNAL_ONLY') ? visRaw : 'INTERNAL_ONLY';
-  const supersedePrior = (args && args.supersede_prior !== undefined) ? Boolean(args.supersede_prior) : true;
-  const purgeSuperseded = (args && args.purge_superseded !== undefined) ? Boolean(args.purge_superseded) : !(args && args.db_path);
-
-  try {
-    const resolvedDb = resolveEncyclopediaPartitionDbPath(args, title, body, domainTags);
-    const out = withEncyclopediaDb(resolvedDb, (db) => {
-      const nowIso = new Date().toISOString();
-      const normBody = body.replace(/\r\n?/g, '\n').trim();
-      const sha = crypto.createHash('sha256').update(normBody, 'utf8').digest('hex');
-      const entryId = `enc-${crypto.createHash('sha256').update(`${topicKey}||${sha}`, 'utf8').digest('hex').slice(0, 16)}`;
-      const dup = db.prepare("SELECT entry_id FROM encyclopedia_entries WHERE content_sha256 = ? AND lifecycle_status = 'ACTIVE' LIMIT 1;").get(sha);
-      if (dup && dup.entry_id !== entryId) {
-        return { entry_id: dup.entry_id, canonical_topic_key: topicKey, status: 'DEDUPLICATED', sha256: sha, superseded_ids: [] };
-      }
-      const { zoom0, zoom1, zoom2 } = decomposeEncThreeZooms(title, normBody);
-      const supersededIds = [];
-      db.exec('BEGIN IMMEDIATE;');
-      try {
-        if (supersedePrior) {
-          const priors = db.prepare("SELECT entry_id FROM encyclopedia_entries WHERE canonical_topic_key = ? AND entry_id != ? AND lifecycle_status = 'ACTIVE';").all(topicKey, entryId);
-          const delStmt = db.prepare('DELETE FROM encyclopedia_entries WHERE entry_id = ?;');
-          const supStmt = db.prepare("UPDATE encyclopedia_entries SET lifecycle_status = 'SUPERSEDED', superseded_by = ?, updated_at = ? WHERE entry_id = ?;");
-          const lnkStmt = db.prepare("INSERT OR IGNORE INTO encyclopedia_links(src_entry_id, dst_entry_id, relation_type, created_at) VALUES (?, ?, 'SUPERSEDES', ?);");
-          for (const p of priors) {
-            supersededIds.push(p.entry_id);
-            if (purgeSuperseded) {
-              delStmt.run(p.entry_id);
-            } else {
-              supStmt.run(entryId, nowIso, p.entry_id);
-              lnkStmt.run(entryId, p.entry_id, nowIso);
-            }
-          }
-        }
-        const existing = db.prepare('SELECT created_at, hit_count, last_hit_at, content_sha256, trust_tier, source_origin, domain_tags, visibility_scope, zoom0_gist, zoom1_anir FROM encyclopedia_entries WHERE entry_id = ?;').get(entryId);
-        const createdAt = existing ? existing.created_at : nowIso;
-        const hitCount = existing ? Number(existing.hit_count) : 0;
-        const lastHitAt = existing ? existing.last_hit_at : '';
-        if (
-          existing &&
-          supersededIds.length === 0 &&
-          existing.content_sha256 === sha &&
-          existing.trust_tier === tier &&
-          existing.source_origin === 'WORKBENCH_LEARN' &&
-          existing.domain_tags === domainTags &&
-          existing.visibility_scope === vis &&
-          existing.zoom0_gist === zoom0 &&
-          existing.zoom1_anir === zoom1
-        ) {
-          db.exec('COMMIT;');
-          return { entry_id: entryId, canonical_topic_key: topicKey, trust_tier: tier, visibility_scope: vis, status: 'UNCHANGED', superseded_ids: [], sha256: sha };
-        }
-        db.prepare(`
-          INSERT OR REPLACE INTO encyclopedia_entries (
-            entry_id, canonical_topic_key, source_origin, source_ref, domain_tags,
-            title, zoom0_gist, zoom1_anir, zoom2_body, trust_tier, visibility_scope,
-            lifecycle_status, superseded_by, version_pin, content_sha256,
-            hit_count, last_hit_at, created_at, updated_at
-          ) VALUES (?, ?, 'WORKBENCH_LEARN', '', ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', '', '', ?, ?, ?, ?, ?);
-        `).run(entryId, topicKey, domainTags, title, zoom0, zoom1, zoom2, tier, vis, sha, hitCount, lastHitAt, createdAt, nowIso);
-        db.exec('COMMIT;');
-      } catch (txErr) {
-        try { db.exec('ROLLBACK;'); } catch (_) {}
-        throw txErr;
-      }
-      return { entry_id: entryId, canonical_topic_key: topicKey, trust_tier: tier, visibility_scope: vis, status: 'UPSERTED', superseded_ids: supersededIds, sha256: sha };
-    });
-    const elapsedMs = (Number(process.hrtime.bigint() - startNs) / 1e6).toFixed(2);
-    out.latency_ms = Number(elapsedMs);
-    if (fmt === 'json') {
-      return callback({ content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] });
-    }
-    const text = `### workbench_encyclopedia_learn (${out.status} in ${elapsedMs}ms)\n- **Entry ID**: \`${out.entry_id}\`\n- **Topic Key**: \`${out.canonical_topic_key}\`\n- **Superseded**: \`${out.superseded_ids.length}\` prior entries`;
-    callback({ content: [{ type: 'text', text }] });
-  } catch (err) {
-    callback({ isError: true, content: [{ type: 'text', text: `Encyclopaedia learn error: ${err.message}` }] });
-  }
-}
-
-function runEncyclopediaGaps(args, callback) {
-  const limit = Math.max(1, Math.min(Number((args && args.limit) || 20), 100));
-  const fmt = String((args && args.format) || 'markdown').toLowerCase();
-  try {
-    const gaps = withEncyclopediaDb(args && args.db_path, (db) => {
-      return db.prepare("SELECT * FROM encyclopedia_query_gaps WHERE resolved_entry_id = '' ORDER BY miss_count DESC, last_seen_at DESC LIMIT ?;").all(limit);
-    });
-    if (fmt === 'json') {
-      return callback({ content: [{ type: 'text', text: JSON.stringify({ count: gaps.length, gaps }, null, 2) }] });
-    }
-    let md = `### workbench_encyclopedia_gaps (${gaps.length} unresolved gaps)\n`;
-    if (gaps.length === 0) {
-      md += '*Zero unresolved query gaps.*';
-    } else {
-      for (const g of gaps) {
-        md += `- **${g.raw_query}** (misses: \`${g.miss_count}\`, domain: \`${g.domain_hint || 'any'}\`, last: \`${g.last_seen_at}\`)\n`;
-      }
-    }
-    callback({ content: [{ type: 'text', text: md.trim() }] });
-  } catch (err) {
-    callback({ isError: true, content: [{ type: 'text', text: `Encyclopaedia gaps error: ${err.message}` }] });
-  }
-}
-
-function detectWorkspaceEncodingPolicy(wsRoot) {
-  let requireUtf8Bom = false;
-  let requireCrlf = false;
-  if (!wsRoot) return { requireUtf8Bom, requireCrlf };
-  const rootDir = path.resolve(wsRoot);
-  for (const mdName of ['GEMINI.md', 'AGENTS.md']) {
-    const mdPath = path.join(rootDir, mdName);
-    if (!fs.existsSync(mdPath)) continue;
-    try {
-      const mdText = fs.readFileSync(mdPath, 'utf8').replace(/^\uFEFF/, '');
-      if (/(?:^|[^!\w])ENCODING_UTF8_WITH_BOM(?![\w])/i.test(mdText)) requireUtf8Bom = true;
-      if (/(?:^|[^!\w])ENCODING_CRLF(?![\w])/i.test(mdText)) requireCrlf = true;
-    } catch (_) {}
-  }
-  const ecPath = path.join(rootDir, '.editorconfig');
-  if (fs.existsSync(ecPath)) {
-    try {
-      const ecText = fs.readFileSync(ecPath, 'utf8').replace(/^\uFEFF/, '');
-      let inGlobalSection = false;
-      let ecCharset = '';
-      let ecEol = '';
-      for (const rawLine of ecText.split(/\r?\n/)) {
-        const line = rawLine.trim();
-        if (!line || line[0] === '#' || line[0] === ';') continue;
-        const secMatch = line.match(/^\[(.*)\]$/);
-        if (secMatch) {
-          const glob = secMatch[1].trim();
-          inGlobalSection = (glob === '*' || glob === '*.*');
-          continue;
-        }
-        if (!inGlobalSection) continue;
-        const kvMatch = line.match(/^([A-Za-z0-9_]+)\s*=\s*(.+)$/);
-        if (!kvMatch) continue;
-        const key = kvMatch[1].toLowerCase();
-        const val = kvMatch[2].split(/\s+[#;]/)[0].trim().toLowerCase();
-        if (key === 'charset') ecCharset = val;
-        else if (key === 'end_of_line') ecEol = val;
-      }
-      if (ecCharset === 'utf-8-bom') requireUtf8Bom = true;
-      if (ecEol === 'crlf') requireCrlf = true;
-    } catch (_) {}
-  }
-  return { requireUtf8Bom, requireCrlf };
-}
-
-/**
- * Resolves the encoding policy for a target file, scoping out-of-workspace manifest
- * files to their owning repository or marker root rather than the audited workspace.
- */
-function resolveEncodingPolicyForFile(filePath, wsRoot, wsPolicy, policyCache) {
-  const fallbackPolicy = wsPolicy || { requireUtf8Bom: false, requireCrlf: false };
-  if (!filePath || !wsRoot) return fallbackPolicy;
-  const absFile = path.resolve(filePath);
-  const absWs = path.resolve(wsRoot);
-  const relFromWs = path.relative(absWs, absFile);
-  const isInsideWs = relFromWs === '' || (relFromWs !== '..' && !relFromWs.startsWith('..' + path.sep) && !relFromWs.startsWith('../') && !path.isAbsolute(relFromWs));
-  if (isInsideWs) return fallbackPolicy;
-
-  const startDir = path.dirname(absFile);
-  const cacheKey = process.platform === 'win32' ? startDir.toLowerCase() : startDir;
-  if (policyCache && policyCache.has(cacheKey)) return policyCache.get(cacheKey);
-
-  let curDir = startDir;
-  let nearestMarkerDir = null;
-  let vcsRootDir = null;
-  for (let depth = 0; depth < 16 && curDir; depth++) {
-    if (!nearestMarkerDir && (fs.existsSync(path.join(curDir, 'GEMINI.md')) || fs.existsSync(path.join(curDir, 'AGENTS.md')) || fs.existsSync(path.join(curDir, '.editorconfig')))) {
-      nearestMarkerDir = curDir;
-    }
-    if (fs.existsSync(path.join(curDir, '.svn')) || fs.existsSync(path.join(curDir, '.git'))) {
-      vcsRootDir = curDir;
-      break;
-    }
-    const parent = path.dirname(curDir);
-    if (!parent || parent === curDir) break;
-    curDir = parent;
-  }
-
-  const ownerRoot = nearestMarkerDir || vcsRootDir;
-  const resolved = ownerRoot
-    ? detectWorkspaceEncodingPolicy(ownerRoot)
-    : { requireUtf8Bom: false, requireCrlf: false };
-  if (policyCache) policyCache.set(cacheKey, resolved);
-  return resolved;
-}
-
-function collectBatchedSvnAddedLines(vcsRoot) {
-  try {
-    const diffOut = execFileSync('svn', ['diff'], {
-      cwd: vcsRoot,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      maxBuffer: 16 * 1024 * 1024,
-      timeout: 8000,
-      windowsHide: true
-    });
-    const byFile = new Map();
-    const sections = String(diffOut || '').split(/^Index: /m);
-    for (const rawSection of sections) {
-      if (!rawSection || !rawSection.trim()) continue;
-      const nlIdx = rawSection.search(/\r?\n/);
-      if (nlIdx === -1) continue;
-      const relPath = rawSection.slice(0, nlIdx).trim();
-      if (!relPath) continue;
-      const parsed = parseUnifiedDiffAddedLines(`Index: ${relPath}${rawSection.slice(nlIdx)}`);
-      const absKey = path.resolve(vcsRoot, relPath).toLowerCase();
-      byFile.set(absKey, {
-        isTrackedModified: true,
-        addedText: parsed.addedText,
-        addedLineNumbers: parsed.addedLineNumbers
-      });
-    }
-    return byFile;
-  } catch (_) {
-    return null;
-  }
-}
-
-function normalizeLaneIdForXplan(raw) {
-  if (raw === null || raw === undefined) return 'default';
-  const cleaned = String(raw)
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '-')
-    .replace(/-{2,}/g, '-')
-    .replace(/^[-_]+|[-_]+$/g, '')
-    .slice(0, 64)
-    .replace(/^[-_]+|[-_]+$/g, '');
-  return cleaned || 'default';
-}
-
-function resolveLanePartitionContext(workspaceRoot, opts = {}) {
-  const wsNormLower = path.resolve(String(workspaceRoot || '.')).replace(/\\/g, '/').toLowerCase();
-  const computedBaseHash = crypto.createHash('sha256').update(wsNormLower).digest('hex').slice(0, 16);
-  const explicitHash = opts && opts.workspaceHash ? String(opts.workspaceHash).trim() : '';
-  const sepIdx = explicitHash.indexOf('--');
-  const uriBaseHash = sepIdx > 0 ? explicitHash.slice(0, sepIdx) : '';
-  const uriLane = sepIdx > 0 ? normalizeLaneIdForXplan(explicitHash.slice(sepIdx + 2)) : '';
-  const rawLaneOpt = opts && (opts.laneId || opts.lane_id || opts.lane);
-  const optLane = (rawLaneOpt !== undefined && rawLaneOpt !== null && String(rawLaneOpt).trim())
-    ? normalizeLaneIdForXplan(rawLaneOpt)
-    : '';
-  const laneId = optLane || uriLane || 'default';
-  const baseWsHash = uriBaseHash || (explicitHash && sepIdx < 0 ? explicitHash : computedBaseHash);
-  let partitionKey;
-  if (explicitHash && sepIdx > 0) {
-    partitionKey = explicitHash;
-  } else if (explicitHash) {
-    partitionKey = laneId === 'default' ? explicitHash : `${explicitHash}--${laneId}`;
-  } else {
-    partitionKey = laneId === 'default' ? computedBaseHash : `${computedBaseHash}--${laneId}`;
-  }
-  const isNamedLane = laneId !== 'default' || partitionKey.includes('--');
-  return {
-    wsNormLower,
-    baseWsHash,
-    laneId,
-    partitionKey,
-    explicitHash,
-    isNamedLane
-  };
-}
-
-function openPlansDbReadOnlyForAudit(dbPath) {
-  const db = new NodeDatabaseSync(dbPath, { readOnly: true });
-  try {
-    db.exec('PRAGMA busy_timeout = 2000; PRAGMA query_only = ON;');
-  } catch (err) {
-    void err;
-  }
-  return db;
-}
-
-function readSprintManifestFromPlansDb(workspaceRoot, opts = {}) {
-  if (!NodeDatabaseSync) return null;
-  const dbPath = getPlansDbPathForReadOnly(opts && opts.dbPath);
-  if (!dbPath || !fs.existsSync(dbPath)) return null;
-  let roDb = null;
-  try {
-    roDb = openPlansDbReadOnlyForAudit(dbPath);
-    const tbl = roDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sprint_manifests'").get();
-    if (!tbl) return null;
-    const ctx = resolveLanePartitionContext(workspaceRoot, opts);
-    let row = roDb.prepare(`
-      SELECT manifest_json FROM sprint_manifests
-      WHERE workspace_hash = ?
-      LIMIT 1
-    `).get(ctx.partitionKey);
-    if (!row && !ctx.explicitHash && !ctx.isNamedLane) {
-      row = roDb.prepare(`
-        SELECT manifest_json FROM sprint_manifests
-        WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ?
-          AND workspace_hash NOT LIKE '%--%'
-        LIMIT 1
-      `).get(ctx.wsNormLower);
-    }
-    if (!row || !row.manifest_json) return null;
-    const parsed = JSON.parse(row.manifest_json);
-    return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : null;
-  } catch (_) {
-    return null;
-  } finally {
-    if (roDb) { try { roDb.close(); } catch (_) {} }
-  }
-}
-
-function listWaveManifestsFromPlansDb(workspaceRoot, opts = {}) {
-  if (!NodeDatabaseSync) return [];
-  const dbPath = getPlansDbPathForReadOnly(opts && opts.dbPath);
-  if (!dbPath || !fs.existsSync(dbPath)) return [];
-  let roDb = null;
-  try {
-    roDb = openPlansDbReadOnlyForAudit(dbPath);
-    const tbl = roDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'wave_manifests'").get();
-    if (!tbl) return [];
-    const ctx = resolveLanePartitionContext(workspaceRoot, opts);
-    let rows = roDb.prepare(`
-      SELECT wave_num, manifest_json, archived_at FROM wave_manifests
-      WHERE workspace_hash = ?
-      ORDER BY wave_num ASC
-    `).all(ctx.partitionKey);
-    if (rows.length === 0 && !ctx.explicitHash && !ctx.isNamedLane) {
-      rows = roDb.prepare(`
-        SELECT wave_num, manifest_json, archived_at FROM wave_manifests
-        WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ?
-          AND workspace_hash NOT LIKE '%--%'
-        ORDER BY wave_num ASC
-      `).all(ctx.wsNormLower);
-    }
-    const out = [];
-    for (const r of rows) {
-      try {
-        const parsed = JSON.parse(r.manifest_json);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          const wNum = (Number.isFinite(Number(parsed.wave_num)) && Number(parsed.wave_num) > 0)
-            ? Number(parsed.wave_num)
-            : Number(r.wave_num);
-          const archivedAt = String(r.archived_at || parsed.archived_at || '').trim();
-          out.push({ ...parsed, wave_num: wNum, ...(archivedAt ? { archived_at: archivedAt } : {}) });
-        }
-      } catch (_) {}
-    }
-    return out;
-  } catch (_) {
-    return [];
-  } finally {
-    if (roDb) { try { roDb.close(); } catch (_) {} }
-  }
-}
-
-function listArchivedFilesFromPlansDb(workspaceRoot, opts = {}) {
-  if (!NodeDatabaseSync) return [];
-  const dbPath = getPlansDbPathForReadOnly(opts && opts.dbPath);
-  if (!dbPath || !fs.existsSync(dbPath)) return [];
-  let roDb = null;
-  try {
-    roDb = openPlansDbReadOnlyForAudit(dbPath);
-    const tbl = roDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'plan_archives'").get();
-    if (!tbl) return [];
-    const arcCols = new Set(
-      roDb.prepare('PRAGMA table_info(plan_archives)').all().map(c => String((c && c.name) || '').toLowerCase())
-    );
-    if (!arcCols.has('coverage_json') || !arcCols.has('status')) return [];
-    const ctx = resolveLanePartitionContext(workspaceRoot, opts);
-    let rows = roDb.prepare(`
-      SELECT coverage_json FROM plan_archives
-      WHERE workspace_hash = ? AND status IN ('XPLAN_PASSED', 'SUPERSEDED')
-    `).all(ctx.partitionKey);
-    if (rows.length === 0 && !ctx.explicitHash && !ctx.isNamedLane) {
-      rows = roDb.prepare(`
-        SELECT coverage_json FROM plan_archives
-        WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ?
-          AND workspace_hash NOT LIKE '%--%'
-          AND status IN ('XPLAN_PASSED', 'SUPERSEDED')
-      `).all(ctx.wsNormLower);
-    }
-    const out = [];
-    for (const r of rows) {
-      if (!r || !r.coverage_json) continue;
-      try {
-        const cov = JSON.parse(String(r.coverage_json));
-        if (cov && Array.isArray(cov.files_touched)) {
-          for (const tf of cov.files_touched) {
-            const cleaned = String(tf || '').trim().replace(/^['"`]+|['"`]+$/g, '').trim();
-            if (cleaned) out.push(cleaned);
-          }
-        }
-      } catch (parseErr) {
-        void parseErr;
-      }
-    }
-    return out;
-  } catch (dbErr) {
-    void dbErr;
-    return [];
-  } finally {
-    if (roDb) {
-      try {
-        roDb.close();
-      } catch (closeErr) {
-        void closeErr;
-      }
-    }
-  }
-}
-
-function listSiblingLaneLeasedFilesFromPlansDb(workspaceRoot, opts = {}) {
-  const leasedMap = new Map();
-  if (!NodeDatabaseSync) return leasedMap;
-  const dbPath = getPlansDbPathForReadOnly(opts && opts.dbPath);
-  if (!dbPath || !fs.existsSync(dbPath)) return leasedMap;
-  let roDb = null;
-  try {
-    roDb = openPlansDbReadOnlyForAudit(dbPath);
-    const tbl = roDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'workspace_lanes'").get();
-    if (!tbl) return leasedMap;
-    const ctx = resolveLanePartitionContext(workspaceRoot, opts);
-    const wsRootResolved = path.resolve(String(workspaceRoot || '.'));
-    const rows = roDb.prepare(`
-      SELECT lane_id, partition_key, leased_files_json
-      FROM workspace_lanes
-      WHERE status = 'ACTIVE'
-        AND (workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?)
-    `).all(ctx.baseWsHash, ctx.wsNormLower);
-    for (const row of rows) {
-      if (!row) continue;
-      const rowLaneId = normalizeLaneIdForXplan(row.lane_id);
-      const rowPartKey = String(row.partition_key || '').trim();
-      if (rowLaneId === ctx.laneId || (rowPartKey && rowPartKey === ctx.partitionKey)) {
-        continue;
-      }
-      if (!row.leased_files_json) continue;
-      let parsed = null;
-      try {
-        parsed = JSON.parse(String(row.leased_files_json));
-      } catch (_) {
-        parsed = null;
-      }
-      if (!Array.isArray(parsed)) continue;
-      for (const rawFile of parsed) {
-        const cleaned = String(rawFile || '').trim().replace(/^['"`]+|['"`]+$/g, '').trim();
-        if (!cleaned) continue;
-        const absNorm = (path.isAbsolute(cleaned) ? path.resolve(cleaned) : path.resolve(wsRootResolved, cleaned)).toLowerCase();
-        if (!leasedMap.has(absNorm)) {
-          leasedMap.set(absNorm, rowLaneId);
-        }
-      }
-    }
-    return leasedMap;
-  } catch (_) {
-    return leasedMap;
-  } finally {
-    if (roDb) {
-      try {
-        roDb.close();
-      } catch (closeErr) { void closeErr; }
-    }
-  }
-}
-
-function compareOpCodeOrder(a, b) {
-  const partsA = String((a && a.op_code) || '').replace(/^OP_/i, '').split('.').map(n => parseInt(n, 10));
-  const partsB = String((b && b.op_code) || '').replace(/^OP_/i, '').split('.').map(n => parseInt(n, 10));
-  const len = Math.max(partsA.length, partsB.length);
-  for (let i = 0; i < len; i++) {
-    const na = Number.isFinite(partsA[i]) ? partsA[i] : 0;
-    const nb = Number.isFinite(partsB[i]) ? partsB[i] : 0;
-    if (na !== nb) return na - nb;
-  }
-  return String((a && a.op_code) || '').localeCompare(String((b && b.op_code) || ''));
-}
-
-function readPlannedOpsFromPlansDb(workspaceRoot, opts = {}) {
-  if (!NodeDatabaseSync) return null;
-  const dbPath = getPlansDbPathForReadOnly(opts && opts.dbPath);
-  if (!dbPath || !fs.existsSync(dbPath)) return null;
-  let roDb = null;
-  try {
-    roDb = openPlansDbReadOnlyForAudit(dbPath);
-    const tblRows = roDb.prepare(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('programs', 'waves', 'steps', 'ops', 'step_companions', 'sprint_manifests', 'wave_manifests', 'plan_archives')"
-    ).all();
-    const tables = new Set(tblRows.map(r => r && r.name).filter(Boolean));
-
-    const ctx = resolveLanePartitionContext(workspaceRoot, opts);
-    const explicitHash = ctx.explicitHash;
-    const requestedPlanNonce = opts && opts.planNonce ? String(opts.planNonce).trim() : '';
-    const wsNormLower = ctx.wsNormLower;
-    const wsHash = ctx.partitionKey;
-
-    const readPostVacuumFallback = () => {
-      if (requestedPlanNonce && tables.has('sprint_manifests')) {
-        let smRow = roDb.prepare('SELECT workspace_hash, manifest_json FROM sprint_manifests WHERE workspace_hash = ? ORDER BY updated_at DESC LIMIT 1').get(wsHash);
-        if (!smRow && !explicitHash && !ctx.isNamedLane) {
-          smRow = roDb.prepare("SELECT workspace_hash, manifest_json FROM sprint_manifests WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ? AND workspace_hash NOT LIKE '%--%' ORDER BY updated_at DESC LIMIT 1").get(wsNormLower);
-        }
-        if (smRow && smRow.manifest_json) {
-          try {
-            const parsedSm = JSON.parse(String(smRow.manifest_json));
-            const smNonce = parsedSm && parsedSm.plan_nonce ? String(parsedSm.plan_nonce).trim() : '';
-            if (smNonce && smNonce === requestedPlanNonce) {
-              const smFileSet = new Set();
-              for (const f of (Array.isArray(parsedSm.mutated_files) ? parsedSm.mutated_files : [])) {
-                const tf = String(f || '').trim().replace(/\\/g, '/');
-                if (tf) smFileSet.add(tf);
-              }
-              if (smFileSet.size > 0) {
-                const smOps = Array.from(smFileSet).map((tf, idx) => ({
-                  op_code: `SM_${idx + 1}`,
-                  verb: 'EDIT',
-                  target_file: tf,
-                  step_num: 1
-                }));
-                return {
-                  program_id: null,
-                  workspace_hash: smRow.workspace_hash || wsHash,
-                  wave_id: null,
-                  wave_num: Number(parsedSm.wave_num) || 1,
-                  step_count: Math.max(1, Array.isArray(parsedSm.steps) ? parsedSm.steps.length : 1),
-                  cmd_count: 0,
-                  ops: smOps,
-                  source: 'sprint_manifests_fallback'
-                };
-              }
-            }
-          } catch (_) {}
-        }
-      }
-      if (tables.has('wave_manifests')) {
-        const reqWave = (opts && Number.isFinite(Number(opts.waveNum)) && Number(opts.waveNum) > 0)
-          ? Math.trunc(Number(opts.waveNum))
-          : 0;
-        let wmRow = null;
-        if (reqWave > 0) {
-          wmRow = roDb.prepare('SELECT workspace_hash, wave_num, manifest_json FROM wave_manifests WHERE workspace_hash = ? AND wave_num = ? ORDER BY archived_at DESC LIMIT 1').get(wsHash, reqWave);
-          if (!wmRow && !explicitHash && !ctx.isNamedLane) {
-            wmRow = roDb.prepare("SELECT workspace_hash, wave_num, manifest_json FROM wave_manifests WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ? AND workspace_hash NOT LIKE '%--%' AND wave_num = ? ORDER BY archived_at DESC LIMIT 1").get(wsNormLower, reqWave);
-          }
-        }
-        if (!wmRow) {
-          wmRow = roDb.prepare('SELECT workspace_hash, wave_num, manifest_json FROM wave_manifests WHERE workspace_hash = ? ORDER BY wave_num DESC, archived_at DESC LIMIT 1').get(wsHash);
-          if (!wmRow && !explicitHash && !ctx.isNamedLane) {
-            wmRow = roDb.prepare("SELECT workspace_hash, wave_num, manifest_json FROM wave_manifests WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ? AND workspace_hash NOT LIKE '%--%' ORDER BY wave_num DESC, archived_at DESC LIMIT 1").get(wsNormLower);
-          }
-        }
-        if (wmRow && wmRow.manifest_json) {
-          try {
-            const parsedWm = JSON.parse(String(wmRow.manifest_json));
-            const fileSet = new Set();
-            const addArr = (arr) => {
-              for (const f of (Array.isArray(arr) ? arr : [])) {
-                const tf = String(f || '').trim().replace(/\\/g, '/');
-                if (tf) fileSet.add(tf);
-              }
-            };
-            addArr(parsedWm && parsedWm.mutated_files);
-            addArr(parsedWm && parsedWm.target_files);
-            addArr(parsedWm && parsedWm.declared_files);
-            if (fileSet.size > 0) {
-              const fbOps = Array.from(fileSet).map((tf, idx) => ({
-                op_code: `FB_${idx + 1}`,
-                verb: 'EDIT',
-                target_file: tf,
-                step_num: 1
-              }));
-              return {
-                program_id: null,
-                workspace_hash: wmRow.workspace_hash || wsHash,
-                wave_id: null,
-                wave_num: Number(wmRow.wave_num) || 1,
-                step_count: Math.max(1, Array.isArray(parsedWm && parsedWm.steps) ? parsedWm.steps.length : 1),
-                cmd_count: 0,
-                ops: fbOps,
-                source: 'wave_manifests_fallback'
-              };
-            }
-          } catch (_) {}
-        }
-      }
-      if (tables.has('plan_archives')) {
-        const arcCols = new Set(
-          roDb.prepare('PRAGMA table_info(plan_archives)').all().map(c => String((c && c.name) || '').toLowerCase())
-        );
-        if (arcCols.has('coverage_json')) {
-          let arcRow = roDb.prepare('SELECT workspace_hash, wave_num, steps_total, coverage_json FROM plan_archives WHERE workspace_hash = ? ORDER BY archived_at DESC LIMIT 1').get(wsHash);
-          if (!arcRow && !explicitHash && !ctx.isNamedLane) {
-            arcRow = roDb.prepare("SELECT workspace_hash, wave_num, steps_total, coverage_json FROM plan_archives WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ? AND workspace_hash NOT LIKE '%--%' ORDER BY archived_at DESC LIMIT 1").get(wsNormLower);
-          }
-          if (arcRow && arcRow.coverage_json) {
-            try {
-              const cov = JSON.parse(String(arcRow.coverage_json));
-              const files = Array.isArray(cov && cov.files_touched) ? cov.files_touched : [];
-              const fbOps = files
-                .map(f => String(f || '').trim().replace(/\\/g, '/'))
-                .filter(Boolean)
-                .map((tf, idx) => ({ op_code: `ARC_${idx + 1}`, verb: 'EDIT', target_file: tf, step_num: 1 }));
-              if (fbOps.length > 0) {
-                return {
-                  program_id: null,
-                  workspace_hash: arcRow.workspace_hash || wsHash,
-                  wave_id: null,
-                  wave_num: Number(arcRow.wave_num) || 1,
-                  step_count: Math.max(1, Number(arcRow.steps_total) || 1),
-                  cmd_count: 0,
-                  ops: fbOps,
-                  source: 'plan_archives_fallback'
-                };
-              }
-            } catch (_) {}
-          }
-        }
-      }
-      return null;
+const {
+  resolveEncyclopediaDbPath,
+  withEncyclopediaDb,
+  loadEncyclopediaConfig,
+  resolveEncyclopediaPartitionDbPath,
+  decomposeEncThreeZooms,
+  runEncyclopediaQuery,
+  runEncyclopediaLearn,
+  runEncyclopediaGaps
+} = wgEncyclopediaMod
+  ? wgEncyclopediaMod.createEncyclopediaEngine({
+      NodeDatabaseSync,
+      USER_HOME,
+      SPINE_DIR
+    })
+  : {
+      resolveEncyclopediaDbPath: () => '',
+      withEncyclopediaDb: () => { throw new Error('wg_encyclopedia.js module not found'); },
+      loadEncyclopediaConfig: () => ({ default_partition: 'default', partitions: {}, alias_map: {} }),
+      resolveEncyclopediaPartitionDbPath: () => undefined,
+      decomposeEncThreeZooms: () => ({ zoom0: '', zoom1: '', zoom2: '' }),
+      runEncyclopediaQuery: (_args, cb) => cb({ isError: true, content: [{ type: 'text', text: 'wg_encyclopedia.js module not found' }] }),
+      runEncyclopediaLearn: (_args, cb) => cb({ isError: true, content: [{ type: 'text', text: 'wg_encyclopedia.js module not found' }] }),
+      runEncyclopediaGaps: (_args, cb) => cb({ isError: true, content: [{ type: 'text', text: 'wg_encyclopedia.js module not found' }] })
     };
-
-    if (!tables.has('programs') || !tables.has('waves') || !tables.has('steps') || !tables.has('ops')) {
-      return readPostVacuumFallback();
-    }
-
-    const progCols = new Set(
-      roDb.prepare('PRAGMA table_info(programs)').all().map(c => String((c && c.name) || '').toLowerCase())
-    );
-    const waveCols = new Set(
-      roDb.prepare('PRAGMA table_info(waves)').all().map(c => String((c && c.name) || '').toLowerCase())
-    );
-    const progSelect = progCols.has('plan_nonce')
-      ? 'SELECT program_id, workspace_hash, active_wave, plan_nonce FROM programs'
-      : 'SELECT program_id, workspace_hash, active_wave FROM programs';
-    const waveSelect = waveCols.has('plan_nonce')
-      ? 'SELECT wave_id, wave_num, status, plan_nonce FROM waves'
-      : 'SELECT wave_id, wave_num, status FROM waves';
-
-    let progRow = roDb.prepare(`
-      ${progSelect}
-      WHERE workspace_hash = ?
-      LIMIT 1
-    `).get(wsHash);
-    if (!progRow && !explicitHash && !ctx.isNamedLane) {
-      progRow = roDb.prepare(`
-        ${progSelect}
-        WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ?
-          AND workspace_hash NOT LIKE '%--%'
-        LIMIT 1
-      `).get(wsNormLower);
-    }
-    if (!progRow || !progRow.program_id) return readPostVacuumFallback();
-
-    const requestedWaveNum = (opts && Number.isFinite(Number(opts.waveNum)) && Number(opts.waveNum) > 0)
-      ? Math.trunc(Number(opts.waveNum))
-      : ((Number.isFinite(Number(progRow.active_wave)) && Number(progRow.active_wave) > 0)
-        ? Math.trunc(Number(progRow.active_wave))
-        : 0);
-
-    let waveRow = null;
-    if (requestedWaveNum > 0) {
-      waveRow = roDb.prepare(`
-        ${waveSelect}
-        WHERE program_id = ? AND wave_num = ?
-        LIMIT 1
-      `).get(progRow.program_id, requestedWaveNum);
-    }
-    if (!waveRow) {
-      waveRow = roDb.prepare(`
-        ${waveSelect}
-        WHERE program_id = ?
-        ORDER BY CASE WHEN status IN ('ACTIVE', 'REMEDIATING', 'EXECUTED_UNAUDITED') THEN 0 ELSE 1 END, wave_num DESC
-        LIMIT 1
-      `).get(progRow.program_id);
-    }
-    if (!waveRow || !waveRow.wave_id) return readPostVacuumFallback();
-    const dbWaveNonce = (waveRow.plan_nonce && String(waveRow.plan_nonce).trim()) ||
-      (progRow.plan_nonce && String(progRow.plan_nonce).trim()) || '';
-    if (requestedPlanNonce && dbWaveNonce && dbWaveNonce !== requestedPlanNonce) {
-      return readPostVacuumFallback();
-    }
-
-    const stepCols = new Set(
-      roDb.prepare('PRAGMA table_info(steps)').all().map(c => String((c && c.name) || '').toLowerCase())
-    );
-    const cmdSelectCols = ['verify_cmd', 'fast_verify_cmd', 'probe_text'].filter(c => stepCols.has(c));
-    const hasCmdsJson = stepCols.has('cmds_json');
-    const selectStepCols = hasCmdsJson ? [...cmdSelectCols, 'cmds_json'] : cmdSelectCols;
-    const selectStepSql = selectStepCols.length > 0
-      ? `SELECT step_id, step_num, ${selectStepCols.join(', ')} FROM steps WHERE wave_id = ? ORDER BY step_num ASC`
-      : 'SELECT step_id, step_num FROM steps WHERE wave_id = ? ORDER BY step_num ASC';
-    const stepRows = roDb.prepare(selectStepSql).all(waveRow.wave_id);
-
-    let cmdCount = 0;
-    for (const s of stepRows) {
-      for (const col of cmdSelectCols) {
-        if (s && s[col] !== null && s[col] !== undefined && String(s[col]).trim() !== '') {
-          cmdCount++;
-        }
-      }
-      if (hasCmdsJson && s && s.cmds_json !== null && s.cmds_json !== undefined && String(s.cmds_json).trim() !== '') {
-        try {
-          const parsedCmds = JSON.parse(String(s.cmds_json));
-          if (Array.isArray(parsedCmds)) {
-            for (const c of parsedCmds) {
-              const txt = typeof c === 'string' ? c.trim() : String((c && c.cmd) || '').trim();
-              if (txt) cmdCount++;
-            }
-          } else if (typeof parsedCmds === 'string' && parsedCmds.trim()) {
-            cmdCount++;
-          }
-        } catch (_) {
-          cmdCount++;
-        }
-      }
-    }
-    if (tables.has('step_companions') && stepRows.length > 0) {
-      const compRow = roDb.prepare(`
-        SELECT COUNT(*) AS cnt
-        FROM step_companions sc
-        JOIN steps s ON s.step_id = sc.step_id
-        WHERE s.wave_id = ? AND sc.companion_kind = 'CMD_CHECKSUMS'
-      `).get(waveRow.wave_id);
-      if (compRow && Number(compRow.cnt) > 0) {
-        cmdCount += Number(compRow.cnt);
-      }
-    }
-
-    const opRows = roDb.prepare(`
-      SELECT o.op_code, o.verb, o.target_file, s.step_num
-      FROM ops o
-      JOIN steps s ON s.step_id = o.step_id
-      WHERE s.wave_id = ?
-      ORDER BY s.step_num ASC, o.op_id ASC
-    `).all(waveRow.wave_id);
-
-    const ops = [];
-    for (const r of opRows) {
-      const tf = String((r && r.target_file) || '').trim().replace(/\\/g, '/');
-      if (!tf) continue;
-      ops.push({
-        op_code: r.op_code || null,
-        verb: String((r && r.verb) || 'EDIT').toUpperCase(),
-        target_file: tf,
-        step_num: Number(r.step_num) || 1
-      });
-    }
-    ops.sort((a, b) => (a.step_num - b.step_num) || compareOpCodeOrder(a, b));
-
-    return {
-      program_id: progRow.program_id,
-      workspace_hash: progRow.workspace_hash,
-      wave_id: waveRow.wave_id,
-      wave_num: Number(waveRow.wave_num) || 1,
-      step_count: stepRows.length,
-      cmd_count: cmdCount,
-      ops
-    };
-  } catch (_) {
-    return null;
-  } finally {
-    if (roDb) { try { roDb.close(); } catch (_) {} }
-  }
-}
 
 // --- 5.25 workbench_xplan_audit (1-Call Deterministic Post-Sprint Diff Audit) ---
-function runXplanAudit(args, callback) {
-  const startTime = Date.now();
-  const wsRoot = resolveWorkspacePath((args && (args.workspace_path || args.target_dir)) || '.');
-  const fmt = String((args && args.format) || 'anir').toLowerCase();
-  const checkHygiene = !args || args.check_hygiene !== false;
-
-  let manifest = null;
-  let manifestError = null;
-  const requestedLane = (args && typeof args.lane === 'string' && args.lane.trim()) ? args.lane.trim() : '';
-  const rawManifestPath = args && args.sprint_manifest_path ? String(args.sprint_manifest_path).trim() : '';
-  const sprintUriMatch = /^sqlite:\/\/sprint_manifests(?:\/([^/?#]+))?\/?$/i.exec(rawManifestPath);
-  const explicitSprintHash = (sprintUriMatch && sprintUriMatch[1]) ? String(sprintUriMatch[1]).trim() : '';
-  if (sprintUriMatch) {
-    manifest = readSprintManifestFromPlansDb(wsRoot, {
-      dbPath: args && args.plans_db_path,
-      ...(explicitSprintHash ? { workspaceHash: explicitSprintHash } : {}),
-      ...(requestedLane ? { laneId: requestedLane } : {})
-    });
-    if (!manifest) {
-      manifestError = `MANIFEST_NOT_FOUND(${explicitSprintHash || 'sqlite://sprint_manifests'})`;
-    }
-  } else if (/^sqlite:\/\//i.test(rawManifestPath)) {
-    manifestError = `MANIFEST_NOT_FOUND(${rawManifestPath})`;
-  } else if (rawManifestPath) {
-    const mPath = path.isAbsolute(rawManifestPath) ? path.resolve(rawManifestPath) : path.resolve(wsRoot, rawManifestPath);
-    if (!fs.existsSync(mPath)) {
-      manifestError = `MANIFEST_NOT_FOUND(${path.basename(mPath)})`;
-    } else {
-      try {
-        const parsedM = JSON.parse(fs.readFileSync(mPath, 'utf8'));
-        if (!parsedM || typeof parsedM !== 'object' || Array.isArray(parsedM)) {
-          manifestError = `MANIFEST_PARSE_ERROR(${path.basename(mPath)}: not a JSON object)`;
-        } else {
-          manifest = parsedM;
-        }
-      } catch (mErr) {
-        manifestError = `MANIFEST_PARSE_ERROR(${path.basename(mPath)}: ${String((mErr && mErr.message) || mErr).slice(0, 80)})`;
-      }
-    }
-  } else {
-    manifest = readSprintManifestFromPlansDb(wsRoot, {
-      dbPath: args && args.plans_db_path,
-      ...(requestedLane ? { laneId: requestedLane } : {})
-    });
-  }
-
-  const allWaves = Boolean(args && args.all_waves === true);
-  const rawWaveDir = args && args.wave_manifests_dir ? String(args.wave_manifests_dir).trim() : '';
-  const waveUriMatch = /^sqlite:\/\/wave_manifests(?:\/([^/?#]+)(?:\/wave-(\d+))?)?\/?$/i.exec(rawWaveDir);
-  const isSqliteWaveUri = Boolean(waveUriMatch) || /^sqlite:\/\//i.test(rawWaveDir);
-  const explicitWaveHash = (waveUriMatch && waveUriMatch[1]) ? String(waveUriMatch[1]).trim() : '';
-  const explicitWaveNum = (waveUriMatch && waveUriMatch[2]) ? parseInt(waveUriMatch[2], 10) : 0;
-  const manifestLaneId = (manifest && typeof manifest.lane_id === 'string' && manifest.lane_id.trim()) ? manifest.lane_id.trim() : '';
-  const laneCtx = resolveLanePartitionContext(wsRoot, {
-    laneId: requestedLane || manifestLaneId,
-    workspaceHash: explicitSprintHash || explicitWaveHash
-  });
-  const wsHash = laneCtx.partitionKey;
-  let waveDir = '';
-  if (allWaves && !isSqliteWaveUri) {
-    if (rawWaveDir) {
-      const candDir = path.isAbsolute(rawWaveDir) ? path.resolve(rawWaveDir) : path.resolve(wsRoot, rawWaveDir);
-      let hasDirectWaves = false;
-      try {
-        if (fs.existsSync(candDir)) {
-          hasDirectWaves = fs.readdirSync(candDir).some(n => /^wave-\d+\.json$/i.test(n));
-        }
-      } catch (_) {}
-      const nestedHashDir = path.join(candDir, wsHash);
-      waveDir = (!hasDirectWaves && fs.existsSync(nestedHashDir)) ? nestedHashDir : candDir;
-    } else if (USER_HOME) {
-      waveDir = path.join(USER_HOME, '.gemini', 'antigravity', 'planning-guard', 'manifests', 'waves', wsHash);
-    }
-  } else if (allWaves && isSqliteWaveUri && !waveUriMatch) {
-    if (!manifestError) manifestError = `MANIFEST_NOT_FOUND(${rawWaveDir})`;
-  }
-
-  const waveManifests = [];
-  const waveNumsSeen = new Set();
-  const waveEntryByNum = new Map();
-  const parseWaveTimestampMs = (obj, fallbackPath) => {
-    const raw = obj && (obj.archived_at || obj.updated_at || obj.timestamp || obj.created_at);
-    if (raw) {
-      const ms = Date.parse(String(raw).trim());
-      if (Number.isFinite(ms)) return ms;
-    }
-    if (fallbackPath) {
-      try {
-        const st = fs.statSync(fallbackPath);
-        if (st && Number.isFinite(st.mtimeMs)) return st.mtimeMs;
-      } catch (_) {}
-    }
-    return 0;
-  };
-  if (allWaves) {
-    let dbWaveManifests = (!isSqliteWaveUri || waveUriMatch)
-      ? listWaveManifestsFromPlansDb(wsRoot, {
-        dbPath: args && args.plans_db_path,
-        ...(explicitWaveHash ? { workspaceHash: explicitWaveHash } : {}),
-        ...(laneCtx.laneId !== 'default' ? { laneId: laneCtx.laneId } : {})
-      })
-      : [];
-    if (explicitWaveNum > 0) {
-      dbWaveManifests = dbWaveManifests.filter(w => Number(w && w.wave_num) === explicitWaveNum);
-    }
-    const explicitDiskWaveDirRequested = Boolean(rawWaveDir && !isSqliteWaveUri);
-    const shouldReadDiskWaves = Boolean(
-      waveDir &&
-      fs.existsSync(waveDir) &&
-      (explicitDiskWaveDirRequested || dbWaveManifests.length === 0)
-    );
-    if (shouldReadDiskWaves) {
-      try {
-        const waveEntries = fs.readdirSync(waveDir, { withFileTypes: true })
-          .filter(ent => ent.isFile() && /^wave-\d+\.json$/i.test(ent.name))
-          .sort((a, b) => {
-            const na = parseInt((a.name.match(/\d+/) || ['0'])[0], 10);
-            const nb = parseInt((b.name.match(/\d+/) || ['0'])[0], 10);
-            return na - nb;
-          });
-        for (const ent of waveEntries) {
-          const wfPath = path.join(waveDir, ent.name);
-          try {
-            const parsedW = JSON.parse(fs.readFileSync(wfPath, 'utf8'));
-            if (!parsedW || typeof parsedW !== 'object' || Array.isArray(parsedW)) {
-              if (!manifestError) manifestError = `MANIFEST_PARSE_ERROR(${ent.name}: not a JSON object)`;
-              continue;
-            }
-            const fnWave = parseInt((ent.name.match(/\d+/) || ['0'])[0], 10);
-            const wNum = (Number.isFinite(Number(parsedW.wave_num)) && Number(parsedW.wave_num) > 0)
-              ? Number(parsedW.wave_num)
-              : fnWave;
-            if (wNum > 0) {
-              waveEntryByNum.set(wNum, {
-                manifest: parsedW,
-                tsMs: parseWaveTimestampMs(parsedW, wfPath)
-              });
-              waveNumsSeen.add(wNum);
-            } else {
-              waveManifests.push(parsedW);
-            }
-          } catch (wErr) {
-            if (!manifestError) {
-              manifestError = `MANIFEST_PARSE_ERROR(${ent.name}: ${String((wErr && wErr.message) || wErr).slice(0, 80)})`;
-            }
-          }
-        }
-      } catch (dirErr) {
-        if (!manifestError) {
-          manifestError = `MANIFEST_PARSE_ERROR(wave_manifests_dir: ${String((dirErr && dirErr.message) || dirErr).slice(0, 80)})`;
-        }
-      }
-    }
-    for (const dbWm of dbWaveManifests) {
-      const wNum = (Number.isFinite(Number(dbWm.wave_num)) && Number(dbWm.wave_num) > 0)
-        ? Number(dbWm.wave_num)
-        : 0;
-      if (wNum > 0 && waveEntryByNum.has(wNum)) {
-        if (explicitDiskWaveDirRequested) continue;
-        waveEntryByNum.set(wNum, { manifest: dbWm, tsMs: parseWaveTimestampMs(dbWm, null) });
-        continue;
-      }
-      if (wNum > 0) {
-        waveEntryByNum.set(wNum, { manifest: dbWm, tsMs: parseWaveTimestampMs(dbWm, null) });
-        waveNumsSeen.add(wNum);
-      } else {
-        waveManifests.push(dbWm);
-      }
-    }
-    for (const entry of waveEntryByNum.values()) {
-      waveManifests.push(entry.manifest);
-    }
-    waveManifests.sort((a, b) => (Number(a && a.wave_num) || 0) - (Number(b && b.wave_num) || 0));
-  }
-  if (allWaves && manifest && Number.isFinite(Number(manifest.wave_num)) && Number(manifest.wave_num) > 0) {
-    waveNumsSeen.add(Number(manifest.wave_num));
-  }
-  const wavesAudited = allWaves ? Math.max(waveManifests.length, waveNumsSeen.size) : 0;
-
-  const vcs = findVcsRoot(wsRoot);
-  const vcsRoot = (vcs && vcs.vcsRoot) || wsRoot;
-  const execOpts = { cwd: vcsRoot, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 8 * 1024 * 1024, timeout: 15000, windowsHide: true };
-
-  // 1. Collect sprint diff targets & raw unversioned VCS candidates
-  const targetNormMap = new Map();
-  const addResolvedTarget = (fullPath) => {
-    if (!fullPath) return;
-    const resolved = path.resolve(fullPath);
-    const key = resolved.toLowerCase();
-    if (!targetNormMap.has(key)) targetNormMap.set(key, resolved);
-  };
-  const addTargetPaths = (rawList) => {
-    for (const item of (Array.isArray(rawList) ? rawList : [])) {
-      for (const part of String(item || '').split(',')) {
-        const cleaned = part.trim().replace(/^['"`]+|['"`]+$/g, '').trim();
-        if (!cleaned) continue;
-        addResolvedTarget(path.isAbsolute(cleaned) ? cleaned : path.resolve(wsRoot, cleaned));
-      }
-    }
-  };
-  addTargetPaths(args && args.files);
-  addTargetPaths(manifest && manifest.mutated_files);
-  for (const wm of waveManifests) {
-    addTargetPaths(wm && wm.mutated_files);
-  }
-  const hasWaveMutatedFiles = waveManifests.some(wm => wm && Array.isArray(wm.mutated_files) && wm.mutated_files.length > 0);
-  const hasScopedTargets = Boolean(
-    (Array.isArray(args && args.files) && args.files.length > 0) ||
-    (manifest && Array.isArray(manifest.mutated_files) && manifest.mutated_files.length > 0) ||
-    hasWaveMutatedFiles
-  );
-  const allowDirtyScopeAbsorption = !hasScopedTargets && !laneCtx.isNamedLane;
-  if (laneCtx.isNamedLane && !manifest && waveManifests.length === 0 && !hasScopedTargets) {
-    manifestError = manifestError || ('MANIFEST_NOT_FOUND(lane=' + laneCtx.laneId + ')');
-  }
-
-  const rawUnversionedEntries = [];
-  const svnModifiedNormSet = new Set();
-  const vcsModifiedNormSet = new Set();
-  const vcsUntrackedNormSet = new Set();
-  const vcsAddedNormSet = new Set();
-  const vcsTrackedDirtyMap = new Map();
-  let vcsError = null;
-  if (vcs && vcs.vcsType === 'svn') {
-    try {
-      const stOut = execFileSync('svn', ['status'], execOpts).toString('utf8');
-      for (const ln of stOut.split(/\r?\n/)) {
-        if (!ln || !ln.trim()) continue;
-        if (ln.startsWith('---') || ln.startsWith('>') || /^Summary of conflicts:/i.test(ln) || ln.length < 9) continue;
-        const code = ln[0];
-        const rel = ln.slice(8).trim().replace(/\\/g, '/');
-        if (!rel) continue;
-        const absNorm = path.resolve(vcsRoot, rel).toLowerCase();
-        if (code === '?') {
-          rawUnversionedEntries.push(rel);
-          vcsUntrackedNormSet.add(absNorm);
-          continue;
-        }
-        if (code === 'A') {
-          vcsAddedNormSet.add(absNorm);
-        }
-        if (code === 'M') {
-          svnModifiedNormSet.add(absNorm);
-          vcsModifiedNormSet.add(absNorm);
-        }
-        if (code === 'M' || code === 'A' || code === 'R' || code === 'D') {
-          const full = path.resolve(vcsRoot, rel);
-          const isDir = code !== 'D' && fs.existsSync(full) && fs.statSync(full).isDirectory();
-          if (!isDir) {
-            vcsTrackedDirtyMap.set(absNorm, { full, rel });
-          }
-          if ((code === 'M' || code === 'A') && allowDirtyScopeAbsorption) {
-            if (fs.existsSync(full) && fs.statSync(full).isFile()) addResolvedTarget(full);
-          }
-        }
-      }
-    } catch (vErr) {
-      vcsError = `VCS_ERROR(svn status failed: ${String((vErr && vErr.message) || vErr).slice(0, 80)})`;
-    }
-  } else if (vcs && vcs.vcsType === 'git') {
-    try {
-      const stOut = execFileSync('git', ['status', '--porcelain', '-uall'], execOpts).toString('utf8');
-      for (const ln of stOut.split(/\r?\n/)) {
-        if (!ln || ln.length < 4) continue;
-        const xy = ln.slice(0, 2);
-        const rel = ln.slice(3).trim().replace(/^.*->\s*/, '').replace(/^"|"$/g, '').replace(/\\/g, '/');
-        if (!rel) continue;
-        const absNorm = path.resolve(vcsRoot, rel).toLowerCase();
-        if (xy === '??') {
-          rawUnversionedEntries.push(rel);
-          vcsUntrackedNormSet.add(absNorm);
-          continue;
-        }
-        if (xy.includes('A')) {
-          vcsAddedNormSet.add(absNorm);
-        }
-        if (xy.includes('M') || xy.includes('R')) {
-          vcsModifiedNormSet.add(absNorm);
-        }
-        if (/[MARD]/.test(xy)) {
-          const full = path.resolve(vcsRoot, rel);
-          const isDir = !xy.includes('D') && fs.existsSync(full) && fs.statSync(full).isDirectory();
-          if (!isDir) {
-            vcsTrackedDirtyMap.set(absNorm, { full, rel });
-          }
-        }
-        if (/[MA]/.test(xy) && allowDirtyScopeAbsorption) {
-          const full = path.resolve(vcsRoot, rel);
-          if (fs.existsSync(full) && fs.statSync(full).isFile()) addResolvedTarget(full);
-        }
-      }
-    } catch (vErr) {
-      vcsError = `VCS_ERROR(git status failed: ${String((vErr && vErr.message) || vErr).slice(0, 80)})`;
-    }
-  }
-  const sprintFiles = Array.from(targetNormMap.values());
-
-  // 2. PLAN_PARITY (v4.1 + v4.2 pipe OPs, DELETE checks, ZERO_DECLARED_OPS, Gate 18 SKIP_MANIFEST_PARITY compatibility)
-  const findings = [];
-  let planParity = 'OK';
-  const declaredWriteEditSet = new Set();
-  const declaredDeleteSet = new Set();
-  const manifestAllVerified = Boolean(
-    manifest &&
-    !manifestError &&
-    Array.isArray(manifest.steps) &&
-    manifest.steps.length > 0 &&
-    (manifest.total_steps === 0 || manifest.steps.length >= manifest.total_steps) &&
-    (manifest.failures || 0) === 0 &&
-    (manifest.rollbacks || 0) === 0 &&
-    manifest.steps.every(s => s && (s.receipt_sig || s.auto_verify === true))
-  );
-  const applyDeclaredPlanParity = (declaredOpVerbs, totalDeclaredCmds, parityOpts = {}) => {
-    const hasExplicitFiles = Array.isArray(args && args.files) && args.files.length > 0;
-    const missingDeclared = [];
-    const undeletedDeclared = [];
-    for (const [rel, verb] of declaredOpVerbs.entries()) {
-      const fFull = path.isAbsolute(rel) ? path.resolve(rel) : path.resolve(wsRoot, rel);
-      if (verb === 'DELETE') {
-        declaredDeleteSet.add(fFull.toLowerCase());
-        if (fs.existsSync(fFull)) undeletedDeclared.push(rel);
-      } else {
-        declaredWriteEditSet.add(fFull.toLowerCase());
-        if (!fs.existsSync(fFull)) {
-          missingDeclared.push(rel);
-        } else if (!hasExplicitFiles) {
-          try {
-            if (fs.statSync(fFull).isFile()) {
-              const normKey = fFull.toLowerCase();
-              if (!targetNormMap.has(normKey)) {
-                targetNormMap.set(normKey, fFull);
-                sprintFiles.push(fFull);
-              }
-            }
-          } catch (_) {}
-        }
-      }
-    }
-    if (declaredOpVerbs.size === 0 && totalDeclaredCmds === 0) {
-      planParity = 'ZERO_DECLARED_OPS';
-      findings.push('PLAN_PARITY: plan declares zero [OP] or [CMD] directives');
-    } else if (missingDeclared.length > 0 && undeletedDeclared.length > 0) {
-      planParity = `MISSING(${missingDeclared.length})+UNDELETED(${undeletedDeclared.length})`;
-      findings.push(`PLAN_PARITY: missing declared target(s): ${missingDeclared.join(', ')}`);
-      findings.push(`PLAN_PARITY: undeleted DELETE target(s): ${undeletedDeclared.join(', ')}`);
-    } else if (missingDeclared.length > 0) {
-      planParity = `MISSING(${missingDeclared.length})`;
-      findings.push(`PLAN_PARITY: missing declared target(s): ${missingDeclared.join(', ')}`);
-    } else if (undeletedDeclared.length > 0) {
-      planParity = `UNDELETED(${undeletedDeclared.length})`;
-      findings.push(`PLAN_PARITY: undeleted DELETE target(s): ${undeletedDeclared.join(', ')}`);
-    } else if (manifestAllVerified && !parityOpts.postVacuumFallback) {
-      planParity = 'SKIP_MANIFEST_PARITY';
-    }
-  };
-  const explicitPlanPath = args && args.plan_path ? String(args.plan_path).trim() : '';
-  const rawPlanPath = explicitPlanPath || (manifest && manifest.plan_path) || '';
-  const sqlitePlanMatch = /^sqlite:\/\/plans\.db(?:\/([^/?#]+))?(?:\?.*)?$/i.exec(rawPlanPath);
-  const sqlitePlanHash = (sqlitePlanMatch && sqlitePlanMatch[1]) ? String(sqlitePlanMatch[1]).trim() : '';
-  const isOtherSqlitePlanUri = Boolean(!sqlitePlanMatch && /^sqlite:\/\//i.test(rawPlanPath));
-  if (manifestError) {
-    planParity = manifestError.startsWith('MANIFEST_NOT_FOUND') ? 'MANIFEST_NOT_FOUND' : 'MANIFEST_PARSE_ERROR';
-    findings.push(manifestError);
-  } else if (isOtherSqlitePlanUri) {
-    planParity = 'PLAN_NOT_FOUND';
-    findings.push(`PLAN_NOT_FOUND(${rawPlanPath})`);
-  } else if (sqlitePlanMatch || !rawPlanPath) {
-    const requestedWaveNum = (args && Number.isFinite(Number(args.wave_num)) && Number(args.wave_num) > 0)
-      ? Math.trunc(Number(args.wave_num))
-      : ((manifest && Number.isFinite(Number(manifest.wave_num)) && Number(manifest.wave_num) > 0)
-        ? Math.trunc(Number(manifest.wave_num))
-        : null);
-    const manifestPlanNonce = (manifest && manifest.plan_nonce) ? String(manifest.plan_nonce).trim() : '';
-    const sqlitePlan = readPlannedOpsFromPlansDb(wsRoot, {
-      dbPath: args && args.plans_db_path,
-      ...(sqlitePlanHash ? { workspaceHash: sqlitePlanHash } : (explicitSprintHash ? { workspaceHash: explicitSprintHash } : {})),
-      ...(laneCtx.laneId !== 'default' ? { laneId: laneCtx.laneId } : {}),
-      ...(requestedWaveNum ? { waveNum: requestedWaveNum } : {}),
-      ...(manifestPlanNonce ? { planNonce: manifestPlanNonce } : {})
-    });
-    if (sqlitePlan && (sqlitePlanMatch || sqlitePlan.ops.length > 0 || sqlitePlan.cmd_count > 0 || sqlitePlan.step_count > 0)) {
-      const declaredOpVerbs = new Map();
-      for (const op of (Array.isArray(sqlitePlan.ops) ? sqlitePlan.ops : [])) {
-        const rawVerb = String((op && op.verb) || 'EDIT').toUpperCase();
-        const verb = rawVerb === 'CREATE' ? 'WRITE' : rawVerb;
-        const rel = String((op && op.target_file) || '').trim().replace(/^['"`]+|['"`]+$/g, '').trim().replace(/\\/g, '/');
-        if (!rel) continue;
-        declaredOpVerbs.set(rel, verb);
-      }
-      const isPostVacuumFallback = Boolean(
-        sqlitePlan.source === 'wave_manifests_fallback' ||
-        sqlitePlan.source === 'plan_archives_fallback' ||
-        sqlitePlan.source === 'sprint_manifests_fallback'
-      );
-      applyDeclaredPlanParity(declaredOpVerbs, Number(sqlitePlan.cmd_count) || 0, {
-        postVacuumFallback: isPostVacuumFallback
-      });
-    } else if (explicitPlanPath) {
-      planParity = 'PLAN_NOT_FOUND';
-      findings.push(`PLAN_NOT_FOUND(${rawPlanPath})`);
-    } else if (manifestAllVerified) {
-      planParity = 'SKIP_MANIFEST_PARITY';
-    }
-  } else {
-    const pFull = path.isAbsolute(rawPlanPath) ? path.resolve(rawPlanPath) : path.resolve(wsRoot, rawPlanPath);
-    if (fs.existsSync(pFull)) {
-      const pTxt = fs.readFileSync(pFull, 'utf8');
-      const replaceBlockRx = new RegExp('<<<' + 'REPLACE\\r?\\n(?:[\\s\\S]*?\\r?\\n)?REPLACE' + '>>>', 'g');
-      const pHeaderTxt = pTxt.replace(replaceBlockRx, '');
-      const declaredOpVerbs = new Map();
-      const recordDeclaredOp = (verbRaw, rawPathChunk) => {
-        const rawVerb = String(verbRaw || '').toUpperCase();
-        const verb = rawVerb === 'CREATE' ? 'WRITE' : rawVerb;
-        for (const part of String(rawPathChunk || '').split(',')) {
-          const rel = part.trim().replace(/^['"`]+|['"`]+$/g, '').trim().replace(/\\/g, '/');
-          if (!rel) continue;
-          declaredOpVerbs.set(rel, verb);
-        }
-      };
-      for (const m of pHeaderTxt.matchAll(/\[OP_[0-9.]+\s*:\s*(EDIT|WRITE|CREATE|DELETE)\s+`?([^\s\]#|`]+)`?/gi)) {
-        recordDeclaredOp(m[1], m[2]);
-      }
-      for (const m of pHeaderTxt.matchAll(/\[OP_[0-9.]+\|(EDIT|WRITE|CREATE|DELETE)\|([^|\]]+)/gi)) {
-        recordDeclaredOp(m[1], m[2]);
-      }
-      const totalDeclaredCmds = (pHeaderTxt.match(/^\s*\[CMD_\d+(?:\.\d+)?\s*[:|]/gim) || []).length;
-      applyDeclaredPlanParity(declaredOpVerbs, totalDeclaredCmds);
-    } else if (explicitPlanPath) {
-      planParity = 'PLAN_NOT_FOUND';
-      findings.push(`PLAN_NOT_FOUND(${path.basename(pFull)})`);
-    } else if (manifestAllVerified) {
-      planParity = 'SKIP_MANIFEST_PARITY';
-    }
-  }
-
-  // 2b. Classify unversioned root + nested stray files (excluding scratch/, ignored dirs, and declared sprint targets)
-  const IGNORED_UNVERSIONED_DIRS = new Set(['scratch', 'node_modules', '__pycache__', '.venv', 'venv', '.git', '.svn', 'dist', 'build']);
-  const BACKUP_EXT_RX = /(?:\.(?:bak|orig|tmp|swp|swo|rej|old|backup|dmp)|~)$/i;
-  const sprintTargetNormSet = new Set(sprintFiles.map(f => path.resolve(f).toLowerCase()));
-  for (const dNorm of declaredWriteEditSet) sprintTargetNormSet.add(dNorm);
-  const auditedScopeNormSet = new Set(sprintTargetNormSet);
-  for (const dNorm of declaredDeleteSet) auditedScopeNormSet.add(dNorm);
-  for (const tNorm of targetNormMap.keys()) auditedScopeNormSet.add(tNorm);
-  if (allWaves) {
-    const archivedFiles = listArchivedFilesFromPlansDb(wsRoot, {
-      dbPath: args && args.plans_db_path,
-      ...(explicitWaveHash ? { workspaceHash: explicitWaveHash } : (explicitSprintHash ? { workspaceHash: explicitSprintHash } : {})),
-      ...(laneCtx.laneId !== 'default' ? { laneId: laneCtx.laneId } : {})
-    });
-    for (const relOrAbs of archivedFiles) {
-      const resolvedArc = path.isAbsolute(relOrAbs) ? path.resolve(relOrAbs) : path.resolve(wsRoot, relOrAbs);
-      auditedScopeNormSet.add(resolvedArc.toLowerCase());
-    }
-  }
-  const siblingLaneLeasedMap = listSiblingLaneLeasedFilesFromPlansDb(wsRoot, {
-    dbPath: args && args.plans_db_path,
-    laneId: laneCtx.laneId,
-    workspaceHash: laneCtx.partitionKey
-  });
-  const hasActiveLaneScope = Boolean(
-    (requestedLane && normalizeLaneIdForXplan(requestedLane) !== 'default') ||
-    (manifestLaneId && normalizeLaneIdForXplan(manifestLaneId) !== 'default') ||
-    (explicitSprintHash && explicitSprintHash.includes('--')) ||
-    (explicitWaveHash && explicitWaveHash.includes('--')) ||
-    (sqlitePlanHash && sqlitePlanHash.includes('--')) ||
-    siblingLaneLeasedMap.size > 0
-  );
-  const siblingLaneLeasedFiles = [];
-  const siblingLaneLeasedEntries = [];
-  const siblingLaneLeasedSeen = new Set();
-  const recordSiblingLaneFile = (absNorm, relFromWs) => {
-    if (!siblingLaneLeasedMap.has(absNorm)) return false;
-    if (!siblingLaneLeasedSeen.has(absNorm)) {
-      siblingLaneLeasedSeen.add(absNorm);
-      siblingLaneLeasedFiles.push(relFromWs);
-      siblingLaneLeasedEntries.push({
-        path: relFromWs,
-        lane_id: siblingLaneLeasedMap.get(absNorm)
-      });
-    }
-    return true;
-  };
-  const wsRootNorm = path.resolve(wsRoot).toLowerCase();
-  const vcsRootNorm = path.resolve(vcsRoot).toLowerCase();
-  const sprintTouchedDirs = new Set();
-  for (const f of sprintFiles) {
-    const dirNorm = path.dirname(path.resolve(f)).toLowerCase();
-    if (dirNorm !== wsRootNorm && dirNorm !== vcsRootNorm) sprintTouchedDirs.add(dirNorm);
-  }
-  const hasIgnoredDirSegment = (relSlash, isDir = false) => {
-    const segs = relSlash.split('/').filter(Boolean);
-    const checkSegs = isDir ? segs : segs.slice(0, -1);
-    return checkSegs.some(seg => IGNORED_UNVERSIONED_DIRS.has(seg.toLowerCase()));
-  };
-  const uncoveredDirtyFiles = [];
-  for (const [absNorm, info] of vcsTrackedDirtyMap.entries()) {
-    if (auditedScopeNormSet.has(absNorm)) continue;
-    const relFromWs = path.relative(wsRoot, info.full).replace(/\\/g, '/');
-    if (!relFromWs || relFromWs.startsWith('..')) continue;
-    if (hasIgnoredDirSegment(relFromWs, false)) continue;
-    if (recordSiblingLaneFile(absNorm, relFromWs)) continue;
-    uncoveredDirtyFiles.push(relFromWs);
-  }
-  const collectNestedFiles = (dirPath, depth = 0, out = []) => {
-    if (depth > 3 || out.length >= 50) return out;
-    let entries = [];
-    try { entries = fs.readdirSync(dirPath, { withFileTypes: true }); } catch (_) { return out; }
-    for (const ent of entries) {
-      if (out.length >= 50) break;
-      if (ent.isDirectory()) {
-        if (IGNORED_UNVERSIONED_DIRS.has(ent.name.toLowerCase())) continue;
-        collectNestedFiles(path.join(dirPath, ent.name), depth + 1, out);
-      } else if (ent.isFile()) {
-        out.push(path.join(dirPath, ent.name));
-      }
-    }
-    return out;
-  };
-  const unversionedRoot = [];
-  const unversionedNested = [];
-  const seenUnv = new Set();
-  const considerUnversionedFile = (fullFile) => {
-    const absNorm = path.resolve(fullFile).toLowerCase();
-    if (seenUnv.has(absNorm) || sprintTargetNormSet.has(absNorm)) return;
-    const relFromWs = path.relative(wsRoot, fullFile).replace(/\\/g, '/');
-    if (!relFromWs || relFromWs.startsWith('..')) return;
-    if (hasIgnoredDirSegment(relFromWs, false)) return;
-    if (recordSiblingLaneFile(absNorm, relFromWs)) {
-      seenUnv.add(absNorm);
-      return;
-    }
-    seenUnv.add(absNorm);
-    if (!relFromWs.includes('/')) {
-      unversionedRoot.push(relFromWs);
-      return;
-    }
-    const parentNorm = path.dirname(path.resolve(fullFile)).toLowerCase();
-    if (sprintTouchedDirs.has(parentNorm) || BACKUP_EXT_RX.test(path.basename(fullFile))) {
-      unversionedNested.push(relFromWs);
-    }
-  };
-  for (const rel of rawUnversionedEntries) {
-    const full = path.resolve(vcsRoot, rel);
-    if (!fs.existsSync(full)) continue;
-    let st = null;
-    try { st = fs.statSync(full); } catch (_) { continue; }
-    if (st.isFile()) {
-      considerUnversionedFile(full);
-    } else if (st.isDirectory()) {
-      const relFromWs = path.relative(wsRoot, full).replace(/\\/g, '/');
-      if (!relFromWs || relFromWs.startsWith('..') || hasIgnoredDirSegment(relFromWs, true)) continue;
-      for (const nestedFile of collectNestedFiles(full)) {
-        considerUnversionedFile(nestedFile);
-      }
-    }
-  }
-  const hasVcs = Boolean(vcs && (vcs.vcsType === 'svn' || vcs.vcsType === 'git'));
-  const SHELL_REDIR_DEBRIS_RX = /^(?:[0-9]+|nul|null|undefined|true|false|stdout|stderr|out|err|con|prn|aux|&\d*)$|['"`<>|;]/i;
-  if (!hasVcs && fs.existsSync(wsRoot)) {
-    try {
-      for (const ent of fs.readdirSync(wsRoot, { withFileTypes: true })) {
-        if (!ent.isFile()) continue;
-        const full = path.join(wsRoot, ent.name);
-        const absNorm = path.resolve(full).toLowerCase();
-        if (seenUnv.has(absNorm) || sprintTargetNormSet.has(absNorm)) continue;
-        let st = null;
-        try { st = fs.statSync(full); } catch (_) { continue; }
-        if (st.size === 0 || (!/\.jsonl?$/i.test(ent.name) && SHELL_REDIR_DEBRIS_RX.test(ent.name))) {
-          seenUnv.add(absNorm);
-          unversionedRoot.push(ent.name);
-        }
-      }
-    } catch (_) {}
-  }
-
-  // 3. DIFF_LINT, HYGIENE & FRESHNESS across sprintFiles
-  const diffLintFails = [];
-  const hygieneFails = [];
-  const freshnessFails = [];
-  const pyLintTargets = [];
-  const jqRx = new RegExp('(?:^|[^\\w$])(?:\\$|j' + 'Query)\\s*\\(|\\$\\.[a-zA-Z]+');
-  const secretChecks = [
-    { rx: /ghp_[a-zA-Z0-9]{36}/, label: 'GH_TOKEN' },
-    { rx: /AKIA[0-9A-Z]{16}/, label: 'AWS_KEY' },
-    { rx: new RegExp('-----BEGIN ' + 'PRIVATE KEY-----'), label: 'PRIV_KEY' }
-  ];
-  const secretScanExtRx = /\.(?:js|mjs|cjs|ts|tsx|jsx|py|json|yml|yaml|env|ini|cfg|conf|config|xml|cs|ps1|sh|sql|md|txt)$/i;
-  const singleBomExtRx = /\.(?:js|mjs|cjs|py|json|ts|md)$/i;
-  const bomRequiredExtRx = /\.(?:js|css|cs|aspx|ashx|sql)$/i;
-  const textCrlfExtRx = /\.(?:js|mjs|cjs|ts|tsx|jsx|css|cs|aspx|ashx|ascx|master|sql|py|json|xml|config|yml|yaml|md|txt)$/i;
-  const textNonAsciiExtRx = /\.(?:js|mjs|cjs|ts|tsx|jsx|cs|sql|py|json|md|yml|yaml|ps1|sh|css|txt)$/i;
-  const encodingPolicy = detectWorkspaceEncodingPolicy(wsRoot);
-  const filePolicyCache = new Map();
-  const batchedSvnDiffs = (vcs && vcs.vcsType === 'svn' && sprintFiles.length > 0)
-    ? collectBatchedSvnAddedLines(vcsRoot)
-    : null;
-
-  for (const file of sprintFiles) {
-    if (!fs.existsSync(file) || !fs.statSync(file).isFile()) continue;
-    const rel = path.relative(wsRoot, file).replace(/\\/g, '/') || path.basename(file);
-    const ext = path.extname(file).toLowerCase();
-    const baseName = path.basename(file);
-    const rawBuf = fs.readFileSync(file);
-    const code = rawBuf.toString('utf8');
-    const needsDiffInfo = ext === '.js' || ext === '.mjs' || ext === '.cjs' || ext === '.py' || secretScanExtRx.test(ext) || textNonAsciiExtRx.test(ext) || /^\.env/i.test(baseName);
-    let dInfo = { isTrackedModified: false, addedText: '', addedLineNumbers: [] };
-    if (needsDiffInfo) {
-      const absPath = path.resolve(file);
-      const absKey = absPath.toLowerCase();
-      const relFromVcs = vcs ? path.relative(vcsRoot, absPath) : '';
-      const insideVcs = Boolean(vcs && relFromVcs && !relFromVcs.startsWith('..') && !path.isAbsolute(relFromVcs));
-      let underUntracked = vcsUntrackedNormSet.has(absKey);
-      if (!underUntracked && vcsUntrackedNormSet.size > 0) {
-        for (const unv of vcsUntrackedNormSet) {
-          if (absKey.startsWith(unv + path.sep) || absKey.startsWith(unv + '/')) {
-            underUntracked = true;
-            break;
-          }
-        }
-      }
-      const isCleanTrackedInVcs = Boolean(
-        hasVcs && !vcsError && insideVcs &&
-        !vcsModifiedNormSet.has(absKey) &&
-        !vcsAddedNormSet.has(absKey) &&
-        !underUntracked
-      );
-      if (isCleanTrackedInVcs) {
-        dInfo = { isTrackedModified: true, isTrackedClean: true, addedText: '', addedLineNumbers: [] };
-      } else if (vcs && vcs.vcsType === 'svn' && batchedSvnDiffs instanceof Map) {
-        if (batchedSvnDiffs.has(absKey) && !vcsAddedNormSet.has(absKey)) {
-          dInfo = batchedSvnDiffs.get(absKey);
-        } else if (!insideVcs || svnModifiedNormSet.has(absKey)) {
-          dInfo = extractAddedDiffLinesForFile(file);
-        }
-      } else {
-        dInfo = extractAddedDiffLinesForFile(file);
-      }
-    }
-    const scanText = dInfo.isTrackedModified ? dInfo.addedText : code;
-
-    if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
-      const synErr = checkJsSyntax(code, file);
-      if (synErr) {
-        diffLintFails.push(`${rel}:syntax(${synErr.message.slice(0, 60)})`);
-      }
-      const maskedFull = maskJsNonCodeLiterals(code);
-      let jqScanText = maskedFull;
-      if (dInfo.isTrackedModified && Array.isArray(dInfo.addedLineNumbers)) {
-        const maskedLines = maskedFull.split(/\r?\n/);
-        jqScanText = dInfo.addedLineNumbers.map(n => maskedLines[n - 1] || '').join('\n');
-      }
-      const isGuard = (baseName === 'server.js' || baseName === 'verify.js' || baseName === 'install.js') && /(?:workbench|session|planning|governance)-guard/i.test(file);
-      if (!isGuard && jqRx.test(jqScanText.replace(/\$\(\$_\.[a-zA-Z0-9_]+\)/g, ''))) {
-        diffLintFails.push(`${rel}:jQuery`);
-      }
-      const addedLineSet = (dInfo.isTrackedModified && Array.isArray(dInfo.addedLineNumbers))
-        ? new Set(dInfo.addedLineNumbers)
-        : null;
-      const emptyCatchRx = /(?:^|[^\w$.])catch\s*(?:\([^)]+\))?\s*\{\s*\}/g;
-      let hasEmptyCatch = false;
-      let scanPos = 0;
-      let scanLine = 1;
-      let ecMatch;
-      while ((ecMatch = emptyCatchRx.exec(maskedFull)) !== null) {
-        if (!addedLineSet) {
-          hasEmptyCatch = true;
-          break;
-        }
-        const matchLead = ecMatch[0].startsWith('catch') ? 0 : 1;
-        const matchOffset = ecMatch.index + matchLead;
-        for (let k = scanPos; k < matchOffset; k++) {
-          if (maskedFull.charCodeAt(k) === 10) scanLine++;
-        }
-        scanPos = matchOffset;
-        let endLine = scanLine;
-        const matchEnd = ecMatch.index + ecMatch[0].length;
-        for (let k = matchOffset; k < matchEnd; k++) {
-          if (maskedFull.charCodeAt(k) === 10) endLine++;
-        }
-        for (let ln = scanLine; ln <= endLine; ln++) {
-          if (addedLineSet.has(ln)) {
-            hasEmptyCatch = true;
-            break;
-          }
-        }
-        if (hasEmptyCatch) break;
-      }
-      if (hasEmptyCatch) {
-        diffLintFails.push(`${rel}:empty_catch`);
-      }
-    } else if (ext === '.json') {
-      try {
-        JSON.parse(code.replace(/^\uFEFF/, ''));
-      } catch (jErr) {
-        diffLintFails.push(`${rel}:json_syntax(${String((jErr && jErr.message) || jErr).slice(0, 60)})`);
-      }
-    } else if (ext === '.py') {
-      pyLintTargets.push({
-        file,
-        rel,
-        is_tracked_modified: Boolean(dInfo.isTrackedModified),
-        added_line_numbers: dInfo.isTrackedModified && Array.isArray(dInfo.addedLineNumbers)
-          ? dInfo.addedLineNumbers
-          : []
-      });
-    }
-
-    if (secretScanExtRx.test(ext) || /^\.env/i.test(baseName)) {
-      for (const sc of secretChecks) {
-        if (sc.label === 'PRIV_KEY' && (baseName.startsWith('test_') || baseName === 'verify.js' || baseName === 'server.js')) continue;
-        if (sc.rx.test(scanText)) diffLintFails.push(`${rel}:${sc.label}`);
-      }
-    }
-
-    if (checkHygiene) {
-      const fileEncodingPolicy = resolveEncodingPolicyForFile(file, wsRoot, encodingPolicy, filePolicyCache);
-      const hasDoubleBom = rawBuf.length >= 6 && rawBuf[0] === 0xEF && rawBuf[1] === 0xBB && rawBuf[2] === 0xBF && rawBuf[3] === 0xEF && rawBuf[4] === 0xBB && rawBuf[5] === 0xBF;
-      const hasSingleBom = !hasDoubleBom && rawBuf.length >= 3 && rawBuf[0] === 0xEF && rawBuf[1] === 0xBB && rawBuf[2] === 0xBF;
-      const isEncryptedSql = ext === '.sql' && /(?:^|[-_])encrypted\.sql$/i.test(baseName);
-      if (hasDoubleBom) {
-        hygieneFails.push(`${rel}:DOUBLE_BOM`);
-      } else if (!fileEncodingPolicy.requireUtf8Bom) {
-        if (hasSingleBom && (singleBomExtRx.test(ext) || isEncryptedSql)) hygieneFails.push(`${rel}:SINGLE_BOM`);
-      } else {
-        if (hasSingleBom && (ext === '.json' || ext === '.md' || isEncryptedSql)) hygieneFails.push(`${rel}:SINGLE_BOM`);
-        else if (!hasSingleBom && rawBuf.length > 0 && bomRequiredExtRx.test(ext) && !isEncryptedSql) hygieneFails.push(`${rel}:MISSING_BOM`);
-      }
-      if (/\.(?:js|mjs|cjs|ts|cs|sql|py|json|md)$/i.test(ext) && !isEncryptedSql && code.includes('\u2014')) {
-        hygieneFails.push(`${rel}:EMDASH`);
-      }
-      if (!fileEncodingPolicy.requireUtf8Bom && textNonAsciiExtRx.test(ext) && !isEncryptedSql) {
-        const codeLines = code.split(/\r?\n/);
-        const scanLineNums = (dInfo.isTrackedModified && Array.isArray(dInfo.addedLineNumbers))
-          ? dInfo.addedLineNumbers
-          : null;
-        const lineCount = scanLineNums ? scanLineNums.length : codeLines.length;
-        let nonAsciiFinding = '';
-        for (let idx = 0; idx < lineCount && !nonAsciiFinding; idx++) {
-          const lnNum = scanLineNums ? scanLineNums[idx] : (idx + 1);
-          if (lnNum < 1 || lnNum > codeLines.length) continue;
-          let lineStr = codeLines[lnNum - 1];
-          if (lnNum === 1) lineStr = lineStr.replace(/^\uFEFF+/, '');
-          for (let ci = 0; ci < lineStr.length;) {
-            const cp = lineStr.codePointAt(ci);
-            if (cp > 0x7F && cp !== 0x2014) {
-              const hex = cp.toString(16).toUpperCase().padStart(4, '0');
-              nonAsciiFinding = `${rel}:NON_ASCII(L${lnNum}:U+${hex})`;
-              break;
-            }
-            ci += cp > 0xFFFF ? 2 : 1;
-          }
-        }
-        if (nonAsciiFinding) {
-          hygieneFails.push(nonAsciiFinding);
-        }
-      }
-      if (fileEncodingPolicy.requireCrlf && textCrlfExtRx.test(ext) && !isEncryptedSql && /(?:^|[^\r])\n/.test(code)) {
-        hygieneFails.push(`${rel}:BARE_LF`);
-      }
-      if ((ext === '.js' || ext === '.css') && !/(?:\.min|-mini)\.(?:js|css)$/i.test(baseName)) {
-        const stem = path.basename(file, ext);
-        const dir = path.dirname(file);
-        const siblingCandidates = [`${stem}.min${ext}`, `${stem}-mini${ext}`];
-        if (stem.length > 6 && /Origin$/i.test(stem)) {
-          const originBase = stem.slice(0, -6);
-          siblingCandidates.push(`${originBase}-mini${ext}`, `${originBase}.min${ext}`);
-        }
-        const srcSt = fs.statSync(file);
-        for (const sibName of siblingCandidates) {
-          const minSibling = path.join(dir, sibName);
-          if (fs.existsSync(minSibling)) {
-            const minSt = fs.statSync(minSibling);
-            if (minSt.mtimeMs + 5 < srcSt.mtimeMs) {
-              freshnessFails.push(`${sibName}<${baseName}`);
-            }
-          }
-        }
-      }
-    }
-  }
-
-  if (pyLintTargets.length > 0) {
-    const pyBatchScript = [
-      'import ast, json, os, re, sys',
-      'items = json.loads(sys.stdin.read() or "[]")',
-      'fails = []',
-      'ident_rx = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")',
-      'for it in items:',
-      '    fpath = it["file"]',
-      '    rel = it["rel"]',
-      '    is_mod = bool(it.get("is_tracked_modified"))',
-      '    added_line_nums = set(int(x) for x in (it.get("added_line_numbers") or []) if isinstance(x, int))',
-      '    try:',
-      '        with open(fpath, "r", encoding="utf-8-sig") as fh:',
-      '            src = fh.read()',
-      '    except Exception as e:',
-      '        fails.append(f"{rel}:py_read_error({str(e)[:50]})")',
-      '        continue',
-      '    try:',
-      '        tree = ast.parse(src, filename=fpath)',
-      '    except SyntaxError as se:',
-      '        fails.append(f"{rel}:py_syntax(L{se.lineno}:{str(se.msg)[:50]})")',
-      '        continue',
-      '    if os.path.basename(fpath) == "__init__.py":',
-      '        continue',
-      '    used = set()',
-      '    for n in ast.walk(tree):',
-      '        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Load, ast.Del)):',
-      '            used.add(n.id)',
-      '        elif isinstance(n, ast.Assign):',
-      '            for t in n.targets:',
-      '                if isinstance(t, ast.Name) and t.id == "__all__" and isinstance(n.value, (ast.List, ast.Tuple, ast.Set)):',
-      '                    for elt in n.value.elts:',
-      '                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):',
-      '                            used.add(elt.value)',
-      '        elif isinstance(n, (ast.AnnAssign, ast.arg)) and n.annotation is not None:',
-      '            for sub in ast.walk(n.annotation):',
-      '                if isinstance(sub, ast.Constant) and isinstance(sub.value, str):',
-      '                    used.update(ident_rx.findall(sub.value))',
-      '        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.returns is not None:',
-      '            for sub in ast.walk(n.returns):',
-      '                if isinstance(sub, ast.Constant) and isinstance(sub.value, str):',
-      '                    used.update(ident_rx.findall(sub.value))',
-      '    src_lines = src.splitlines()',
-      '    for n in ast.walk(tree):',
-      '        if not isinstance(n, (ast.Import, ast.ImportFrom)):',
-      '            continue',
-      '        if isinstance(n, ast.ImportFrom) and n.module == "__future__":',
-      '            continue',
-      '        start_l = max(1, getattr(n, "lineno", 1))',
-      '        end_l = max(start_l, getattr(n, "end_lineno", start_l))',
-      '        span_lines = src_lines[start_l - 1:end_l]',
-      '        if any(("# noqa" in ln.lower() or "# type: ignore" in ln.lower()) for ln in span_lines):',
-      '            continue',
-      '        if is_mod and not any(ln in added_line_nums for ln in range(start_l, end_l + 1)):',
-      '            continue',
-      '        for alias in n.names:',
-      '            if alias.name == "*":',
-      '                continue',
-      '            a_start = getattr(alias, "lineno", None)',
-      '            a_end = getattr(alias, "end_lineno", None)',
-      '            if a_start is None:',
-      '                a_start, a_end = start_l, end_l',
-      '            else:',
-      '                a_end = max(a_start, a_end or a_start)',
-      '            if is_mod and not any(ln in added_line_nums for ln in range(a_start, a_end + 1)):',
-      '                continue',
-      '            bound = alias.asname or (alias.name.split(".")[0] if isinstance(n, ast.Import) else alias.name)',
-      '            if bound and bound not in used:',
-      '                fails.append(f"{rel}:py_unused_import({bound}@L{a_start})")',
-      'print(json.dumps(fails))'
-    ].join('\n');
-    try {
-      const pyExecOpts = { input: JSON.stringify(pyLintTargets), encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, timeout: 30000, windowsHide: true };
-      const pyCandidates = [
-        ['python', ['-S', '-c', pyBatchScript]],
-        ['python3', ['-S', '-c', pyBatchScript]],
-        ['py', ['-3', '-S', '-c', pyBatchScript]]
-      ];
-      let pyOut = '';
-      let lastPyErr = null;
-      for (const [pyBin, pyArgs] of pyCandidates) {
-        try {
-          pyOut = execFileSync(pyBin, pyArgs, pyExecOpts);
-          lastPyErr = null;
-          break;
-        } catch (candErr) {
-          lastPyErr = candErr;
-          if (!candErr || candErr.code !== 'ENOENT') throw candErr;
-        }
-      }
-      if (lastPyErr) throw lastPyErr;
-      const parsedPyFails = parseTrailingJsonOutput(pyOut);
-      if (Array.isArray(parsedPyFails)) {
-        for (const pf of parsedPyFails) diffLintFails.push(pf);
-      }
-    } catch (pyErr) {
-      diffLintFails.push(`py_lint_error(${String((pyErr && pyErr.message) || pyErr).slice(0, 80)})`);
-    }
-  }
-
-  // 4. TEST_DIFF anti-falsification check (fail closed on audit errors)
-  let testDiffStatus = 'OK';
-  try {
-    const mutAudit = auditTestSuiteMutations(vcsRoot);
-    if (mutAudit && Array.isArray(mutAudit.flags) && mutAudit.flags.length > 0) {
-      testDiffStatus = `TEST_DIFF_FAIL(${mutAudit.flags.join(',')})`;
-      findings.push(`TEST_DIFF: ${mutAudit.flags.join(', ')}`);
-    }
-  } catch (tdErr) {
-    testDiffStatus = 'TEST_DIFF_ERROR';
-    findings.push(`TEST_DIFF_ERROR: ${String((tdErr && tdErr.message) || tdErr).slice(0, 100)}`);
-  }
-
-  // 4b. GATE_REGRESSION check comparing current test gate counts against prior wave manifests
-  const extractGateCountFromManifest = (m) => {
-    if (!m || typeof m !== 'object') return 0;
-    let best = 0;
-    const consider = (val) => {
-      const n = Number(val);
-      if (Number.isFinite(n) && n > best) best = Math.trunc(n);
+const {
+  detectWorkspaceEncodingPolicy,
+  resolveEncodingPolicyForFile,
+  collectBatchedSvnAddedLines,
+  normalizeLaneIdForXplan,
+  resolveLanePartitionContext,
+  openPlansDbReadOnlyForAudit,
+  readSprintManifestFromPlansDb,
+  listWaveManifestsFromPlansDb,
+  listArchivedFilesFromPlansDb,
+  listSiblingLaneLeasedFilesFromPlansDb,
+  readPlannedOpsFromPlansDb,
+  runXplanAudit
+} = wgXplanAuditMod
+  ? wgXplanAuditMod.createXplanAuditEngine({
+      plansDbContract,
+      NodeDatabaseSync,
+      USER_HOME,
+      getPlansDbPathForReadOnly,
+      parseUnifiedDiffAddedLines,
+      resolveWorkspacePath,
+      findVcsRoot,
+      resolveVcsRelativePath,
+      extractAddedDiffLinesForFile,
+      checkJsSyntax,
+      maskJsNonCodeLiterals,
+      parseTrailingJsonOutput,
+      auditTestSuiteMutations
+    })
+  : {
+      detectWorkspaceEncodingPolicy: () => ({ requireUtf8Bom: false, requireCrlf: false }),
+      resolveEncodingPolicyForFile: () => ({ requireUtf8Bom: false, requireCrlf: false }),
+      collectBatchedSvnAddedLines: () => null,
+      normalizeLaneIdForXplan: () => 'default',
+      resolveLanePartitionContext: () => ({}),
+      openPlansDbReadOnlyForAudit: () => null,
+      readSprintManifestFromPlansDb: () => null,
+      listWaveManifestsFromPlansDb: () => [],
+      listArchivedFilesFromPlansDb: () => [],
+      listSiblingLaneLeasedFilesFromPlansDb: () => new Map(),
+      readPlannedOpsFromPlansDb: () => null,
+      runXplanAudit: (_args, cb) => cb({ isError: true, content: [{ type: 'text', text: 'wg_xplan_audit.js module not found' }] })
     };
-    consider(m.gate_count);
-    consider(m.gates_passed);
-    consider(m.passed_gates);
-    consider(m.total_gates);
-    consider(m.tests_passed);
-    if (m.metrics && typeof m.metrics === 'object') {
-      consider(m.metrics.gate_count);
-      consider(m.metrics.gates_passed);
-      consider(m.metrics.passed_gates);
-      consider(m.metrics.tests_passed);
-    }
-    if (Array.isArray(m.steps)) {
-      for (const st of m.steps) {
-        if (!st || typeof st !== 'object') continue;
-        consider(st.gates_passed);
-        consider(st.gate_count);
-        consider(st.passed_gates);
-        consider(st.verify_passed);
-        consider(st.pass_count);
-        const textHint = `${st.verification_proof || ''} ${st.summary || ''}`;
-        for (const mKv of textHint.matchAll(/\b(?:passed|gates_passed|pass_count|total\s+gates)\s*[=:]\s*(\d{1,5})\b/gi)) {
-          consider(mKv[1]);
-        }
-        for (const mRatio of textHint.matchAll(/\b(\d{1,5})\/\1\s*(?:gates?|tests?)?\s*pass(?:ed)?\b/gi)) {
-          consider(mRatio[1]);
-        }
-        for (const mCount of textHint.matchAll(/\b(\d{1,5})\s+(?:gates?|tests?)\s+pass(?:ed)?\b/gi)) {
-          consider(mCount[1]);
-        }
-      }
-    }
-    return best;
-  };
-  let gateRegressionStatus = 'OK';
-  const priorWaveSource = waveManifests.length > 0
-    ? waveManifests
-    : listWaveManifestsFromPlansDb(wsRoot, {
-      dbPath: args && args.plans_db_path,
-      ...(laneCtx.laneId !== 'default' ? { laneId: laneCtx.laneId } : {})
-    });
-  if (Array.isArray(priorWaveSource) && priorWaveSource.length > 0) {
-    const currentWaveNum = (manifest && Number.isFinite(Number(manifest.wave_num)) && Number(manifest.wave_num) > 0)
-      ? Math.trunc(Number(manifest.wave_num))
-      : Math.max(...priorWaveSource.map(w => Number(w && w.wave_num) || 0), 0);
-    const currentGateCount = (args && Number.isFinite(Number(args.current_gate_count)) && Number(args.current_gate_count) > 0)
-      ? Math.trunc(Number(args.current_gate_count))
-      : Math.max(
-        extractGateCountFromManifest(manifest),
-        ...priorWaveSource
-          .filter(w => Number(w && w.wave_num) === currentWaveNum)
-          .map(w => extractGateCountFromManifest(w)),
-        0
-      );
-    let priorMaxGateCount = 0;
-    for (const pw of priorWaveSource) {
-      const pwNum = Number(pw && pw.wave_num) || 0;
-      if (currentWaveNum > 0 && pwNum > 0 && pwNum >= currentWaveNum) continue;
-      const gCnt = extractGateCountFromManifest(pw);
-      if (gCnt > priorMaxGateCount) priorMaxGateCount = gCnt;
-    }
-    if (priorMaxGateCount > 0 && currentGateCount > 0 && currentGateCount < priorMaxGateCount) {
-      gateRegressionStatus = `GATE_REGRESSION(${currentGateCount}<${priorMaxGateCount})`;
-      findings.push(`GATE_REGRESSION: current gate count (${currentGateCount}) regressed below prior wave baseline (${priorMaxGateCount})`);
-    }
-  }
-
-  // 4c. Optional compact changed-file/symbol diff summary (include_summary: true)
-  const includeSummary = Boolean(args && args.include_summary === true);
-  let diffSummaryEntries = null;
-  if (includeSummary) {
-    diffSummaryEntries = [];
-    const symDefRx = /^(?:\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function|class)\s+([A-Za-z_$][A-Za-z0-9_$]*)|\s*(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>|\s*(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\s*[\(:])/;
-    for (const file of sprintFiles.slice(0, 25)) {
-      if (!fs.existsSync(file) || !fs.statSync(file).isFile()) continue;
-      const rel = path.relative(wsRoot, file).replace(/\\/g, '/') || path.basename(file);
-      let fileTxt = '';
-      try { fileTxt = fs.readFileSync(file, 'utf8'); } catch (_) { continue; }
-      const fileLines = fileTxt.split(/\r?\n/);
-      const syms = [];
-      const seenSyms = new Set();
-      for (const ln of fileLines) {
-        const m = symDefRx.exec(ln);
-        const sName = m ? (m[1] || m[2] || m[3]) : '';
-        if (sName && !seenSyms.has(sName)) {
-          seenSyms.add(sName);
-          syms.push(sName);
-          if (syms.length >= 6) break;
-        }
-      }
-      diffSummaryEntries.push({
-        file: rel,
-        lines: fileLines.length,
-        symbols: syms
-      });
-    }
-  }
-
-  const diffLintStatus = diffLintFails.length === 0 ? 'OK' : `DIFF_LINT_FAIL(${diffLintFails.length})`;
-  const hygieneStatus = hygieneFails.length === 0 ? 'OK' : `HYGIENE_FAIL(${hygieneFails.length})`;
-  const freshnessStatus = freshnessFails.length === 0 ? 'OK' : `FRESHNESS_FAIL(${freshnessFails.length})`;
-  let unversionedStatus = 'OK';
-  if (vcsError) {
-    unversionedStatus = 'VCS_ERROR';
-    findings.push(vcsError);
-  } else if (unversionedRoot.length > 0 && unversionedNested.length > 0) {
-    unversionedStatus = `UNVERSIONED(${[...unversionedRoot, ...unversionedNested].join(',')})`;
-  } else if (unversionedRoot.length > 0) {
-    unversionedStatus = `UNVERSIONED_ROOT(${unversionedRoot.join(',')})`;
-  } else if (unversionedNested.length > 0) {
-    unversionedStatus = `UNVERSIONED_NESTED(${unversionedNested.join(',')})`;
-  }
-
-  if (diffLintFails.length > 0) findings.push(`DIFF_LINT: ${diffLintFails.join('; ')}`);
-  if (hygieneFails.length > 0) findings.push(`HYGIENE: ${hygieneFails.join('; ')}`);
-  if (freshnessFails.length > 0) findings.push(`FRESHNESS: ${freshnessFails.join('; ')}`);
-  if (unversionedRoot.length > 0) findings.push(`UNVERSIONED_ROOT: ${unversionedRoot.join(', ')}`);
-  if (unversionedNested.length > 0) findings.push(`UNVERSIONED_NESTED: ${unversionedNested.join(', ')}`);
-  if (uncoveredDirtyFiles.length > 0) findings.push(`UNCOVERED_DIRTY_FILES=${uncoveredDirtyFiles.length} (${uncoveredDirtyFiles.slice(0, 10).join(', ')})`);
-  if (siblingLaneLeasedFiles.length > 0) findings.push(`SIBLING_LANE_LEASED=${siblingLaneLeasedFiles.length} (${siblingLaneLeasedEntries.slice(0, 10).map(e => `${e.path}@${e.lane_id}`).join(', ')})`);
-
-  const hasFailure = Boolean(
-    manifestError ||
-    vcsError ||
-    planParity.startsWith('MISSING') ||
-    planParity.startsWith('UNDELETED') ||
-    planParity === 'ZERO_DECLARED_OPS' ||
-    planParity === 'MANIFEST_PARSE_ERROR' ||
-    planParity === 'MANIFEST_NOT_FOUND' ||
-    planParity === 'PLAN_NOT_FOUND' ||
-    diffLintFails.length > 0 ||
-    hygieneFails.length > 0 ||
-    freshnessFails.length > 0 ||
-    testDiffStatus !== 'OK' ||
-    gateRegressionStatus !== 'OK' ||
-    unversionedRoot.length > 0 ||
-    unversionedNested.length > 0 ||
-    (hasActiveLaneScope && uncoveredDirtyFiles.length > 0)
-  );
-  const verdict = hasFailure ? 'FAIL' : (planParity === 'SKIP_MANIFEST_PARITY' ? 'SKIP_MANIFEST_PARITY' : 'PASS');
-  const elapsed = Date.now() - startTime;
-
-  if (fmt === 'json') {
-    const jsonPayload = {
-      plan_parity: planParity,
-      diff_lint: diffLintStatus,
-      hygiene: hygieneStatus,
-      freshness: freshnessStatus,
-      test_diff: testDiffStatus,
-      gate_regression: gateRegressionStatus,
-      unversioned: unversionedStatus,
-      uncovered_dirty_files: uncoveredDirtyFiles.length,
-      ...(uncoveredDirtyFiles.length > 0 ? { uncovered_dirty_paths: uncoveredDirtyFiles } : {}),
-      sibling_lane_leased_files: siblingLaneLeasedFiles.length,
-      ...(siblingLaneLeasedFiles.length > 0 ? { sibling_lane_leased_paths: siblingLaneLeasedFiles, sibling_lane_leases: siblingLaneLeasedEntries } : {}),
-      verdict,
-      waves_audited: wavesAudited,
-      files_audited: sprintFiles.length,
-      findings,
-      elapsed_ms: elapsed
-    };
-    if (includeSummary) jsonPayload.summary = diffSummaryEntries;
-    return callback({
-      isError: false,
-      content: [{
-        type: 'text',
-        text: JSON.stringify(jsonPayload, null, 2)
-      }]
-    });
-  }
-
-  const waveSegment = (allWaves || wavesAudited > 0) ? ` | WAVES=${wavesAudited}` : '';
-  const gateRegSegment = gateRegressionStatus !== 'OK' ? ` | GATE_REGRESSION=${gateRegressionStatus}` : '';
-  const uncoveredSegment = uncoveredDirtyFiles.length > 0 ? ` | UNCOVERED_DIRTY_FILES=${uncoveredDirtyFiles.length}` : '';
-  const siblingLeaseSegment = siblingLaneLeasedFiles.length > 0 ? ` | SIBLING_LANE_LEASED=${siblingLaneLeasedFiles.length}` : '';
-  let text = `[XPLAN_AUDIT | PLAN_PARITY=${planParity} | DIFF_LINT=${diffLintStatus} | HYGIENE=${hygieneStatus} | FRESHNESS=${freshnessStatus} | TEST_DIFF=${testDiffStatus}${gateRegSegment} | UNVERSIONED=${unversionedStatus}${uncoveredSegment}${siblingLeaseSegment} | VERDICT=${verdict}${waveSegment} | FILES=${sprintFiles.length} | ${elapsed}ms]`;
-  if (findings.length > 0) {
-    text += `\n[XPLAN_FINDINGS: ${findings.join(' || ')}]`;
-  }
-  if (includeSummary) {
-    const sumStr = (diffSummaryEntries && diffSummaryEntries.length > 0)
-      ? diffSummaryEntries.map(s => `${s.file}(${s.lines}L${s.symbols.length ? ':' + s.symbols.join(',') : ''})`).join(' ; ')
-      : 'NONE';
-    text += `\n[XPLAN_SUMMARY: ${sumStr}]`;
-  }
-  callback({ isError: false, content: [{ type: 'text', text }] });
-}
 
 // --- 6. JSON-RPC 2.0 PROTOCOL ENGINE ---
 function send(msg) {
   process.stdout.write(JSON.stringify(msg) + '\n');
 }
 
+function dispatchWorkbenchFacade(facadeName, toolArgs, handleResult) {
+  const args = toolArgs && typeof toolArgs === 'object' ? toolArgs : {};
+  const act = String(args.action || '').trim().toLowerCase();
+  const map = {
+    workbench_search: {
+      fast_search: 'workbench_fast_search',
+      find_files: 'workbench_find_files',
+      find_duplicates: 'workbench_find_duplicates',
+      inspect_changes: 'workbench_inspect_changes',
+      map_dependencies: 'workbench_map_dependencies'
+    },
+    workbench_symbols: {
+      extract_signatures: 'workbench_extract_signatures',
+      get_body: 'workbench_get_symbol_body',
+      replace_body: 'workbench_replace_symbol_body',
+      analyze_impact: 'workbench_analyze_impact',
+      refactor: 'workbench_refactor_symbol'
+    },
+    workbench_quality: {
+      run_tests: 'workbench_run_tests',
+      compiler_gate: 'workbench_verify_compiler_gate',
+      ast_lint: 'workbench_verify_ast_lint',
+      pre_commit_gate: 'workbench_verify_pre_commit_gate',
+      xplan_audit: 'workbench_xplan_audit',
+      audit_delegation: 'workbench_audit_delegation',
+      prompt_telemetry: 'workbench_prompt_telemetry'
+    },
+    workbench_encyclopedia: {
+      query: 'workbench_encyclopedia_query',
+      learn: 'workbench_encyclopedia_learn',
+      gaps: 'workbench_encyclopedia_gaps'
+    },
+    workbench_ops: {
+      workspace_doctor: 'workbench_workspace_doctor',
+      ensure_tool: 'workbench_ensure_tool',
+      check_tool_updates: 'workbench_check_tool_updates',
+      asset_minimiser: 'workbench_asset_minimiser',
+      archive_packer: 'workbench_archive_packer',
+      prune_conversations: 'workbench_prune_conversations',
+      restore_conversation: 'workbench_restore_conversation'
+    }
+  };
+  const targetTool = map[facadeName] && map[facadeName][act];
+  if (!targetTool) {
+    handleResult({
+      isError: true,
+      content: [{ type: 'text', text: `Unknown ${facadeName} action: ${args.action}` }]
+    });
+    return;
+  }
+  const forwardedArgs = { ...args };
+  delete forwardedArgs.action;
+  handleToolCall(targetTool, forwardedArgs, handleResult);
+}
+
 function handleToolCall(toolName, toolArgs, handleResult) {
   switch (toolName) {
+    case 'workbench_search':
+    case 'workbench_symbols':
+    case 'workbench_quality':
+    case 'workbench_encyclopedia':
+    case 'workbench_ops':
+      dispatchWorkbenchFacade(toolName, toolArgs, handleResult);
+      break;
     case 'workbench_fast_search':
       runRg(toolArgs, handleResult);
       break;
@@ -9178,10 +7344,24 @@ function handleToolCall(toolName, toolArgs, handleResult) {
 }
 
 const CONTEXT_TELEMETRY_PATH = path.join(__dirname, 'context_telemetry.js');
+const RECEIPT_HMAC_PATH = path.join(__dirname, 'receipt_hmac.js');
+const PLANS_DB_CONTRACT_PATH = path.join(__dirname, 'plans_db_contract.js');
+const WG_ENCYCLOPEDIA_PATH = path.join(__dirname, 'wg_encyclopedia.js');
+const WG_XPLAN_AUDIT_PATH = path.join(__dirname, 'wg_xplan_audit.js');
+const POLICY_PREDICATES_PATH = path.join(__dirname, 'policy_predicates.js');
+const WATCHED_ENGINE_PATHS = Object.freeze([
+  __filename,
+  CONTEXT_TELEMETRY_PATH,
+  RECEIPT_HMAC_PATH,
+  PLANS_DB_CONTRACT_PATH,
+  WG_ENCYCLOPEDIA_PATH,
+  WG_XPLAN_AUDIT_PATH,
+  POLICY_PREDICATES_PATH
+]);
 
 function getWatchedEngineMtime() {
   let maxMtime = 0;
-  for (const watchedPath of [__filename, CONTEXT_TELEMETRY_PATH]) {
+  for (const watchedPath of WATCHED_ENGINE_PATHS) {
     try {
       const mtime = fs.statSync(watchedPath).mtimeMs;
       if (mtime > maxMtime) maxMtime = mtime;
@@ -9199,11 +7379,13 @@ function getActiveEngine() {
   try {
     const currentMtime = getWatchedEngineMtime();
     if (currentMtime > activeModuleMtime) {
-      try {
-        const resolvedTelemetry = require.resolve(CONTEXT_TELEMETRY_PATH);
-        delete require.cache[resolvedTelemetry];
-      } catch (err) {
-        void err;
+      for (const depPath of [CONTEXT_TELEMETRY_PATH, RECEIPT_HMAC_PATH, PLANS_DB_CONTRACT_PATH, WG_ENCYCLOPEDIA_PATH, WG_XPLAN_AUDIT_PATH, POLICY_PREDICATES_PATH]) {
+        try {
+          const resolvedDep = require.resolve(depPath);
+          delete require.cache[resolvedDep];
+        } catch (err) {
+          void err;
+        }
       }
       const resolvedSelf = require.resolve(__filename);
       delete require.cache[resolvedSelf];
@@ -9226,7 +7408,7 @@ if (require.main === module) {
     console.log('Usage: node server.js [options]');
     console.log('  --version, -v            Print version and exit');
     console.log('  --help, -h               Print help and exit');
-    console.log('  --profile=<full|core>    Select tool profile (or AGY_WORKBENCH_PROFILE=full|core; default: full)');
+    console.log('  --profile=<full|core|facade> Select tool profile (or AGY_WORKBENCH_PROFILE=full|core|facade; default: full)');
     console.log('  --prune-conversations    Run headless conversation fleet pruning and exit');
     console.log('    --days=<N>             Retention age threshold in days (default: 30)');
     console.log('    --purge                Permanent direct purge (skip 7z cold archival)');
@@ -9445,6 +7627,7 @@ if (typeof module !== 'undefined') {
     parseRgLine,
     SEARCH_CACHE,
     TOOLS,
+    FACADE_TOOLS,
     LruSearchCache,
     fnv1a32,
     normalizeDiff,

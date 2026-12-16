@@ -347,7 +347,7 @@ function decodeSingleClosedDb(DatabaseSync, dbPath, mtimeMs, size) {
     return null;
   } finally {
     if (db) {
-      try { db.close(); } catch { /* ignore */ }
+      try { db.close(); } catch (err) { void err; }
     }
   }
 }
@@ -607,8 +607,8 @@ function auditConfigTokenDiet(opts = {}) {
               }
             }
           }
-        } catch {
-          // ignore malformed manifest
+        } catch (err) {
+          void err; // ignore malformed manifest
         }
       }
       if (!enabled) continue;
@@ -717,8 +717,8 @@ function auditConfigTokenDiet(opts = {}) {
           mcpByNorm.set(normName, rec);
         }
       }
-    } catch {
-      // ignore malformed mcp_config.json
+    } catch (err) {
+      void err; // ignore malformed mcp_config.json
     }
   }
 
@@ -747,7 +747,7 @@ function auditConfigTokenDiet(opts = {}) {
             ruleCandidates.push({ label: `workspace:.agents/rules/${fn}`, file: path.join(wsRulesDir, fn) });
           }
         }
-      } catch { /* ignore */ }
+      } catch (err) { void err; }
     }
   }
   for (const rc of ruleCandidates) {
@@ -758,7 +758,7 @@ function auditConfigTokenDiet(opts = {}) {
       const tok = estimateTokensFromBytes(st.size);
       rulesTokens += tok;
       rulesList.push({ label: rc.label, bytes: st.size, tokens: tok });
-    } catch { /* ignore */ }
+    } catch (err) { void err; }
   }
 
   const skillsTokens = skillsList.reduce((acc, s) => acc + s.descriptorTokens, 0);

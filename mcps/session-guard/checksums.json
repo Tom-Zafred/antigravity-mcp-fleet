@@ -3,17 +3,19 @@
   "algorithm": "sha256-lf",
   "gistId": "fd61ce85b081e43de5c3d36fb976e5c6",
   "files": {
-    "Antigravity_RFC_Session_Lifecycle_and_Context_Watchdog.md": "d37b1b5faa1c21028acb61c3fca4cdfbe34badb64d0a9668d0940c8e37285305",
+    "Antigravity_RFC_Session_Lifecycle_and_Context_Watchdog.md": "5667a841b5f19fb3dda75932ca4cf850690b2b445a8da474015ff66b12684f18",
     "LICENSE": "a86c56ae1cb16fed0db8fa14805154ceea4121f0289f8a316a5abc62fb47f51e",
     "NOTICE": "e4a443a997d410d32a9d7f326b85006832c6f2fd9e3ea7ae6cb073be1244767f",
-    "README.md": "0e0aa8c79bc87487fccfdd8bb87caf91839db22e22283ee02fb94e5e05e03a90",
+    "README.md": "08611349cb3e33b4b75a2682b952269cfac3a82fa647ae842e12ce1db34d0d07",
     "cockpit.html": "7bca3dcfd21aae4492ac83a6628cf2fbcacd0ce832b6ef9a51f787d1daeed5d7",
-    "context_telemetry.js": "c96763fdda4aa3259a6a5bc3937a3d5240db2fb5c337f1872507b7bd10310067",
-    "install.js": "9b0f0f49307095238e9beace7dd8c14722dfc90864b5233120662972a10295ba",
-    "instructions.md": "8e10e09028fe1b6c174cce9ed70513700197ebf18060669818cc2326c0dfb6e0",
+    "context_telemetry.js": "409d677538c5eb086aa9a85252bb486d615c32bb1fac513e00c3101a5c4ea78d",
+    "install.js": "c45986b583dabb5742e0c558653d641ff9b80a838ef5b436de5f9d636d0e358e",
+    "instructions.md": "82dcd623ed9775e4154ab3693ee5fb3a77b2bc7fc9e807c3fd14d560c3e0b09a",
     "package.json": "d473f4f484398dcec331bd069daa0a60bad5cafc0b84576d3f12ec62f1b41eae",
-    "server.js": "2841d5f8944fffcbfacfbd99bee0944daea3b7146acbad097dcb278c3727e6bc",
+    "plans_db_contract.js": "70c2fd436c19928ed9b0282931bd7917d5e187a0b0012f1440ac1f8702b082a6",
+    "server.js": "70b165c396109d1337c5eb9fc5f30a1d313a1ca7800b634b9b626b5d4064b719",
+    "sg_plans_reader.js": "4bec14c5f05a77ccef212141d0d875130e4a15aa43d89d1ac3e1c24032a89ace",
     "uninstall.js": "6673a0d1435a39f9f20bd9659d392d1d152b780dd515ddf8a3e56378a3e1ad5f",
-    "verify.js": "06ea285a76391feda9b0d275914c85e93ff0284ad594c82c28e2816aa85b55ea"
+    "verify.js": "7fb33ecc62a2b7ba1157431030deaaa421cc03b0f5b3bd44ad59a72b31a69a62"
   }
 }

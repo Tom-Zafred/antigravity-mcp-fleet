@@ -1,6 +1,6 @@
 /**
- * planning-guard v5.3.0 - L0 State, Persistence, VCS & Cache Layer (pg_state.js)
- * Architecture: Flat 8-File Acyclic DAG (L0: Node builtins only)
+ * planning-guard v5.4.0 - L0 State, Persistence, VCS & Cache Layer (pg_state.js)
+ * Architecture: Flat 11-File Acyclic DAG (L0: Node builtins + shared L0 contracts)
  * Author: Tom Zafred (Biomed Systems Limited)
  */
 
@@ -9,8 +9,10 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
+const receiptHmac = require('./receipt_hmac');
+const plansDbContract = require('./plans_db_contract');
 
-const SERVER_VERSION = '5.3.0';
+const SERVER_VERSION = '5.4.0';
 
 const USER_HOME = process.env.USERPROFILE || process.env.HOME || '';
 
@@ -128,27 +130,11 @@ function isSyntheticTestWorkspace(wsRoot) {
 }
 
 function normalizeLaneId(raw) {
-  if (raw === null || raw === undefined) return 'default';
-  const cleaned = String(raw)
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '-')
-    .replace(/-{2,}/g, '-')
-    .replace(/^[-_]+|[-_]+$/g, '')
-    .slice(0, 64)
-    .replace(/^[-_]+|[-_]+$/g, '');
-  return cleaned || 'default';
+  return plansDbContract.normalizeLaneId(raw);
 }
 
 function computeLanePartitionKey(workspaceRoot, laneIdOrOpts) {
-  if (!workspaceRoot) return '';
-  const baseHash = computeWorkspaceHash(workspaceRoot);
-  if (!baseHash) return '';
-  const rawLane = (laneIdOrOpts && typeof laneIdOrOpts === 'object')
-    ? (laneIdOrOpts.laneId || laneIdOrOpts.lane_id || laneIdOrOpts.lane || laneIdOrOpts.channel_name)
-    : laneIdOrOpts;
-  const safeLane = normalizeLaneId(rawLane);
-  return safeLane === 'default' ? baseHash : `${baseHash}--${safeLane}`;
+  return plansDbContract.computeLanePartitionKey(workspaceRoot, laneIdOrOpts);
 }
 
 function resolveLaneOptLocal(laneIdOrOpts) {
@@ -690,98 +676,68 @@ function getSanitisedTreeHash(workspaceRoot, extraTargetPaths = [], precomputedV
 
 const PROSE_TEST_CLAIM_REGEX = /\b(?:\d+\s*\/\s*\d+(?:\s+[a-z0-9_&-]+){0,4}\s+(?:gates?|tests?|checks?|assertions?|suites?|pillars?)\s+pass(?:ed|ing)?|all\s+(?:\d+\s+)?(?:[a-z0-9_&-]+\s+){0,3}(?:tests?|gates?|suites?|assertions?|pillars?)\s+pass(?:ed|ing)?|verified_pass|exit\s+code\s+0|100%\s+(?:gate|test)\s+pass)\b/i;
 
-let _ephemeralReceiptKeyFallback = null;
-
-function getReceiptSecretKey() {
-  const envKey = String(process.env.AGY_RECEIPT_KEY || '').trim();
-  if (envKey) return envKey;
-  const homeDir = process.env.USERPROFILE || process.env.HOME || USER_HOME || '';
-  if (!homeDir) {
-    if (!_ephemeralReceiptKeyFallback) _ephemeralReceiptKeyFallback = crypto.randomBytes(32).toString('hex');
-    return _ephemeralReceiptKeyFallback;
-  }
-  const keyFile = path.join(homeDir, '.gemini', 'antigravity', 'spine', '.receipt_key');
-  try {
-    if (fs.existsSync(keyFile)) {
-      const existing = fs.readFileSync(keyFile, 'utf8').trim();
-      if (existing) return existing;
-    }
-    fs.mkdirSync(path.dirname(keyFile), { recursive: true, mode: 0o700 });
-    const generated = crypto.randomBytes(32).toString('hex');
-    try {
-      const fd = fs.openSync(keyFile, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
-      try {
-        fs.writeSync(fd, generated + '\n', 0, 'utf8');
-      } finally {
-        fs.closeSync(fd);
-      }
-      try { fs.chmodSync(keyFile, 0o600); } catch (_) {}
-      return generated;
-    } catch (createErr) {
-      if (createErr && createErr.code === 'EEXIST') {
-        const winning = fs.readFileSync(keyFile, 'utf8').trim();
-        if (winning) return winning;
-      }
-      throw createErr;
-    }
-  } catch (_) {
-    if (!_ephemeralReceiptKeyFallback) _ephemeralReceiptKeyFallback = crypto.randomBytes(32).toString('hex');
-    return _ephemeralReceiptKeyFallback;
-  }
+function getReceiptSecretKey(opts = {}) {
+  const fallbackHome = process.env.USERPROFILE || process.env.HOME || USER_HOME || '';
+  return receiptHmac.getReceiptSecretKey({ homeDir: fallbackHome, ...opts });
 }
 
 function timingSafeHexEqual(actualHex, expectedHex) {
-  if (typeof actualHex !== 'string' || typeof expectedHex !== 'string') return false;
-  if (!/^[0-9a-f]{64}$/i.test(actualHex) || !/^[0-9a-f]{64}$/i.test(expectedHex)) return false;
-  const a = Buffer.from(actualHex.toLowerCase(), 'hex');
-  const b = Buffer.from(expectedHex.toLowerCase(), 'hex');
-  if (a.length !== b.length || a.length !== 32) return false;
-  return crypto.timingSafeEqual(a, b);
+  return receiptHmac.timingSafeHexEqual(actualHex, expectedHex);
 }
 
-function computeReceiptSignature(wsKey, treeHash, status, exitCode, passed, failed, cmdKey, overridesUsed, timestamp = '') {
-  const key = getReceiptSecretKey();
-  const ovSuffix = Array.isArray(overridesUsed) && overridesUsed.length > 0 ? `|${overridesUsed.join(',')}` : '';
-  const tsTrimmed = String(timestamp || '').trim();
-  const tsSuffix = tsTrimmed ? `|ts=${tsTrimmed}` : '';
-  const payload = `AGY_RECEIPT_V2|${wsKey}|${treeHash}|${status}|${exitCode}|${passed}|${failed}|${cmdKey}${ovSuffix}${tsSuffix}`;
-  return crypto.createHmac('sha256', key)
-    .update(payload)
-    .digest('hex');
-}
-
-function verifyReceiptSignature(wsKey, receipt) {
-  if (!receipt || typeof receipt !== 'object' || typeof receipt.receipt_sig !== 'string' || !receipt.receipt_sig) return false;
-  const expected = computeReceiptSignature(
+function computeReceiptSignature(wsKey, treeHash, status, exitCode, passed, failed, cmdKey, overridesUsed, timestamp = '', opts = {}) {
+  const fallbackHome = process.env.USERPROFILE || process.env.HOME || USER_HOME || '';
+  return receiptHmac.computeReceiptSignature(
     wsKey,
-    receipt.working_tree_hash || '',
-    receipt.status || '',
-    Number(receipt.exit_code ?? 0),
-    Number(receipt.passed_count || 0),
-    Number(receipt.failed_count || 0),
-    String(receipt.command || 'default').trim(),
-    receipt.overrides_used,
-    String(receipt.timestamp || '').trim()
+    treeHash,
+    status,
+    exitCode,
+    passed,
+    failed,
+    cmdKey,
+    overridesUsed,
+    timestamp,
+    { homeDir: fallbackHome, ...opts }
   );
-  return timingSafeHexEqual(receipt.receipt_sig, expected);
+}
+
+function verifyReceiptSignature(wsKey, receipt, opts = {}) {
+  const fallbackHome = process.env.USERPROFILE || process.env.HOME || USER_HOME || '';
+  return receiptHmac.verifyReceiptSignature(wsKey, receipt, { homeDir: fallbackHome, ...opts });
 }
 
 function snapshotStepTargetFiles(workspaceRoot, stepOps = []) {
   const snap = {};
   if (!workspaceRoot || !fs.existsSync(workspaceRoot) || !Array.isArray(stepOps)) return snap;
-  const opLineRx = /^\[OP_[0-9]+(?:\.[0-9a-z_-]+)*:(EDIT|WRITE):([^:\]]+)/i;
+  const wsAbs = path.resolve(workspaceRoot);
+  const MAX_BASELINE_TEXT_BYTES = 512 * 1024;
+  const opLineRx = /^\[OP_[0-9]+(?:\.[0-9a-z_-]+)*:\s*(EDIT|WRITE)(?::|\s+)((?:[A-Za-z]:)?[^:\]|]+)/i;
   for (const item of stepOps) {
     const m = String(item || '').match(opLineRx);
     if (!m) continue;
     const verb = m[1].toUpperCase();
-    const relFile = m[2].trim();
-    const fullPath = path.resolve(workspaceRoot, relFile);
+    const rawTarget = m[2].replace(/\s+#L\d+(?:-L?\d+)?.*$/i, '').trim().replace(/^['"`]+|['"`]+$/g, '').trim();
+    if (!rawTarget) continue;
+    const isAbsTarget = path.isAbsolute(rawTarget) || /^[A-Za-z]:(?:[\\/]|$)/.test(rawTarget);
+    const fullPath = isAbsTarget ? path.resolve(rawTarget) : path.resolve(wsAbs, rawTarget);
+    const relFromWs = path.relative(wsAbs, fullPath);
+    const isInsideWs = Boolean(relFromWs) && relFromWs !== '..' && !relFromWs.startsWith('..' + path.sep) && !relFromWs.startsWith('../') && !path.isAbsolute(relFromWs);
+    if (!isInsideWs) continue;
+    const snapKey = isAbsTarget ? relFromWs.replace(/\\/g, '/') : rawTarget;
     try {
       if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
-        const digest = crypto.createHash('sha256').update(fs.readFileSync(fullPath)).digest('hex').substring(0, 16);
-        snap[relFile] = { verb, existed: true, sha256: digest };
+        const buf = fs.readFileSync(fullPath);
+        const digest = crypto.createHash('sha256').update(buf).digest('hex').substring(0, 16);
+        const hasBom = buf.length >= 3 && buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF;
+        const entry = { verb, existed: true, sha256: digest, hasBom };
+        if (buf.length <= MAX_BASELINE_TEXT_BYTES) {
+          let text = buf.toString('utf8');
+          if (hasBom && text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+          entry.baselineText = text;
+        }
+        snap[snapKey] = entry;
       } else if (verb === 'WRITE' && fs.existsSync(path.dirname(fullPath))) {
-        snap[relFile] = { verb, existed: false, sha256: null };
+        snap[snapKey] = { verb, existed: false, sha256: null, hasBom: false };
       }
     } catch (_) {}
   }
@@ -1380,7 +1336,7 @@ function detectNewShellDebrisRootFiles(workspaceRoot, baselineRootEntries = null
   const opList = Array.isArray(stepOps)
     ? stepOps
     : (stepOps && typeof stepOps === 'object' ? Object.values(stepOps).flat() : []);
-  const opLineRx = /^\[OP_[0-9]+(?:\.[0-9a-z_-]+)*:(?:EDIT|WRITE|CREATE):([^:\]]+)/i;
+  const opLineRx = /^\[OP_[0-9]+(?:\.[0-9a-z_-]+)*:(?:EDIT|WRITE|CREATE):((?:[A-Za-z]:)?[^:\]]+)/i;
   for (const item of opList) {
     const m = String(item || '').match(opLineRx);
     if (!m) continue;
@@ -2067,9 +2023,7 @@ function evaluateXplanGate(manifest, state, opts = {}) {
 }
 
 function computeWorkspaceHash(workspaceRoot) {
-  if (!workspaceRoot) return '';
-  const normalized = path.resolve(workspaceRoot).toLowerCase().replace(/\\/g, '/');
-  return crypto.createHash('sha256').update(normalized).digest('hex').substring(0, 16);
+  return plansDbContract.computeWorkspaceHash(workspaceRoot);
 }
 
 function computeLaneScopedWorkingTreeHash(workspaceRoot, targetFiles = []) {

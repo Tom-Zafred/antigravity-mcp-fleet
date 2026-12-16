@@ -277,6 +277,27 @@ async function getFileContent(fileName, candidateLocalPaths) {
   return content;
 }
 
+function resolveGovernanceProfileArg(argv = process.argv.slice(2)) {
+  const list = Array.isArray(argv) ? argv : [];
+  let profile = '';
+  for (let i = 0; i < list.length; i++) {
+    const arg = String(list[i] || '');
+    if (arg === '--profile') {
+      if (i + 1 >= list.length || String(list[i + 1]).startsWith('--')) {
+        throw new Error('Missing value for --profile. Expected "full" or "facade".');
+      }
+      profile = String(list[++i]).trim().toLowerCase();
+    } else if (arg.startsWith('--profile=')) {
+      profile = arg.slice('--profile='.length).trim().toLowerCase();
+    }
+  }
+  if (!profile) return null;
+  if (profile !== 'full' && profile !== 'facade') {
+    throw new Error(`Invalid governance profile "${profile}". Expected "full" or "facade".`);
+  }
+  return profile;
+}
+
 async function main() {
   console.log('================================================================');
   console.log('          ANTIGRAVITY GOVERNANCE GUARD (RFC-004)               ');
@@ -287,6 +308,8 @@ async function main() {
   console.log('================================================================\n');
 
   const args = process.argv.slice(2);
+  const requestedProfile = resolveGovernanceProfileArg(args);
+  const profileArgs = requestedProfile === 'facade' ? ['--profile=facade'] : [];
   const isForceYes = args.includes('-y') || args.includes('--yes') || args.includes('--accept-licence') || args.includes('--quiet');
 
   const _corpMail = 'https://biobanking.co.uk/contact';
@@ -368,7 +391,8 @@ async function main() {
     return '';
   };
 
-  const [engineContent, serverContent, cliContent, uninstallContent, instructionsContent, verifyContent, pkgContent, installContent, readmeContent] = await Promise.all([
+  const [policyPredicatesContent, engineContent, serverContent, cliContent, uninstallContent, instructionsContent, verifyContent, pkgContent, installContent, readmeContent] = await Promise.all([
+    getFileContent('policy_predicates.js', localCandidates.map(d => path.join(d, 'policy_predicates.js'))),
     getFileContent('governance-engine.js', localCandidates.map(d => path.join(d, 'governance-engine.js'))),
     getFileContent('governance-guard.js', [
       ...localCandidates.map(d => path.join(d, 'governance-guard.js')),
@@ -398,6 +422,8 @@ async function main() {
     ]).catch(rethrowChecksumMismatch)
   ]);
 
+  // Deploy L0 policy_predicates.js and engine strictly before server.js for atomic hot-reload
+  fs.writeFileSync(path.join(mcpServerDir, 'policy_predicates.js'), policyPredicatesContent, 'utf8');
   fs.writeFileSync(path.join(mcpServerDir, 'governance-engine.js'), engineContent, 'utf8');
   fs.writeFileSync(path.join(mcpServerDir, 'server.js'), serverContent, 'utf8');
   fs.writeFileSync(path.join(mcpServerDir, 'cli.js'), cliContent, 'utf8');
@@ -488,10 +514,11 @@ async function main() {
     fs.writeFileSync(platformRulesPath, `# FAMILY: AGENTIC-PLATFORM (Agentic Engineering Platform)\n# Mode: Machine-Optimised (ANIR)\n\n[PHASE:BEFORE]\n[AUTH: ATTRIBUTABLE_OPERATOR]\n\n[PHASE:DURING]\n[ARCH: SEPARATION_OF_CONCERNS]\n[MCP: ZERO_DEPENDENCY_STDIO]\n\n[PHASE:AFTER]\n[GATE: VERIFY_ASSERTION]\n\n[GENERAL: DEVELOPER_FORUM_BREVITY___OBJECTION_PRE_]\n[GENERAL: DUAL_TIER_FORUM_DISCOURSE_PROTOCOL__TO_S]\n`, 'utf8');
   }
 
-  function extractServerToolsViaStdio(serverPath, timeoutMs = 4000) {
+  function extractServerToolsViaStdio(serverPath, timeoutMs = 4000, serverArgs = []) {
     const initReq = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {} } });
     const listReq = JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
-    const res = spawnSync(process.execPath, [serverPath], {
+    const spawnArgs = [serverPath, ...(Array.isArray(serverArgs) ? serverArgs : [])];
+    const res = spawnSync(process.execPath, spawnArgs, {
       input: `${initReq}\n${listReq}\n`,
       encoding: 'utf8',
       timeout: timeoutMs,
@@ -514,7 +541,7 @@ async function main() {
   // 4. Generate Tool Schema Manifests (Dual-IDE Sync)
   console.log('[4/6] Generating lazy tool schema manifests...');
   try {
-    const tools = extractServerToolsViaStdio(path.join(mcpServerDir, 'server.js'), 4000);
+    const tools = extractServerToolsViaStdio(path.join(mcpServerDir, 'server.js'), 4000, profileArgs);
     if (Array.isArray(tools) && tools.length > 0) {
       const expectedFiles = new Set(tools.map(t => `${t.name}.json`));
       for (const sDir of toolSchemaDirs) {
@@ -551,9 +578,10 @@ async function main() {
         if (!mcpConfig.mcpServers) mcpConfig.mcpServers = {};
       } catch (_) {}
     }
+    const serverArgs = profileArgs.length > 0 ? [serverEntryPath, ...profileArgs] : [serverEntryPath];
     mcpConfig.mcpServers['governance-guard'] = {
       command: 'node',
-      args: [serverEntryPath],
+      args: serverArgs,
       disabled: false,
       autoApprove: []
     };
@@ -766,6 +794,7 @@ module.exports = {
   askConfirmation,
   isValidLoopbackAddress,
   refreshMcpServers,
+  resolveGovernanceProfileArg,
   sha256NormalizedText,
   verifyRemoteChecksum,
   main

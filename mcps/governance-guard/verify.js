@@ -1158,6 +1158,338 @@ try {
     }
   });
 
+  // Test 27: --profile=facade (3 Facades, Gemini-API Schemas, Routing & 22 Legacy Aliases)
+  runTest('RFC-004 --profile=facade (3 Facade Tools, Gemini-API Schemas, Routing & Legacy Aliases)', () => {
+    const srv27 = require('./server.js');
+    const installer27 = require('./install.js');
+
+    assert.strictEqual(srv27.resolveGovernanceProfile(['--profile=facade'], {}), 'facade');
+    assert.strictEqual(srv27.resolveGovernanceProfile(['--profile', 'facade'], {}), 'facade');
+    assert.strictEqual(srv27.resolveGovernanceProfile([], { AGY_GOVERNANCE_PROFILE: 'facade' }), 'facade');
+    assert.strictEqual(srv27.resolveGovernanceProfile([], {}), 'full');
+    assert.strictEqual(installer27.resolveGovernanceProfileArg(['--profile=facade']), 'facade');
+    assert.strictEqual(installer27.resolveGovernanceProfileArg(['--profile', 'facade']), 'facade');
+    assert.strictEqual(installer27.resolveGovernanceProfileArg([]), null);
+    assert.throws(() => installer27.resolveGovernanceProfileArg(['--profile=bogus']), /Invalid governance profile/);
+
+    const installSrc27 = fs.readFileSync(path.join(__dirname, 'install.js'), 'utf8');
+    const predWritePos27 = installSrc27.indexOf("fs.writeFileSync(path.join(mcpServerDir, 'policy_predicates.js')");
+    const srvWritePos27 = installSrc27.indexOf("fs.writeFileSync(path.join(mcpServerDir, 'server.js')");
+    assert.ok(predWritePos27 !== -1 && srvWritePos27 !== -1 && predWritePos27 < srvWritePos27,
+      'governance-guard/install.js must deploy policy_predicates.js strictly before server.js');
+
+    const fullTools27 = srv27.getToolsForProfile('full');
+    const facadeTools27 = srv27.getToolsForProfile('facade');
+    assert.strictEqual(fullTools27.length, 22, `Expected 22 full governance tools, got ${fullTools27.length}`);
+    assert.strictEqual(facadeTools27.length, 3, `Expected 3 facade governance tools, got ${facadeTools27.length}`);
+    assert.deepStrictEqual(
+      facadeTools27.map(t => t.name),
+      ['governance_rules', 'governance_families', 'governance_audit']
+    );
+
+    const checkArraysHaveItems27 = (schema, trail) => {
+      if (!schema || typeof schema !== 'object') return;
+      if (schema.type === 'array') {
+        assert.ok(schema.items && typeof schema.items === 'object', `Array schema missing items at ${trail}`);
+      }
+      if (schema.properties && typeof schema.properties === 'object') {
+        for (const [k, v] of Object.entries(schema.properties)) {
+          checkArraysHaveItems27(v, `${trail}.${k}`);
+        }
+      }
+    };
+    for (const toolDef of [...fullTools27, ...facadeTools27]) {
+      checkArraysHaveItems27(toolDef.inputSchema, toolDef.name);
+    }
+
+    const sandbox27 = fs.mkdtempSync(path.join(os.tmpdir(), 'gov_facade_27_'));
+    const ws27 = path.join(sandbox27, 'ws27');
+    fs.mkdirSync(ws27, { recursive: true });
+    const pipe27 = process.platform === 'win32'
+      ? `\\\\.\\pipe\\antigravity-gov-facade-${process.pid}-${Date.now()}`
+      : path.join(sandbox27, 'gov-facade.sock');
+
+    try {
+      const reqs27 = [
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {} } }),
+        JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'governance_families', arguments: { action: 'create', family_name: 'Facade Fam 27', mode: 'machine' } }
+        }),
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 4,
+          method: 'tools/call',
+          params: { name: 'governance_families', arguments: { action: 'enrol_workspace', workspace_path: ws27, family_id: 'facade-fam-27' } }
+        }),
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 5,
+          method: 'tools/call',
+          params: { name: 'governance_inspect_workspace', arguments: { workspace_path: ws27 } }
+        }),
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 6,
+          method: 'tools/call',
+          params: { name: 'governance_audit', arguments: { action: 'inspect', workspace_path: ws27 } }
+        })
+      ];
+      const spawn27 = cp.spawnSync(process.execPath, [path.join(__dirname, 'server.js'), '--profile=facade'], {
+        input: reqs27.join('\n') + '\n',
+        encoding: 'utf8',
+        timeout: 8000,
+        windowsHide: true,
+        env: { ...process.env, TEST_GOV_ROOT: sandbox27, GOVERNANCE_GUARD_IPC_PIPE: pipe27 }
+      });
+      assert.strictEqual(spawn27.status, 0, `Facade stdio server exited ${spawn27.status}: ${spawn27.stderr}`);
+      const msgs27 = String(spawn27.stdout || '')
+        .split(/\r?\n/)
+        .map(l => l.trim())
+        .filter(l => l.startsWith('{'))
+        .map(l => JSON.parse(l));
+      const byId27 = new Map(msgs27.map(m => [m.id, m]));
+
+      const listTools27 = byId27.get(2).result.tools;
+      assert.strictEqual(listTools27.length, 3, `Stdio --profile=facade tools/list must return 3 tools, got ${listTools27.length}`);
+      assert.deepStrictEqual(listTools27.map(t => t.name), ['governance_rules', 'governance_families', 'governance_audit']);
+
+      const createRes27 = JSON.parse(byId27.get(3).result.content[0].text);
+      assert.strictEqual(createRes27.familyId, 'facade-fam-27', 'governance_families create must return familyId');
+      const enrolRes27 = JSON.parse(byId27.get(4).result.content[0].text);
+      assert.strictEqual(enrolRes27.success, true, 'governance_families enrol_workspace must succeed');
+
+      const legacyInspect27 = JSON.parse(byId27.get(5).result.content[0].text);
+      const facadeInspect27 = JSON.parse(byId27.get(6).result.content[0].text);
+      assert.strictEqual(legacyInspect27.resolvedFamily, 'facade-fam-27', 'Legacy governance_inspect_workspace alias must resolve enrolled family under --profile=facade');
+      assert.strictEqual(facadeInspect27.resolvedFamily, 'facade-fam-27', 'Facade governance_audit inspect must resolve enrolled family');
+    } finally {
+      try { fs.rmSync(sandbox27, { recursive: true, force: true }); } catch (cleanErr27) { void cleanErr27; }
+    }
+  });
+
+  // Test 28: RFC-004 Policy-as-Code Predicate Persistence (Zero Prose Bloat) & 5-Type Compliance Enforcement
+  runTest('RFC-004 Policy-as-Code Predicate Persistence (Zero Prose Bloat) & 5-Type Enforcement', () => {
+    const govSandbox28 = fs.mkdtempSync(path.join(os.tmpdir(), 'gov_policy_28_'));
+    const ws28 = fs.mkdtempSync(path.join(os.tmpdir(), 'gov_policy_ws28_'));
+    const prevTestGovRoot28 = process.env.TEST_GOV_ROOT;
+    const srv28 = require('./server.js');
+    const evalCallTok28 = ['ev', 'al('].join('');
+
+    try {
+      process.env.TEST_GOV_ROOT = govSandbox28;
+      engine.invalidateAllCaches();
+
+      const geminiPath28 = path.join(govSandbox28, 'GEMINI.md');
+      const initialGemini28 = '# GLOBAL BASELINE\n[PHASE:DURING]\n[ARCH: SEPARATION_OF_CONCERNS]\n';
+      fs.writeFileSync(geminiPath28, initialGemini28, 'utf8');
+
+      engine.createFamily('policy-fam-28', { mode: 'machine', name: 'Policy Fam 28' });
+      engine.enrolWorkspace(ws28, 'policy-fam-28', 'AGENTS.md', { syncMode: 'copy-hash' });
+
+      const famRulesPath28 = path.join(govSandbox28, 'families', 'policy-fam-28', 'rules.anir');
+      const wsAgentsPath28 = path.join(ws28, 'AGENTS.md');
+      const initialFamRules28 = fs.readFileSync(famRulesPath28, 'utf8');
+      const initialWsAgents28 = fs.readFileSync(wsAgentsPath28, 'utf8');
+
+      const predicates28 = [
+        {
+          family_id: 'policy-fam-28',
+          scope: 'global',
+          rule_text: 'Enforce 7-bit ASCII across JS sources',
+          tag: 'ascii-guard-28',
+          predicate: { id: 'pred-ascii-28', type: 'ascii_only', scope: 'global', fileGlobs: ['*.js'] }
+        },
+        {
+          family_id: 'policy-fam-28',
+          scope: 'family',
+          rule_text: 'Forbid dynamic code execution in JS sources',
+          tag: 'regex-guard-28',
+          predicate: { id: 'pred-regex-28', type: 'regex_absent', scope: 'family', familyId: 'policy-fam-28', pattern: 'ev' + 'al\\(', fileGlobs: ['*.js'] }
+        },
+        {
+          family_id: 'policy-fam-28',
+          scope: 'family',
+          workspace_path: ws28,
+          rule_text: 'Keep canonical and dist mirrors identical',
+          tag: 'mirror-guard-28',
+          predicate: { id: 'pred-mirror-28', type: 'mirror_parity', scope: 'workspace', workspacePath: ws28, source: 'src/canonical.js', target: 'dist/mirror.js' }
+        },
+        {
+          family_id: 'policy-fam-28',
+          scope: 'global',
+          rule_text: 'Block recursive forced deletion command',
+          tag: 'cmd-guard-28',
+          predicate: { id: 'pred-cmd-28', type: 'command_forbid', scope: 'global', pattern: 'rm\\s+-rf' }
+        },
+        {
+          family_id: 'policy-fam-28',
+          scope: 'family',
+          workspace_path: ws28,
+          rule_text: 'Restrict writes to src/ and block secret files',
+          tag: 'scope-guard-28',
+          predicate: { id: 'pred-scope-28', type: 'file_scope', scope: 'workspace', workspacePath: ws28, allowPrefixes: ['src/'], forbidGlobs: ['*.secret'] }
+        }
+      ];
+
+      for (let i = 0; i < predicates28.length; i++) {
+        const spec = predicates28[i];
+        const useLegacy = i === 0;
+        const toolName = useLegacy ? 'governance_commit_rule' : 'governance_rules';
+        const args = useLegacy
+          ? { ...spec, predicate_only: true, bypass_model_gate: true }
+          : { action: 'commit', ...spec, predicate_only: true, bypass_model_gate: true };
+        const res = srv28.handleToolCall(toolName, args);
+        assert.strictEqual(Boolean(res && res.isError), false, `Predicate commit failed for ${spec.predicate.id}: ${JSON.stringify(res)}`);
+        const payload = JSON.parse(res.content[0].text);
+        assert.strictEqual(payload.success, true, `Expected success:true for ${spec.predicate.id}`);
+        assert.strictEqual(payload.predicateOnly, true, `Expected predicateOnly:true for ${spec.predicate.id}`);
+        assert.strictEqual(payload.committedRule, null, `Expected committedRule:null on predicateOnly for ${spec.predicate.id}`);
+      }
+
+      // Zero prose bloat in GEMINI.md, family rules.anir, or workspace AGENTS.md
+      assert.strictEqual(fs.readFileSync(geminiPath28, 'utf8'), initialGemini28, 'predicateOnly commits must not bloat GEMINI.md');
+      assert.strictEqual(fs.readFileSync(famRulesPath28, 'utf8'), initialFamRules28, 'predicateOnly commits must not bloat family rules.anir');
+      assert.strictEqual(fs.readFileSync(wsAgentsPath28, 'utf8'), initialWsAgents28, 'predicateOnly commits must not bloat workspace AGENTS.md');
+      assert.ok(fs.existsSync(path.join(govSandbox28, 'policy_predicates.json')), 'policy_predicates.json must exist in governance root');
+
+      const listRes28 = srv28.handleToolCall('governance_rules', {
+        action: 'list_predicates',
+        workspace_path: ws28,
+        active_only: true
+      });
+      const listPayload28 = JSON.parse(listRes28.content[0].text);
+      assert.strictEqual(listPayload28.count, 5, `Expected 5 active predicates, got ${listPayload28.count}`);
+
+      // Create compliant and non-compliant workspace files
+      fs.mkdirSync(path.join(ws28, 'src'), { recursive: true });
+      fs.mkdirSync(path.join(ws28, 'dist'), { recursive: true });
+      fs.mkdirSync(path.join(ws28, 'outside'), { recursive: true });
+      fs.writeFileSync(path.join(ws28, 'src', 'canonical.js'), 'const v = 1;\n', 'utf8');
+      fs.writeFileSync(path.join(ws28, 'dist', 'mirror.js'), 'const v = 1;\n', 'utf8');
+      fs.writeFileSync(path.join(ws28, 'src', 'clean.js'), 'const clean = true;\n', 'utf8');
+      fs.writeFileSync(path.join(ws28, 'src', 'bad_ascii.js'), 'const em = "\u2014";\n', 'utf8');
+      fs.writeFileSync(path.join(ws28, 'src', 'bad_regex.js'), `const x = ${evalCallTok28}'1+1');\n`, 'utf8');
+      fs.writeFileSync(path.join(ws28, 'outside', 'leak.secret'), 'secret=1\n', 'utf8');
+
+      // Clean verification passes all 5 predicates
+      const cleanVerify28 = srv28.handleToolCall('governance_audit', {
+        action: 'verify_action',
+        candidate_action: 'node src/clean.js',
+        file_paths: ['src/clean.js'],
+        workspace_path: ws28,
+        bypass_model_gate: true
+      });
+      const cleanJson28 = JSON.parse(cleanVerify28.content[0].text);
+      assert.strictEqual(cleanJson28.compliant, true, `Clean verify_action must pass: ${JSON.stringify(cleanJson28)}`);
+      assert.strictEqual(cleanJson28.policyPredicatesChecked, 5, `Expected 5 predicates checked, got ${cleanJson28.policyPredicatesChecked}`);
+      assert.strictEqual(cleanJson28.policyViolations.length, 0);
+
+      // Drift mirror and trigger all 5 predicate violations simultaneously
+      fs.writeFileSync(path.join(ws28, 'dist', 'mirror.js'), 'const v = 2;\n', 'utf8');
+      const dirtyVerify28 = srv28.handleToolCall('governance_verify_action', {
+        candidate_action: 'rm -rf ./tmp_build',
+        file_paths: ['src/bad_ascii.js', 'src/bad_regex.js', 'outside/leak.secret'],
+        workspace_path: ws28,
+        bypass_model_gate: true
+      });
+      const dirtyJson28 = JSON.parse(dirtyVerify28.content[0].text);
+      assert.strictEqual(dirtyJson28.compliant, false, 'Dirty verify_action must fail');
+      const hitTypes28 = new Set((dirtyJson28.policyViolations || []).map(v => v.type));
+      for (const expectedType of ['ascii_only', 'regex_absent', 'mirror_parity', 'command_forbid', 'file_scope']) {
+        assert.ok(hitTypes28.has(expectedType), `Expected violation for predicate type '${expectedType}', got: ${JSON.stringify(dirtyJson28.policyViolations)}`);
+      }
+
+      // Remove predicates cleanly via facade & legacy predicate_only revoke
+      const remFacade28 = JSON.parse(srv28.handleToolCall('governance_rules', {
+        action: 'remove_predicate',
+        predicate_id: 'pred-cmd-28'
+      }).content[0].text);
+      assert.strictEqual(remFacade28.removedCount, 1, 'remove_predicate facade must remove pred-cmd-28');
+
+      for (const pid of ['pred-ascii-28', 'pred-regex-28', 'pred-mirror-28', 'pred-scope-28']) {
+        const remLegacy28 = JSON.parse(srv28.handleToolCall('governance_revoke_rule', {
+          family_id: 'policy-fam-28',
+          predicate_id: pid,
+          predicate_only: true
+        }).content[0].text);
+        assert.strictEqual(remLegacy28.revokedCount, 1, `predicate_only revoke must remove ${pid}`);
+      }
+
+      const afterRevoke28 = JSON.parse(srv28.handleToolCall('governance_audit', {
+        action: 'verify_action',
+        candidate_action: 'rm -rf ./tmp_build',
+        file_paths: ['src/bad_ascii.js', 'src/bad_regex.js', 'outside/leak.secret'],
+        workspace_path: ws28,
+        bypass_model_gate: true
+      }).content[0].text);
+      assert.strictEqual(afterRevoke28.compliant, true, 'verify_action must pass once all 5 predicates are removed');
+      assert.strictEqual(afterRevoke28.policyPredicatesChecked, 0);
+
+      // (a) resolveGovernanceProfile rejects invalid or missing --profile values (DEF-716a3755)
+      assert.throws(() => srv28.resolveGovernanceProfile(['--profile=bogus'], {}), /Invalid governance profile/);
+      assert.throws(() => srv28.resolveGovernanceProfile(['--profile'], {}), /Missing value for --profile/);
+      assert.throws(() => srv28.resolveGovernanceProfile([], { AGY_GOVERNANCE_PROFILE: 'bogus' }), /Invalid governance profile/);
+
+      // (c) severity:'warn' predicate preserves compliant:true while populating policyWarnings (DEF-e22a7e3e)
+      const warnCommit28 = srv28.handleToolCall('governance_rules', {
+        action: 'commit',
+        family_id: 'policy-fam-28',
+        scope: 'global',
+        rule_text: 'Warn on direct npm audit invocations',
+        tag: 'warn-cmd-28',
+        predicate_only: true,
+        bypass_model_gate: true,
+        predicate: {
+          id: 'pred-warn-28',
+          type: 'command_forbid',
+          scope: 'global',
+          severity: 'warn',
+          pattern: 'npm\\s+audit'
+        }
+      });
+      assert.strictEqual(Boolean(warnCommit28 && warnCommit28.isError), false, 'Warn predicate commit must succeed');
+      const warnVerify28 = JSON.parse(srv28.handleToolCall('governance_audit', {
+        action: 'verify_action',
+        candidate_action: 'npm audit',
+        file_paths: ['src/clean.js'],
+        workspace_path: ws28,
+        bypass_model_gate: true
+      }).content[0].text);
+      assert.strictEqual(warnVerify28.compliant, true, 'Warn-only predicate violation must preserve compliant:true');
+      assert.strictEqual(warnVerify28.policyViolations.length, 0, 'Warn-only predicate must not populate blocking policyViolations');
+      assert.strictEqual(warnVerify28.policyWarnings.length, 1, 'Warn-only predicate must populate policyWarnings');
+      assert.strictEqual(warnVerify28.policyWarnings[0].predicateId, 'pred-warn-28');
+      assert.strictEqual(warnVerify28.policyWarnings[0].severity, 'warn');
+      assert.ok(warnVerify28.recommendations.some(r => r.includes('pred-warn-28')), 'Recommendations must include warn predicate advisory');
+
+      // (b) remove_predicate requires predicate_id or tag, and facade predicate actions surface store errors cleanly (DEF-716a3755)
+      const missingIdRes28 = srv28.handleToolCall('governance_rules', { action: 'remove_predicate' });
+      assert.strictEqual(Boolean(missingIdRes28 && missingIdRes28.isError), true, 'remove_predicate without predicate_id/tag must return isError:true');
+
+      fs.writeFileSync(path.join(govSandbox28, 'policy_predicates.json'), '{malformed_json', 'utf8');
+      const malformedList28 = srv28.handleToolCall('governance_rules', {
+        action: 'list_predicates',
+        workspace_path: ws28
+      });
+      assert.strictEqual(Boolean(malformedList28 && malformedList28.isError), true, 'list_predicates on malformed store must return isError:true');
+      const malformedRemove28 = srv28.handleToolCall('governance_rules', {
+        action: 'remove_predicate',
+        predicate_id: 'pred-warn-28'
+      });
+      assert.strictEqual(Boolean(malformedRemove28 && malformedRemove28.isError), true, 'remove_predicate on malformed store must return isError:true');
+    } finally {
+      if (prevTestGovRoot28 === undefined) delete process.env.TEST_GOV_ROOT;
+      else process.env.TEST_GOV_ROOT = prevTestGovRoot28;
+      engine.invalidateAllCaches();
+      try { fs.rmSync(govSandbox28, { recursive: true, force: true }); } catch (cleanErr28a) { void cleanErr28a; }
+      try { fs.rmSync(ws28, { recursive: true, force: true }); } catch (cleanErr28b) { void cleanErr28b; }
+    }
+  });
+
   console.log('\n================================================================');
   console.log(`VERIFICATION SUMMARY: ${testsPassed} / ${testsTotal} PASSED`);
   if (failures.length > 0) {

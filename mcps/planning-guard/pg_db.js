@@ -1,6 +1,6 @@
 /**
- * planning-guard v5.3.0 - L1 SQLite Relational Plan Engine (pg_db.js)
- * Architecture: Flat 8-File Acyclic DAG (L1: imports strictly ./pg_state + Node builtins)
+ * planning-guard v5.4.0 - L1 SQLite Relational Plan Engine (pg_db.js)
+ * Architecture: Flat 14-File Acyclic DAG (L1: imports strictly ./pg_state, ./plans_db_contract, ./pg_kpi, ./pg_db_archives + Node builtins)
  * Author: Tom Zafred (Biomed Systems Limited)
  */
 
@@ -9,6 +9,9 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const zlib = require('node:zlib');
 const pgState = require('./pg_state');
+const plansDbContract = require('./plans_db_contract');
+const pgKpi = require('./pg_kpi');
+const pgDbArchives = require('./pg_db_archives');
 
 const PLANS_DB_SCHEMA_VERSION = 6;
 const MAX_ACTIVE_LANES_PER_WORKSPACE = 12;
@@ -64,25 +67,19 @@ function getPlansDbPath(dbPathOverride) {
 }
 
 function normaliseWorkspaceRoot(workspaceRoot) {
-  return path.resolve(String(workspaceRoot || '.')).replace(/\\/g, '/');
+  return plansDbContract.normaliseWorkspaceRoot(workspaceRoot);
 }
 
 function computeWorkspaceHash(workspaceRoot) {
+  if (workspaceRoot && typeof workspaceRoot === 'string' && workspaceRoot.trim()) {
+    return plansDbContract.computeWorkspaceHash(workspaceRoot);
+  }
   const norm = normaliseWorkspaceRoot(workspaceRoot).toLowerCase();
   return crypto.createHash('sha256').update(norm).digest('hex').slice(0, 16);
 }
 
 function normalizeLaneId(raw) {
-  if (raw === null || raw === undefined) return 'default';
-  const cleaned = String(raw)
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '-')
-    .replace(/-{2,}/g, '-')
-    .replace(/^[-_]+|[-_]+$/g, '')
-    .slice(0, 64)
-    .replace(/^[-_]+|[-_]+$/g, '');
-  return cleaned || 'default';
+  return plansDbContract.normalizeLaneId(raw);
 }
 
 function deriveReadableLaneId(feature, convId) {
@@ -1235,6 +1232,7 @@ function ensureV5SqliteNativePlanningTables(db) {
   const stepsTbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'steps'").get();
   if (stepsTbl) {
     addColumnIfMissing(db, 'steps', 'cmds_json', 'TEXT');
+    addColumnIfMissing(db, 'steps', 'post_checks_json', 'TEXT');
   }
 }
 
@@ -1303,6 +1301,10 @@ function ensureSchema(db) {
     ensureV5SqliteNativePlanningTables(db);
     ensureV6MultiChatLanes(db);
     ensureWaveScopedSnapshotsAndTriggers(db);
+    const kpiMig = pgKpi.ensureKpiSchema(db);
+    if (kpiMig && kpiMig.addedColumns && kpiMig.addedColumns.length > 0) {
+      clearStmtCache(db);
+    }
     return;
   }
 
@@ -1515,6 +1517,7 @@ function ensureSchema(db) {
   ensureV5AuditChain(db);
   ensureV5SqliteNativePlanningTables(db);
   ensureV6MultiChatLanes(db);
+  pgKpi.ensureKpiSchema(db);
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_step_deps_dep ON step_deps(depends_on_step_id);
     CREATE INDEX IF NOT EXISTS idx_defect_history_ws ON defect_history(workspace_hash, status);
@@ -1562,8 +1565,14 @@ function openPlansDb(opts = {}) {
   const db = readonly ? new DatabaseSync(dbPath, { readOnly: true }) : new DatabaseSync(dbPath);
   if (readonly) readonlyDbSet.add(db);
   try {
+    db.exec('PRAGMA busy_timeout = 5000;');
     if (!readonly) {
-      db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 3000; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 67108864; PRAGMA cache_size = -16384; PRAGMA wal_autocheckpoint = 250; PRAGMA journal_size_limit = 2097152;');
+      const jmRow = db.prepare('PRAGMA journal_mode').get();
+      const curJournalMode = String((jmRow && jmRow.journal_mode) || '').toLowerCase();
+      if (curJournalMode !== 'wal') {
+        db.exec('PRAGMA journal_mode = WAL;');
+      }
+      db.exec('PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 67108864; PRAGMA cache_size = -16384; PRAGMA wal_autocheckpoint = 250; PRAGMA journal_size_limit = 2097152;');
       ensureSchema(db);
     } else {
       db.exec('PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 67108864; PRAGMA cache_size = -8192;');
@@ -1639,6 +1648,7 @@ function isPlansDbCurrent(db) {
     hasV5EngineTurbo(db) &&
     hasV5AuditChain(db) &&
     hasV6MultiChatLanes(db) &&
+    pgKpi.hasKpiColumns(db) &&
     verifyKernelTriggersIntact({ db }).intact
   );
 }
@@ -1732,7 +1742,7 @@ function parseStepDepsTokens(rawStr) {
   if (!s || /^(?:none|nil|null|-)$/i.test(s)) return [];
   const out = [];
   const seen = new Set();
-  const rx = /(?:^|[\s,;|\[])S?(\d+)\b/gi;
+  const rx = /(?:^|[\s,;|\[\]])(?:STEP_?|S)?(\d+)\b/gi;
   let m;
   while ((m = rx.exec(s)) !== null) {
     const n = parseInt(m[1], 10);
@@ -1872,6 +1882,7 @@ function parsePlanMarkdownLightweight(mdText, defaultProfile = 'hydrogen') {
     probeByStep: new Map(),
     hygieneByStep: new Map(),
     sweepByStep: new Map(),
+    postCheckByStep: new Map(),
     completeByStep: new Map(),
     waveProgramLine: null,
     planVersion: null
@@ -1906,7 +1917,7 @@ function parsePlanMarkdownLightweight(mdText, defaultProfile = 'hydrogen') {
       const body = stM[2];
       const modelM = body.match(/\bMODEL:\s*([A-Z_]+)/i);
       const titleM = body.match(/\bTITLE:\s*(.+?)(?=\s*\||$)/i);
-      const depsM = body.match(/\b(?:DEPS|DEPENDS_ON)\s*:\s*([^|\]]+)/i);
+      const depsM = body.match(/\b(?:DEPS|DEPENDS_ON|DEPENDS)\s*:\s*([^|\]]+)/i);
       if (depsM) addDepsForStep(curStep, depsM[1]);
       result.stepsMeta.set(curStep, {
         stepNum: curStep,
@@ -1927,7 +1938,7 @@ function parsePlanMarkdownLightweight(mdText, defaultProfile = 'hydrogen') {
       continue;
     }
 
-    const tagM = line.match(/^\s*\[(VERIFY|CONTRACT|ASSERT|COMPLETE|CMD|PROBE|HYGIENE|SWEEP|FAST_VERIFY|DEPS|DEPENDS_ON)_(\d+)(?:\.(\d+))?\s*:\s*(.+)\]\s*$/i);
+    const tagM = line.match(/^\s*\[(VERIFY|CONTRACT|ASSERT|COMPLETE|CMD|PROBE|HYGIENE|SWEEP|POST_CHECK|FAST_VERIFY|DEPS|DEPENDS_ON|DEPENDS)_(\d+)(?:\.(\d+))?\s*:\s*(.+)\]\s*$/i);
     if (tagM) {
       const kind = tagM[1].toUpperCase();
       const sNum = parseInt(tagM[2], 10);
@@ -1943,8 +1954,12 @@ function parsePlanMarkdownLightweight(mdText, defaultProfile = 'hydrogen') {
       else if (kind === 'PROBE') append(result.probeByStep);
       else if (kind === 'HYGIENE') append(result.hygieneByStep);
       else if (kind === 'SWEEP') append(result.sweepByStep);
+      else if (kind === 'POST_CHECK') {
+        if (!result.postCheckByStep.has(sNum)) result.postCheckByStep.set(sNum, []);
+        result.postCheckByStep.get(sNum).push(body);
+      }
       else if (kind === 'COMPLETE') result.completeByStep.set(sNum, body);
-      else if (kind === 'DEPS' || kind === 'DEPENDS_ON') addDepsForStep(sNum, body);
+      else if (kind === 'DEPS' || kind === 'DEPENDS_ON' || kind === 'DEPENDS') addDepsForStep(sNum, body);
       else if (kind === 'CMD') {
         if (!result.cmdsByStep.has(sNum)) result.cmdsByStep.set(sNum, []);
         result.cmdsByStep.get(sNum).push(body);
@@ -2588,13 +2603,15 @@ function syncPlanToSqlite(workspaceRoot, stateOrPlan, opts = {}) {
       const maxIrStep = irOpsByStep.size > 0 ? Math.max(...Array.from(irOpsByStep.keys())) : 0;
       const maxDepStep = mergedDepsByStep.size > 0 ? Math.max(...Array.from(mergedDepsByStep.keys())) : 0;
       const totalSteps = Math.max(plannedStepsArr.length, parsed.stepsMeta.size, parsed.opsByStep.size, maxIrStep, maxDepStep);
+      addColumnIfMissing(db, 'steps', 'cmds_json', 'TEXT');
+      addColumnIfMissing(db, 'steps', 'post_checks_json', 'TEXT');
       const insStep = db.prepare(`
         INSERT INTO steps (
           step_id, wave_id, program_id, step_num, title, model_tier, status,
           require_receipt, tree_hash_after, verify_cmd, fast_verify_cmd, contract_text,
           assert_text, probe_text, hygiene_text, sweep_text, complete_flags_json,
-          cmds_json, is_stale, stale_reason, summary, completed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)
+          cmds_json, post_checks_json, is_stale, stale_reason, summary, completed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)
       `);
       const insOp = db.prepare(`
         INSERT INTO ops (
@@ -2647,6 +2664,10 @@ function syncPlanToSqlite(workspaceRoot, stateOrPlan, opts = {}) {
           .map(c => (typeof c === 'string' ? c : String((c && c.cmd) || '')).trim())
           .filter(Boolean);
         const cmdsJson = stepCmds.length > 0 ? JSON.stringify(stepCmds.map(c => sanitiseAscii(c))) : null;
+        const postCheckArr = (planObj.step_post_checks && planObj.step_post_checks[sNum]) || parsed.postCheckByStep.get(sNum) || null;
+        const postChecksJson = (Array.isArray(postCheckArr) && postCheckArr.length > 0)
+          ? JSON.stringify(postCheckArr.map(pc => (pc && typeof pc === 'object') ? pc : { stepNum: sNum, raw: sanitiseAscii(String(pc || '')) }))
+          : null;
 
         insStep.run(
           stepId,
@@ -2667,6 +2688,7 @@ function syncPlanToSqlite(workspaceRoot, stateOrPlan, opts = {}) {
           sweepText ? sanitiseAscii(sweepText) : null,
           completeFlags ? JSON.stringify(completeFlags) : null,
           cmdsJson,
+          postChecksJson,
           doneRec && doneRec.summary ? sanitiseAscii(doneRec.summary) : null,
           doneRec && doneRec.completed_at ? doneRec.completed_at : null
         );
@@ -2959,6 +2981,7 @@ function getStepMicroPayload(workspaceRoot, stepNum, opts = {}) {
     const contractVal = payload.contractText ? sanitiseAscii(payload.contractText) : 'NONE';
     const assertVal = payload.assertText ? sanitiseAscii(payload.assertText) : 'NONE';
     const hygieneVal = payload.hygieneText ? sanitiseAscii(payload.hygieneText) : 'NONE';
+    const postCheckVal = payload.postCheckText ? sanitiseAscii(payload.postCheckText) : '';
     const compSummary = payload.companions.length > 0 ? payload.companions.join('; ') : 'NONE';
     const defSummary = payload.openDefects.length > 0
       ? payload.openDefects.map(d => `${d.id}(${d.severity})`).join(', ')
@@ -2985,6 +3008,7 @@ function getStepMicroPayload(workspaceRoot, stepNum, opts = {}) {
         `[CONTRACT: ${c}]`,
         `[ASSERT: ${a}]`,
         `[HYGIENE: ${h}]`,
+        ...(postCheckVal ? [`[POST_CHECK: ${postCheckVal}]`] : []),
         `[COMPANIONS: ${cp}]`,
         `[VERIFY: ${v}]`,
         `[OPEN_DEFECTS: ${df}]`
@@ -3156,6 +3180,25 @@ function getStepMicroPayload(workspaceRoot, stepNum, opts = {}) {
           contractText: stepRow.contract_text || null,
           assertText: stepRow.assert_text || null,
           hygieneText: stepRow.hygiene_text || null,
+          postChecks: (() => {
+            if (typeof stepRow.post_checks_json !== 'string' || !stepRow.post_checks_json.trim()) return [];
+            try {
+              const parsedPc = JSON.parse(stepRow.post_checks_json);
+              return Array.isArray(parsedPc) ? parsedPc : [];
+            } catch (_) {
+              return [];
+            }
+          })(),
+          postCheckText: (() => {
+            if (typeof stepRow.post_checks_json !== 'string' || !stepRow.post_checks_json.trim()) return null;
+            try {
+              const parsedPc = JSON.parse(stepRow.post_checks_json);
+              if (!Array.isArray(parsedPc) || parsedPc.length === 0) return null;
+              return parsedPc.map(pc => (pc && pc.raw) || (pc && pc.kind) || String(pc || '')).filter(Boolean).join(' | ') || null;
+            } catch (_) {
+              return null;
+            }
+          })(),
           verifyCmd: stepRow.verify_cmd || stepRow.fast_verify_cmd || null,
           openDefects: defectRows.map(d => ({
             id: d.defect_id,
@@ -3205,6 +3248,11 @@ function getStepMicroPayload(workspaceRoot, stepNum, opts = {}) {
   const hygieneText = Array.isArray(hygRaw)
     ? hygRaw.map(h => (h && h.raw) || String(h || '')).filter(Boolean).join(' | ')
     : (hygRaw || null);
+  const postCheckRaw = (plan.step_post_checks && plan.step_post_checks[sNum]) || [];
+  const postChecks = Array.isArray(postCheckRaw) ? postCheckRaw : [];
+  const postCheckText = postChecks.length > 0
+    ? postChecks.map(pc => (pc && pc.raw) || (pc && pc.kind) || String(pc || '')).filter(Boolean).join(' | ') || null
+    : null;
   const fallbackDeps = (plan.step_deps && Array.isArray(plan.step_deps[sNum]))
     ? plan.step_deps[sNum].map(d => `S${String(d).replace(/^S/i, '')}`)
     : [];
@@ -3230,6 +3278,8 @@ function getStepMicroPayload(workspaceRoot, stepNum, opts = {}) {
     contractText: (plan.step_contracts && plan.step_contracts[sNum]) || null,
     assertText: fallbackAssertText,
     hygieneText,
+    postChecks,
+    postCheckText,
     verifyCmd: (plan.verify_cmd_by_step && plan.verify_cmd_by_step[sNum]) || plan.verify_cmd || null,
     openDefects: Array.isArray(opts.openDefects) ? opts.openDefects.map(d => ({ id: d.id || d.defect_id, severity: d.severity || 'P1', summary: d.summary || '' })) : []
   };
@@ -4583,7 +4633,15 @@ function cleanupCompletedJob(workspaceRoot, opts = {}) {
           defects_caught: (explicitMetrics && explicitMetrics.defects_caught != null) ? explicitMetrics.defects_caught : (defCaughtRow ? Number(defCaughtRow.cnt) : 0),
           defects_resolved: (explicitMetrics && explicitMetrics.defects_resolved != null) ? explicitMetrics.defects_resolved : (defResolvedRow ? Number(defResolvedRow.cnt) : 0),
           slice_cache_hits: (explicitMetrics && explicitMetrics.slice_cache_hits != null) ? explicitMetrics.slice_cache_hits : (sliceRow ? Number(sliceRow.cnt) : 0),
-          duration_ms: (explicitMetrics && explicitMetrics.duration_ms != null) ? explicitMetrics.duration_ms : fallbackDurationMs
+          duration_ms: (explicitMetrics && explicitMetrics.duration_ms != null) ? explicitMetrics.duration_ms : fallbackDurationMs,
+          turn1_tokens: (explicitMetrics && explicitMetrics.turn1_tokens != null) ? explicitMetrics.turn1_tokens : 0,
+          tokens_total: (explicitMetrics && explicitMetrics.tokens_total != null) ? explicitMetrics.tokens_total : 0,
+          tokens_per_step: (explicitMetrics && explicitMetrics.tokens_per_step != null) ? explicitMetrics.tokens_per_step : undefined,
+          self_heal_count: (explicitMetrics && explicitMetrics.self_heal_count != null) ? explicitMetrics.self_heal_count : 0,
+          phase_transitions: (explicitMetrics && explicitMetrics.phase_transitions != null) ? explicitMetrics.phase_transitions : 0,
+          plan_bytes: (explicitMetrics && explicitMetrics.plan_bytes != null) ? explicitMetrics.plan_bytes : 0,
+          verify_ms_total: (explicitMetrics && explicitMetrics.verify_ms_total != null) ? explicitMetrics.verify_ms_total : 0,
+          xplan_verdict: (explicitMetrics && explicitMetrics.xplan_verdict != null) ? explicitMetrics.xplan_verdict : null
         };
         const metricRes = recordJobMetricsInSqlite(archWsRoot, mergedMetrics, { db, nowIso: archNow });
         metricsSaved = Boolean(metricRes && metricRes.ok && metricRes.saved);
@@ -5753,6 +5811,21 @@ function normaliseWorkspaceDefaultsPayload(rawDefaults = {}, prevDefaults = null
   for (const k of ['probe', 'fast_verify', 'assert', 'vcs', 'contract', 'no_collision', 'defer_gist_sync']) {
     if (src[k] !== undefined) extras[k] = src[k];
   }
+  const aliasPairs = [
+    ['bom', 'BOM'],
+    ['shift_left_mode', 'shiftLeftMode'],
+    ['shift_left_exempt', 'shiftLeftExempt'],
+    ['post_edit_minify_cmd', 'postEditMinifyCmd']
+  ];
+  for (const [canonKey, altKey] of aliasPairs) {
+    if (src[canonKey] !== undefined) {
+      extras[canonKey] = src[canonKey];
+      delete extras[altKey];
+    } else if (src[altKey] !== undefined) {
+      extras[canonKey] = src[altKey];
+      delete extras[altKey];
+    }
+  }
   if (src.extras && typeof src.extras === 'object') {
     Object.assign(extras, src.extras);
   }
@@ -6578,6 +6651,7 @@ function ingestIrOpsToSqlite(workspaceRoot, irSpecOrOps, opts = {}) {
   const probeByStep = { ...(specObj.probeByStep || specObj.probe_by_step || opts.probeByStep || {}) };
   const hygieneByStep = { ...(specObj.hygieneByStep || specObj.hygiene_by_step || opts.hygieneByStep || {}) };
   const sweepByStep = { ...(specObj.sweepByStep || specObj.sweep_by_step || opts.sweepByStep || {}) };
+  const postCheckByStep = { ...(specObj.postCheckByStep || specObj.post_check_by_step || opts.postCheckByStep || {}) };
   const cmdByStep = { ...(specObj.cmdByStep || specObj.cmd_by_step || opts.cmdByStep || {}) };
   const noCollisionByStep = { ...(specObj.noCollisionByStep || specObj.no_collision_by_step || opts.noCollisionByStep || {}) };
   const completeByStep = { ...(specObj.completeByStep || specObj.complete_by_step || opts.completeByStep || {}) };
@@ -6613,6 +6687,8 @@ function ingestIrOpsToSqlite(workspaceRoot, irSpecOrOps, opts = {}) {
       if (hy.length > 0 && !hygieneByStep[i]) hygieneByStep[i] = hy;
       const sw = normaliseGuardList(customStep.sweep);
       if (sw.length > 0 && !sweepByStep[i]) sweepByStep[i] = sw;
+      const pc = normaliseGuardList(customStep.post_check ?? customStep.postCheck ?? customStep.post_checks ?? customStep.postChecks);
+      if (pc.length > 0 && !postCheckByStep[i]) postCheckByStep[i] = pc;
       const cm = normaliseGuardList(customStep.cmd ?? customStep.cmds);
       if (cm.length > 0 && !cmdByStep[i]) cmdByStep[i] = cm;
       const nc = normaliseGuardList(customStep.no_collision ?? customStep.noCollision);
@@ -6651,11 +6727,16 @@ function ingestIrOpsToSqlite(workspaceRoot, irSpecOrOps, opts = {}) {
         const defNc = normaliseGuardList(effectiveDefaults.extras.no_collision);
         if (defNc.length > 0) noCollisionByStep[i] = defNc;
       }
+      if (!postCheckByStep[i] && effectiveDefaults.extras && effectiveDefaults.extras.post_check) {
+        const defPc = normaliseGuardList(effectiveDefaults.extras.post_check);
+        if (defPc.length > 0) postCheckByStep[i] = defPc;
+      }
     }
     // Normalise array-typed guard maps so syncPlanToSqlite persists them uniformly
     if (probeByStep[i] && !Array.isArray(probeByStep[i])) probeByStep[i] = normaliseGuardList(probeByStep[i]);
     if (hygieneByStep[i] && !Array.isArray(hygieneByStep[i])) hygieneByStep[i] = normaliseGuardList(hygieneByStep[i]);
     if (sweepByStep[i] && !Array.isArray(sweepByStep[i])) sweepByStep[i] = normaliseGuardList(sweepByStep[i]);
+    if (postCheckByStep[i] && !Array.isArray(postCheckByStep[i])) postCheckByStep[i] = normaliseGuardList(postCheckByStep[i]);
     if (cmdByStep[i] && !Array.isArray(cmdByStep[i])) cmdByStep[i] = normaliseGuardList(cmdByStep[i]);
     if (noCollisionByStep[i] && !Array.isArray(noCollisionByStep[i])) noCollisionByStep[i] = normaliseGuardList(noCollisionByStep[i]);
   }
@@ -6688,6 +6769,7 @@ function ingestIrOpsToSqlite(workspaceRoot, irSpecOrOps, opts = {}) {
       step_probes: probeByStep,
       step_hygiene: hygieneByStep,
       step_sweeps: sweepByStep,
+      step_post_checks: postCheckByStep,
       step_cmds: cmdByStep,
       step_no_collisions: noCollisionByStep,
       step_complete_flags: completeByStep
@@ -6732,59 +6814,35 @@ function coerceNonNegInt(val, fallback = 0) {
 }
 
 function recordJobMetricsInSqlite(workspaceRoot, metricsPayload = {}, opts = {}) {
-  const localDb = !opts.db;
-  const db = opts.db || openPlansDb(opts.dbPath);
+  const payload = (metricsPayload && typeof metricsPayload === 'object') ? metricsPayload : {};
+  const safeOpts = (opts && typeof opts === 'object') ? opts : {};
+  const targetDbPath = safeOpts.dbPath || payload.dbPath;
+  const localDb = !safeOpts.db;
+  const db = safeOpts.db || openPlansDb(targetDbPath);
   if (!db) return { ok: false, available: false, saved: false };
   try {
-    const payload = (metricsPayload && typeof metricsPayload === 'object') ? metricsPayload : {};
-    const wsHash = computeWorkspaceHash(workspaceRoot);
-    const wsNorm = normaliseWorkspaceRoot(workspaceRoot);
-    const programId = payload.program_id ? sanitiseAscii(payload.program_id) : computeProgramId(workspaceRoot);
-    const nowIso = opts.nowIso || payload.completed_at || new Date().toISOString();
-    const metricId = payload.metric_id
-      ? sanitiseAscii(payload.metric_id)
-      : `MET-${wsHash}-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
-    const feature = payload.feature ? sanitiseAscii(payload.feature).slice(0, 240) : null;
-    const waveNum = Math.max(1, coerceNonNegInt(payload.wave_num, 1));
-    const execProfile = payload.executor_profile ? sanitiseAscii(payload.executor_profile) : 'hydrogen';
-    const stepsTotal = coerceNonNegInt(payload.steps_total, 0);
-    const firstPassSteps = Math.min(stepsTotal > 0 ? stepsTotal : Number.MAX_SAFE_INTEGER, coerceNonNegInt(payload.first_pass_steps, 0));
-    const retryCount = coerceNonNegInt(payload.retry_count, 0);
-    const amendmentsCount = coerceNonNegInt(payload.amendments_count, 0);
-    const remediationPasses = coerceNonNegInt(payload.remediation_passes, 0);
-    const defectsCaught = coerceNonNegInt(payload.defects_caught, 0);
-    const defectsResolved = coerceNonNegInt(payload.defects_resolved, 0);
-    const sliceCacheHits = coerceNonNegInt(payload.slice_cache_hits, 0);
-    const durationMs = coerceNonNegInt(payload.duration_ms, 0);
-
-    prep(db, `
-      INSERT INTO job_metrics (
-        metric_id, workspace_hash, workspace_root, program_id, feature, wave_num,
-        executor_profile, steps_total, first_pass_steps, retry_count, amendments_count,
-        remediation_passes, defects_caught, defects_resolved, slice_cache_hits,
-        duration_ms, completed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(metric_id) DO UPDATE SET
-        feature = COALESCE(excluded.feature, job_metrics.feature),
-        wave_num = excluded.wave_num,
-        executor_profile = COALESCE(excluded.executor_profile, job_metrics.executor_profile),
-        steps_total = excluded.steps_total,
-        first_pass_steps = excluded.first_pass_steps,
-        retry_count = excluded.retry_count,
-        amendments_count = excluded.amendments_count,
-        remediation_passes = excluded.remediation_passes,
-        defects_caught = excluded.defects_caught,
-        defects_resolved = excluded.defects_resolved,
-        slice_cache_hits = excluded.slice_cache_hits,
-        duration_ms = excluded.duration_ms,
-        completed_at = excluded.completed_at
-    `).run(
-      metricId, wsHash, wsNorm, programId, feature, waveNum,
-      execProfile, stepsTotal, firstPassSteps, retryCount, amendmentsCount,
-      remediationPasses, defectsCaught, defectsResolved, sliceCacheHits,
-      durationMs, nowIso
+    const resolvedWs = workspaceRoot || '.';
+    const wsHash = computeWorkspaceHash(resolvedWs);
+    const laneOpt = safeOpts.laneId || payload.lane_id || payload.laneId;
+    const programId = payload.program_id ? sanitiseAscii(payload.program_id) : computeProgramId(resolvedWs, laneOpt);
+    const nowIso = safeOpts.nowIso || payload.completed_at || new Date().toISOString();
+    const res = pgKpi.recordWaveKpiInSqlite(
+      db,
+      resolvedWs,
+      { ...payload, program_id: programId },
+      { ...safeOpts, dbPath: targetDbPath, laneId: laneOpt, nowIso }
     );
-    return { ok: true, available: true, saved: true, metricId, workspaceHash: wsHash };
+    if (!res || !res.ok || !res.saved) {
+      return { ok: false, available: false, saved: false };
+    }
+    return {
+      ok: true,
+      available: true,
+      saved: true,
+      metricId: res.metricId,
+      workspaceHash: wsHash,
+      kpi: res.kpi
+    };
   } catch (_) {
     return { ok: false, available: false, saved: false };
   } finally {
@@ -6795,20 +6853,13 @@ function recordJobMetricsInSqlite(workspaceRoot, metricsPayload = {}, opts = {})
 function queryJobMetricsInSqlite(workspaceRoot, opts = {}) {
   const localDb = !opts.db;
   const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
-  if (!db) return { ok: true, available: false, metrics: [], summary: null };
+  if (!db) return { ok: true, available: false, metrics: [], summary: null, kpiSummary: null };
   try {
-    const tbl = prep(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'job_metrics'").get();
-    if (!tbl) return { ok: true, available: true, metrics: [], summary: null };
-    const wsHash = computeWorkspaceHash(workspaceRoot);
-    const includeAll = Boolean(opts.includeAllWorkspaces === true);
-    const limit = Math.max(1, Math.min(100, parseInt(opts.limit, 10) || 20));
-    const rows = prep(db, `
-      SELECT * FROM job_metrics
-      WHERE (? = 1 OR workspace_hash = ?)
-      ORDER BY completed_at DESC
-      LIMIT ?
-    `).all(includeAll ? 1 : 0, wsHash, limit);
-
+    const ledger = pgKpi.queryWaveKpiLedgerInSqlite(db, workspaceRoot || '.', opts);
+    if (!ledger || !ledger.ok) {
+      return { ok: true, available: false, metrics: [], summary: null, kpiSummary: null };
+    }
+    const rows = Array.isArray(ledger.entries) ? ledger.entries : [];
     let totalSteps = 0;
     let totalFirstPass = 0;
     let totalRetries = 0;
@@ -6833,11 +6884,13 @@ function queryJobMetricsInSqlite(workspaceRoot, opts = {}) {
         firstPassRate,
         totalRetries,
         totalDefectsCaught,
-        totalDefectsResolved
-      }
+        totalDefectsResolved,
+        kpi: ledger.summary
+      },
+      kpiSummary: ledger.summary
     };
   } catch (_) {
-    return { ok: true, available: false, metrics: [], summary: null };
+    return { ok: true, available: false, metrics: [], summary: null, kpiSummary: null };
   } finally {
     if (localDb) closePlansDb(db);
   }
@@ -7043,1107 +7096,39 @@ function formatBytesCompact(bytes) {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function listPlanArchivesInSqlite(workspaceRoot, opts = {}) {
-  const readonly = Boolean(opts && opts.readonly);
-  const localDb = !opts.db;
-  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly });
-  if (!db) {
-    return {
-      ok: true,
-      available: false,
-      archives: [],
-      totals: {
-        count: 0,
-        pinnedCount: 0,
-        rollingCount: 0,
-        expiringSoonCount: 0,
-        collections: [],
-        totalRawBytes: 0,
-        totalStoredBytes: 0,
-        totalSavedBytes: 0,
-        totalSavingsPct: 0
-      },
-      savingsSummary: 'No plan archives stored.'
-    };
-  }
-  try {
-    if (!hasWave2Tables(db)) {
-      return {
-        ok: true,
-        available: true,
-        archives: [],
-        totals: {
-          count: 0,
-          pinnedCount: 0,
-          rollingCount: 0,
-          expiringSoonCount: 0,
-          collections: [],
-          totalRawBytes: 0,
-          totalStoredBytes: 0,
-          totalSavedBytes: 0,
-          totalSavingsPct: 0
-        },
-        savingsSummary: 'No plan archives stored.'
-      };
-    }
-    if (!readonly && opts.skipPurge !== true) {
-      try { purgeExpiredRollingArchives(workspaceRoot, { db, nowIso: opts.nowIso, laneId: resolveLaneOpt(opts) }); } catch (err) { void err; }
-    }
-    const wsHash = computeLanePartitionKey(workspaceRoot, resolveLaneOpt(opts));
-    const clauses = ['workspace_hash = ?'];
-    const params = [wsHash];
-    if (opts.collection) {
-      clauses.push('collection_name = ?');
-      params.push(sanitiseAscii(String(opts.collection).trim()));
-    }
-    if (opts.retentionMode === 'rolling' || opts.retentionMode === 'permanent') {
-      clauses.push('retention_mode = ?');
-      params.push(opts.retentionMode);
-    }
-    if (opts.status) {
-      clauses.push('status = ?');
-      params.push(String(opts.status).toUpperCase());
-    }
-    const limit = Math.max(1, Math.min(200, Number(opts.limit) || 50));
-    params.push(limit);
-
-    const rows = prep(db, `
-      SELECT archive_id, workspace_hash, workspace_root, collection_name, feature,
-             wave_num, total_waves, status, retention_mode, ttl_days, expires_at,
-             executor_profile, steps_total, steps_completed, defects_caught, defects_resolved,
-             coverage_json, compression_codec, raw_bytes, stored_bytes, payload_sha256,
-             plan_path, archived_at, updated_at
-      FROM plan_archives
-      WHERE ${clauses.join(' AND ')}
-      ORDER BY archived_at DESC, archive_id DESC
-      LIMIT ?
-    `).all(...params);
-
-    const nowMs = Date.parse(opts.nowIso || new Date().toISOString()) || Date.now();
-    const soonThresholdMs = nowMs + 7 * 86400000;
-    let totalRawBytes = 0;
-    let totalStoredBytes = 0;
-    let pinnedCount = 0;
-    let rollingCount = 0;
-    let expiringSoonCount = 0;
-    const collSet = new Set();
-
-    const archives = rows.map(r => {
-      const rawB = Number(r.raw_bytes) || 0;
-      const storedB = Number(r.stored_bytes) || 0;
-      const savedB = Math.max(0, rawB - storedB);
-      const savingsPct = rawB > 0 ? Math.round((savedB / rawB) * 100) : 0;
-      totalRawBytes += rawB;
-      totalStoredBytes += storedB;
-      if (r.retention_mode === 'permanent') {
-        pinnedCount++;
-        if (r.collection_name) collSet.add(r.collection_name);
-      } else {
-        rollingCount++;
-      }
-      if (r.retention_mode === 'rolling' && r.expires_at) {
-        const expMs = Date.parse(r.expires_at);
-        if (Number.isFinite(expMs) && expMs <= soonThresholdMs) expiringSoonCount++;
-      }
-      let coverage = null;
-      try { coverage = JSON.parse(r.coverage_json || '{}'); } catch (_) {}
-      return {
-        archive_id: r.archive_id,
-        collection_name: r.collection_name || null,
-        feature: r.feature,
-        wave_num: Number(r.wave_num) || 1,
-        total_waves: Number(r.total_waves) || 1,
-        status: r.status,
-        retention_mode: r.retention_mode,
-        ttl_days: r.ttl_days != null ? Number(r.ttl_days) : null,
-        expires_at: r.expires_at || null,
-        executor_profile: r.executor_profile,
-        steps_total: Number(r.steps_total) || 0,
-        steps_completed: Number(r.steps_completed) || 0,
-        defects_caught: Number(r.defects_caught) || 0,
-        defects_resolved: Number(r.defects_resolved) || 0,
-        compression_codec: r.compression_codec,
-        raw_bytes: rawB,
-        stored_bytes: storedB,
-        savings_pct: savingsPct,
-        savings_line: `${r.compression_codec}: ${formatBytesCompact(storedB)} vs ${formatBytesCompact(rawB)} raw (${savingsPct}% saved)`,
-        payload_sha256: r.payload_sha256,
-        plan_path: r.plan_path || null,
-        archived_at: r.archived_at,
-        updated_at: r.updated_at,
-        coverage
-      };
-    });
-
-    const totalSavedBytes = Math.max(0, totalRawBytes - totalStoredBytes);
-    const totalSavingsPct = totalRawBytes > 0 ? Math.round((totalSavedBytes / totalRawBytes) * 100) : 0;
-    const collections = Array.from(collSet).sort();
-    const savingsSummary = archives.length > 0
-      ? `Stored ${formatBytesCompact(totalStoredBytes)} vs ${formatBytesCompact(totalRawBytes)} raw (${totalSavingsPct}% saved across ${archives.length} archive(s): ${pinnedCount} pinned, ${rollingCount} rolling)`
-      : 'No plan archives stored for this workspace.';
-
-    return {
-      ok: true,
-      available: true,
-      archives,
-      totals: {
-        count: archives.length,
-        pinnedCount,
-        rollingCount,
-        expiringSoonCount,
-        collections,
-        totalRawBytes,
-        totalStoredBytes,
-        totalSavedBytes,
-        totalSavingsPct
-      },
-      savingsSummary
-    };
-  } finally {
-    if (localDb) closePlansDb(db);
-  }
-}
-
-function getPlanArchiveInSqlite(workspaceRoot, archiveId, opts = {}) {
-  const cleanId = sanitiseAscii(archiveId || '').trim();
-  if (!cleanId) return { ok: false, available: true, error: 'ARCHIVE_ID_REQUIRED', detail: 'archive_id is required.' };
-  const localDb = !opts.db;
-  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
-  if (!db) return { ok: false, available: false, error: 'DB_UNAVAILABLE' };
-  try {
-    if (!hasWave2Tables(db)) {
-      return { ok: false, available: true, error: 'ARCHIVE_NOT_FOUND', archiveId: cleanId };
-    }
-    const wsHash = computeLanePartitionKey(workspaceRoot, resolveLaneOpt(opts));
-    const row = opts.anyWorkspace === true
-      ? prep(db, 'SELECT * FROM plan_archives WHERE archive_id = ?').get(cleanId)
-      : prep(db, 'SELECT * FROM plan_archives WHERE archive_id = ? AND workspace_hash = ?').get(cleanId, wsHash);
-    if (!row) {
-      return { ok: false, available: true, error: 'ARCHIVE_NOT_FOUND', archiveId: cleanId };
-    }
-    const dec = decompressArchivePayload(row.payload_blob, row.compression_codec, row.payload_sha256);
-    if (!dec.ok) {
-      return {
-        ok: false,
-        available: true,
-        error: dec.error,
-        detail: dec.detail,
-        expectedSha256: dec.expectedSha256 || row.payload_sha256,
-        actualSha256: dec.actualSha256 || null,
-        archiveId: cleanId
-      };
-    }
-    let coverage = null;
-    let payload = null;
-    try { coverage = JSON.parse(row.coverage_json || '{}'); } catch (_) {}
-    try { payload = JSON.parse(dec.rawText); } catch (_) { payload = { raw: dec.rawText }; }
-    const rawB = Number(row.raw_bytes) || dec.rawBytes;
-    const storedB = Number(row.stored_bytes) || 0;
-    const savingsPct = rawB > 0 ? Math.round((Math.max(0, rawB - storedB) / rawB) * 100) : 0;
-
-    return {
-      ok: true,
-      available: true,
-      archive: {
-        archive_id: row.archive_id,
-        workspace_root: row.workspace_root,
-        collection_name: row.collection_name || null,
-        feature: row.feature,
-        wave_num: Number(row.wave_num) || 1,
-        total_waves: Number(row.total_waves) || 1,
-        status: row.status,
-        retention_mode: row.retention_mode,
-        ttl_days: row.ttl_days != null ? Number(row.ttl_days) : null,
-        expires_at: row.expires_at || null,
-        executor_profile: row.executor_profile,
-        steps_total: Number(row.steps_total) || 0,
-        steps_completed: Number(row.steps_completed) || 0,
-        defects_caught: Number(row.defects_caught) || 0,
-        defects_resolved: Number(row.defects_resolved) || 0,
-        compression_codec: row.compression_codec,
-        raw_bytes: rawB,
-        stored_bytes: storedB,
-        savings_pct: savingsPct,
-        payload_sha256: row.payload_sha256,
-        verified_sha256: dec.actualSha256,
-        plan_path: row.plan_path || null,
-        archived_at: row.archived_at,
-        updated_at: row.updated_at,
-        coverage,
-        payload,
-        rawText: dec.rawText
-      }
-    };
-  } finally {
-    if (localDb) closePlansDb(db);
-  }
-}
-
-function pinPlanArchiveInSqlite(workspaceRoot, archiveId, collectionName, opts = {}) {
-  const cleanId = sanitiseAscii(archiveId || '').trim();
-  const cleanColl = sanitiseAscii(collectionName || '').trim();
-  if (!cleanId) return { ok: false, available: true, error: 'ARCHIVE_ID_REQUIRED', detail: 'archive_id is required to pin an archive.' };
-  if (!cleanColl) return { ok: false, available: true, error: 'COLLECTION_REQUIRED', detail: 'A non-empty collection name is required to pin an archive permanently.' };
-  const localDb = !opts.db;
-  const db = opts.db || openPlansDb(opts.dbPath);
-  if (!db) return { ok: false, available: false, error: 'DB_UNAVAILABLE' };
-  try {
-    const laneId = resolveLaneOpt(opts);
-    const wsHash = computeLanePartitionKey(workspaceRoot, laneId);
-    const existing = prep(db, 'SELECT archive_id, compression_codec, stored_bytes, raw_bytes FROM plan_archives WHERE archive_id = ? AND workspace_hash = ?').get(cleanId, wsHash);
-    if (!existing) {
-      return { ok: false, available: true, error: 'ARCHIVE_NOT_FOUND', archiveId: cleanId };
-    }
-    const nowIso = opts.nowIso || new Date().toISOString();
-    prep(db, `
-      UPDATE plan_archives
-      SET collection_name = ?,
-          retention_mode = 'permanent',
-          ttl_days = NULL,
-          expires_at = NULL,
-          updated_at = ?
-      WHERE archive_id = ? AND workspace_hash = ?
-    `).run(cleanColl, nowIso, cleanId, wsHash);
-
-    const brotliUpgrade = upgradeCollectionToBrotliInSqlite(workspaceRoot, cleanColl, { db, nowIso, laneId, force: opts.forceBrotli === true });
-    const updated = prep(db, 'SELECT compression_codec, stored_bytes, raw_bytes FROM plan_archives WHERE archive_id = ? AND workspace_hash = ?').get(cleanId, wsHash);
-    return {
-      ok: true,
-      available: true,
-      pinned: true,
-      archiveId: cleanId,
-      collectionName: cleanColl,
-      retentionMode: 'permanent',
-      expiresAt: null,
-      codec: updated ? updated.compression_codec : existing.compression_codec,
-      storedBytes: updated ? Number(updated.stored_bytes) : Number(existing.stored_bytes),
-      rawBytes: updated ? Number(updated.raw_bytes) : Number(existing.raw_bytes),
-      brotliUpgrade
-    };
-  } finally {
-    if (localDb) closePlansDb(db);
-  }
-}
-
-function deletePlanArchiveInSqlite(workspaceRoot, opts = {}) {
-  const cleanId = opts.archiveId ? sanitiseAscii(opts.archiveId).trim() : '';
-  const cleanColl = opts.collection ? sanitiseAscii(opts.collection).trim() : '';
-  if (!cleanId && !cleanColl) {
-    return { ok: false, available: true, error: 'TARGET_REQUIRED', detail: 'Provide archive_id or collection to delete.' };
-  }
-  const localDb = !opts.db;
-  const db = opts.db || openPlansDb(opts.dbPath);
-  if (!db) return { ok: false, available: false, error: 'DB_UNAVAILABLE' };
-  try {
-    const wsHash = computeLanePartitionKey(workspaceRoot, resolveLaneOpt(opts));
-    const rows = cleanId
-      ? prep(db, `
-          SELECT archive_id, collection_name, feature, wave_num, status, retention_mode, stored_bytes, archived_at
-          FROM plan_archives
-          WHERE workspace_hash = ? AND archive_id = ?
-        `).all(wsHash, cleanId)
-      : prep(db, `
-          SELECT archive_id, collection_name, feature, wave_num, status, retention_mode, stored_bytes, archived_at
-          FROM plan_archives
-          WHERE workspace_hash = ? AND collection_name = ?
-          ORDER BY archived_at DESC
-        `).all(wsHash, cleanColl);
-
-    if (rows.length === 0) {
-      return { ok: false, available: true, error: 'ARCHIVE_NOT_FOUND', matchedCount: 0 };
-    }
-
-    const targets = rows.map(r => ({
-      archive_id: r.archive_id,
-      collection_name: r.collection_name || null,
-      feature: r.feature,
-      wave_num: Number(r.wave_num) || 1,
-      status: r.status,
-      retention_mode: r.retention_mode,
-      stored_bytes: Number(r.stored_bytes) || 0,
-      archived_at: r.archived_at
-    }));
-
-    if (opts.confirm !== true) {
-      return {
-        ok: true,
-        available: true,
-        dryRun: true,
-        deleted: false,
-        confirmRequired: true,
-        matchedCount: targets.length,
-        targets,
-        warning: `DRY-RUN PREVIEW ONLY: Zero rows deleted. ${targets.length} archive(s) matched. Re-run with confirm: true to permanently delete.`
-      };
-    }
-
-    const delRes = cleanId
-      ? prep(db, 'DELETE FROM plan_archives WHERE workspace_hash = ? AND archive_id = ?').run(wsHash, cleanId)
-      : prep(db, 'DELETE FROM plan_archives WHERE workspace_hash = ? AND collection_name = ?').run(wsHash, cleanColl);
-    return {
-      ok: true,
-      available: true,
-      dryRun: false,
-      deleted: true,
-      confirmRequired: false,
-      deletedCount: Number(delRes && delRes.changes) || 0,
-      targets
-    };
-  } finally {
-    if (localDb) closePlansDb(db);
-  }
-}
-
-function isPathInsideRoot(candidatePath, rootDir) {
-  if (!candidatePath || !rootDir) return false;
-  const resolvedCand = path.resolve(candidatePath);
-  const resolvedRoot = path.resolve(rootDir);
-  const normCand = process.platform === 'win32' ? resolvedCand.toLowerCase() : resolvedCand;
-  const normRoot = process.platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
-  const rel = path.relative(normRoot, normCand);
-  return Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel));
-}
-
-function getAllowedExportRoots(workspaceRoot, extraRoots = []) {
-  const roots = [];
-  if (workspaceRoot) roots.push(path.resolve(String(workspaceRoot)));
-  const userHome = (pgState && pgState.USER_HOME) || process.env.USERPROFILE || process.env.HOME || '';
-  if (userHome) {
-    roots.push(path.resolve(path.join(userHome, '.gemini', 'antigravity', 'brain')));
-  }
-  if (Array.isArray(extraRoots)) {
-    for (const r of extraRoots) {
-      if (r && String(r).trim()) roots.push(path.resolve(String(r).trim()));
-    }
-  }
-  return roots;
-}
-
-function exportPlanArchiveMarkdown(workspaceRoot, opts = {}) {
-  const rawOutPath = opts.outPath || opts.out_path || '';
-  if (!rawOutPath || typeof rawOutPath !== 'string' || rawOutPath.includes('\0')) {
-    return { ok: false, available: true, error: 'INVALID_OUT_PATH', detail: 'A valid out_path inside the workspace or brain directory is required.' };
-  }
-  const resolvedOut = path.isAbsolute(rawOutPath)
-    ? path.resolve(rawOutPath)
-    : path.resolve(String(workspaceRoot || '.'), rawOutPath);
-  const allowedRoots = getAllowedExportRoots(workspaceRoot, opts.allowedRoots);
-  const isAllowed = allowedRoots.some(root => isPathInsideRoot(resolvedOut, root));
-  if (!isAllowed) {
-    return {
-      ok: false,
-      available: true,
-      error: 'PATH_TRAVERSAL_BLOCKED',
-      outPath: resolvedOut,
-      detail: 'out_path must reside strictly inside the active workspace or Antigravity brain directory.'
-    };
-  }
-
-  const cleanId = opts.archiveId ? sanitiseAscii(opts.archiveId).trim() : '';
-  const cleanColl = opts.collection ? sanitiseAscii(opts.collection).trim() : '';
-  if (!cleanId && !cleanColl) {
-    return { ok: false, available: true, error: 'TARGET_REQUIRED', detail: 'Provide archive_id or collection to export.' };
-  }
-
-  const localDb = !opts.db;
-  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
-  if (!db) return { ok: false, available: false, error: 'DB_UNAVAILABLE' };
-  try {
-    const wsHash = computeWorkspaceHash(workspaceRoot);
-    const idRows = cleanId
-      ? prep(db, 'SELECT archive_id FROM plan_archives WHERE workspace_hash = ? AND archive_id = ?').all(wsHash, cleanId)
-      : prep(db, 'SELECT archive_id FROM plan_archives WHERE workspace_hash = ? AND collection_name = ? ORDER BY archived_at ASC, archive_id ASC').all(wsHash, cleanColl);
-
-    if (idRows.length === 0) {
-      return { ok: false, available: true, error: 'ARCHIVE_NOT_FOUND' };
-    }
-
-    const loaded = [];
-    for (const r of idRows) {
-      const res = getPlanArchiveInSqlite(workspaceRoot, r.archive_id, { db });
-      if (!res.ok) return res;
-      loaded.push(res.archive);
-    }
-
-    const lines = [
-      `# Plan Archive Export${cleanColl ? `: ${cleanColl}` : ''}`,
-      '',
-      `- **Workspace**: \`${normaliseWorkspaceRoot(workspaceRoot)}\``,
-      `- **Exported At**: ${new Date().toISOString()}`,
-      `- **Archives Included**: ${loaded.length}`,
-      ''
-    ];
-
-    for (const arc of loaded) {
-      const cov = arc.coverage || {};
-      const files = Array.isArray(cov.files_touched) ? cov.files_touched : [];
-      const steps = Array.isArray(cov.step_titles) ? cov.step_titles : [];
-      lines.push(`## ${sanitiseAscii(arc.feature)} (${arc.archive_id})`);
-      lines.push('');
-      lines.push(`- **Collection**: ${arc.collection_name || 'rolling (unassigned)'}`);
-      lines.push(`- **Wave**: ${arc.wave_num}/${arc.total_waves} | **Status**: ${arc.status} | **Retention**: ${arc.retention_mode}`);
-      lines.push(`- **Compression**: ${arc.compression_codec} (${arc.stored_bytes} B stored vs ${arc.raw_bytes} B raw, ${arc.savings_pct}% saved)`);
-      lines.push(`- **Verified SHA-256**: \`${arc.verified_sha256}\``);
-      lines.push(`- **Steps**: ${arc.steps_completed}/${arc.steps_total} | **Defects**: ${arc.defects_resolved}/${arc.defects_caught} resolved`);
-      lines.push(`- **Archived At**: ${arc.archived_at}`);
-      if (files.length > 0) {
-        lines.push(`- **Files Touched (${files.length})**: ${files.map(f => `\`${sanitiseAscii(f)}\``).join(', ')}`);
-      }
-      if (steps.length > 0) {
-        lines.push('');
-        lines.push('### Steps');
-        for (const s of steps) {
-          lines.push(`- [W${s.wave_num || arc.wave_num} S${s.step_num}] (${s.status}) ${sanitiseAscii(s.title)}`);
-        }
-      }
-      const mdBody = arc.payload && typeof arc.payload.plan_markdown === 'string' ? arc.payload.plan_markdown.trim() : '';
-      if (mdBody) {
-        lines.push('');
-        lines.push('### Original Blueprint');
-        lines.push('```markdown');
-        lines.push(sanitiseAscii(mdBody));
-        lines.push('```');
-      }
-      lines.push('');
-    }
-
-    const outContent = sanitiseAscii(lines.join('\n').replace(/\r\n/g, '\n')) + '\n';
-    const parentDir = path.dirname(resolvedOut);
-    if (!fs.existsSync(parentDir)) {
-      fs.mkdirSync(parentDir, { recursive: true });
-    }
-    fs.writeFileSync(resolvedOut, outContent, 'utf8');
-    const outBuf = Buffer.from(outContent, 'utf8');
-    const fileSha256 = crypto.createHash('sha256').update(outBuf).digest('hex');
-
-    return {
-      ok: true,
-      available: true,
-      exported: true,
-      outPath: resolvedOut,
-      archiveCount: loaded.length,
-      bytesWritten: outBuf.length,
-      fileSha256
-    };
-  } finally {
-    if (localDb) closePlansDb(db);
-  }
-}
-
-function saveModuleInvariantInSqlite(workspaceRoot, invariantObj = {}, opts = {}) {
-  const targetPattern = sanitiseAscii(invariantObj.target_pattern || invariantObj.targetPattern || '').trim();
-  const ruleText = sanitiseAscii(invariantObj.rule_text || invariantObj.ruleText || '').trim();
-  if (!targetPattern || !ruleText) {
-    return { ok: false, available: true, error: 'INVARIANT_FIELDS_REQUIRED', detail: 'Both target_pattern and rule_text are required.' };
-  }
-  const sevRaw = String(invariantObj.severity || 'P1').toUpperCase();
-  const severity = (sevRaw === 'P0' || sevRaw === 'P1' || sevRaw === 'P2') ? sevRaw : 'P1';
-  const rawColl = invariantObj.collection_name != null ? invariantObj.collection_name : invariantObj.collection;
-  const collectionName = rawColl ? sanitiseAscii(String(rawColl).trim()) : null;
-  const active = invariantObj.active === false || invariantObj.active === 0 ? 0 : 1;
-
-  const localDb = !opts.db;
-  const db = opts.db || openPlansDb(opts.dbPath);
-  if (!db) return { ok: false, available: false, error: 'DB_UNAVAILABLE' };
-  try {
-    const wsRoot = normaliseWorkspaceRoot(workspaceRoot);
-    const wsHash = computeWorkspaceHash(wsRoot);
-    const nowIso = opts.nowIso || new Date().toISOString();
-    const invariantId = invariantObj.invariant_id || invariantObj.invariantId
-      ? sanitiseAscii(invariantObj.invariant_id || invariantObj.invariantId).trim()
-      : `INV-${wsHash.slice(0, 8)}-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
-
-    prep(db, `
-      INSERT INTO module_invariants (
-        invariant_id, workspace_hash, workspace_root, collection_name,
-        target_pattern, rule_text, severity, active, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(invariant_id) DO UPDATE SET
-        collection_name = excluded.collection_name,
-        target_pattern = excluded.target_pattern,
-        rule_text = excluded.rule_text,
-        severity = excluded.severity,
-        active = excluded.active,
-        updated_at = excluded.updated_at
-    `).run(invariantId, wsHash, wsRoot, collectionName, targetPattern, ruleText, severity, active, nowIso, nowIso);
-
-    return {
-      ok: true,
-      available: true,
-      saved: true,
-      invariantId,
-      collectionName,
-      targetPattern,
-      ruleText,
-      severity,
-      active: Boolean(active)
-    };
-  } finally {
-    if (localDb) closePlansDb(db);
-  }
-}
-
-function listModuleInvariantsInSqlite(workspaceRoot, opts = {}) {
-  const localDb = !opts.db;
-  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
-  if (!db) return { ok: true, available: false, invariants: [] };
-  try {
-    if (!hasWave2Tables(db)) return { ok: true, available: true, invariants: [] };
-    const wsHash = computeWorkspaceHash(workspaceRoot);
-    const clauses = ['workspace_hash = ?'];
-    const params = [wsHash];
-    if (opts.includeInactive !== true) {
-      clauses.push('active = 1');
-    }
-    if (opts.collection) {
-      clauses.push('collection_name = ?');
-      params.push(sanitiseAscii(String(opts.collection).trim()));
-    }
-    const rows = prep(db, `
-      SELECT invariant_id, collection_name, target_pattern, rule_text, severity, active, created_at, updated_at
-      FROM module_invariants
-      WHERE ${clauses.join(' AND ')}
-      ORDER BY CASE severity WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END ASC, updated_at DESC
-    `).all(...params);
-    return {
-      ok: true,
-      available: true,
-      invariants: rows.map(r => ({
-        invariant_id: r.invariant_id,
-        collection_name: r.collection_name || null,
-        target_pattern: r.target_pattern,
-        rule_text: r.rule_text,
-        severity: r.severity,
-        active: Boolean(r.active),
-        created_at: r.created_at,
-        updated_at: r.updated_at
-      }))
-    };
-  } finally {
-    if (localDb) closePlansDb(db);
-  }
-}
-
-function deleteModuleInvariantInSqlite(workspaceRoot, invariantId, opts = {}) {
-  const cleanId = sanitiseAscii(invariantId || '').trim();
-  if (!cleanId) return { ok: false, available: true, error: 'INVARIANT_ID_REQUIRED', detail: 'invariant_id is required.' };
-  const localDb = !opts.db;
-  const db = opts.db || openPlansDb(opts.dbPath);
-  if (!db) return { ok: false, available: false, error: 'DB_UNAVAILABLE' };
-  try {
-    const wsHash = computeWorkspaceHash(workspaceRoot);
-    const res = prep(db, 'DELETE FROM module_invariants WHERE workspace_hash = ? AND invariant_id = ?').run(wsHash, cleanId);
-    const deletedCount = Number(res && res.changes) || 0;
-    return {
-      ok: deletedCount > 0,
-      available: true,
-      deleted: deletedCount > 0,
-      deletedCount,
-      invariantId: cleanId,
-      error: deletedCount > 0 ? undefined : 'INVARIANT_NOT_FOUND'
-    };
-  } finally {
-    if (localDb) closePlansDb(db);
-  }
-}
-
-function matchesInvariantPattern(pattern, targetFiles, feature, rowCollection, queryCollection) {
-  const pat = String(pattern || '').trim();
-  if (!pat) return false;
-  const qColl = queryCollection ? String(queryCollection).trim().toLowerCase() : '';
-  const rColl = rowCollection ? String(rowCollection).trim().toLowerCase() : '';
-  if (rColl && qColl && rColl !== qColl) return false;
-  if (pat === '*') return !rColl || (Boolean(qColl) && rColl === qColl);
-
-  const collapsed = pat.replace(/\*+/g, '*');
-  const escaped = collapsed.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-  const re = new RegExp(escaped, 'i');
-  const normFiles = Array.isArray(targetFiles) ? targetFiles.map(f => String(f || '').replace(/\\/g, '/')) : [];
-  if (normFiles.some(f => re.test(f))) return true;
-  if (feature && re.test(String(feature))) return true;
-  return false;
-}
-
-function queryMatchingInvariantsInSqlite(workspaceRoot, matchOpts = {}, opts = {}) {
-  const localDb = !opts.db;
-  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
-  if (!db) return { ok: true, available: false, invariants: [], anirBanner: '' };
-  try {
-    if (!hasWave2Tables(db)) return { ok: true, available: true, invariants: [], anirBanner: '' };
-    const wsHash = computeWorkspaceHash(workspaceRoot);
-    const rows = prep(db, `
-      SELECT invariant_id, collection_name, target_pattern, rule_text, severity, updated_at
-      FROM module_invariants
-      WHERE workspace_hash = ? AND active = 1
-      ORDER BY CASE severity WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END ASC, updated_at DESC
-    `).all(wsHash);
-
-    const targetFiles = Array.isArray(matchOpts.targetFiles) ? matchOpts.targetFiles : [];
-    const feature = String(matchOpts.feature || '');
-    const collection = matchOpts.collection || matchOpts.collectionName || null;
-
-    const matched = rows.filter(r =>
-      matchesInvariantPattern(r.target_pattern, targetFiles, feature, r.collection_name, collection)
-    ).map(r => ({
-      invariant_id: r.invariant_id,
-      collection_name: r.collection_name || null,
-      target_pattern: r.target_pattern,
-      rule_text: r.rule_text,
-      severity: r.severity,
-      updated_at: r.updated_at
-    }));
-
-    const anirBanner = matched.length > 0
-      ? `[MODULE_INVARIANTS: ${matched.length} active rule(s) | ${matched.slice(0, 6).map(m => `${m.invariant_id}(${m.severity},${m.target_pattern}): ${m.rule_text}`).join(' ; ')}]`
-      : '';
-
-    return { ok: true, available: true, invariants: matched, anirBanner };
-  } finally {
-    if (localDb) closePlansDb(db);
-  }
-}
-
-function normaliseWhitespaceRatio(val) {
-  const num = Number(val);
-  if (!Number.isFinite(num) || num < 0) return null;
-  return num > 1 ? num / 100 : num;
-}
-
-function recordUiBaselineInSqlite(workspaceRoot, baselineObj = {}, opts = {}) {
-  const routeOrModal = sanitiseAscii(baselineObj.route_or_modal || baselineObj.routeOrModal || '').trim();
-  const viewport = sanitiseAscii(baselineObj.viewport || '').trim();
-  if (!routeOrModal || !viewport) {
-    return { ok: false, available: true, error: 'BASELINE_FIELDS_REQUIRED', detail: 'Both route_or_modal and viewport are required.' };
-  }
-  let geometryObj = baselineObj.geometry;
-  if (typeof geometryObj === 'string') {
-    try { geometryObj = JSON.parse(geometryObj); } catch (_) {
-      return { ok: false, available: true, error: 'INVALID_GEOMETRY_JSON', detail: 'geometry must be a valid JSON object.' };
-    }
-  }
-  if (!geometryObj || typeof geometryObj !== 'object' || Array.isArray(geometryObj)) {
-    return { ok: false, available: true, error: 'INVALID_GEOMETRY', detail: 'geometry must be a non-null object.' };
-  }
-  const rawColl = baselineObj.collection_name != null ? baselineObj.collection_name : baselineObj.collection;
-  const collectionName = rawColl ? sanitiseAscii(String(rawColl).trim()) : 'default';
-
-  const localDb = !opts.db;
-  const db = opts.db || openPlansDb(opts.dbPath);
-  if (!db) return { ok: false, available: false, error: 'DB_UNAVAILABLE' };
-  try {
-    const wsRoot = normaliseWorkspaceRoot(workspaceRoot);
-    const wsHash = computeWorkspaceHash(wsRoot);
-    const nowIso = opts.nowIso || new Date().toISOString();
-    const baselineId = `UIB-${wsHash.slice(0, 8)}-${crypto.createHash('sha256').update(`${collectionName}|${routeOrModal}|${viewport}`).digest('hex').slice(0, 10)}`;
-    const geometryJson = JSON.stringify(geometryObj);
-
-    prep(db, `
-      INSERT INTO ui_baselines (
-        baseline_id, workspace_hash, workspace_root, collection_name,
-        route_or_modal, viewport, geometry_json, recorded_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(workspace_hash, collection_name, route_or_modal, viewport) DO UPDATE SET
-        geometry_json = excluded.geometry_json,
-        updated_at = excluded.updated_at
-    `).run(baselineId, wsHash, wsRoot, collectionName, routeOrModal, viewport, geometryJson, nowIso, nowIso);
-
-    return {
-      ok: true,
-      available: true,
-      saved: true,
-      baselineId,
-      collectionName,
-      routeOrModal,
-      viewport,
-      geometry: geometryObj,
-      updatedAt: nowIso
-    };
-  } finally {
-    if (localDb) closePlansDb(db);
-  }
-}
-
-function listUiBaselinesInSqlite(workspaceRoot, opts = {}) {
-  const localDb = !opts.db;
-  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
-  if (!db) return { ok: true, available: false, baselines: [] };
-  try {
-    if (!hasWave2Tables(db)) return { ok: true, available: true, baselines: [] };
-    const wsHash = computeWorkspaceHash(workspaceRoot);
-    const clauses = ['workspace_hash = ?'];
-    const params = [wsHash];
-    if (opts.collection) {
-      clauses.push('collection_name = ?');
-      params.push(sanitiseAscii(String(opts.collection).trim()));
-    }
-    if (opts.routeOrModal) {
-      clauses.push('route_or_modal = ?');
-      params.push(sanitiseAscii(String(opts.routeOrModal).trim()));
-    }
-    if (opts.viewport) {
-      clauses.push('viewport = ?');
-      params.push(sanitiseAscii(String(opts.viewport).trim()));
-    }
-    const rows = prep(db, `
-      SELECT baseline_id, collection_name, route_or_modal, viewport, geometry_json, recorded_at, updated_at
-      FROM ui_baselines
-      WHERE ${clauses.join(' AND ')}
-      ORDER BY collection_name ASC, route_or_modal ASC, viewport ASC
-    `).all(...params);
-    return {
-      ok: true,
-      available: true,
-      baselines: rows.map(r => {
-        let geom = {};
-        try { geom = JSON.parse(r.geometry_json || '{}'); } catch (_) {}
-        return {
-          baseline_id: r.baseline_id,
-          collection_name: r.collection_name,
-          route_or_modal: r.route_or_modal,
-          viewport: r.viewport,
-          geometry: geom,
-          recorded_at: r.recorded_at,
-          updated_at: r.updated_at
-        };
-      })
-    };
-  } finally {
-    if (localDb) closePlansDb(db);
-  }
-}
-
-function diffUiBaselineInSqlite(workspaceRoot, currentObj = {}, opts = {}) {
-  const routeOrModal = sanitiseAscii(currentObj.route_or_modal || currentObj.routeOrModal || '').trim();
-  const viewport = sanitiseAscii(currentObj.viewport || '').trim();
-  if (!routeOrModal || !viewport) {
-    return { ok: false, available: true, error: 'BASELINE_FIELDS_REQUIRED', detail: 'Both route_or_modal and viewport are required for diff.' };
-  }
-  let currGeom = currentObj.geometry;
-  if (typeof currGeom === 'string') {
-    try { currGeom = JSON.parse(currGeom); } catch (_) {
-      return { ok: false, available: true, error: 'INVALID_GEOMETRY_JSON', detail: 'geometry must be a valid JSON object.' };
-    }
-  }
-  if (!currGeom || typeof currGeom !== 'object' || Array.isArray(currGeom)) {
-    return { ok: false, available: true, error: 'INVALID_GEOMETRY', detail: 'geometry must be a non-null object.' };
-  }
-  const rawColl = currentObj.collection_name != null ? currentObj.collection_name : currentObj.collection;
-  const collectionName = rawColl ? sanitiseAscii(String(rawColl).trim()) : 'default';
-
-  const localDb = !opts.db;
-  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
-  if (!db) return { ok: false, available: false, error: 'DB_UNAVAILABLE' };
-  try {
-    if (!hasWave2Tables(db)) {
-      return {
-        ok: true,
-        available: true,
-        baselineFound: false,
-        passed: true,
-        regressions: [],
-        collectionName,
-        routeOrModal,
-        viewport,
-        currentGeometry: currGeom,
-        summary: `No prior UI baseline recorded for ${collectionName} | ${routeOrModal} @ ${viewport}.`
-      };
-    }
-    const wsHash = computeWorkspaceHash(workspaceRoot);
-    const row = prep(db, `
-      SELECT baseline_id, geometry_json, updated_at
-      FROM ui_baselines
-      WHERE workspace_hash = ? AND collection_name = ? AND route_or_modal = ? AND viewport = ?
-    `).get(wsHash, collectionName, routeOrModal, viewport);
-
-    if (!row) {
-      return {
-        ok: true,
-        available: true,
-        baselineFound: false,
-        passed: true,
-        regressions: [],
-        collectionName,
-        routeOrModal,
-        viewport,
-        currentGeometry: currGeom,
-        summary: `No prior UI baseline recorded for ${collectionName} | ${routeOrModal} @ ${viewport}.`
-      };
-    }
-
-    let baseGeom = {};
-    try { baseGeom = JSON.parse(row.geometry_json || '{}'); } catch (_) {}
-
-    const regressions = [];
-    const baseWs = normaliseWhitespaceRatio(baseGeom.whitespace_ratio != null ? baseGeom.whitespace_ratio : baseGeom.whitespace_pct);
-    const currWs = normaliseWhitespaceRatio(currGeom.whitespace_ratio != null ? currGeom.whitespace_ratio : currGeom.whitespace_pct);
-    if (baseWs !== null && currWs !== null && (currWs - baseWs) > 0.10) {
-      regressions.push({
-        code: 'WHITESPACE_JUMP',
-        severity: 'P1',
-        detail: `Whitespace ratio jumped by +${((currWs - baseWs) * 100).toFixed(1)}% (${(baseWs * 100).toFixed(1)}% -> ${(currWs * 100).toFixed(1)}%, threshold >10.0%).`
-      });
-    }
-
-    const baseOverflow = Number(baseGeom.horizontal_overflow_px) || 0;
-    const currOverflow = Number(currGeom.horizontal_overflow_px) || 0;
-    if (currOverflow > 0 && currOverflow > baseOverflow) {
-      regressions.push({
-        code: 'HORIZONTAL_OVERFLOW',
-        severity: 'P0',
-        detail: `Horizontal overflow regressed from ${baseOverflow}px to ${currOverflow}px.`
-      });
-    }
-
-    const baseClipped = Number(baseGeom.clipped_elements) || 0;
-    const currClipped = Number(currGeom.clipped_elements) || 0;
-    if (currClipped > baseClipped) {
-      regressions.push({
-        code: 'CLIPPING_REGRESSION',
-        severity: 'P0',
-        detail: `Clipped elements increased from ${baseClipped} to ${currClipped}.`
-      });
-    }
-    if (currGeom.dialog_clipped === true && baseGeom.dialog_clipped !== true) {
-      regressions.push({
-        code: 'DIALOG_CLIPPED',
-        severity: 'P0',
-        detail: 'Dialog/modal bounding box now clips outside the viewport.'
-      });
-    }
-
-    const baseMisaligned = Number(baseGeom.tabulator_misaligned_cols) || 0;
-    const currMisaligned = Number(currGeom.tabulator_misaligned_cols) || 0;
-    if (currMisaligned > baseMisaligned) {
-      regressions.push({
-        code: 'TABULATOR_COLUMN_MISALIGNMENT',
-        severity: 'P1',
-        detail: `Tabulator misaligned columns increased from ${baseMisaligned} to ${currMisaligned}.`
-      });
-    }
-
-    const baseTabRows = Number(baseGeom.tabulator_rows) || 0;
-    const currTabRows = currGeom.tabulator_rows != null ? Number(currGeom.tabulator_rows) : baseTabRows;
-    if (baseTabRows > 0 && currTabRows === 0) {
-      regressions.push({
-        code: 'TABULATOR_EMPTY_ROWS',
-        severity: 'P0',
-        detail: `Tabulator visible rows collapsed from ${baseTabRows} to 0.`
-      });
-    }
-
-    const baseTabHeaders = Number(baseGeom.tabulator_headers) || 0;
-    const currTabHeaders = currGeom.tabulator_headers != null ? Number(currGeom.tabulator_headers) : baseTabHeaders;
-    if (baseTabHeaders > 0 && currTabHeaders < baseTabHeaders) {
-      regressions.push({
-        code: 'TABULATOR_HEADER_LOSS',
-        severity: 'P1',
-        detail: `Tabulator header count dropped from ${baseTabHeaders} to ${currTabHeaders}.`
-      });
-    }
-
-    if (currGeom.tabulator_broken === true && baseGeom.tabulator_broken !== true) {
-      regressions.push({
-        code: 'TABULATOR_LAYOUT_BROKEN',
-        severity: 'P0',
-        detail: 'Tabulator grid reported broken layout state.'
-      });
-    }
-
-    const baseErrors = Number(baseGeom.console_errors) || 0;
-    const currErrors = Number(currGeom.console_errors) || 0;
-    if (currErrors > baseErrors) {
-      regressions.push({
-        code: 'CONSOLE_ERROR_REGRESSION',
-        severity: 'P1',
-        detail: `Console error count increased from ${baseErrors} to ${currErrors}.`
-      });
-    }
-
-    const passed = regressions.length === 0;
-    return {
-      ok: true,
-      available: true,
-      baselineFound: true,
-      baselineId: row.baseline_id,
-      passed,
-      regressions,
-      collectionName,
-      routeOrModal,
-      viewport,
-      baselineGeometry: baseGeom,
-      currentGeometry: currGeom,
-      summary: passed
-        ? `UI baseline PASS for ${collectionName} | ${routeOrModal} @ ${viewport} (0 regressions).`
-        : `UI baseline REGRESSION for ${collectionName} | ${routeOrModal} @ ${viewport}: ${regressions.length} issue(s) [${regressions.map(r => r.code).join(', ')}].`
-    };
-  } finally {
-    if (localDb) closePlansDb(db);
-  }
-}
-
-function buildPrecisionBrowserPlanInSqlite(workspaceRoot, opts = {}) {
-  const localDb = !opts.db;
-  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
-  if (!db) return { ok: false, available: false, error: 'DB_UNAVAILABLE' };
-  try {
-    if (!hasWave2Tables(db)) {
-      return {
-        ok: false,
-        available: true,
-        error: 'NO_ARCHIVES_FOR_SCOPE',
-        detail: 'No archived plans available yet (Wave 2 tables not initialised).'
-      };
-    }
-    const wsHash = computeLanePartitionKey(workspaceRoot, resolveLaneOpt(opts));
-    const cleanId = opts.archiveId ? sanitiseAscii(opts.archiveId).trim() : '';
-    const cleanColl = opts.collection ? sanitiseAscii(opts.collection).trim() : '';
-
-    let rows = [];
-    let scopeLabel = '';
-    if (cleanId) {
-      rows = prep(db, `
-        SELECT archive_id, collection_name, feature, wave_num, total_waves, status,
-               retention_mode, coverage_json, archived_at
-        FROM plan_archives
-        WHERE workspace_hash = ? AND archive_id = ?
-      `).all(wsHash, cleanId);
-      scopeLabel = `Archive ${cleanId}`;
-    } else if (cleanColl) {
-      rows = prep(db, `
-        SELECT archive_id, collection_name, feature, wave_num, total_waves, status,
-               retention_mode, coverage_json, archived_at
-        FROM plan_archives
-        WHERE workspace_hash = ? AND collection_name = ?
-        ORDER BY wave_num DESC, archived_at DESC
-      `).all(wsHash, cleanColl);
-      scopeLabel = `Collection ${cleanColl}`;
-    } else {
-      rows = prep(db, `
-        SELECT archive_id, collection_name, feature, wave_num, total_waves, status,
-               retention_mode, coverage_json, archived_at
-        FROM plan_archives
-        WHERE workspace_hash = ?
-        ORDER BY archived_at DESC
-        LIMIT 1
-      `).all(wsHash);
-      scopeLabel = rows.length > 0 ? `Latest Archive (${rows[0].archive_id})` : 'Active Workspace';
-    }
-
-    if (rows.length === 0) {
-      return {
-        ok: false,
-        available: true,
-        error: 'NO_ARCHIVES_FOR_SCOPE',
-        detail: `No archived plans matched scope (${scopeLabel}). Archive or pin a plan first.`
-      };
-    }
-
-    const latestWaveNum = rows.reduce((mx, r) => Math.max(mx, Number(r.wave_num) || 1), 1);
-    const newestArchivedAt = rows.reduce((mx, r) => (r.archived_at > mx ? r.archived_at : mx), '');
-    const allFiles = new Set();
-    const matrix = [];
-
-    for (let idx = 0; idx < rows.length; idx++) {
-      const r = rows[idx];
-      let cov = {};
-      try { cov = JSON.parse(r.coverage_json || '{}'); } catch (_) {}
-      const files = Array.isArray(cov.files_touched) ? cov.files_touched : [];
-      for (const f of files) allFiles.add(f);
-      const isLatest = (idx === 0) || ((Number(r.wave_num) || 1) === latestWaveNum && r.archived_at === newestArchivedAt);
-      const waveTag = isLatest ? 'LATEST_WAVE' : 'PRIOR_WAVE';
-      matrix.push({
-        archive_id: r.archive_id,
-        collection_name: r.collection_name || null,
-        feature: r.feature,
-        wave_num: Number(r.wave_num) || 1,
-        total_waves: Number(r.total_waves) || 1,
-        wave_tag: waveTag,
-        status: r.status,
-        retention_mode: r.retention_mode,
-        steps_total: Number(cov.steps_total) || 0,
-        steps_completed: Number(cov.steps_completed) || 0,
-        files_touched: files,
-        step_titles: Array.isArray(cov.step_titles) ? cov.step_titles : [],
-        archived_at: r.archived_at
-      });
-    }
-
-    const effectiveColl = cleanColl || (rows[0] && rows[0].collection_name) || null;
-    const invRes = queryMatchingInvariantsInSqlite(workspaceRoot, {
-      collection: effectiveColl,
-      targetFiles: Array.from(allFiles),
-      feature: rows.map(r => r.feature).join(' ')
-    }, { db });
-    const baseRes = listUiBaselinesInSqlite(workspaceRoot, {
-      db,
-      collection: effectiveColl || undefined
-    });
-
-    const lines = [
-      `# Precision Browser Verification Plan (${scopeLabel})`,
-      '',
-      '### Part 1: Complete Job / Collection Coverage Matrix',
-      `- **Scope**: ${scopeLabel} (${matrix.length} archived wave/job record(s))`,
-      `- **Target Viewports**: ${SHARED_ADVERSARIAL_DOM_AUDIT_VIEWPORTS.join(', ')}`,
-      `- **Distinct Files Touched**: ${allFiles.size}`,
-      `- **Active Module Invariants Matched**: ${invRes.invariants.length}`,
-      `- **Recorded UI Baselines**: ${baseRes.baselines.length}`,
-      '',
-      '| Tag | Wave | Archive ID | Feature | Status | Steps | Files |',
-      '| :--- | :--- | :--- | :--- | :--- | :--- | :--- |'
-    ];
-
-    for (const m of matrix) {
-      const filesCell = m.files_touched.length > 0
-        ? m.files_touched.slice(0, 4).map(f => `\`${sanitiseAscii(f)}\``).join(', ') + (m.files_touched.length > 4 ? ` (+${m.files_touched.length - 4})` : '')
-        : '(none)';
-      lines.push(`| \`${m.wave_tag}\` | W${m.wave_num}/${m.total_waves} | \`${m.archive_id}\` | ${sanitiseAscii(m.feature)} | ${m.status} | ${m.steps_completed}/${m.steps_total} | ${filesCell} |`);
-    }
-
-    if (invRes.invariants.length > 0) {
-      lines.push('');
-      lines.push('#### Active Module Invariants to Enforce');
-      for (const inv of invRes.invariants) {
-        lines.push(`- **[${inv.severity}]** \`${inv.invariant_id}\` (\`${inv.target_pattern}\`): ${sanitiseAscii(inv.rule_text)}`);
-      }
-    }
-
-    if (baseRes.baselines.length > 0) {
-      lines.push('');
-      lines.push('#### Recorded UI Baselines for Regression Diff');
-      for (const b of baseRes.baselines) {
-        lines.push(`- \`${b.collection_name}\` | \`${b.route_or_modal}\` @ \`${b.viewport}\` (updated ${b.updated_at})`);
-      }
-    }
-
-    lines.push('');
-    lines.push(SHARED_ADVERSARIAL_DOM_AUDIT_RUBRIC);
-    lines.push('');
-    lines.push('#### Shared Adversarial DOM Audit JS Probe');
-    lines.push('```javascript');
-    lines.push(SHARED_ADVERSARIAL_DOM_AUDIT_PROBE);
-    lines.push('```');
-
-    return {
-      ok: true,
-      available: true,
-      scope: scopeLabel,
-      collection: effectiveColl,
-      archiveCount: matrix.length,
-      latestWave: latestWaveNum,
-      viewports: [...SHARED_ADVERSARIAL_DOM_AUDIT_VIEWPORTS],
-      invariantsCount: invRes.invariants.length,
-      baselinesCount: baseRes.baselines.length,
-      matrix,
-      invariants: invRes.invariants,
-      baselines: baseRes.baselines,
-      probeScript: SHARED_ADVERSARIAL_DOM_AUDIT_PROBE,
-      markdown: sanitiseAscii(lines.join('\n'))
-    };
-  } finally {
-    if (localDb) closePlansDb(db);
-  }
-}
+const {
+  listPlanArchivesInSqlite,
+  getPlanArchiveInSqlite,
+  pinPlanArchiveInSqlite,
+  deletePlanArchiveInSqlite,
+  getAllowedExportRoots,
+  exportPlanArchiveMarkdown,
+  saveModuleInvariantInSqlite,
+  listModuleInvariantsInSqlite,
+  deleteModuleInvariantInSqlite,
+  queryMatchingInvariantsInSqlite,
+  recordUiBaselineInSqlite,
+  listUiBaselinesInSqlite,
+  diffUiBaselineInSqlite,
+  buildPrecisionBrowserPlanInSqlite
+} = pgDbArchives.createArchiveStore({
+  openPlansDb,
+  closePlansDb,
+  prep,
+  hasWave2Tables,
+  computeWorkspaceHash,
+  normaliseWorkspaceRoot,
+  computeLanePartitionKey,
+  resolveLaneOpt,
+  sanitiseAscii,
+  formatBytesCompact,
+  decompressArchivePayload,
+  purgeExpiredRollingArchives,
+  upgradeCollectionToBrotliInSqlite,
+  SHARED_ADVERSARIAL_DOM_AUDIT_VIEWPORTS,
+  SHARED_ADVERSARIAL_DOM_AUDIT_RUBRIC,
+  SHARED_ADVERSARIAL_DOM_AUDIT_PROBE
+});
 
 const FILE_HASH_CACHE_MAX_ROWS_PER_WS = 4096;
 
@@ -8615,6 +7600,105 @@ function listOpenDefectsFromSqlite(wsOrOpts = {}, maybeOpts = {}) {
       workspace_root: r.workspace_root || null,
       created_at: r.created_at
     }));
+  } catch (_) {
+    return [];
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
+
+function listHistoricalDefectsForFiles(wsOrOpts = {}, targetFiles = [], maybeOpts = {}) {
+  const isStr = typeof wsOrOpts === 'string';
+  const baseOpts = isStr ? { workspaceRoot: wsOrOpts } : (wsOrOpts && typeof wsOrOpts === 'object' ? { ...wsOrOpts } : {});
+  const extraOpts = (maybeOpts && typeof maybeOpts === 'object') ? maybeOpts : {};
+  const opts = { ...baseOpts, ...extraOpts };
+  const rawTargets = Array.isArray(targetFiles)
+    ? targetFiles
+    : (Array.isArray(opts.targetFiles) ? opts.targetFiles : []);
+  const normTargets = [];
+  const seenTargetNorms = new Set();
+  for (const tf of rawTargets) {
+    const norm = String(tf || '').trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+    if (!norm || seenTargetNorms.has(norm)) continue;
+    seenTargetNorms.add(norm);
+    const base = path.posix.basename(norm);
+    const escBase = base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const baseRx = base.length >= 3
+      ? new RegExp(`(?:^|[^a-z0-9_./-])${escBase}(?:$|[^a-z0-9_.-])`, 'i')
+      : null;
+    normTargets.push({ norm, base, baseRx });
+  }
+  if (normTargets.length === 0) return [];
+
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb({ dbPath: opts.dbPath, readonly: true });
+  if (!db) return [];
+  try {
+    const defTbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'defects'").get();
+    if (!defTbl) return [];
+    const laneId = resolveLaneOpt(opts);
+    const filterWsHash = opts.workspaceHash || (opts.workspaceRoot ? computeLanePartitionKey(opts.workspaceRoot, laneId) : null);
+    const rows = filterWsHash
+      ? prep(db, `
+          SELECT defect_id, status, severity, target_file, summary, created_at
+          FROM defects
+          WHERE status IN ('OPEN', 'RESOLVED') AND workspace_hash = ?
+          ORDER BY created_at DESC, rowid DESC
+        `).all(filterWsHash)
+      : prep(db, `
+          SELECT defect_id, status, severity, target_file, summary, created_at
+          FROM defects
+          WHERE status IN ('OPEN', 'RESOLVED')
+          ORDER BY created_at DESC, rowid DESC
+        `).all();
+
+    const perFileCap = Math.max(1, Number(opts.limit) || 5);
+    const maxTotal = Math.min(15, Math.max(1, Number(opts.maxTotal) || 15));
+    const perFileCount = new Map();
+    const seenRowIds = new Set();
+    const out = [];
+
+    for (const r of rows) {
+      const df = String(r.target_file || '').trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+      const dfBase = df ? path.posix.basename(df) : '';
+      const sum = String(r.summary || '').replace(/\\/g, '/').toLowerCase();
+      const matchedTargets = [];
+      for (const t of normTargets) {
+        let hit = false;
+        if (df) {
+          if (df === t.norm || df.endsWith('/' + t.norm) || t.norm.endsWith('/' + df)) {
+            hit = true;
+          } else if (t.base.length >= 3 && dfBase === t.base) {
+            hit = true;
+          }
+        }
+        if (!hit && sum) {
+          if (sum.includes(t.norm) || (t.baseRx && t.baseRx.test(sum))) {
+            hit = true;
+          }
+        }
+        if (hit) matchedTargets.push(t.norm);
+      }
+      if (matchedTargets.length === 0) continue;
+      const underCap = matchedTargets.some(tk => (perFileCount.get(tk) || 0) < perFileCap);
+      if (!underCap) continue;
+      const rowKey = String(r.defect_id || `${r.created_at || ''}:${df}:${sum.slice(0, 40)}`);
+      if (seenRowIds.has(rowKey)) continue;
+      seenRowIds.add(rowKey);
+      for (const tk of matchedTargets) {
+        perFileCount.set(tk, (perFileCount.get(tk) || 0) + 1);
+      }
+      out.push({
+        id: r.defect_id,
+        status: r.status,
+        severity: r.severity,
+        file: r.target_file || null,
+        summary: r.summary,
+        created_at: r.created_at
+      });
+      if (out.length >= maxTotal) break;
+    }
+    return out;
   } catch (_) {
     return [];
   } finally {
@@ -9148,6 +8232,7 @@ function buildCoreStrictRebuildSpecs() {
         { name: 'sweep_text', expr: (c) => c.has('sweep_text') ? 'CAST(sweep_text AS TEXT)' : 'NULL' },
         { name: 'complete_flags_json', expr: (c) => c.has('complete_flags_json') ? 'CAST(complete_flags_json AS TEXT)' : 'NULL' },
         { name: 'cmds_json', expr: (c) => c.has('cmds_json') ? 'CAST(cmds_json AS TEXT)' : 'NULL' },
+        { name: 'post_checks_json', expr: (c) => c.has('post_checks_json') ? 'CAST(post_checks_json AS TEXT)' : 'NULL' },
         { name: 'is_stale', expr: (c) => c.has('is_stale') ? 'CASE WHEN CAST(COALESCE(is_stale, 0) AS INTEGER) = 1 THEN 1 ELSE 0 END' : '0' },
         { name: 'stale_reason', expr: (c) => c.has('stale_reason') ? 'CAST(stale_reason AS TEXT)' : 'NULL' },
         { name: 'summary', expr: (c) => c.has('summary') ? 'CAST(summary AS TEXT)' : 'NULL' },
@@ -9173,6 +8258,7 @@ function buildCoreStrictRebuildSpecs() {
           sweep_text TEXT,
           complete_flags_json TEXT,
           cmds_json TEXT,
+          post_checks_json TEXT,
           is_stale INTEGER NOT NULL DEFAULT 0 CHECK (is_stale IN (0, 1)),
           stale_reason TEXT,
           summary TEXT,
@@ -9802,6 +8888,10 @@ module.exports = {
   ingestIrOpsToSqlite,
   recordJobMetricsInSqlite,
   queryJobMetricsInSqlite,
+  ensureKpiSchema: pgKpi.ensureKpiSchema,
+  recordWaveKpiInSqlite: pgKpi.recordWaveKpiInSqlite,
+  queryWaveKpiLedgerInSqlite: pgKpi.queryWaveKpiLedgerInSqlite,
+  formatWaveKpiAnirSummary: pgKpi.formatWaveKpiAnirSummary,
   recordFileRiskEventInSqlite,
   queryFileHotspotsInSqlite,
   compressArchivePayload,
@@ -9831,6 +8921,7 @@ module.exports = {
   verifySqliteReceiptHmac,
   getLatestReceiptFromSqlite,
   listOpenDefectsFromSqlite,
+  listHistoricalDefectsForFiles,
   resolveDefectInSqlite,
   saveSprintManifestToSqlite,
   readSprintManifestFromSqlite,

@@ -5,6 +5,7 @@
  */
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const { execFileSync } = require('node:child_process');
@@ -57,6 +58,123 @@ function stripWrappingQuotes(val) {
   return s;
 }
 
+function findDuplicateTopLevelJsFunctions(sourceText) {
+  const lines = String(sourceText || '').split(/\r?\n/);
+  const seen = new Set();
+  const dups = [];
+  const reported = new Set();
+  let inBlockComment = false;
+  let inTemplate = false;
+  const topFnRx = /^(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/;
+
+  for (const rawLine of lines) {
+    if (!inBlockComment && !inTemplate) {
+      const m = rawLine.match(topFnRx);
+      if (m) {
+        const fnName = m[1];
+        if (seen.has(fnName)) {
+          if (!reported.has(fnName)) {
+            reported.add(fnName);
+            dups.push(fnName);
+          }
+        } else {
+          seen.add(fnName);
+        }
+      }
+    }
+
+    let inQuote = null;
+    let inRegex = false;
+    let inRegexClass = false;
+    let expectRegex = true;
+    const regexPrevKwRx = /^(?:return|case|throw|typeof|in|of|void|delete|new|yield|await)$/;
+    for (let i = 0; i < rawLine.length; i++) {
+      const ch = rawLine[i];
+      const next = rawLine[i + 1];
+      if (inBlockComment) {
+        if (ch === '*' && next === '/') {
+          inBlockComment = false;
+          i++;
+        }
+        continue;
+      }
+      if (inTemplate) {
+        if (ch === '\\') {
+          i++;
+          continue;
+        }
+        if (ch === '`') {
+          inTemplate = false;
+          expectRegex = false;
+        }
+        continue;
+      }
+      if (inQuote) {
+        if (ch === '\\') {
+          i++;
+          continue;
+        }
+        if (ch === inQuote) {
+          inQuote = null;
+          expectRegex = false;
+        }
+        continue;
+      }
+      if (inRegex) {
+        if (ch === '\\') {
+          i++;
+          continue;
+        }
+        if (inRegexClass) {
+          if (ch === ']') inRegexClass = false;
+          continue;
+        }
+        if (ch === '[') {
+          inRegexClass = true;
+          continue;
+        }
+        if (ch === '/') {
+          inRegex = false;
+          expectRegex = false;
+        }
+        continue;
+      }
+      if (ch === '/' && next === '/') break;
+      if (ch === '/' && next === '*') {
+        inBlockComment = true;
+        i++;
+        continue;
+      }
+      if (ch === '/' && expectRegex) {
+        inRegex = true;
+        inRegexClass = false;
+        continue;
+      }
+      if (ch === '`') {
+        inTemplate = true;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        inQuote = ch;
+        continue;
+      }
+      if (/\s/.test(ch)) continue;
+      if ('=([{,:;!?&|^~+-*%<>'.includes(ch)) {
+        expectRegex = true;
+      } else if (/[A-Za-z0-9_$]/.test(ch)) {
+        let j = i;
+        while (j + 1 < rawLine.length && /[A-Za-z0-9_$]/.test(rawLine[j + 1])) j++;
+        const word = rawLine.slice(i, j + 1);
+        expectRegex = regexPrevKwRx.test(word);
+        i = j;
+      } else {
+        expectRegex = false;
+      }
+    }
+  }
+  return dups;
+}
+
 function validatePatchedBuffersSyntax(memFiles, workspaceRoot = '') {
   const errors = [];
   const entries = memFiles instanceof Map
@@ -75,10 +193,17 @@ function validatePatchedBuffersSyntax(memFiles, workspaceRoot = '') {
       } catch (err) {
         const msg = err && err.message ? err.message : String(err);
         // Ignore pure ESM module-boundary errors when validating .mjs / ESM via vm.Script
-        if (/Cannot use import statement outside a module|Unexpected token 'export'/i.test(msg)) {
-          continue;
+        if (!/Cannot use import statement outside a module|Unexpected token 'export'/i.test(msg)) {
+          errors.push(`BLOCKED_BY_PATCH_SYNTAX_ERROR [${normRel}]: ${msg}`);
         }
-        errors.push(`BLOCKED_BY_PATCH_SYNTAX_ERROR [${normRel}]: ${msg}`);
+      }
+      const dupFns = findDuplicateTopLevelJsFunctions(text);
+      for (const fnName of dupFns) {
+        errors.push(`BLOCKED_BY_DUPLICATE_FUNCTION_DECLARATION [${normRel}]: Duplicate top-level function "${fnName}".`);
+      }
+    } else if (ext === '.sql') {
+      if (/\bCroatian_CI_AS\b/i.test(text)) {
+        errors.push(`BLOCKED_BY_SQL_COLLATION_VIOLATION [${normRel}]: Forbidden regional collation Croatian_CI_AS detected; use Latin1_General_CI_AS or COLLATE DATABASE_DEFAULT.`);
       }
     } else if (ext === '.json') {
       try {
@@ -342,6 +467,233 @@ function validateSweepDirectiveStrict(rawBody, workspaceRoot = '', stepNum = 1, 
   return { ok: errors.length === 0, parsed, unknownKeys, errors };
 }
 
+function splitCommaArgsOutsideQuotes(raw) {
+  const s = String(raw || '');
+  const out = [];
+  let buf = '';
+  let inQuote = null;
+  let inRegex = false;
+  let inCharClass = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inRegex) {
+      buf += ch;
+      if (ch === '\\' && i + 1 < s.length) buf += s[++i];
+      else if (ch === '[') inCharClass = true;
+      else if (ch === ']' && inCharClass) inCharClass = false;
+      else if (ch === '/' && !inCharClass) inRegex = false;
+      continue;
+    }
+    if (inQuote) {
+      buf += ch;
+      if (ch === '\\' && i + 1 < s.length) buf += s[++i];
+      else if (ch === inQuote) inQuote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      inQuote = ch;
+      buf += ch;
+      continue;
+    }
+    if (ch === '/' && (i === 0 || /[\s,(]/.test(s[i - 1]))) {
+      const rest = s.slice(i + 1);
+      if (/^(?:\\.|[^/\r\n])+\/[gimsuy]*(?:\s*(?:,|$))/.test(rest)) {
+        inRegex = true;
+        inCharClass = false;
+        buf += ch;
+        continue;
+      }
+    }
+    if (ch === ',') {
+      const trimmed = buf.trim();
+      if (trimmed) out.push(trimmed);
+      buf = '';
+      continue;
+    }
+    buf += ch;
+  }
+  const tail = buf.trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
+function splitSpaceTokensOutsideQuotes(raw) {
+  const s = String(raw || '').trim();
+  const out = [];
+  let buf = '';
+  let inQuote = null;
+  let inRegex = false;
+  let inCharClass = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inRegex) {
+      buf += ch;
+      if (ch === '\\' && i + 1 < s.length) buf += s[++i];
+      else if (ch === '[') inCharClass = true;
+      else if (ch === ']' && inCharClass) inCharClass = false;
+      else if (ch === '/' && !inCharClass) inRegex = false;
+      continue;
+    }
+    if (inQuote) {
+      buf += ch;
+      if (ch === '\\' && i + 1 < s.length) buf += s[++i];
+      else if (ch === inQuote) inQuote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      inQuote = ch;
+      buf += ch;
+      continue;
+    }
+    if (ch === '/' && (buf === '' || /[:=]$/.test(buf))) {
+      const rest = s.slice(i + 1);
+      if (/^(?:\\.|[^/\r\n])+\/[gimsuy]*(?:\s|$)/.test(rest)) {
+        inRegex = true;
+        inCharClass = false;
+        buf += ch;
+        continue;
+      }
+    }
+    if (/\s/.test(ch)) {
+      if (buf) {
+        out.push(buf);
+        buf = '';
+      }
+      continue;
+    }
+    buf += ch;
+  }
+  if (buf) out.push(buf);
+  return out;
+}
+
+function validatePostCheckDirectiveStrict(rawBody, stepNum = 1) {
+  const body = String(rawBody || '').trim().replace(/;+\s*$/, '').trim();
+  const parsed = {
+    stepNum,
+    raw: body,
+    kind: null,
+    file: null,
+    mirror: null,
+    pattern: null,
+    flags: ''
+  };
+  const unknownTokens = [];
+  const errors = [];
+  const validKinds = new Set(['JSON_VALID', 'MIRROR_PARITY', 'FILE_ABSENT', 'REGEX_ABSENT']);
+
+  const assignRegexToken = (tok) => {
+    const rxM = String(tok || '').trim().match(/^\/((?:\\.|[^/\r\n])+)\/([gimsuy]*)$/);
+    if (rxM) {
+      parsed.pattern = rxM[1];
+      if (rxM[2]) parsed.flags = rxM[2];
+    } else {
+      parsed.pattern = stripWrappingQuotes(tok);
+    }
+  };
+
+  const fnCallM = body.match(/^(JSON_VALID|MIRROR_PARITY|FILE_ABSENT|REGEX_ABSENT)\s*\(([\s\S]*)\)$/i);
+  if (fnCallM) {
+    parsed.kind = fnCallM[1].toUpperCase();
+    const args = splitCommaArgsOutsideQuotes(fnCallM[2]);
+    if (parsed.kind === 'JSON_VALID' || parsed.kind === 'FILE_ABSENT') {
+      if (args.length >= 1) parsed.file = stripWrappingQuotes(args[0]).replace(/\\/g, '/');
+      if (args.length > 1) unknownTokens.push(...args.slice(1));
+    } else if (parsed.kind === 'MIRROR_PARITY') {
+      if (args.length >= 1) parsed.file = stripWrappingQuotes(args[0]).replace(/\\/g, '/');
+      if (args.length >= 2) parsed.mirror = stripWrappingQuotes(args[1]).replace(/\\/g, '/');
+      if (args.length > 2) unknownTokens.push(...args.slice(2));
+    } else if (parsed.kind === 'REGEX_ABSENT') {
+      if (args.length >= 1) parsed.file = stripWrappingQuotes(args[0]).replace(/\\/g, '/');
+      if (args.length >= 2) assignRegexToken(args[1]);
+      if (args.length >= 3) parsed.flags = stripWrappingQuotes(args[2]);
+      if (args.length > 3) unknownTokens.push(...args.slice(3));
+    }
+  } else {
+    const rawSegments = splitPipeAware(body);
+    let segItems = rawSegments;
+    if (rawSegments.length === 1) {
+      segItems = splitSpaceTokensOutsideQuotes(rawSegments[0]);
+    } else if (rawSegments.length > 1) {
+      const seg0M = rawSegments[0].match(/^(JSON_VALID|MIRROR_PARITY|FILE_ABSENT|REGEX_ABSENT)\s+([\s\S]+)$/i);
+      if (seg0M) {
+        segItems = [seg0M[1], ...splitSpaceTokensOutsideQuotes(seg0M[2]), ...rawSegments.slice(1)];
+      }
+    }
+    const positional = [];
+    for (let i = 0; i < segItems.length; i++) {
+      const seg = segItems[i];
+      if (!seg) continue;
+      if (i === 0 && validKinds.has(seg.toUpperCase())) {
+        parsed.kind = seg.toUpperCase();
+        continue;
+      }
+      const kvM = seg.match(/^([A-Za-z_][A-Za-z0-9_-]*)\s*[:=]\s*(.+)$/);
+      if (kvM) {
+        const key = kvM[1].trim().toLowerCase();
+        const val = kvM[2].trim();
+        if (key === 'kind' || key === 'type' || key === 'check') {
+          const up = stripWrappingQuotes(val).toUpperCase();
+          if (validKinds.has(up)) parsed.kind = up;
+          else errors.push(`BLOCKED_BY_INVALID_POST_CHECK_DIRECTIVE [Step ${stepNum}]: Unsupported POST_CHECK kind "${val}". Allowed: JSON_VALID, MIRROR_PARITY, FILE_ABSENT, REGEX_ABSENT.`);
+        } else if (key === 'file' || key === 'path' || key === 'target' || key === 'src' || key === 'source') {
+          parsed.file = stripWrappingQuotes(val).replace(/\\/g, '/');
+        } else if (key === 'mirror' || key === 'dst' || key === 'dest' || key === 'destination' || key === 'against' || key === 'target2') {
+          parsed.mirror = stripWrappingQuotes(val).replace(/\\/g, '/');
+        } else if (key === 'pattern' || key === 'regex' || key === 'match') {
+          assignRegexToken(val);
+        } else if (key === 'flags') {
+          parsed.flags = stripWrappingQuotes(val);
+        } else {
+          unknownTokens.push(seg);
+        }
+        continue;
+      }
+      if (seg !== '->' && seg !== '=>' && seg !== '==') {
+        positional.push(seg);
+      }
+    }
+    if (parsed.kind && positional.length > 0) {
+      if (!parsed.file) parsed.file = stripWrappingQuotes(positional.shift()).replace(/\\/g, '/');
+      if (parsed.kind === 'MIRROR_PARITY' && !parsed.mirror && positional.length > 0) {
+        parsed.mirror = stripWrappingQuotes(positional.shift()).replace(/\\/g, '/');
+      } else if (parsed.kind === 'REGEX_ABSENT' && !parsed.pattern && positional.length > 0) {
+        assignRegexToken(positional.shift());
+      }
+      if (parsed.kind === 'REGEX_ABSENT' && !parsed.flags && positional.length > 0) {
+        parsed.flags = stripWrappingQuotes(positional.shift());
+      }
+    }
+    if (positional.length > 0) unknownTokens.push(...positional);
+  }
+
+  if (!parsed.kind) {
+    errors.push(`BLOCKED_BY_INVALID_POST_CHECK_DIRECTIVE [Step ${stepNum}]: Missing or invalid POST_CHECK kind in [POST_CHECK_${stepNum}: ${body}]. Expected JSON_VALID, MIRROR_PARITY, FILE_ABSENT, or REGEX_ABSENT.`);
+  }
+  if (unknownTokens.length > 0) {
+    errors.push(`BLOCKED_BY_INVALID_POST_CHECK_DIRECTIVE [Step ${stepNum}]: Unknown token(s) in [POST_CHECK_${stepNum}]: ${unknownTokens.join(', ')}.`);
+  }
+  if (parsed.kind && !parsed.file) {
+    errors.push(`BLOCKED_BY_INVALID_POST_CHECK_DIRECTIVE [Step ${stepNum}]: [POST_CHECK_${stepNum}] (${parsed.kind}) requires a target file.`);
+  }
+  if (parsed.kind === 'MIRROR_PARITY' && !parsed.mirror) {
+    errors.push(`BLOCKED_BY_INVALID_POST_CHECK_DIRECTIVE [Step ${stepNum}]: [POST_CHECK_${stepNum}] (MIRROR_PARITY) requires both source file and mirror destination.`);
+  }
+  if (parsed.kind === 'REGEX_ABSENT') {
+    if (!parsed.pattern) {
+      errors.push(`BLOCKED_BY_INVALID_POST_CHECK_DIRECTIVE [Step ${stepNum}]: [POST_CHECK_${stepNum}] (REGEX_ABSENT) requires a pattern.`);
+    } else {
+      try {
+        new RegExp(parsed.pattern, parsed.flags || '');
+      } catch (rxErr) {
+        errors.push(`BLOCKED_BY_INVALID_POST_CHECK_DIRECTIVE [Step ${stepNum}]: Uncompilable regex /${parsed.pattern}/${parsed.flags} in [POST_CHECK_${stepNum}]: ${rxErr.message}`);
+      }
+    }
+  }
+
+  return { ok: errors.length === 0, parsed, unknownTokens, errors };
+}
+
 function stripQuotedStrings(str) {
   let out = '';
   let inQuote = null;
@@ -409,7 +761,7 @@ function parseStepDepsTokensVerifier(rawStr, bucket) {
   if (!s || /^(?:none|nil|null|-)$/i.test(s)) return;
   const tokens = s.split(/[\s,;|]+/).map(t => t.replace(/^\[|\]$/g, '').trim()).filter(Boolean);
   for (const tok of tokens) {
-    const m = tok.match(/^S?(-?\d+)$/i);
+    const m = tok.match(/^(?:STEP_?|S)?(-?\d+)$/i);
     if (m) {
       const n = parseInt(m[1], 10);
       if (!bucket.deps.includes(n)) bucket.deps.push(n);
@@ -443,11 +795,12 @@ function parsePlanStructure(mdText) {
           cmds: [],
           hygiene: [],
           sweeps: [],
+          postChecks: [],
           verifyCmds: [],
           probes: []
         });
       }
-      const depsInlineM = stepM[2].match(/\b(?:DEPS|DEPENDS_ON)\s*:\s*([^|\]]+)/i);
+      const depsInlineM = stepM[2].match(/\b(?:DEPS|DEPENDS_ON|DEPENDS)\s*:\s*([^|\]]+)/i);
       if (depsInlineM) {
         parseStepDepsTokensVerifier(depsInlineM[1], steps.get(curStep));
       }
@@ -456,7 +809,7 @@ function parsePlanStructure(mdText) {
     if (!curStep) continue;
     const bucket = steps.get(curStep);
 
-    const depsTagM = line.match(/^\[(?:DEPS|DEPENDS_ON)_(\d+)\s*:\s*(.+)\]$/i);
+    const depsTagM = line.match(/^\[(?:DEPS|DEPENDS_ON|DEPENDS)_(\d+)\s*:\s*(.+)\]$/i);
     if (depsTagM) {
       const targetStep = Number(depsTagM[1]);
       const targetBucket = steps.get(targetStep) || bucket;
@@ -500,6 +853,9 @@ function parsePlanStructure(mdText) {
               shaPrefix = shaM[1].toLowerCase();
               continue;
             }
+            if (/^OCCURRENCE\s*[:=]\s*ALL$/i.test(tok)) {
+              continue;
+            }
             if (j === 4 && anchor === null) {
               const unquoted = tok.replace(/^"([\s\S]*)"$/, '$1').trim();
               anchor = unquoted ? decodePipeAnchorToken(unquoted) : null;
@@ -517,6 +873,7 @@ function parsePlanStructure(mdText) {
             endLine,
             shaPrefix,
             spec: specText,
+            occurrenceAll: /\bOCCURRENCE\s*[:=]\s*ALL\b/i.test(line),
             allowLargeRefactor: /\bALLOW_LARGE_REFACTOR\b/i.test(line),
             planLine: i + 1
           });
@@ -540,6 +897,7 @@ function parsePlanStructure(mdText) {
         endLine: opV41[5] ? Number(opV41[5]) : null,
         anchor: anchorM ? decodePipeAnchorToken(anchorM[1].replace(/\\"/g, '"')) : null,
         spec: specM ? specM[1] : rest,
+        occurrenceAll: /\bOCCURRENCE\s*[:=]\s*ALL\b/i.test(line),
         allowLargeRefactor: /\bALLOW_LARGE_REFACTOR\b/i.test(line),
         planLine: i + 1
       });
@@ -559,6 +917,7 @@ function parsePlanStructure(mdText) {
         endLine: opV42[6] ? Number(opV42[6]) : null,
         shaPrefix: opV42[7] ? opV42[7].toLowerCase() : null,
         spec: '',
+        occurrenceAll: /\bOCCURRENCE\s*[:=]\s*ALL\b/i.test(line),
         allowLargeRefactor: /\bALLOW_LARGE_REFACTOR\b/i.test(line),
         planLine: i + 1
       });
@@ -579,6 +938,11 @@ function parsePlanStructure(mdText) {
     const swpM = line.match(/^\[SWEEP_(\d+)\s*:\s*(.+)\]$/i);
     if (swpM) {
       bucket.sweeps.push({ stepNum: Number(swpM[1]), raw: swpM[2].trim(), planLine: i + 1 });
+      continue;
+    }
+    const pcM = line.match(/^\[POST_CHECK_(\d+)(?:\.\d+)?\s*:\s*(.+)\]$/i);
+    if (pcM) {
+      bucket.postChecks.push({ stepNum: Number(pcM[1]), raw: pcM[2].trim(), planLine: i + 1 });
       continue;
     }
     const verM = line.match(/^(?:[-*+]\s*)?`?\[VERIFY(?:_(\d+))?\s*:\s*(.+)\]`?$/i);
@@ -1044,10 +1408,23 @@ function verifyOpSpanCoverage(mdText, workspaceRoot = '') {
             issues.push(`${op.opId}: Symbol anchor "@sym:${symName}" not found within #L${op.startLine}-L${op.endLine} (+/-15L) of ${op.file}${symLines.length ? ` (found at L${symLines.join(',L')})` : ' (not found)'}.`);
           }
         } else {
+          const countLiteralOccurrences = (haystack, needle) => {
+            if (!needle) return 0;
+            let count = 0;
+            let pos = 0;
+            while ((pos = haystack.indexOf(needle, pos)) !== -1) {
+              count++;
+              pos += Math.max(1, needle.length);
+            }
+            return count;
+          };
           const sliceText = fileLines.slice(winStart - 1, winEnd).join('\n');
-          if (!sliceText.includes(op.anchor)) {
+          const occCount = countLiteralOccurrences(sliceText, op.anchor);
+          if (occCount === 0) {
             const foundIdx = fileLines.findIndex(l => l.includes(op.anchor));
             issues.push(`${op.opId}: Anchor not found within #L${op.startLine}-L${op.endLine} (+/-15L) of ${op.file} (found at ${foundIdx >= 0 ? 'L' + (foundIdx + 1) : 'NONE'}).`);
+          } else if (occCount > 1 && !op.occurrenceAll) {
+            issues.push(`${op.opId}: Ambiguous anchor "${op.anchor.slice(0, 60)}" matched ${occCount} times within #L${op.startLine}-L${op.endLine} (+/-15L) of ${op.file}; narrow the anchor/span or add OCCURRENCE: ALL.`);
           }
         }
       } else {
@@ -1060,8 +1437,16 @@ function verifyOpSpanCoverage(mdText, workspaceRoot = '') {
           }
         } else {
           const fullText = fileLines.join('\n');
-          if (!fullText.includes(op.anchor)) {
+          let occCount = 0;
+          let scanPos = 0;
+          while ((scanPos = fullText.indexOf(op.anchor, scanPos)) !== -1) {
+            occCount++;
+            scanPos += Math.max(1, op.anchor.length);
+          }
+          if (occCount === 0) {
             issues.push(`${op.opId}: Anchor not found in ${op.file}.`);
+          } else if (occCount > 1 && !op.occurrenceAll) {
+            issues.push(`${op.opId}: Ambiguous anchor "${op.anchor.slice(0, 60)}" matched ${occCount} times in ${op.file}; narrow the anchor, add #Lstart-Lend, or add OCCURRENCE: ALL.`);
           }
         }
       }
@@ -1435,20 +1820,368 @@ function probeBaselineVerifyCommands(mdText, workspaceRoot = '', opts = {}) {
   return { ok: allOk, results };
 }
 
+function detectStrictAutoCcplanMode(workspaceRoot = '', opts = {}) {
+  if (opts && opts.strictMode === true) return true;
+  if (opts && opts.strictMode === false) return false;
+  if (process.env.PLANNING_GUARD_STRICT_CCPLAN === '1') return true;
+  if (process.env.PLANNING_GUARD_STRICT_CCPLAN === '0') return false;
+  if (!workspaceRoot) return false;
+
+  const normPath = (p) => {
+    const resolved = path.resolve(String(p || ''));
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  const realPathSafe = (p) => {
+    try {
+      return normPath(fs.realpathSync(p));
+    } catch (_) {
+      return normPath(p);
+    }
+  };
+  const isInsideDir = (child, parent) => {
+    if (!child || !parent) return false;
+    return child === parent || child.startsWith(parent + path.sep);
+  };
+
+  const tmpNorm = normPath(os.tmpdir());
+  const tmpReal = realPathSafe(os.tmpdir());
+  const wsNorm = normPath(workspaceRoot);
+  const wsReal = realPathSafe(workspaceRoot);
+  if (isInsideDir(wsNorm, tmpNorm) || isInsideDir(wsReal, tmpReal)) {
+    return false;
+  }
+
+  let cur = path.resolve(String(workspaceRoot));
+  for (let depth = 0; depth < 32; depth++) {
+    try {
+      if (fs.existsSync(path.join(cur, '.svn')) || fs.existsSync(path.join(cur, '.git'))) {
+        return true;
+      }
+    } catch (_) {
+      return false;
+    }
+    const parent = path.dirname(cur);
+    if (!parent || parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+function stripReplaceBlocksForScan(mdText) {
+  return String(mdText || '').replace(/<<<REPLACE\r?\n[\s\S]*?\r?\nREPLACE>>>/g, '');
+}
+
+function collectActiveExemptions(mdText) {
+  const cleaned = stripReplaceBlocksForScan(mdText);
+  const rx = /\[(SMOKE_EXEMPT|TEST_EXEMPT|MIRROR_EXEMPT|ASSERT_REDUCTION_EXEMPT|CALLERS_EXEMPT|CMD_FIREWALL_EXEMPT|MANIFEST_PARITY_EXEMPT)(?:\s*:\s*([^\]]*))?\]/gi;
+  const list = [];
+  const seen = new Set();
+  const tags = new Set();
+  let m;
+  while ((m = rx.exec(cleaned)) !== null) {
+    const tag = String(m[1] || '').toUpperCase();
+    const reason = String(m[2] || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    const label = reason ? `${tag}: ${reason}` : tag;
+    tags.add(tag);
+    if (!seen.has(label)) {
+      seen.add(label);
+      list.push(label);
+    }
+  }
+  return { list, tags };
+}
+
+function isTestFilePath(relFile) {
+  const norm = String(relFile || '').replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!norm) return false;
+  return /(?:^|\/)(?:tests?|__tests__|spec|specs)\//i.test(norm)
+    || /(?:^|\/)(?:verify[^/]*|test[^/]*|[^/]*\.(?:test|spec)|[^/]*_test|[^/]*Tests?)\.[a-z0-9]+$/i.test(norm);
+}
+
+function extractReplaceBlocksAndOps(mdText) {
+  const lines = String(mdText || '').split(/\r?\n/);
+  const editOps = [];
+  const replaceBlocks = [];
+  let curStep = 0;
+  let activeFile = null;
+  let activeOp = null;
+  let inReplace = false;
+  let replaceLines = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
+
+    if (inReplace) {
+      if (/^REPLACE>>>$/.test(trimmed)) {
+        inReplace = false;
+        const sepIdx = replaceLines.findIndex(l => l.trim() === '===');
+        const isDual = sepIdx >= 0;
+        const target = isDual ? replaceLines.slice(0, sepIdx).join('\n') : '';
+        const replacement = isDual ? replaceLines.slice(sepIdx + 1).join('\n') : replaceLines.join('\n');
+        if (activeOp) activeOp.hasReplace = true;
+        replaceBlocks.push({
+          stepNum: curStep,
+          file: activeFile,
+          target,
+          replacement,
+          isDual
+        });
+        replaceLines = [];
+      } else {
+        replaceLines.push(rawLine);
+      }
+      continue;
+    }
+
+    if (/^<<<REPLACE$/.test(trimmed)) {
+      inReplace = true;
+      replaceLines = [];
+      continue;
+    }
+
+    const stepM = trimmed.match(/^\[STEP_(\d+)\b/i);
+    if (stepM) {
+      curStep = Number(stepM[1]);
+      activeFile = null;
+      activeOp = null;
+      continue;
+    }
+    if (!curStep) continue;
+
+    let verb = null;
+    let relFile = null;
+    let opId = null;
+
+    const isaM = trimmed.match(/^(?:[-*+]\s*)?`?\[ISA_OP\|([^|\]]+)\|S?(\d+)\|(EDIT|WRITE|CREATE|DELETE)\|([^|\]]+)/i);
+    const v41M = !isaM && trimmed.match(/^\[(OP_\d+\.\d+):\s+(EDIT|WRITE|CREATE|DELETE)\s+([^\s\]|]+)/i);
+    const v42M = !isaM && !v41M && trimmed.match(/^\[(OP_\d+\.\d+)\|(EDIT|WRITE|CREATE|DELETE)\|([^|\]]+)/i);
+
+    if (isaM) {
+      const seq = isaM[1].replace(/^OP_/i, '').trim();
+      const sNum = Number(isaM[2]) || curStep;
+      opId = seq.includes('.') ? `OP_${seq}` : `OP_${sNum}.${seq || '1'}`;
+      verb = isaM[3].toUpperCase();
+      relFile = isaM[4].trim().replace(/\\/g, '/');
+    } else if (v41M) {
+      opId = v41M[1];
+      verb = v41M[2].toUpperCase();
+      relFile = v41M[3].trim().replace(/\\/g, '/');
+    } else if (v42M) {
+      opId = v42M[1];
+      verb = v42M[2].toUpperCase();
+      relFile = v42M[3].trim().replace(/\\/g, '/');
+    } else {
+      const fileDirM = trimmed.match(/^FILE:\s*`?([^\s|\]`]+)`?/i);
+      if (fileDirM) {
+        activeFile = fileDirM[1].trim().replace(/\\/g, '/');
+        activeOp = null;
+      }
+    }
+
+    if (verb && relFile) {
+      activeFile = relFile;
+      if (verb === 'EDIT') {
+        activeOp = { stepNum: curStep, opId, verb, file: relFile, hasReplace: false };
+        editOps.push(activeOp);
+      } else {
+        activeOp = null;
+      }
+    }
+  }
+
+  return { editOps, replaceBlocks };
+}
+
+function countJsParamArity(paramStr) {
+  const s = String(paramStr || '').trim();
+  if (!s) return 0;
+  let count = 1;
+  let depthParen = 0;
+  let depthBrace = 0;
+  let depthBracket = 0;
+  let inQuote = null;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inQuote) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === inQuote) inQuote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') { inQuote = ch; continue; }
+    if (ch === '(') depthParen++;
+    else if (ch === ')' && depthParen > 0) depthParen--;
+    else if (ch === '{') depthBrace++;
+    else if (ch === '}' && depthBrace > 0) depthBrace--;
+    else if (ch === '[') depthBracket++;
+    else if (ch === ']' && depthBracket > 0) depthBracket--;
+    else if (ch === ',' && depthParen === 0 && depthBrace === 0 && depthBracket === 0) {
+      count++;
+    }
+  }
+  return count;
+}
+
+function extractNamedJsFunctionArities(snippet) {
+  const map = new Map();
+  const src = String(snippet || '');
+  const rx = /(?:^|\r?\n)[ \t]*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g;
+  let m;
+  while ((m = rx.exec(src)) !== null) {
+    const fnName = m[1];
+    const startIdx = rx.lastIndex;
+    let depth = 1;
+    let inQuote = null;
+    let endIdx = -1;
+    for (let i = startIdx; i < src.length; i++) {
+      const ch = src[i];
+      if (inQuote) {
+        if (ch === '\\') { i++; continue; }
+        if (ch === inQuote) inQuote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === '`') { inQuote = ch; continue; }
+      if (ch === '(') depth++;
+      else if (ch === ')') {
+        depth--;
+        if (depth === 0) {
+          endIdx = i;
+          break;
+        }
+      }
+    }
+    if (endIdx >= startIdx) {
+      map.set(fnName, countJsParamArity(src.slice(startIdx, endIdx)));
+    }
+  }
+  return map;
+}
+
+function findUntouchedJsCallersBounded(workspaceRoot, fnNames, excludedFilesLower) {
+  const callersByFn = new Map();
+  for (const fn of fnNames) callersByFn.set(fn, []);
+  if (!workspaceRoot || fnNames.length === 0) return callersByFn;
+
+  const skipDirs = new Set([
+    'node_modules', '.svn', '.git', 'scratch', 'archive', 'bundle',
+    'dist', 'build', 'coverage', '.vscode', '.idea', '__pycache__',
+    'tests', '__tests__', 'spec', 'specs'
+  ]);
+  const maxFiles = 400;
+  const maxBytes = 512 * 1024;
+  const maxDepth = 8;
+  let scanned = 0;
+
+  const fnMatchers = fnNames.map(fnName => ({
+    fnName,
+    callRx: new RegExp(`(?:^|[^A-Za-z0-9_$])${escapeRegExp(fnName)}\\s*\\(`),
+    declRx: new RegExp(`^\\s*(?:export\\s+(?:default\\s+)?)?(?:async\\s+)?function\\s+${escapeRegExp(fnName)}\\b`)
+  }));
+
+  const walk = (absDir, relPrefix, depth) => {
+    if (depth > maxDepth || scanned >= maxFiles) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(absDir, { withFileTypes: true });
+    } catch (_) {
+      return;
+    }
+    for (const ent of entries) {
+      if (scanned >= maxFiles) return;
+      const name = ent.name;
+      if (ent.isDirectory()) {
+        if (skipDirs.has(name.toLowerCase())) continue;
+        walk(path.join(absDir, name), relPrefix ? `${relPrefix}/${name}` : name, depth + 1);
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      if (!/\.(?:js|cjs|mjs)$/i.test(name)) continue;
+      const rel = relPrefix ? `${relPrefix}/${name}` : name;
+      const relLower = rel.toLowerCase();
+      if (excludedFilesLower.has(relLower)) continue;
+      if (isTestFilePath(rel)) continue;
+
+      const absFile = path.join(absDir, name);
+      try {
+        const st = fs.statSync(absFile);
+        if (!st.isFile() || st.size > maxBytes) continue;
+        scanned++;
+        const content = fs.readFileSync(absFile, 'utf8');
+        const lines = content.split(/\r?\n/);
+        for (const fm of fnMatchers) {
+          const hitList = callersByFn.get(fm.fnName);
+          if (hitList.length >= 6) continue;
+          if (!content.includes(fm.fnName)) continue;
+          const found = lines.some(ln => {
+            const t = ln.trim();
+            if (!t || t.startsWith('//') || t.startsWith('*') || t.startsWith('/*')) return false;
+            if (fm.declRx.test(ln)) return false;
+            return fm.callRx.test(ln);
+          });
+          if (found) hitList.push(rel);
+        }
+      } catch (scanErr) {
+        void scanErr;
+      }
+    }
+  };
+
+  walk(path.resolve(workspaceRoot), '', 0);
+  return callersByFn;
+}
+
+function extractBlindSpotText(mdText) {
+  const cleaned = stripReplaceBlocksForScan(mdText);
+  const chunks = [];
+  const tagMatches = cleaned.matchAll(/\[BLIND_SPOTS\b[^\]]*\]/gi);
+  for (const m of tagMatches) {
+    chunks.push(m[0]);
+  }
+  const lines = cleaned.split(/\r?\n/);
+  let inSection = false;
+  for (const ln of lines) {
+    if (/^\s*\[BLIND_SPOTS\b/i.test(ln)) {
+      chunks.push(ln);
+    }
+    if (/^\s*#{1,6}\s*Blind[- ]?Spots?\b/i.test(ln)) {
+      inSection = true;
+      chunks.push(ln);
+      continue;
+    }
+    if (inSection) {
+      if (/^\s*(?:#{1,6}\s|\[STEP_\d+\b)/i.test(ln)) {
+        inSection = false;
+      } else {
+        chunks.push(ln);
+      }
+    }
+  }
+  return chunks.join('\n');
+}
+
 function verifyBlueprintDeterministic(mdText, workspaceRoot = '', opts = {}) {
   const text = String(mdText || '');
   const blockers = [];
   const warnings = [];
   const steps = parsePlanStructure(text);
+  const strictMode = detectStrictAutoCcplanMode(workspaceRoot, opts);
+  const exemptionInfo = collectActiveExemptions(text);
+  const exemptions = exemptionInfo.list;
+  const hasExemption = (tag) => exemptionInfo.tags.has(String(tag || '').toUpperCase());
+  const fileRiskHistory = [];
+  let checksRun = 0;
 
+  checksRun++;
   if (text.charCodeAt(0) === 0xFEFF || text.includes('\uFEFF')) {
     blockers.push('BLUEPRINT_HYGIENE: Blueprint contains UTF-8 BOM (0xFEFF); save plan without BOM.');
   }
 
+  checksRun++;
   if (text.includes('\u2014')) {
     blockers.push('BLUEPRINT_HYGIENE: Blueprint contains U+2014 em-dash character(s); use ASCII hyphens.');
   }
 
+  checksRun++;
   if (steps.size === 0) {
     blockers.push('BLUEPRINT_ZERO_STEPS: Blueprint declares zero [STEP_k] directives.');
   }
@@ -1456,17 +2189,40 @@ function verifyBlueprintDeterministic(mdText, workspaceRoot = '', opts = {}) {
   let totalCmds = 0;
   let maxStepNum = 0;
   const runtimeTargetFiles = [];
-  const runtimeTargetRx = /\.(?:config|asax|ashx|js)$/i;
+  const runtimeTargetRx = /\.(?:config|asax|ashx|js|cjs|mjs)$/i;
   const authCsRx = /(?:^|[\\\/])(?:auth|login|session|token|security|account|identity)[^\\\/]*\.cs$/i;
   const createdFilesByStep = new Set();
+  const allPlannedFiles = [];
+  const allPlannedFilesLower = new Set();
+  const allNonDeleteFilesLower = new Set();
+  const allPlannedSymbols = new Set();
+  const allCmdsLowerParts = [];
   const sortedStepEntries = Array.from(steps.entries()).sort((a, b) => a[0] - b[0]);
   for (const [stepNum, bucket] of sortedStepEntries) {
     if (stepNum > maxStepNum) maxStepNum = stepNum;
     totalCmds += bucket.cmds.length;
+    for (const cmdObj of (bucket.cmds || [])) {
+      if (cmdObj && cmdObj.cmd) {
+        allCmdsLowerParts.push(String(cmdObj.cmd).replace(/\\/g, '/').toLowerCase());
+      }
+    }
     for (const op of bucket.ops) {
       if (op && op.file) {
+        const normRel = String(op.file).replace(/\\/g, '/').replace(/^\.\//, '');
+        const normLower = normRel.toLowerCase();
+        if (!allPlannedFilesLower.has(normLower)) {
+          allPlannedFilesLower.add(normLower);
+          allPlannedFiles.push(normRel);
+        }
+        if (op.verb !== 'DELETE') {
+          allNonDeleteFilesLower.add(normLower);
+        }
+        if (op.anchor) {
+          const symM = String(op.anchor).trim().match(/^@sym:([A-Za-z0-9_$]+)$/);
+          if (symM) allPlannedSymbols.add(symM[1].toLowerCase());
+        }
         if (op.verb === 'WRITE') {
-          createdFilesByStep.add(String(op.file).replace(/\\/g, '/').toLowerCase());
+          createdFilesByStep.add(normLower);
         }
         if (runtimeTargetRx.test(op.file) || authCsRx.test(op.file)) {
           runtimeTargetFiles.push(op.file);
@@ -1484,6 +2240,10 @@ function verifyBlueprintDeterministic(mdText, workspaceRoot = '', opts = {}) {
       const res = validateSweepDirectiveStrict(sw.raw, workspaceRoot, stepNum, { createdFiles: createdFilesByStep });
       if (!res.ok) blockers.push(...res.errors);
     }
+    for (const pc of (bucket.postChecks || [])) {
+      const res = validatePostCheckDirectiveStrict(pc.raw, stepNum);
+      if (!res.ok) blockers.push(...res.errors);
+    }
     for (const vc of bucket.verifyCmds) {
       const res = validateVerifyCmdSafe(vc.cmd, stepNum);
       if (!res.ok) blockers.push(...res.errors);
@@ -1494,7 +2254,8 @@ function verifyBlueprintDeterministic(mdText, workspaceRoot = '', opts = {}) {
     }
   }
 
-  const smokeExempt = /\[SMOKE_EXEMPT\s*:[^\]]*\]/i.test(text);
+  checksRun++;
+  const smokeExempt = hasExemption('SMOKE_EXEMPT');
   if (runtimeTargetFiles.length > 0 && !smokeExempt && maxStepNum > 0) {
     const finalBucket = steps.get(maxStepNum);
     const finalVerifies = finalBucket ? (finalBucket.verifyCmds || []) : [];
@@ -1505,21 +2266,221 @@ function verifyBlueprintDeterministic(mdText, workspaceRoot = '', opts = {}) {
       return parts.some(seg => !/^\s*node(?:\.exe)?\s+--check\b/i.test(seg));
     });
     if (!hasBehaviouralVerify) {
-      warnings.push(`SMOKE_PROBE_ADVISORY: Plan targets runtime/UI/config/auth file(s) (${runtimeTargetFiles.slice(0, 3).join(', ')}) without a final-step behavioural [VERIFY_${maxStepNum}] or [SMOKE_EXEMPT: reason].`);
+      if (strictMode) {
+        blockers.push(`BLOCKED_BY_MISSING_BEHAVIOURAL_VERIFY: Plan targets runtime/UI/config/auth file(s) (${runtimeTargetFiles.slice(0, 3).join(', ')}) without a final-step behavioural [VERIFY_${maxStepNum}] or [SMOKE_EXEMPT: reason].`);
+      } else {
+        warnings.push(`SMOKE_PROBE_ADVISORY: Plan targets runtime/UI/config/auth file(s) (${runtimeTargetFiles.slice(0, 3).join(', ')}) without a final-step behavioural [VERIFY_${maxStepNum}] or [SMOKE_EXEMPT: reason].`);
+      }
     }
   }
 
+  checksRun++;
   const spanRes = verifyOpSpanCoverage(text, workspaceRoot);
   if (!spanRes.ok) blockers.push(...spanRes.issues);
   if (spanRes.checkedOps === 0 && totalCmds === 0) {
     blockers.push('BLUEPRINT_ZERO_OPS: Blueprint declares zero executable [OP] or [CMD] directives.');
   }
 
+  checksRun++;
   const preHyg = checkTargetFileHygienePreflight(text, workspaceRoot);
   if (!preHyg.ok) blockers.push(...preHyg.issues);
 
+  // Always-on deterministic critical-plan gates
+  const { editOps, replaceBlocks } = extractReplaceBlocksAndOps(text);
+
+  // (c.1) SPEC_BEFORE_PATCH_SAME_FILE
+  checksRun++;
+  const unsimulatedSpecByFile = new Map();
+  for (const eop of editOps) {
+    if (!eop.hasReplace && eop.file) {
+      const k = eop.file.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+      if (!unsimulatedSpecByFile.has(k)) unsimulatedSpecByFile.set(k, []);
+      unsimulatedSpecByFile.get(k).push(eop.stepNum);
+    }
+  }
+  const seenSpecBeforePatch = new Set();
+  for (const blk of replaceBlocks) {
+    if (!blk.file) continue;
+    const k = blk.file.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+    const prevSteps = unsimulatedSpecByFile.get(k);
+    if (!prevSteps || prevSteps.length === 0) continue;
+    const earlier = prevSteps.filter(s => s < blk.stepNum).sort((a, b) => a - b);
+    if (earlier.length > 0) {
+      const dedupKey = `${blk.stepNum}:${k}`;
+      if (!seenSpecBeforePatch.has(dedupKey)) {
+        seenSpecBeforePatch.add(dedupKey);
+        blockers.push(`SPEC_BEFORE_PATCH_SAME_FILE [Step ${blk.stepNum} | ${blk.file}]: Earlier Step ${earlier[0]} applies an unsimulated SPEC edit to ${blk.file} before Step ${blk.stepNum} uses <<<REPLACE on the same file.`);
+      }
+    }
+  }
+
+  // (c.2) TEST_ASSERTION_DELETION_RISK
+  checksRun++;
+  if (!hasExemption('ASSERT_REDUCTION_EXEMPT')) {
+    const assertRx = /\b(?:assert\s*(?:\.[A-Za-z_$][A-Za-z0-9_$]*|\()|runGate\s*\(|expect\s*\()/g;
+    for (const blk of replaceBlocks) {
+      if (!blk.isDual || !blk.file || !isTestFilePath(blk.file)) continue;
+      const oldCount = (blk.target.match(assertRx) || []).length;
+      const newCount = (blk.replacement.match(assertRx) || []).length;
+      if (newCount < oldCount) {
+        blockers.push(`TEST_ASSERTION_DELETION_RISK [Step ${blk.stepNum} | ${blk.file}]: <<<REPLACE reduces test assertion count from ${oldCount} to ${newCount}; preserve assertions or declare [ASSERT_REDUCTION_EXEMPT: reason].`);
+      }
+    }
+  }
+
+  // (c.3) COMPANION_MIRROR_MISSING
+  checksRun++;
+  if (workspaceRoot && !hasExemption('MIRROR_EXEMPT')) {
+    const allCmdsNorm = allCmdsLowerParts.join('\n');
+    const seenMissingMirror = new Set();
+    for (const [, bucket] of sortedStepEntries) {
+      for (const op of bucket.ops) {
+        if (!op || !op.file || op.verb === 'DELETE') continue;
+        const normRel = String(op.file).replace(/\\/g, '/').replace(/^\.\//, '');
+        const ext = path.posix.extname(normRel).toLowerCase();
+        if (ext !== '.js' && ext !== '.css') continue;
+        if (/(?:\.min|-mini)\.(?:js|css)$/i.test(normRel)) continue;
+
+        const dir = path.posix.dirname(normRel);
+        const dirPrefix = dir === '.' ? '' : dir;
+        const base = path.posix.basename(normRel);
+        const stem = base.slice(0, -ext.length);
+        const candidates = [];
+        const addCand = (rel, isBundle) => {
+          const clean = rel.replace(/^\/+/, '');
+          if (clean.toLowerCase() !== normRel.toLowerCase() && !candidates.some(c => c.rel.toLowerCase() === clean.toLowerCase())) {
+            candidates.push({ rel: clean, isBundle });
+          }
+        };
+        addCand(dirPrefix ? `${dirPrefix}/${stem}.min${ext}` : `${stem}.min${ext}`, false);
+        addCand(dirPrefix ? `${dirPrefix}/${stem}-mini${ext}` : `${stem}-mini${ext}`, false);
+        if (!/(?:^|\/)bundle$/i.test(dirPrefix)) {
+          if (dirPrefix) addCand(`${dirPrefix}/bundle/${base}`, true);
+          addCand(`bundle/${base}`, true);
+        }
+
+        for (const cand of candidates) {
+          const absMirror = path.resolve(workspaceRoot, cand.rel);
+          if (!fs.existsSync(absMirror)) continue;
+          const candLower = cand.rel.toLowerCase();
+          const candBaseLower = path.posix.basename(candLower);
+          const coveredByOp = allNonDeleteFilesLower.has(candLower);
+          const coveredByCmd = cand.isBundle
+            ? (allCmdsNorm.includes(candLower) || allCmdsNorm.includes(`bundle/${base.toLowerCase()}`))
+            : (allCmdsNorm.includes(candLower) || allCmdsNorm.includes(candBaseLower));
+          if (!coveredByOp && !coveredByCmd) {
+            const dk = `${normRel.toLowerCase()}->${candLower}`;
+            if (!seenMissingMirror.has(dk)) {
+              seenMissingMirror.add(dk);
+              blockers.push(`COMPANION_MIRROR_MISSING [${normRel}]: On-disk companion mirror "${cand.rel}" exists but is omitted from planned [OP]/[CMD]s; include it or declare [MIRROR_EXEMPT: reason].`);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // (c.4) SIGNATURE_DRIFT_UNCOVERED
+  checksRun++;
+  if (workspaceRoot && !hasExemption('CALLERS_EXEMPT')) {
+    const drifted = [];
+    for (const blk of replaceBlocks) {
+      if (!blk.isDual || !blk.file || !/\.(?:js|cjs|mjs)$/i.test(blk.file)) continue;
+      const oldFns = extractNamedJsFunctionArities(blk.target);
+      if (oldFns.size === 0) continue;
+      const newFns = extractNamedJsFunctionArities(blk.replacement);
+      for (const [fnName, newArity] of newFns.entries()) {
+        if (oldFns.has(fnName) && oldFns.get(fnName) !== newArity) {
+          drifted.push({
+            stepNum: blk.stepNum,
+            file: blk.file,
+            fnName,
+            oldArity: oldFns.get(fnName),
+            newArity
+          });
+        }
+      }
+    }
+    if (drifted.length > 0) {
+      const uniqueNames = Array.from(new Set(drifted.map(d => d.fnName)));
+      const callersMap = findUntouchedJsCallersBounded(workspaceRoot, uniqueNames, allPlannedFilesLower);
+      const seenDrift = new Set();
+      for (const d of drifted) {
+        const untouched = callersMap.get(d.fnName) || [];
+        if (untouched.length > 0) {
+          const dk = `${d.stepNum}:${d.file}:${d.fnName}`;
+          if (!seenDrift.has(dk)) {
+            seenDrift.add(dk);
+            blockers.push(`SIGNATURE_DRIFT_UNCOVERED [Step ${d.stepNum} | ${d.file}]: Function "${d.fnName}" arity changed (${d.oldArity} -> ${d.newArity}) with untouched non-test caller(s): ${untouched.slice(0, 5).join(', ')}; update callers or declare [CALLERS_EXEMPT: reason].`);
+          }
+        }
+      }
+    }
+  }
+
+  // (d) Strict-mode automatic blockers (NO_TEST_COVERAGE_DELTA & BLIND_SPOT_UNANCHORED)
+  if (strictMode) {
+    checksRun++;
+    if (!hasExemption('TEST_EXEMPT')) {
+      const prodCodeRx = /\.(?:js|cjs|mjs|ts|py|cs|sql)$/i;
+      const prodFiles = allPlannedFiles.filter(f => prodCodeRx.test(f) && !isTestFilePath(f));
+      const testFiles = allPlannedFiles.filter(f => isTestFilePath(f));
+      if (prodFiles.length > 0 && testFiles.length === 0) {
+        blockers.push(`NO_TEST_COVERAGE_DELTA: Plan mutates production code file(s) (${prodFiles.slice(0, 3).join(', ')}) with zero test files in planned [OP]s; add a test OP or declare [TEST_EXEMPT: reason].`);
+      }
+    }
+
+    checksRun++;
+    if (allPlannedFiles.length > 0) {
+      const blindSpotText = extractBlindSpotText(text).toLowerCase();
+      const plannedBasenames = Array.from(new Set(allPlannedFiles.map(f => path.posix.basename(f).toLowerCase()).filter(Boolean)));
+      const hasAnchoredFile = plannedBasenames.some(bn => blindSpotText.includes(bn));
+      const hasAnchoredSym = Array.from(allPlannedSymbols).some(sym => blindSpotText.includes(sym));
+      if (!blindSpotText.trim() || (!hasAnchoredFile && !hasAnchoredSym)) {
+        blockers.push('BLIND_SPOT_UNANCHORED: [BLIND_SPOTS] / Blind-Spot section must reference at least one planned file basename or @sym symbol.');
+      }
+    }
+  }
+
+  // (e) Historical file-risk feedback
+  checksRun++;
+  const histDefects = Array.isArray(opts.historicalDefects) ? opts.historicalDefects : [];
+  if (histDefects.length > 0 && allPlannedFiles.length > 0) {
+    for (const pf of allPlannedFiles) {
+      const pfLower = pf.toLowerCase();
+      const pfBase = path.posix.basename(pfLower);
+      const baseRx = pfBase.length >= 4
+        ? new RegExp(`(?:^|[^a-z0-9_./-])${escapeRegExp(pfBase)}(?:$|[^a-z0-9_.-])`, 'i')
+        : null;
+      const matched = histDefects.filter(d => {
+        if (!d) return false;
+        const df = String(d.file || d.target_file || '').replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+        if (df) {
+          if (df === pfLower || df.endsWith('/' + pfLower) || pfLower.endsWith('/' + df)) return true;
+          if (pfBase.length >= 4 && path.posix.basename(df) === pfBase) return true;
+        }
+        const sum = String(d.summary || '').replace(/\\/g, '/').toLowerCase();
+        if (sum && (sum.includes(pfLower) || (baseRx && baseRx.test(sum)))) return true;
+        return false;
+      });
+      if (matched.length > 0) {
+        const latest = matched[0];
+        const latestText = String(latest.summary || latest.id || 'prior defect').replace(/\s+/g, ' ').trim().slice(0, 120);
+        const advisory = `[FILE_RISK_HISTORY: ${pf} | ${matched.length} prior defect(s): ${latestText}]`;
+        warnings.push(advisory);
+        fileRiskHistory.push({
+          file: pf,
+          count: matched.length,
+          latest: latestText,
+          advisory
+        });
+      }
+    }
+  }
+
   // Pre-CCPLAN Check (a): [CMD_k] & [VERIFY_k] side-effect, private-asset, and forbidden VCS firewall
-  const cmdFirewallExempt = /\[CMD_FIREWALL_EXEMPT\b/i.test(text);
+  checksRun++;
+  const cmdFirewallExempt = hasExemption('CMD_FIREWALL_EXEMPT');
   if (!cmdFirewallExempt) {
     const privPathRx = /(?:^|[\s"'`=,(])(?:\.\/)?(?:private[\\\/]|secrets[\\\/]|\.env(?:\.[a-z0-9_-]+)?(?=$|[\s"'`,)\r\n])|credentials(?:\.(?:json|ya?ml|xml|txt|env|ini|cfg))?(?=$|[\s"'`,)\/\\\r\n]))/i;
     const redirRx = /(?:^|\s)[12]?>>?\s*[^\s&|;]+/;
@@ -1561,7 +2522,8 @@ function verifyBlueprintDeterministic(mdText, workspaceRoot = '', opts = {}) {
   }
 
   // Pre-CCPLAN Check (b): Manifest parity when WRITE creates mcps/planning-guard/pg_*.js
-  if (!/\[MANIFEST_PARITY_EXEMPT\b/i.test(text)) {
+  checksRun++;
+  if (!hasExemption('MANIFEST_PARITY_EXEMPT')) {
     const createdPgModules = [];
     const allPlannedTargets = new Set();
     for (const bucket of steps.values()) {
@@ -1585,6 +2547,7 @@ function verifyBlueprintDeterministic(mdText, workspaceRoot = '', opts = {}) {
   }
 
   // Pre-CCPLAN Check (c): Open-defect closure check when opts.openDefects is non-empty
+  checksRun++;
   const openDefectsList = Array.isArray(opts.openDefects)
     ? opts.openDefects.filter(d => d && String(d.status || 'OPEN').toUpperCase() !== 'RESOLVED')
     : [];
@@ -1671,6 +2634,7 @@ function verifyBlueprintDeterministic(mdText, workspaceRoot = '', opts = {}) {
   }
 
   // Deterministic step_deps DAG cycle, self-dep, and invalid-step verification
+  checksRun++;
   const adj = new Map();
   const sortedStepNums = Array.from(steps.keys()).sort((a, b) => a - b);
   for (const sNum of sortedStepNums) {
@@ -1771,12 +2735,19 @@ function verifyBlueprintDeterministic(mdText, workspaceRoot = '', opts = {}) {
   const blockersAnir = blockers
     .slice(0, 12)
     .map((b, idx) => `[BLOCKER_${idx + 1}: ${String(b || '').replace(/\s+/g, ' ').trim().slice(0, 220)}]`);
+  const exemptionLabel = exemptions.length > 0 ? exemptions.join(', ') : 'NONE';
+  const preflightReceiptAnir = `[PREFLIGHT_RECEIPT | MODE: ${strictMode ? 'STRICT' : 'STANDARD'} | CHECKS: ${checksRun} | BLOCKERS: ${blockers.length} | WARNINGS: ${warnings.length} | EXEMPTIONS: ${exemptionLabel}]`;
   const summaryAnir = `[VERIFY_BLUEPRINT | STATUS: ${ok ? 'PASS' : 'FAIL'} | OPS: ${spanRes.checkedOps} | BLOCKERS: ${blockers.length} | WARNINGS: ${warnings.length}]`;
   return {
     ok,
     blockers,
     blockersAnir,
     warnings,
+    exemptions,
+    fileRiskHistory,
+    strictMode,
+    checksRun,
+    preflightReceiptAnir,
     checkedOps: spanRes.checkedOps,
     probeResults,
     summaryAnir
@@ -1787,10 +2758,12 @@ module.exports = {
   validatePatchedBuffersSyntax,
   validateHygieneDirectiveStrict,
   validateSweepDirectiveStrict,
+  validatePostCheckDirectiveStrict,
   validateVerifyCmdSafe,
   validateProbeReadOnly,
   checkTargetFileHygienePreflight,
   verifyOpSpanCoverage,
   probeBaselineVerifyCommands,
+  detectStrictAutoCcplanMode,
   verifyBlueprintDeterministic
 };

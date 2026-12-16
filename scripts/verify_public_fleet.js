@@ -42,6 +42,7 @@ const SERVER_SPECS = [
     serverRel: 'mcps/workbench-guard/server.js',
     expectedTools: 27,
     coreExpectedTools: 15,
+    facadeExpectedTools: 5,
     docRels: ['mcps/workbench-guard/README.md', 'rfcs/Antigravity_RFC_Autonomous_Developer_Workbench.md']
   },
   {
@@ -60,6 +61,7 @@ const SERVER_SPECS = [
     name: 'governance-guard',
     serverRel: 'mcps/governance-guard/server.js',
     expectedTools: 22,
+    facadeExpectedTools: 3,
     docRels: ['mcps/governance-guard/README.md', 'rfcs/Antigravity_RFC_Enterprise_Rule_Governance_Engine.md']
   }
 ];
@@ -75,6 +77,11 @@ const STANDALONE_PACKAGES = [
       'uninstall.js': 'uninstall.js',
       'server.js': 'server.js',
       'context_telemetry.js': 'context_telemetry.js',
+      'receipt_hmac.js': 'receipt_hmac.js',
+      'plans_db_contract.js': 'plans_db_contract.js',
+      'policy_predicates.js': 'policy_predicates.js',
+      'wg_encyclopedia.js': 'wg_encyclopedia.js',
+      'wg_xplan_audit.js': 'wg_xplan_audit.js',
       'package.json': 'package.json',
       'instructions.md': 'instructions.md',
       'verify.js': 'verify.js',
@@ -94,6 +101,8 @@ const STANDALONE_PACKAGES = [
       'uninstall.js': 'uninstall.js',
       'server.js': 'server.js',
       'context_telemetry.js': 'context_telemetry.js',
+      'plans_db_contract.js': 'plans_db_contract.js',
+      'sg_plans_reader.js': 'sg_plans_reader.js',
       'cockpit.html': 'cockpit.html',
       'verify.js': 'verify.js',
       'package.json': 'package.json',
@@ -112,12 +121,19 @@ const STANDALONE_PACKAGES = [
       'Antigravity_RFC_Two_Stage_Planning_and_Alignment.md': path.join(ROOT_DIR, 'rfcs', 'Antigravity_RFC_Two_Stage_Planning_and_Alignment.md'),
       'install.js': 'install.js',
       'uninstall.js': 'uninstall.js',
+      'receipt_hmac.js': 'receipt_hmac.js',
+      'plans_db_contract.js': 'plans_db_contract.js',
+      'policy_predicates.js': 'policy_predicates.js',
+      'pg_db_archives.js': 'pg_db_archives.js',
       'pg_db.js': 'pg_db.js',
       'pg_state.js': 'pg_state.js',
       'pg_telemetry.js': 'pg_telemetry.js',
       'pg_defects.js': 'pg_defects.js',
       'pg_verifier.js': 'pg_verifier.js',
+      'pg_kpi.js': 'pg_kpi.js',
       'pg_compiler.js': 'pg_compiler.js',
+      'pg_handler_cplan.js': 'pg_handler_cplan.js',
+      'pg_handler_step.js': 'pg_handler_step.js',
       'pg_handlers.js': 'pg_handlers.js',
       'server.js': 'server.js',
       'verify.js': 'verify.js',
@@ -137,6 +153,7 @@ const STANDALONE_PACKAGES = [
       'Antigravity_RFC_Enterprise_Rule_Governance_Engine.md': path.join(ROOT_DIR, 'rfcs', 'Antigravity_RFC_Enterprise_Rule_Governance_Engine.md'),
       'install.js': 'install.js',
       'uninstall.js': 'uninstall.js',
+      'policy_predicates.js': 'policy_predicates.js',
       'governance-guard.js': 'server.js',
       'governance-engine.js': 'governance-engine.js',
       'governance-cli.js': 'cli.js',
@@ -263,6 +280,7 @@ function assertGeminiSchemaCompliance(node, ctxPath) {
 function gate1LiveToolCountsVsDocs() {
   let totalTools = 0;
   let coreCount = 0;
+  const facadeCounts = [];
   let schemaToolsChecked = 0;
   for (const spec of SERVER_SPECS) {
     const serverFull = path.join(ROOT_DIR, spec.serverRel);
@@ -291,6 +309,19 @@ function gate1LiveToolCountsVsDocs() {
       coreCount = coreTools.length;
     }
 
+    if (typeof spec.facadeExpectedTools === 'number') {
+      const facadeTools = queryToolsViaStdio(serverFull, ['--profile=facade']);
+      assert.strictEqual(
+        facadeTools.length,
+        spec.facadeExpectedTools,
+        `${spec.name} --profile=facade returned ${facadeTools.length}, expected ${spec.facadeExpectedTools}`
+      );
+      for (const tool of facadeTools) {
+        assertGeminiSchemaCompliance(tool.inputSchema, `${spec.name}(facade).${tool.name}.inputSchema`);
+      }
+      facadeCounts.push(`${spec.name}=${facadeTools.length}`);
+    }
+
     for (const docRel of spec.docRels) {
       const text = fs.readFileSync(path.join(ROOT_DIR, docRel), 'utf8');
       assert.ok(
@@ -313,7 +344,7 @@ function gate1LiveToolCountsVsDocs() {
       );
     }
   }
-  return `69 live stdio tools (27/7/13/22), workbench-guard --profile=core (${coreCount} tools), and ${schemaToolsChecked}/69 Gemini-API array-items schemas verified`;
+  return `69 live stdio tools (27/7/13/22), workbench-guard --profile=core (${coreCount} tools), --profile=facade (${facadeCounts.join(', ')}), and ${schemaToolsChecked}/69 Gemini-API array-items schemas verified`;
 }
 
 function gate2ZeroEvalCalls() {
@@ -702,7 +733,7 @@ function gate11PosixRelativeCaseParity() {
 
 function runPublicFleetVerification() {
   const gates = [
-    ['Gate 1 (Live MCP Tool Counts & Core Profile)', gate1LiveToolCountsVsDocs],
+    ['Gate 1 (Live MCP Tool Counts, Core & Facade Profiles)', gate1LiveToolCountsVsDocs],
     ['Gate 2 (Zero eval() in Executable JS)', gate2ZeroEvalCalls],
     ['Gate 3 (Zero kill -9 in Installers)', gate3ZeroKill9InInstallers],
     ['Gate 4 (Zero Banned Overclaim Phrases)', gate4ZeroBannedOverclaimPhrases],
@@ -731,12 +762,44 @@ function runPublicFleetVerification() {
   console.log('================================================================');
 }
 
+function refreshStandaloneChecksums() {
+  let updated = 0;
+  for (const pkg of STANDALONE_PACKAGES) {
+    const checksumPath = resolvePackageFile(pkg, 'checksums.json');
+    const files = {};
+    const remoteKeys = Object.keys(pkg.fileMap).filter((k) => k !== 'checksums.json').sort();
+    for (const remoteName of remoteKeys) {
+      const fullPath = resolvePackageFile(pkg, pkg.fileMap[remoteName]);
+      assert.ok(fs.existsSync(fullPath), `Missing packaged file for ${pkg.name}: ${fullPath}`);
+      files[remoteName] = sha256NormalizedText(fs.readFileSync(fullPath, 'utf8'));
+    }
+    const payload = {
+      schema: 'agy-gist-checksums-v1',
+      algorithm: 'sha256-lf',
+      gistId: pkg.gistId,
+      files
+    };
+    const nextText = JSON.stringify(payload, null, 2) + '\n';
+    const prevText = fs.existsSync(checksumPath) ? fs.readFileSync(checksumPath, 'utf8').replace(/\r\n/g, '\n') : '';
+    if (nextText !== prevText) {
+      fs.writeFileSync(checksumPath, nextText, 'utf8');
+      updated++;
+    }
+  }
+  console.log(`[CHECKSUMS_REFRESH|PACKAGES:${STANDALONE_PACKAGES.length}|UPDATED:${updated}]`);
+  return { total: STANDALONE_PACKAGES.length, updated };
+}
+
 if (require.main === module) {
+  if (process.argv.includes('--refresh-checksums')) {
+    refreshStandaloneChecksums();
+  }
   runPublicFleetVerification();
 }
 
 module.exports = {
   runPublicFleetVerification,
+  refreshStandaloneChecksums,
   sha256NormalizedText,
   findMixedCasePathRelativeViolations,
   gate1LiveToolCountsVsDocs,

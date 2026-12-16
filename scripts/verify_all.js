@@ -418,6 +418,18 @@ runPhase2Check('2.19 Zero Repo-Root Shell-Redirection Orphans & MCP Debug Logs',
   assert.strictEqual(mcpLogs.length, 0, `MCP debug logs found: ${mcpLogs.join(', ')}`);
 });
 
+runPhase2Check('2.20 Build-Time shared/ Contract Layer Zero-Drift Parity', () => {
+  const syncScript = path.join(ROOT_DIR, 'scripts', 'sync_shared_contracts.js');
+  assert.strictEqual(fs.existsSync(syncScript), true, `Missing shared contract sync script: ${syncScript}`);
+  const res = cp.spawnSync(process.execPath, [syncScript, '--check'], {
+    encoding: 'utf8',
+    cwd: ROOT_DIR,
+    timeout: 15000,
+    windowsHide: true
+  });
+  assert.strictEqual(res.status, 0, `shared/ contract drift check failed (exit=${res.status}):\n${res.stdout}\n${res.stderr}`);
+});
+
 // =============================================================================
 // CONSOLIDATED SCORECARD & CLIPBOARD MIRROR
 // =============================================================================
@@ -432,12 +444,12 @@ console.log(`  Phase 2 (Adversarial Stress Gate):   ${phase2Passed} / ${phase2To
 console.log('================================================================================\n');
 
 if (failures.length > 0) {
-  console.error('❌ VERIFICATION HARNESS FAILED ON THE FOLLOWING GATES:');
+  console.error('[FAIL] VERIFICATION HARNESS FAILED ON THE FOLLOWING GATES:');
   failures.forEach(f => console.error(`  - [Phase ${f.phase}] ${f.name}: ${f.error}`));
   process.exit(1);
 }
 
-console.log(`🎉 UNIFIED TWO-PHASE VERIFICATION PASSED WITH 100% SUCCESS (ALL ${totalGates} GATES CLEARED)!`);
+console.log(`[OK] UNIFIED TWO-PHASE VERIFICATION PASSED WITH 100% SUCCESS (ALL ${totalGates} GATES CLEARED)!`);
 
 // Mirror summary to os.tmpdir() unless --write-report is explicitly passed
 const reportMd = `# Master Two-Phase Verification Report (RFC-004 v1.8.0)

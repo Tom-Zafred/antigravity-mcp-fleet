@@ -317,7 +317,7 @@ async function main() {
   const _corpMail = 'https://biobanking.co.uk/contact';
   if (!isForceYes) {
     console.log('================================================================');
-    console.log('           ⚖️ LEGAL NOTICE & WARRANTY DISCLAIMER');
+    console.log('           \u2696\uFE0F LEGAL NOTICE & WARRANTY DISCLAIMER');
     console.log('================================================================');
     console.log('Author: Tom Zafred | Research Sponsor: Biomed Systems Limited (UK)');
     console.log('Licence: MIT Open-Source Licence (OSI-Standard)');
@@ -345,14 +345,14 @@ async function main() {
       false
     );
     if (!confirmed) {
-      console.log('\n❌ Installation cancelled by operator. Zero files modified.\n');
+      console.log('\n\u274C Installation cancelled by operator. Zero files modified.\n');
       return;
     }
   }
 
   const home = process.env.USERPROFILE || process.env.HOME || '';
   if (!home) {
-    console.error('❌ Error: Unable to resolve user home directory.');
+    console.error('\u274C Error: Unable to resolve user home directory.');
     process.exit(1);
   }
 
@@ -379,18 +379,18 @@ async function main() {
   console.log('[2/5] Deploying server.js and companion files...');
   if (args.includes('--recycle-daemon')) {
     const killedPre = terminateTargetProcesses();
-    if (killedPre > 0) console.log(`  ✓ Terminated ${killedPre} stale in-memory ${SERVER_NAME} daemon(s)`);
+    if (killedPre > 0) console.log(`  \u2713 Terminated ${killedPre} stale in-memory ${SERVER_NAME} daemon(s)`);
   }
 
   const localCandidates = [__dirname, process.cwd()];
-  const raw = await getFileContent('server.js', localCandidates.map(d => path.join(d, 'server.js')));
-  fs.writeFileSync(path.join(mcpServerDir, 'server.js'), raw, 'utf8');
-
-  const requiredCompanions = ['context_telemetry.js', 'cockpit.html'];
+  const requiredCompanions = ['context_telemetry.js', 'plans_db_contract.js', 'sg_plans_reader.js', 'cockpit.html'];
   for (const rc of requiredCompanions) {
     const rcText = await getFileContent(rc, localCandidates.map(d => path.join(d, rc)));
     fs.writeFileSync(path.join(mcpServerDir, rc), rcText, 'utf8');
   }
+
+  const raw = await getFileContent('server.js', localCandidates.map(d => path.join(d, 'server.js')));
+  fs.writeFileSync(path.join(mcpServerDir, 'server.js'), raw, 'utf8');
 
   const companionFiles = ['verify.js', 'install.js', 'uninstall.js', 'instructions.md', 'README.md', 'NOTICE', 'LICENSE'];
   for (const cf of companionFiles) {
@@ -484,34 +484,34 @@ async function main() {
   // 5b. Heal Plugin JSON UTF-8 BOMs, Workstation health_status .tmp & Mock Lineage Entries, then Refresh Live LS
   const bomHealRes = healPluginJsonBomFiles({ homeDir: home });
   if (bomHealRes.healed.length > 0) {
-    console.log(`  ✓ Healed UTF-8 BOM in ${bomHealRes.healed.length} plugin manifest(s): ${bomHealRes.healed.map(h => h.plugin).join(', ')}`);
+    console.log(`  \u2713 Healed UTF-8 BOM in ${bomHealRes.healed.length} plugin manifest(s): ${bomHealRes.healed.map(h => h.plugin).join(', ')}`);
   }
   const wsHealRes = healWorkstationArtifacts({ homeDir: home });
   if (wsHealRes.removedTmpFiles.length > 0 || wsHealRes.prunedLedgerLines > 0) {
-    console.log(`  ✓ Self-healed workstation state (${wsHealRes.removedTmpFiles.length} orphaned .tmp, ${wsHealRes.prunedLedgerLines} mock/corrupt ledger line(s))`);
+    console.log(`  \u2713 Self-healed workstation state (${wsHealRes.removedTmpFiles.length} orphaned .tmp, ${wsHealRes.prunedLedgerLines} mock/corrupt ledger line(s))`);
   }
   const refreshRes = await refreshMcpServers({ home, serverName: SERVER_NAME });
   if (refreshRes && refreshRes.refreshed) {
-    console.log(`  ✓ Notified live Antigravity Language Server (RefreshMcpServers HTTP ${refreshRes.statusCode})`);
+    console.log(`  \u2713 Notified live Antigravity Language Server (RefreshMcpServers HTTP ${refreshRes.statusCode})`);
   } else {
-    console.log(`  ℹ RefreshMcpServers fallback: ${(refreshRes && refreshRes.reason) || 'OFFLINE_FALLBACK'}`);
+    console.log(`  \u2139 RefreshMcpServers fallback: ${(refreshRes && refreshRes.reason) || 'OFFLINE_FALLBACK'}`);
   }
 
   console.log('\n================================================================');
-  console.log(`       🎉 ${FRIENDLY_NAME.toUpperCase()} INSTALLED & OPERATIONAL!`);
+  console.log(`       \uD83C\uDF89 ${FRIENDLY_NAME.toUpperCase()} INSTALLED & OPERATIONAL!`);
   console.log('================================================================');
   console.log('\nOperational Features:');
-  console.log('  • Real-Time Watchdog: Single-pass PLANNER_RESPONSE.model + byte-0 cursor (<5ms delta).');
-  console.log('  • Live Token Budgets (v2.10.1): N4H (22T/180k), N4X (14T/160k), H4H (44T/230k), H4X (36T/220k), SEP-1865 Cockpit Plans & Archives WAL Bridge, TTL-Pause Attribution, Rolling-Median ETR, EST:$, V_OUT, ACT:MIGRATE_CACHE_RESET, M:RET, Anti-Zombie Resume, Read-Only SQLite plans.db WAL State & Defect Reader, Wave Queue & Unclosed-Step Handoff, Unified NEXT_DROPDOWN, Turn-0 Wrong-Model Halt, AWAITING_XPLAN Neon Routing & STALE_MCP.');
-  console.log('  • Turnkey Sprint Baton Pass: 1-call Eager /resume with embedded [PG_GATE], stage-aware routing & <=25-line ANIR SKILL.md.');
-  console.log('  • Crash-Amplifier Defence: Zero WAL locks, dead-PPID MCP reaper, EPERM-retried atomic writes, BOM/ledger self-heal & 64 KB + F-fatal LS tail trap.');
-  console.log('  • Conversation DAG Lineage: Multi-session parent-child tree reconstruction.');
+  console.log('  \u2022 Real-Time Watchdog: Single-pass PLANNER_RESPONSE.model + byte-0 cursor (<5ms delta).');
+  console.log('  \u2022 Live Token Budgets (v2.10.1): N4H (22T/180k), N4X (14T/160k), H4H (44T/230k), H4X (36T/220k), SEP-1865 Cockpit Plans & Archives WAL Bridge, TTL-Pause Attribution, Rolling-Median ETR, EST:$, V_OUT, ACT:MIGRATE_CACHE_RESET, M:RET, Anti-Zombie Resume, Read-Only SQLite plans.db WAL State & Defect Reader, Wave Queue & Unclosed-Step Handoff, Unified NEXT_DROPDOWN, Turn-0 Wrong-Model Halt, AWAITING_XPLAN Neon Routing & STALE_MCP.');
+  console.log('  \u2022 Turnkey Sprint Baton Pass: 1-call Eager /resume with embedded [PG_GATE], stage-aware routing & <=25-line ANIR SKILL.md.');
+  console.log('  \u2022 Crash-Amplifier Defence: Zero WAL locks, dead-PPID MCP reaper, EPERM-retried atomic writes, BOM/ledger self-heal & 64 KB + F-fatal LS tail trap.');
+  console.log('  \u2022 Conversation DAG Lineage: Multi-session parent-child tree reconstruction.');
   console.log('\nVerify Installation:');
   console.log('  node "' + serverEntryPath + '" --version');
   console.log('\nTeardown / Uninstallation:');
   console.log(`  node "${path.join(mcpServerDir, 'uninstall.js')}"`);
   console.log(`  Or: curl -fsSL ${GIST_BASE}/uninstall.js | node`);
-  console.log('\nEnterprise Advisory & Custom MCP Engineering (Biomed Systems Limited · UK):');
+  console.log('\nEnterprise Advisory & Custom MCP Engineering (Biomed Systems Limited \u00B7 UK):');
   console.log(`  Contact: ${_corpMail} | https://gist.github.com/Tom-Zafred\n`);
 }
 
@@ -649,7 +649,7 @@ function healPluginJsonBomFiles(options = {}) {
 const isDirectExecution = require.main === module || (!require.main && (!module.filename || module.filename === '[stdin]')) || module.id === '[stdin]';
 if (isDirectExecution) {
   main().catch(err => {
-    console.error(`\n❌ Installation Error: ${err.message}`);
+    console.error(`\n\u274C Installation Error: ${err.message}`);
     process.exit(1);
   });
 }

@@ -1,5 +1,5 @@
 /**
- * planning-guard v5.3.0 - L1 Persistent Defect Ledger & Boot-Hash Stale-MCP Sentinel (pg_defects.js)
+ * planning-guard v5.4.0 - L1 Persistent Defect Ledger & Boot-Hash Stale-MCP Sentinel (pg_defects.js)
  * Architecture: Flat 8-File Acyclic DAG (L1: imports ./pg_state + Node builtins only)
  * Author: Tom Zafred (Biomed Systems Limited)
  */

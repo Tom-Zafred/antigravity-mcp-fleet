@@ -47,7 +47,7 @@ runGate('1.1 Zero-Syntax-Error Node.js Compilation', () => {
 runGate('1.2 Server Metadata & 27-Tool Manifest Parity (Stdio tools/list)', () => {
   const content = fs.readFileSync(SERVER_PATH, 'utf8');
   assert.ok(content.includes("version: '1.12.0'"), 'Expected version 1.12.0 in SERVER_INFO');
-  const toolMatches = content.match(/name:\s*['"]workbench_[a-z_]+['"]/g) || [];
+  const toolMatches = ((content.match(/const TOOLS = (\[[\s\S]*?\n\]);/) || [])[1] || '').match(/name:\s*['"]workbench_[a-z_]+['"]/g) || [];
   assert.strictEqual(toolMatches.length, 27, `Expected 27 tools in TOOLS manifest, found ${toolMatches.length}`);
   const toolsBlockMatch = content.match(/const TOOLS = (\[[\s\S]*?\n\]);/);
   assert.ok(toolsBlockMatch, 'Expected standalone TOOLS array literal');
@@ -3751,6 +3751,477 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
     }
     if (db30) { try { db30.close(); } catch (closeErr) { void closeErr; } }
     try { fs.rmSync(tmp30, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+  }
+
+  // Gate 31: Wave-Manifest Auto-Fallback and Prior-Wave Unversioned Separation in workbench_xplan_audit
+  total++;
+  const gate31Name = 'Gate 31: Wave-Manifest Auto-Fallback & Prior-Wave Unversioned Separation';
+  const gate31Start = Date.now();
+  const tmp31 = fs.mkdtempSync(path.join(os.tmpdir(), 'wg-g31-'));
+  let db31 = null;
+  try {
+    const { DatabaseSync: SqliteSync31 } = require('node:sqlite');
+    const { execFileSync: execFileSync31 } = require('child_process');
+    const crypto31 = require('crypto');
+    const srv31 = require(SERVER_PATH);
+    const callTool31 = (toolName, toolArgs) => new Promise((resolve, reject) => {
+      try {
+        srv31.handleToolCall(toolName, toolArgs, res => resolve(res));
+      } catch (callErr) {
+        reject(callErr);
+      }
+    });
+
+    const ws31 = path.join(tmp31, 'ws_31_wave_parity');
+    fs.mkdirSync(path.join(ws31, 'src'), { recursive: true });
+    const baseFile31 = path.join(ws31, 'src', 'base.js');
+    const wave1File31 = path.join(ws31, 'src', 'wave1_created.js');
+    const wave2File31 = path.join(ws31, 'src', 'wave2_created.js');
+    const priorBak31 = path.join(ws31, 'src', 'prior_backup.js.bak');
+
+    fs.writeFileSync(baseFile31, 'function base31() { return 0; }\nmodule.exports = { base31 };\n', 'utf8');
+    execFileSync31('git', ['init'], { cwd: ws31, stdio: 'ignore', windowsHide: true });
+    execFileSync31('git', ['config', 'user.email', 'verify-harness-local'], { cwd: ws31, stdio: 'ignore', windowsHide: true });
+    execFileSync31('git', ['config', 'user.name', 'Test'], { cwd: ws31, stdio: 'ignore', windowsHide: true });
+    execFileSync31('git', ['add', 'src/base.js'], { cwd: ws31, stdio: 'ignore', windowsHide: true });
+    execFileSync31('git', ['commit', '-m', 'init_g31'], { cwd: ws31, stdio: 'ignore', windowsHide: true });
+
+    fs.writeFileSync(wave1File31, 'function w1() { return 1; }\nmodule.exports = { w1 };\n', 'utf8');
+    fs.writeFileSync(wave2File31, 'function w2() { return 2; }\nmodule.exports = { w2 };\n', 'utf8');
+
+    const wsNorm31 = path.resolve(ws31).replace(/\\/g, '/');
+    const wsHash31 = crypto31.createHash('sha256').update(wsNorm31.toLowerCase()).digest('hex').slice(0, 16);
+    const plansDb31 = path.join(tmp31, 'plans31.db');
+    db31 = new SqliteSync31(plansDb31);
+    db31.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE programs (program_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL UNIQUE, workspace_root TEXT NOT NULL, feature TEXT NOT NULL, plan_path TEXT, active_wave INTEGER DEFAULT 1, updated_at TEXT);
+      CREATE TABLE waves (wave_id TEXT PRIMARY KEY, program_id TEXT NOT NULL, wave_num INTEGER NOT NULL, label TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE', updated_at TEXT);
+      CREATE TABLE steps (step_id TEXT PRIMARY KEY, wave_id TEXT NOT NULL, program_id TEXT NOT NULL, step_num INTEGER NOT NULL, title TEXT NOT NULL, verify_cmd TEXT, fast_verify_cmd TEXT, probe_text TEXT, cmds_json TEXT);
+      CREATE TABLE ops (op_id TEXT PRIMARY KEY, step_id TEXT NOT NULL, program_id TEXT NOT NULL, op_code TEXT NOT NULL, verb TEXT NOT NULL, target_file TEXT NOT NULL);
+      CREATE TABLE sprint_manifests (workspace_hash TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, manifest_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE wave_manifests (wave_manifest_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER NOT NULL, xplan_verdict TEXT, archived_at TEXT NOT NULL, manifest_json TEXT NOT NULL);
+      CREATE TABLE plan_archives (archive_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER, steps_total INTEGER, archived_at TEXT NOT NULL, status TEXT, coverage_json TEXT);
+    `);
+
+    const now31 = '2026-12-14T03:00:00.000Z';
+    db31.prepare(`
+      INSERT INTO programs (program_id, workspace_hash, workspace_root, feature, plan_path, active_wave, updated_at)
+      VALUES ('prog31', ?, ?, 'Wave 2 Parity', ?, 2, ?)
+    `).run(wsHash31, wsNorm31, `sqlite://plans.db/${wsHash31}`, now31);
+    db31.prepare(`INSERT INTO waves (wave_id, program_id, wave_num, label, status, updated_at) VALUES ('w31_1', 'prog31', 1, 'W1', 'XPLAN_PASSED', ?)`).run(now31);
+    db31.prepare(`INSERT INTO waves (wave_id, program_id, wave_num, label, status, updated_at) VALUES ('w31_2', 'prog31', 2, 'W2', 'ACTIVE', ?)`).run(now31);
+    db31.prepare(`INSERT INTO steps (step_id, wave_id, program_id, step_num, title) VALUES ('s31_1', 'w31_1', 'prog31', 1, 'W1 Step 1')`).run();
+    db31.prepare(`INSERT INTO steps (step_id, wave_id, program_id, step_num, title) VALUES ('s31_2', 'w31_2', 'prog31', 1, 'W2 Step 1')`).run();
+    db31.prepare(`INSERT INTO ops (op_id, step_id, program_id, op_code, verb, target_file) VALUES ('op31_1', 's31_1', 'prog31', 'OP_1.1', 'WRITE', 'src/wave1_created.js')`).run();
+    db31.prepare(`INSERT INTO ops (op_id, step_id, program_id, op_code, verb, target_file) VALUES ('op31_2', 's31_2', 'prog31', 'OP_1.1', 'WRITE', 'src/wave2_created.js')`).run();
+
+    const wave1Manifest31 = {
+      wave_num: 1,
+      total_steps: 1,
+      failures: 0,
+      rollbacks: 0,
+      plan_path: `sqlite://plans.db/${wsHash31}`,
+      mutated_files: ['src/wave1_created.js', 'src/prior_backup.js.bak'],
+      steps: [{ step: 1, receipt_sig: 'sig31_w1', auto_verify: true }]
+    };
+    const wave2Manifest31 = {
+      wave_num: 2,
+      total_steps: 1,
+      failures: 0,
+      rollbacks: 0,
+      plan_path: `sqlite://plans.db/${wsHash31}`,
+      mutated_files: ['src/wave2_created.js'],
+      steps: [{ step: 1, receipt_sig: 'sig31_w2', auto_verify: true }]
+    };
+    db31.prepare(`
+      INSERT INTO wave_manifests (wave_manifest_id, workspace_hash, workspace_root, wave_num, xplan_verdict, archived_at, manifest_json)
+      VALUES ('wm31_1', ?, ?, 1, 'PASS', ?, ?)
+    `).run(wsHash31, wsNorm31, '2026-12-14T02:00:00.000Z', JSON.stringify(wave1Manifest31));
+    db31.prepare(`
+      INSERT INTO wave_manifests (wave_manifest_id, workspace_hash, workspace_root, wave_num, xplan_verdict, archived_at, manifest_json)
+      VALUES ('wm31_2', ?, ?, 2, 'PASS', ?, ?)
+    `).run(wsHash31, wsNorm31, now31, JSON.stringify(wave2Manifest31));
+
+    // (1) & (4) Empty sprint_manifests + omitted sprint_manifest_path auto-resolves latest wave_manifests (Wave 2) and treats prior-wave unversioned file as non-blocking PRIOR_WAVE_UNVERSIONED=1
+    const res1Anir31 = await callTool31('workbench_xplan_audit', {
+      workspace_path: ws31,
+      plans_db_path: plansDb31,
+      all_waves: false,
+      format: 'anir'
+    });
+    const txt1Anir31 = res1Anir31.content[0].text;
+    assert.ok(txt1Anir31.includes('PRIOR_WAVE_UNVERSIONED=1'), `Expected PRIOR_WAVE_UNVERSIONED=1 in ANIR packet, got: ${txt1Anir31}`);
+    assert.ok(txt1Anir31.includes('UNVERSIONED=OK'), `Prior-wave unversioned file must keep UNVERSIONED=OK, got: ${txt1Anir31}`);
+    assert.ok(txt1Anir31.includes('PLAN_PARITY=SKIP_MANIFEST_PARITY') && txt1Anir31.includes('VERDICT=SKIP_MANIFEST_PARITY'), `Auto-resolved verified wave manifest must preserve SKIP_MANIFEST_PARITY, got: ${txt1Anir31}`);
+    assert.ok(txt1Anir31.includes('FILES=1'), `Omitted sprint_manifest_path must resolve latest Wave 2 manifest (FILES=1), got: ${txt1Anir31}`);
+
+    const res1Json31 = await callTool31('workbench_xplan_audit', {
+      workspace_path: ws31,
+      plans_db_path: plansDb31,
+      all_waves: false,
+      format: 'json'
+    });
+    const json1_31 = JSON.parse(res1Json31.content[0].text);
+    assert.strictEqual(json1_31.prior_wave_unversioned_files, 1, `Expected prior_wave_unversioned_files=1, got: ${res1Json31.content[0].text}`);
+    assert.deepStrictEqual(json1_31.prior_wave_unversioned_paths, ['src/wave1_created.js'], `Expected prior_wave_unversioned_paths=['src/wave1_created.js'], got: ${JSON.stringify(json1_31.prior_wave_unversioned_paths)}`);
+    assert.strictEqual(json1_31.unversioned, 'OK', 'Prior-wave unversioned file must not trigger UNVERSIONED_NESTED');
+    assert.notStrictEqual(json1_31.verdict, 'FAIL', `Prior-wave unversioned file must not trigger VERDICT=FAIL, got: ${json1_31.verdict}`);
+    assert.strictEqual(json1_31.findings.length, 0, `Prior-wave unversioned file must not pollute findings, got: ${JSON.stringify(json1_31.findings)}`);
+
+    // (2) Genuine current-wave unversioned file in same directory still triggers UNVERSIONED_NESTED and VERDICT=FAIL
+    const strayCurrent31 = path.join(ws31, 'src', 'stray_current.js');
+    fs.writeFileSync(strayCurrent31, 'const stray = 1;\n', 'utf8');
+    const res2Json31 = await callTool31('workbench_xplan_audit', {
+      workspace_path: ws31,
+      plans_db_path: plansDb31,
+      all_waves: false,
+      format: 'json'
+    });
+    const json2_31 = JSON.parse(res2Json31.content[0].text);
+    assert.strictEqual(json2_31.verdict, 'FAIL', 'Genuine current-wave unversioned nested file must trigger VERDICT=FAIL');
+    assert.ok(json2_31.unversioned.includes('UNVERSIONED_NESTED') && json2_31.unversioned.includes('src/stray_current.js'), `Expected UNVERSIONED_NESTED(src/stray_current.js), got: ${json2_31.unversioned}`);
+    assert.strictEqual(json2_31.prior_wave_unversioned_files, 1, 'Prior-wave unversioned file remains non-blocking alongside current-wave stray failure');
+    fs.unlinkSync(strayCurrent31);
+
+    // (3) .bak backup file matching a prior wave is never excused by priorWaveNormSet and still fails UNVERSIONED_NESTED
+    fs.writeFileSync(priorBak31, 'backup debris\n', 'utf8');
+    const res3Json31 = await callTool31('workbench_xplan_audit', {
+      workspace_path: ws31,
+      plans_db_path: plansDb31,
+      all_waves: false,
+      format: 'json'
+    });
+    const json3_31 = JSON.parse(res3Json31.content[0].text);
+    assert.strictEqual(json3_31.verdict, 'FAIL', 'Backup .bak file matching prior wave must trigger VERDICT=FAIL');
+    assert.ok(json3_31.unversioned.includes('UNVERSIONED_NESTED') && json3_31.unversioned.includes('src/prior_backup.js.bak'), `Expected UNVERSIONED_NESTED(src/prior_backup.js.bak), got: ${json3_31.unversioned}`);
+    assert.strictEqual(json3_31.prior_wave_unversioned_paths.includes('src/prior_backup.js.bak'), false, 'Backup .bak file must never be excused into prior_wave_unversioned_paths');
+
+    const gate31Elapsed = Date.now() - gate31Start;
+    results.push({ name: gate31Name, status: 'PASSED', elapsed: gate31Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${gate31Name}... PASSED [OK] (${gate31Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const gate31Elapsed = Date.now() - gate31Start;
+    results.push({ name: gate31Name, status: 'FAILED', elapsed: gate31Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${gate31Name}... FAILED [ERR] (${gate31Elapsed}ms): ${err.message}`);
+  } finally {
+    if (db31) { try { db31.close(); } catch (closeErr) { void closeErr; } }
+    try { fs.rmSync(tmp31, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+  }
+
+  // Gate 32: 7-File Acyclic-DAG & Hot-Reload Watch Parity
+  total++;
+  const gate32Name = '1.32 7-File Acyclic-DAG and Hot-Reload Watch Parity';
+  const gate32Start = Date.now();
+  try {
+    const allowedLocalImports = {
+      'receipt_hmac.js': [],
+      'plans_db_contract.js': [],
+      'context_telemetry.js': [],
+      'policy_predicates.js': [],
+      'wg_encyclopedia.js': [],
+      'wg_xplan_audit.js': ['./plans_db_contract'],
+      'server.js': ['./receipt_hmac', './plans_db_contract', './context_telemetry.js', './policy_predicates', './wg_encyclopedia', './wg_xplan_audit']
+    };
+    const normMod = (spec) => spec.replace(/^\.\//, '').replace(/\.js$/, '') + '.js';
+    const localReqRx = /require\s*\(\s*['"](\.[^'"]+)['"]\s*\)/g;
+    const adj = new Map();
+
+    for (const [fileName, allowed] of Object.entries(allowedLocalImports)) {
+      const filePath = path.join(__dirname, fileName);
+      assert.ok(fs.existsSync(filePath), `Missing workbench-guard DAG file: ${fileName}`);
+      const src = fs.readFileSync(filePath, 'utf8');
+      const foundRaw = [];
+      let m;
+      while ((m = localReqRx.exec(src)) !== null) {
+        foundRaw.push(m[1]);
+      }
+      const allowedNorm = new Set(allowed.map(normMod));
+      const foundNorm = foundRaw.map(normMod);
+      for (let i = 0; i < foundNorm.length; i++) {
+        assert.ok(
+          allowedNorm.has(foundNorm[i]),
+          `DAG violation in ${fileName}: disallowed local import '${foundRaw[i]}' (allowed: ${allowed.join(', ') || 'none'})`
+        );
+      }
+      if (fileName === 'wg_xplan_audit.js' || fileName === 'server.js') {
+        for (const reqSpec of allowed) {
+          assert.ok(
+            foundNorm.includes(normMod(reqSpec)),
+            `${fileName} must require ${reqSpec}`
+          );
+        }
+      }
+      adj.set(fileName, Array.from(new Set(foundNorm)));
+    }
+
+    const visitState = new Map();
+    const checkCycle = (node, trail) => {
+      const st = visitState.get(node) || 0;
+      if (st === 1) throw new Error(`Cycle detected in workbench-guard DAG: ${[...trail, node].join(' -> ')}`);
+      if (st === 2) return;
+      visitState.set(node, 1);
+      for (const dep of (adj.get(node) || [])) {
+        checkCycle(dep, [...trail, node]);
+      }
+      visitState.set(node, 2);
+    };
+    for (const node of adj.keys()) {
+      checkCycle(node, []);
+    }
+
+    const srvSrc32 = fs.readFileSync(SERVER_PATH, 'utf8');
+    assert.ok(srvSrc32.includes('WG_ENCYCLOPEDIA_PATH'), 'server.js must define WG_ENCYCLOPEDIA_PATH');
+    assert.ok(srvSrc32.includes('WG_XPLAN_AUDIT_PATH'), 'server.js must define WG_XPLAN_AUDIT_PATH');
+    assert.ok(
+      /const\s+WATCHED_ENGINE_PATHS\s*=\s*Object\.freeze\(\[[\s\S]*?WG_ENCYCLOPEDIA_PATH[\s\S]*?WG_XPLAN_AUDIT_PATH[\s\S]*?\]\)/.test(srvSrc32),
+      'WATCHED_ENGINE_PATHS must include WG_ENCYCLOPEDIA_PATH and WG_XPLAN_AUDIT_PATH'
+    );
+    assert.ok(
+      /for\s*\(\s*const\s+depPath\s+of\s*\[[^\]]*WG_ENCYCLOPEDIA_PATH[^\]]*WG_XPLAN_AUDIT_PATH[^\]]*\]/.test(srvSrc32),
+      'getActiveEngine() cache eviction loop must include WG_ENCYCLOPEDIA_PATH and WG_XPLAN_AUDIT_PATH'
+    );
+
+    const encMod32 = require(path.join(__dirname, 'wg_encyclopedia.js'));
+    const xplanMod32 = require(path.join(__dirname, 'wg_xplan_audit.js'));
+    assert.strictEqual(typeof encMod32.createEncyclopediaEngine, 'function', 'wg_encyclopedia.js must export createEncyclopediaEngine');
+    assert.strictEqual(typeof xplanMod32.createXplanAuditEngine, 'function', 'wg_xplan_audit.js must export createXplanAuditEngine');
+    const srv32 = require(SERVER_PATH);
+    assert.strictEqual(typeof srv32.runEncyclopediaQuery, 'function', 'server.js must preserve runEncyclopediaQuery export');
+    assert.strictEqual(typeof srv32.runXplanAudit, 'function', 'server.js must preserve runXplanAudit export');
+
+    const gate32Elapsed = Date.now() - gate32Start;
+    results.push({ name: gate32Name, status: 'PASSED', elapsed: gate32Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${gate32Name}... PASSED [OK] (${gate32Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const gate32Elapsed = Date.now() - gate32Start;
+    results.push({ name: gate32Name, status: 'FAILED', elapsed: gate32Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${gate32Name}... FAILED [ERR] (${gate32Elapsed}ms): ${err.message}`);
+  }
+
+  // Gate 33: --profile=facade (5 Facades + 27 Legacy Aliases) & RFC-004 Policy-as-Code Pre-Commit Gate
+  total++;
+  const gate33Name = '1.33 --profile=facade (5 Tools) and RFC-004 Policy-as-Code Pre-Commit Blocking';
+  const gate33Start = Date.now();
+  const tmp33 = fs.mkdtempSync(path.join(os.tmpdir(), 'wbg-gate33-'));
+  const prevGovRoot33 = process.env.TEST_GOV_ROOT;
+  try {
+    const srv33 = require(SERVER_PATH);
+    const pp33 = require(path.join(__dirname, 'policy_predicates.js'));
+
+    // Profile counts & Gemini-API array items schema compliance
+    assert.strictEqual(srv33.resolveWorkbenchProfile(['--profile=facade'], {}), 'facade');
+    assert.strictEqual(srv33.resolveWorkbenchProfile([], { AGY_WORKBENCH_PROFILE: 'facade' }), 'facade');
+    const fullTools = srv33.getToolsForProfile('full');
+    const coreTools = srv33.getToolsForProfile('core');
+    const facadeTools = srv33.getToolsForProfile('facade');
+    assert.strictEqual(fullTools.length, 27, `Expected 27 full tools, got ${fullTools.length}`);
+    assert.strictEqual(coreTools.length, 15, `Expected 15 core tools, got ${coreTools.length}`);
+    assert.strictEqual(facadeTools.length, 5, `Expected 5 facade tools, got ${facadeTools.length}`);
+    assert.deepStrictEqual(
+      facadeTools.map(t => t.name),
+      ['workbench_search', 'workbench_symbols', 'workbench_quality', 'workbench_encyclopedia', 'workbench_ops']
+    );
+
+    const checkArraysHaveItems = (schema, trail) => {
+      if (!schema || typeof schema !== 'object') return;
+      if (schema.type === 'array') {
+        assert.ok(schema.items && typeof schema.items === 'object', `Array schema missing items at ${trail}`);
+      }
+      if (schema.properties && typeof schema.properties === 'object') {
+        for (const [k, v] of Object.entries(schema.properties)) {
+          checkArraysHaveItems(v, `${trail}.${k}`);
+        }
+      }
+    };
+    for (const ft of facadeTools) {
+      checkArraysHaveItems(ft.inputSchema, ft.name);
+    }
+
+    // Dispatch both facade and legacy alias
+    const ws33 = path.join(tmp33, 'ws');
+    const gov33 = path.join(tmp33, 'gov');
+    fs.mkdirSync(ws33, { recursive: true });
+    fs.mkdirSync(gov33, { recursive: true });
+    const cleanFile = path.join(ws33, 'clean.js');
+    const dirtyFile = path.join(ws33, 'dirty.js');
+    fs.writeFileSync(cleanFile, 'const ok = 1;\n', 'utf8');
+    fs.writeFileSync(dirtyFile, 'const bad = "\u2014";\n', 'utf8');
+
+    const callToolAsync = (name, toolArgs) => new Promise((resolve) => {
+      srv33.handleToolCall(name, toolArgs, resolve);
+    });
+
+    const facadeSearch = await callToolAsync('workbench_search', { action: 'find_files', path: ws33, pattern: 'clean' });
+    assert.ok(!facadeSearch.isError && facadeSearch.content[0].text.includes('clean.js'), 'workbench_search facade must find clean.js');
+
+    const legacySearch = await callToolAsync('workbench_find_files', { path: ws33, pattern: 'clean' });
+    assert.ok(!legacySearch.isError && legacySearch.content[0].text.includes('clean.js'), 'legacy workbench_find_files alias must work');
+
+    // Policy-as-Code pre-commit blocking in isolated governance root
+    process.env.TEST_GOV_ROOT = gov33;
+    pp33.upsertPolicyPredicate({
+      id: 'wbg-ascii-test',
+      type: 'ascii_only',
+      scope: 'global',
+      fileGlobs: ['*.js']
+    }, { governanceRoot: gov33 });
+
+    const blockedRes = await callToolAsync('workbench_quality', {
+      action: 'pre_commit_gate',
+      project_path: ws33,
+      files: [dirtyFile]
+    });
+    assert.strictEqual(blockedRes.isError, true, 'Pre-commit gate must block dirtyFile on ascii_only policy predicate');
+    assert.ok(blockedRes.content[0].text.includes('Policy-as-Code Violation'), 'Report must include Policy-as-Code Violation');
+    assert.ok(blockedRes.content[0].text.includes('U+2014'), 'Report must pinpoint U+2014');
+
+    const cleanRes = await callToolAsync('workbench_verify_pre_commit_gate', {
+      project_path: ws33,
+      files: [cleanFile]
+    });
+    assert.ok(!cleanRes.content[0].text.includes('Policy-as-Code Violation'), 'Clean file must not trigger Policy-as-Code Violation');
+
+    // DEF-ce0e23f0: facade discriminator action must not leak into command_forbid
+    pp33.upsertPolicyPredicate({
+      id: 'wbg-forbid-precommit-action',
+      type: 'command_forbid',
+      scope: 'global',
+      pattern: 'pre_commit_gate',
+      flags: 'i'
+    }, { governanceRoot: gov33 });
+
+    const facadeNoLeakRes = await callToolAsync('workbench_quality', {
+      action: 'pre_commit_gate',
+      project_path: ws33,
+      files: [cleanFile],
+      commit_message: 'feat: clean commit message'
+    });
+    assert.strictEqual(facadeNoLeakRes.isError, false, `Facade pre_commit_gate must not leak action into command_forbid: ${facadeNoLeakRes.content[0].text}`);
+    assert.ok(!facadeNoLeakRes.content[0].text.includes('Policy-as-Code Violation'), 'Facade action must not trigger command_forbid');
+
+    const directActionIgnoredRes = await callToolAsync('workbench_verify_pre_commit_gate', {
+      action: 'pre_commit_gate',
+      project_path: ws33,
+      files: [cleanFile],
+      commit_message: 'feat: clean direct commit message'
+    });
+    assert.strictEqual(directActionIgnoredRes.isError, false, `Direct pre_commit_gate must ignore args.action: ${directActionIgnoredRes.content[0].text}`);
+
+    const actualCmdBlockedRes = await callToolAsync('workbench_quality', {
+      action: 'pre_commit_gate',
+      project_path: ws33,
+      files: [cleanFile],
+      commit_message: 'pre_commit_gate forbidden token'
+    });
+    assert.strictEqual(actualCmdBlockedRes.isError, true, 'command_forbid must still block forbidden commit_message');
+    assert.ok(actualCmdBlockedRes.content[0].text.includes('wbg-forbid-precommit-action'), 'Blocked report must cite predicate id');
+    pp33.removePolicyPredicate('wbg-forbid-precommit-action', { governanceRoot: gov33 });
+
+    // DEF-e22a7e3e: severity:warn produces non-blocking warning without failing pre-commit gate
+    pp33.upsertPolicyPredicate({
+      id: 'wbg-warn-marker-test',
+      type: 'regex_absent',
+      severity: 'warn',
+      scope: 'global',
+      fileGlobs: ['*.js'],
+      pattern: 'WARN_MARKER_ONLY'
+    }, { governanceRoot: gov33 });
+    const warnFile = path.join(ws33, 'warn.js');
+    fs.writeFileSync(warnFile, '// WARN_MARKER_ONLY\nconst w = 1;\n', 'utf8');
+
+    const warnRes = await callToolAsync('workbench_verify_pre_commit_gate', {
+      project_path: ws33,
+      files: [warnFile]
+    });
+    assert.strictEqual(warnRes.isError, false, `severity:warn predicate must stay non-blocking: ${warnRes.content[0].text}`);
+    assert.ok(warnRes.content[0].text.includes('PRE-COMMIT GATE: PASSED'), 'severity:warn must keep PRE-COMMIT GATE: PASSED');
+    assert.ok(warnRes.content[0].text.includes('Policy-as-Code Warning [wbg-warn-marker-test/regex_absent]'), 'Report must render Policy-as-Code Warning');
+    assert.ok(!warnRes.content[0].text.includes('Policy-as-Code Violation'), 'severity:warn must not report Policy-as-Code Violation');
+
+    const gate33Elapsed = Date.now() - gate33Start;
+    results.push({ name: gate33Name, status: 'PASSED', elapsed: gate33Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${gate33Name}... PASSED [OK] (${gate33Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const gate33Elapsed = Date.now() - gate33Start;
+    results.push({ name: gate33Name, status: 'FAILED', elapsed: gate33Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${gate33Name}... FAILED [ERR] (${gate33Elapsed}ms): ${err.message}`);
+  } finally {
+    if (prevGovRoot33 === undefined) delete process.env.TEST_GOV_ROOT;
+    else process.env.TEST_GOV_ROOT = prevGovRoot33;
+    try { fs.rmSync(tmp33, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+  }
+
+  // Gate 34: LruSearchCache Freshness (DEF-P1-01: Single-File Stat Bypass & 0-Match Directory Staleness)
+  total++;
+  const gate34Name = '1.34 LruSearchCache Immediate Single-File Invalidation & Zero-Match Directory Non-Caching (DEF-P1-01)';
+  const gate34Start = Date.now();
+  const tmp34 = fs.mkdtempSync(path.join(os.tmpdir(), 'wbg-gate34-'));
+  try {
+    const srv34 = require(SERVER_PATH);
+    const callTool34 = (toolName, toolArgs) => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Timeout dispatching tool ${toolName}`)), 15000);
+      srv34.handleToolCall(toolName, toolArgs, (res) => {
+        clearTimeout(timer);
+        resolve(res);
+      });
+    });
+
+    // (a) Single-file workbench_fast_search detects newly written token < 100ms after prior 0-match search
+    const singleFile34 = path.join(tmp34, 'single34.js');
+    fs.writeFileSync(singleFile34, 'const baseVal34 = 1;\n', 'utf8');
+    const missSingle34 = await callTool34('workbench_fast_search', { query: 'needleSingleToken34', path: singleFile34 });
+    assert.ok(!missSingle34.isError && missSingle34.content[0].text.includes('0 matches'), `Expected initial 0 matches on single34.js, got: ${missSingle34.content[0].text}`);
+
+    fs.writeFileSync(singleFile34, 'const baseVal34 = 1;\nconst needleSingleToken34 = 42;\n', 'utf8');
+    const hitSingle34 = await callTool34('workbench_fast_search', { query: 'needleSingleToken34', path: singleFile34 });
+    assert.ok(!hitSingle34.isError && hitSingle34.content[0].text.includes('1 matches') && hitSingle34.content[0].text.includes('needleSingleToken34'), `Single-file search must immediately invalidate cache after edit: ${hitSingle34.content[0].text}`);
+
+    // (b) Directory-scoped workbench_fast_search detects newly written token in nested subdirectory after prior 0-match search
+    const nestedDir34 = path.join(tmp34, 'src', 'nested');
+    const deepFile34 = path.join(nestedDir34, 'deep.js');
+    fs.mkdirSync(nestedDir34, { recursive: true });
+    fs.writeFileSync(deepFile34, 'const nestedBase34 = 1;\n', 'utf8');
+    const missDir34 = await callTool34('workbench_fast_search', { query: 'needleDeepToken34', path: tmp34 });
+    assert.ok(!missDir34.isError && missDir34.content[0].text.includes('0 matches'), `Expected initial 0 matches on directory tmp34, got: ${missDir34.content[0].text}`);
+
+    fs.writeFileSync(deepFile34, 'const nestedBase34 = 1;\nconst needleDeepToken34 = 99;\n', 'utf8');
+    const hitDir34 = await callTool34('workbench_fast_search', { query: 'needleDeepToken34', path: tmp34 });
+    assert.ok(!hitDir34.isError && hitDir34.content[0].text.includes('1 matches') && hitDir34.content[0].text.includes('needleDeepToken34'), `Directory-scoped search must not cache 0-match results across nested edits: ${hitDir34.content[0].text}`);
+
+    // (c) DEF-e80bf775: statSync error during LruSearchCache.get() invalidates entry and returns null
+    const cache34 = new srv34.LruSearchCache(10, 60000);
+    cache34.set('rg', 'statErr34', singleFile34, {}, 'cached-payload-34', [singleFile34]);
+    const fsCommon34 = require('fs');
+    const origStatSync34 = fsCommon34.statSync;
+    fsCommon34.statSync = (p) => {
+      if (path.resolve(String(p)) === path.resolve(singleFile34)) {
+        throw new Error('EACCES: simulated stat failure');
+      }
+      return origStatSync34(p);
+    };
+    let statErrRes34;
+    try {
+      statErrRes34 = cache34.get('rg', 'statErr34', singleFile34, {});
+    } finally {
+      fsCommon34.statSync = origStatSync34;
+    }
+    assert.strictEqual(statErrRes34, null, 'LruSearchCache.get() must return null when fs.statSync throws');
+    assert.strictEqual(cache34.cache.size, 0, 'LruSearchCache.get() must delete invalidated entry when fs.statSync throws');
+
+    const gate34Elapsed = Date.now() - gate34Start;
+    results.push({ name: gate34Name, status: 'PASSED', elapsed: gate34Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${gate34Name}... PASSED [OK] (${gate34Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const gate34Elapsed = Date.now() - gate34Start;
+    results.push({ name: gate34Name, status: 'FAILED', elapsed: gate34Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${gate34Name}... FAILED [ERR] (${gate34Elapsed}ms): ${err.message}`);
+  } finally {
+    try { fs.rmSync(tmp34, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
   }
 
   console.log('\n================================================================================');

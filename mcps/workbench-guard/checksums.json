@@ -3,16 +3,21 @@
   "algorithm": "sha256-lf",
   "gistId": "770b1de81b74670f778be1375a3322a7",
   "files": {
-    "Antigravity_RFC_Autonomous_Developer_Workbench.md": "8449b661147402161b933eadb350acd51ff5e0714f4a19d3d1a325c340cc8c6a",
+    "Antigravity_RFC_Autonomous_Developer_Workbench.md": "aa75d3b36b6835101b081ddb2683a0e1d7129455f857c2058040e37d949ba689",
     "LICENSE": "a86c56ae1cb16fed0db8fa14805154ceea4121f0289f8a316a5abc62fb47f51e",
     "NOTICE": "e4a443a997d410d32a9d7f326b85006832c6f2fd9e3ea7ae6cb073be1244767f",
-    "README.md": "bfca5933368235069a1348b169634807d1d18769a52807503d2967cac349f697",
-    "context_telemetry.js": "c96763fdda4aa3259a6a5bc3937a3d5240db2fb5c337f1872507b7bd10310067",
-    "install.js": "aae6d1552f017efc23553aac6536415e75b44e80a85d2619d5482dc50da6613d",
-    "instructions.md": "0ba28caf208e4aaee8e10d42ba2e9769d739d1187d5c385c6f12ab2abbc579bf",
+    "README.md": "4967e9997385c7ad21811681264b28a8b7f401a3c0ae7bef386469067afd8a94",
+    "context_telemetry.js": "409d677538c5eb086aa9a85252bb486d615c32bb1fac513e00c3101a5c4ea78d",
+    "install.js": "c3e8072e0819f5a68b16a65a398a7825e6689df639a7401355b2ec8f32ff9780",
+    "instructions.md": "7eb7c65adaacb03678647b5bea4b12fc53e71bea87c6d8b3889c5e20b7d6433f",
     "package.json": "f4cd844c5356b44557212083af59a02d642ea5747d4e17c4ff897c5ed7597ce8",
-    "server.js": "c7236b4c1904a94ffe560da4e9f6adacd85bbd3261f94c20df3c4ea586168af8",
+    "plans_db_contract.js": "70c2fd436c19928ed9b0282931bd7917d5e187a0b0012f1440ac1f8702b082a6",
+    "policy_predicates.js": "69c34e7fd725fc0070e5293841e4345dc45449e0fd79cae613940a32e36e3bac",
+    "receipt_hmac.js": "4a164a2b9be8457cf750da56053cbb917ecfe36171ae8e072908d1c580beca59",
+    "server.js": "3234eea3443482bd0a89aade1ccab69619d7066c65c929bc99830ca48a46a0f2",
     "uninstall.js": "656f69eca8c635119976e0d2c10abca17a2a04ed7ac81ac0edd6a5e9504b180c",
-    "verify.js": "af7d1b5854219ace0aa5f67de34721782409a6480f80ee4886b02e32f7a28098"
+    "verify.js": "c404e9de8e0c5b45a59064af86a7155c0103be1e53392679311d575f9c2cc181",
+    "wg_encyclopedia.js": "9806aef98db0b57e59d76e09fba6e020e2b6ac583b0c1bb0ef727036e63bade8",
+    "wg_xplan_audit.js": "5e7c3088b69527733a59df9ff64f9ff9cffef798a51d39b89d7294ea9eae55c7"
   }
 }

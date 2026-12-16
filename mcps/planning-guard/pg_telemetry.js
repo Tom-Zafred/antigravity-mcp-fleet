@@ -400,7 +400,7 @@ function isTrustedTranscriptPath(candidatePath) {
   if (base !== 'transcript.jsonl' && base !== 'transcript_full.jsonl') return false;
   try {
     const resolvedRoot = path.resolve(RESOLVED_BRAIN_DIR);
-    const canonRoot = fs.existsSync(resolvedRoot) ? fs.realpathSync(resolvedRoot) : resolvedRoot;
+    const canonRoot = resolveCanonicalTranscriptCandidate(resolvedRoot);
     const canonCand = resolveCanonicalTranscriptCandidate(raw);
     const canonBase = path.basename(canonCand);
     if (canonBase !== 'transcript.jsonl' && canonBase !== 'transcript_full.jsonl') return false;
@@ -563,10 +563,10 @@ function scanTranscriptBloatTelemetry(transcriptPath) {
 
 function classifyStepModelTier(stepText, profile = 'hydrogen') {
   const s = String(stepText || '');
-  const explicitM = s.match(/\[?\bMODEL:\s*(NEON_HIGH|HYDROGEN_XHIGH|HYDROGEN_HIGH|ARGON_HIGH|CARBON_MEDIUM|ARGON_MEDIUM|FLASH_HIGH|FLASH_MEDIUM)\b\]?/i);
+  const explicitM = s.match(/\[?\bMODEL:\s*(NEON_HIGH|NEON_XHIGH|NEON|HYDROGEN_XHIGH|HYDROGEN_HIGH|HYDROGEN|ARGON_HIGH|CARBON_MEDIUM|ARGON_MEDIUM|FLASH_HIGH|FLASH_MEDIUM)\b\]?/i);
   if (explicitM) {
     const tag = explicitM[1].toUpperCase();
-    if (tag === 'NEON_HIGH') return 'NEON_HIGH';
+    if (tag === 'NEON_HIGH' || tag === 'NEON_XHIGH' || tag === 'NEON') return 'NEON_HIGH';
     if (tag === 'HYDROGEN_XHIGH' || tag === 'ARGON_HIGH' || tag === 'CARBON_MEDIUM') return 'HYDROGEN_XHIGH';
     return 'HYDROGEN_HIGH';
   }
@@ -604,6 +604,24 @@ function buildModelPhases(steps, profile = 'hydrogen') {
     }
   }
   return phases;
+}
+
+function analyzeModelPhaseTransitions(steps, profile = 'hydrogen') {
+  const phases = buildModelPhases(steps, profile);
+  const tierCounts = new Map();
+  for (const ph of phases) {
+    tierCounts.set(ph.tier, (tierCounts.get(ph.tier) || 0) + 1);
+  }
+  const repeatedTiers = [];
+  for (const [tier, count] of tierCounts.entries()) {
+    if (count > 1) repeatedTiers.push(tier);
+  }
+  return {
+    phases,
+    phaseTransitions: phases.length > 0 ? phases.length - 1 : 0,
+    hasPingPong: repeatedTiers.length > 0,
+    repeatedTiers
+  };
 }
 
 function evaluatePlannerModelCompatibility(telemetry) {
@@ -1588,6 +1606,7 @@ module.exports = {
   scanTranscriptBloatTelemetry,
   classifyStepModelTier,
   buildModelPhases,
+  analyzeModelPhaseTransitions,
   evaluatePlannerModelCompatibility,
   evaluateStepModelCompatibility,
   formatFlightDeckHud,

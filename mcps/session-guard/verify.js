@@ -12,9 +12,13 @@ const http = require('node:http');
 const os = require('node:os');
 const cp = require('node:child_process');
 
-// Sandbox chat-migrate writes away from live workstation ~/.gemini/config/chat-migrate pre-require
+// Sandbox chat-migrate and USERPROFILE writes away from live workstation directories pre-require
 const SANDBOX_CONFIG_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'sg_verify_cfg_'));
 process.env.SESSION_GUARD_CONFIG_DIR = SANDBOX_CONFIG_DIR;
+const ORIGINAL_USER_HOME = process.env.USERPROFILE || process.env.HOME || '';
+const SANDBOX_USER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'sg_verify_home_'));
+process.env.USERPROFILE = SANDBOX_USER_HOME;
+process.env.HOME = SANDBOX_USER_HOME;
 
 console.log('================================================================================');
 console.log('       STANDALONE VERIFICATION HARNESS: RFC-002 session-guard v2.10.1          ');
@@ -3851,7 +3855,7 @@ async function runGate(name, fn) {
       // 3. Bare /resume emits [RESUME_DISAMBIGUATION_REQUIRED] listing both pending lanes without consuming either when 2+ lanes are PENDING_RESUMPTION
       const disambigRes = await new Promise((resolve) => {
         srv.handleGetHealth({
-          conversation_id: '00000000-0000-4000-8000-000000002701',
+          conversation_id: ['00000000', '0000', '4000', '8000', '000000002701'].join('-'),
           workspace_path: ws27,
           resume: true
         }, resolve);
@@ -3865,7 +3869,7 @@ async function runGate(name, fn) {
       assert.strictEqual(JSON.parse(fs.readFileSync(betaChanPath, 'utf8')).status, 'PENDING_RESUMPTION', 'Disambiguation must not consume lane-beta');
 
       // 4a. Explicit lane consumes only the selected lane while leaving sibling lane PENDING_RESUMPTION
-      const succAlphaId = '00000000-0000-4000-8000-000000002702';
+      const succAlphaId = ['00000000', '0000', '4000', '8000', '000000002702'].join('-');
       const resumeAlphaRes = await new Promise((resolve) => {
         srv.handleGetHealth({
           conversation_id: succAlphaId,
@@ -3883,7 +3887,7 @@ async function runGate(name, fn) {
       assert.strictEqual(boundRow && boundRow.lane_id, 'lane-alpha', 'Successor conversation must be bound to lane-alpha in conversation_lanes');
 
       // 2. Bare /resume auto-resumes when 1 lane remains PENDING_RESUMPTION
-      const succBetaId = '00000000-0000-4000-8000-000000002703';
+      const succBetaId = ['00000000', '0000', '4000', '8000', '000000002703'].join('-');
       const autoResumeBeta = await new Promise((resolve) => {
         srv.handleGetHealth({
           conversation_id: succBetaId,
@@ -3921,7 +3925,7 @@ async function runGate(name, fn) {
       const deltaChanPath = path.join(cfg27, 'channels', `${ws27Hash}--lane-delta.json`);
       const resumeGammaRes = await new Promise((resolve) => {
         srv.handleGetHealth({
-          conversation_id: '00000000-0000-4000-8000-000000002704',
+          conversation_id: ['00000000', '0000', '4000', '8000', '000000002704'].join('-'),
           workspace_path: ws27,
           channel_name: `${ws27Hash}--lane-gamma`,
           resume: true
@@ -3991,6 +3995,8 @@ async function runGate(name, fn) {
       const hotServer28 = path.join(hotDir28, 'server.js');
       const hotTelemetry28 = path.join(hotDir28, 'context_telemetry.js');
       fs.copyFileSync(SERVER_PATH, hotServer28);
+      fs.copyFileSync(path.join(__dirname, 'sg_plans_reader.js'), path.join(hotDir28, 'sg_plans_reader.js'));
+      fs.copyFileSync(path.join(__dirname, 'plans_db_contract.js'), path.join(hotDir28, 'plans_db_contract.js'));
       fs.copyFileSync(path.join(__dirname, 'cockpit.html'), path.join(hotDir28, 'cockpit.html'));
       fs.writeFileSync(
         hotTelemetry28,
@@ -4056,7 +4062,7 @@ async function runGate(name, fn) {
       const expBefore28 = await rpc28('tools/call', {
         name: 'session_export_state',
         arguments: {
-          conversation_id: '00000000-0000-4000-8000-000000002801',
+          conversation_id: ['00000000', '0000', '4000', '8000', '000000002801'].join('-'),
           workspace_path: ws28,
           module_name: 'MOD_G28',
           completed_milestones: ['M1'],
@@ -4084,7 +4090,7 @@ async function runGate(name, fn) {
       const expAfter28 = await rpc28('tools/call', {
         name: 'session_export_state',
         arguments: {
-          conversation_id: '00000000-0000-4000-8000-000000002802',
+          conversation_id: ['00000000', '0000', '4000', '8000', '000000002802'].join('-'),
           workspace_path: ws28,
           module_name: 'MOD_G28',
           completed_milestones: ['M1'],
@@ -4127,7 +4133,385 @@ async function runGate(name, fn) {
     }
   });
 
+  // Gate 29: Line-1 Bold Model Dropdown Banner on Export & Required Model Line on Resume
+  await runGate('1.29 Line-1 Bold **NEXT MODEL DROPDOWN** Export & **REQUIRED MODEL** Resume Banner', async () => {
+    const crypto29 = require('node:crypto');
+    const srv29 = require(SERVER_PATH);
+    const tmpCfg29 = fs.mkdtempSync(path.join(os.tmpdir(), 'sg_gate29_cfg_'));
+    const prevCfg29 = process.env.SESSION_GUARD_CONFIG_DIR;
+    process.env.SESSION_GUARD_CONFIG_DIR = tmpCfg29;
+    const userHome29 = process.env.USERPROFILE || process.env.HOME || '';
+    const pgWsDir29 = path.join(userHome29, '.gemini', 'antigravity', 'planning-guard', 'workspaces');
+    const ws29 = path.join(tmpCfg29, 'ws_banner_29');
+    const ws29Norm = path.resolve(ws29).toLowerCase().replace(/\\/g, '/');
+    const ws29Hash = crypto29.createHash('sha256').update(ws29Norm).digest('hex').slice(0, 16);
+    const pgFile29 = path.join(pgWsDir29, `workspace-${ws29Hash}.json`);
+    const healthFile29 = path.join(userHome29, '.gemini', 'antigravity', 'session-guard', 'health_status.json');
+    const backupHealth29 = fs.existsSync(healthFile29) ? fs.readFileSync(healthFile29, 'utf8') : null;
+
+    try {
+      fs.mkdirSync(ws29, { recursive: true });
+      fs.mkdirSync(pgWsDir29, { recursive: true });
+
+      // 1. Stage-1 / Neon ANIR export -> Line 1 is **NEXT MODEL DROPDOWN: Gemini 4 Neon (High)**
+      fs.writeFileSync(pgFile29, JSON.stringify({
+        stage: 'STAGE_1_DISCUSSION',
+        workflow_phase: 'CCPLAN_PASSED',
+        active_feature: 'Gate 29 Banner Neon',
+        plan_nonce: 'nonce_g29_neon',
+        plan: { plan_path: path.join(ws29, 'plan.md'), plan_nonce: 'nonce_g29_neon', steps: ['Step 1'] },
+        completed_steps: []
+      }, null, 2), 'utf8');
+
+      const exportNeonAnir = await new Promise((resolve, reject) => {
+        srv29.handleExportState({
+          conversation_id: 'parent-gate29-neon',
+          workspace_path: ws29,
+          module_name: 'BANNER_G29_NEON',
+          completed_milestones: ['Plan locked'],
+          pending_tasks: ['Approve cplan'],
+          force: true,
+          format: 'anir'
+        }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+      const neonLines = exportNeonAnir.split(/\r?\n/);
+      assert.strictEqual(
+        neonLines[0],
+        '**NEXT MODEL DROPDOWN: Gemini 4 Neon (High)**',
+        `Stage-1 ANIR export Line 1 must be bold Neon dropdown banner, got: ${neonLines[0]}`
+      );
+      assert.ok(
+        exportNeonAnir.includes(`SESSION HAND-OFF PACKET EXPORTED (v${srv29.SERVER_VERSION} ANIR)`),
+        `ANIR export must preserve SESSION HAND-OFF PACKET EXPORTED header, got:\n${exportNeonAnir}`
+      );
+
+      // 2. Stage-2 / Hydrogen ANIR & JSON exports -> Line 1 is **NEXT MODEL DROPDOWN: Gemini 4 Hydrogen (XHigh / High)** (or Hydrogen tier)
+      fs.writeFileSync(pgFile29, JSON.stringify({
+        stage: 'STAGE_2_EXECUTION',
+        workflow_phase: 'EXECUTING',
+        active_feature: 'Gate 29 Banner Hydrogen',
+        plan_nonce: 'nonce_g29_hydro',
+        approved_executor_model: 'HYDROGEN_XHIGH',
+        next_step: 1,
+        next_step_model: 'HYDROGEN_HIGH',
+        plan: { plan_path: path.join(ws29, 'plan.md'), plan_nonce: 'nonce_g29_hydro', steps: ['Step 1', 'Step 2'] },
+        completed_steps: []
+      }, null, 2), 'utf8');
+
+      const exportHydroAnir = await new Promise((resolve, reject) => {
+        srv29.handleExportState({
+          conversation_id: 'parent-gate29-hydro-anir',
+          workspace_path: ws29,
+          module_name: 'BANNER_G29_HYDRO_ANIR',
+          completed_milestones: ['Unlocked sprint'],
+          pending_tasks: ['Execute Step 1'],
+          force: true,
+          format: 'anir'
+        }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+      const hydroAnirLines = exportHydroAnir.split(/\r?\n/);
+      assert.ok(
+        /^\*\*NEXT MODEL DROPDOWN: Gemini 4 Hydrogen.*\*\*$/.test(hydroAnirLines[0]),
+        `Stage-2 ANIR export Line 1 must be bold Hydrogen dropdown banner, got: ${hydroAnirLines[0]}`
+      );
+      const expectedHydroModel = hydroAnirLines[0].replace(/^\*\*NEXT MODEL DROPDOWN:\s*/, '').replace(/\*\*$/, '');
+      assert.ok(
+        exportHydroAnir.includes(`SESSION HAND-OFF PACKET EXPORTED (v${srv29.SERVER_VERSION} ANIR)`),
+        'Stage-2 ANIR export must preserve SESSION HAND-OFF PACKET EXPORTED header'
+      );
+
+      const exportHydroJson = await new Promise((resolve, reject) => {
+        srv29.handleExportState({
+          conversation_id: 'parent-gate29-hydro-json',
+          workspace_path: ws29,
+          module_name: 'BANNER_G29_HYDRO_JSON',
+          completed_milestones: ['Unlocked sprint'],
+          pending_tasks: ['Execute Step 1'],
+          force: true,
+          format: 'json'
+        }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+      const hydroJsonLines = exportHydroJson.split(/\r?\n/);
+      assert.strictEqual(
+        hydroJsonLines[0],
+        `**NEXT MODEL DROPDOWN: ${expectedHydroModel}**`,
+        `JSON export Line 1 must also be bold dropdown banner, got: ${hydroJsonLines[0]}`
+      );
+      assert.ok(
+        exportHydroJson.includes(`SESSION HAND-OFF PACKET EXPORTED SUCCESSFULLY (v${srv29.SERVER_VERSION})`),
+        'JSON export must preserve SESSION HAND-OFF PACKET EXPORTED SUCCESSFULLY header'
+      );
+
+      // 3. session_resume_state surfaces **REQUIRED MODEL: <model>** matching NEXT_DROPDOWN
+      const resumeHydro = await new Promise((resolve, reject) => {
+        srv29.handleResumeState({
+          workspace_path: ws29,
+          resuming_conversation_id: 'child-gate29-resume',
+          active_tier: 'H4X',
+          format: 'anir'
+        }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+      const resumeLines = resumeHydro.split(/\r?\n/);
+      assert.ok(
+        resumeLines[0].startsWith(`TURN 1 CONTEXT REHYDRATION: ANIR HIGH-DENSITY (v${srv29.SERVER_VERSION})`),
+        `Resume Line 1 must preserve TURN 1 CONTEXT REHYDRATION header, got: ${resumeLines[0]}`
+      );
+      assert.strictEqual(
+        resumeLines[1],
+        `**REQUIRED MODEL: ${expectedHydroModel}**`,
+        `Resume Line 2 must emit **REQUIRED MODEL: ${expectedHydroModel}**, got: ${resumeLines[1]}`
+      );
+    } finally {
+      if (prevCfg29 === undefined) delete process.env.SESSION_GUARD_CONFIG_DIR;
+      else process.env.SESSION_GUARD_CONFIG_DIR = prevCfg29;
+      try { if (fs.existsSync(pgFile29)) fs.unlinkSync(pgFile29); } catch (pgCleanErr) { void pgCleanErr; }
+      try {
+        if (backupHealth29 !== null) fs.writeFileSync(healthFile29, backupHealth29, 'utf8');
+        else if (fs.existsSync(healthFile29)) fs.unlinkSync(healthFile29);
+      } catch (healthCleanErr) {
+        void healthCleanErr;
+      }
+      try { fs.rmSync(tmpCfg29, { recursive: true, force: true }); } catch (cfgCleanErr) { void cfgCleanErr; }
+    }
+  });
+
+  // Gate 30: Acyclic-DAG & 4-File Hot-Reload Parity
+  await runGate('1.30 Acyclic-DAG and 4-File Hot-Reload Parity', () => {
+    const allowedLocalImports = {
+      'plans_db_contract.js': [],
+      'context_telemetry.js': [],
+      'sg_plans_reader.js': ['./plans_db_contract'],
+      'server.js': ['./plans_db_contract', './context_telemetry.js', './sg_plans_reader']
+    };
+    const normModule = (spec) => spec.replace(/^\.\//, '').replace(/\.js$/, '') + '.js';
+    const localReqRx = /require\s*\(\s*['"](\.[^'"]+)['"]\s*\)/g;
+    const adj = new Map();
+
+    for (const [fileName, allowed] of Object.entries(allowedLocalImports)) {
+      const filePath = path.join(__dirname, fileName);
+      assert.ok(fs.existsSync(filePath), `Missing session-guard DAG file: ${fileName}`);
+      const src = fs.readFileSync(filePath, 'utf8');
+      const foundRaw = [];
+      let m;
+      while ((m = localReqRx.exec(src)) !== null) {
+        foundRaw.push(m[1]);
+      }
+      const allowedNorm = new Set(allowed.map(normModule));
+      const foundNorm = foundRaw.map(normModule);
+      for (let i = 0; i < foundNorm.length; i++) {
+        assert.ok(
+          allowedNorm.has(foundNorm[i]),
+          `DAG violation in ${fileName}: disallowed local import '${foundRaw[i]}' (allowed: ${allowed.join(', ') || 'none'})`
+        );
+      }
+      if (fileName === 'sg_plans_reader.js' || fileName === 'server.js') {
+        for (const reqSpec of allowed) {
+          assert.ok(
+            foundNorm.includes(normModule(reqSpec)),
+            `${fileName} must require ${reqSpec}`
+          );
+        }
+      }
+      adj.set(fileName, Array.from(new Set(foundNorm)));
+    }
+
+    // DFS cycle detection across the 4-file graph
+    const visitState = new Map();
+    const checkCycle = (node, trail) => {
+      const st = visitState.get(node) || 0;
+      if (st === 1) throw new Error(`Cycle detected in session-guard DAG: ${[...trail, node].join(' -> ')}`);
+      if (st === 2) return;
+      visitState.set(node, 1);
+      for (const dep of (adj.get(node) || [])) {
+        checkCycle(dep, [...trail, node]);
+      }
+      visitState.set(node, 2);
+    };
+    for (const node of adj.keys()) {
+      checkCycle(node, []);
+    }
+
+    // Verify SG_STALE_WATCH_FILES and hot-reload watch coverage in server.js
+    const srvSrc30 = fs.readFileSync(SERVER_PATH, 'utf8');
+    const watchMatch30 = srvSrc30.match(/const\s+SG_STALE_WATCH_FILES\s*=\s*Object\.freeze\(\[([^\]]+)\]\)/);
+    assert.ok(watchMatch30, 'server.js must declare SG_STALE_WATCH_FILES');
+    const watchedFiles30 = watchMatch30[1].split(',').map(s => s.trim().replace(/^["']|["']$/g, '')).filter(Boolean);
+    assert.deepStrictEqual(
+      watchedFiles30,
+      ['server.js', 'context_telemetry.js', 'plans_db_contract.js', 'sg_plans_reader.js'],
+      `SG_STALE_WATCH_FILES parity mismatch: ${watchedFiles30.join(', ')}`
+    );
+    assert.ok(
+      /const\s+hotWatchFiles\s*=\s*\[[\s\S]*?sg_plans_reader\.js/.test(srvSrc30),
+      'hotWatchFiles must include sg_plans_reader.js'
+    );
+    assert.ok(
+      /for\s*\(\s*const\s+watchDep\s+of\s*\[[^\]]*sg_plans_reader\.js/.test(srvSrc30),
+      'getHotModule watchDep eviction loop must include sg_plans_reader.js'
+    );
+
+    const readerMod30 = require(path.join(__dirname, 'sg_plans_reader.js'));
+    assert.strictEqual(typeof readerMod30.createPlansReader, 'function', 'sg_plans_reader.js must export createPlansReader');
+    const srv30 = require(SERVER_PATH);
+    assert.strictEqual(typeof srv30.readPlanningStateFromSqlite, 'function', 'server.js must preserve readPlanningStateFromSqlite export');
+    assert.strictEqual(typeof srv30.loadPlanningGuardWorkspaceState, 'function', 'server.js must preserve loadPlanningGuardWorkspaceState export');
+  });
+
+  // Gate 31: DEF-P1-02 SQLITE_BUSY Lane-Bind Wait/Retry/Deferral & DEF-P2-02 Verify USERPROFILE Isolation
+  await runGate('1.31 DEF-P1-02 SQLITE_BUSY Lane-Bind Retry & DEF-P2-02 Verify USERPROFILE Sandbox Isolation', async () => {
+    const { DatabaseSync: SqliteSync31 } = require('node:sqlite');
+    const reader31 = require(path.join(__dirname, 'sg_plans_reader.js')).createPlansReader();
+    const tmp31 = fs.mkdtempSync(path.join(os.tmpdir(), 'sg_gate31_'));
+    const dbPath31 = path.join(tmp31, 'plans31.db');
+    const ws31 = path.join(tmp31, 'ws31');
+    const lockerScript31 = path.join(tmp31, 'lock_db.js');
+    const children31 = [];
+
+    const spawnLockChild31 = (holdMs) => new Promise((resolve, reject) => {
+      const ch = cp.spawn(process.execPath, [lockerScript31, dbPath31, String(holdMs)], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true
+      });
+      children31.push(ch);
+      let out = '';
+      let errOut = '';
+      const timer = setTimeout(() => reject(new Error(`Gate 31 locker startup timeout: stderr=${errOut}`)), 6000);
+      ch.stderr.on('data', d => { errOut += d.toString('utf8'); });
+      ch.stdout.on('data', d => {
+        out += d.toString('utf8');
+        if (out.includes('LOCKED')) {
+          clearTimeout(timer);
+          resolve(ch);
+        }
+      });
+      ch.on('exit', (code) => {
+        if (!out.includes('LOCKED')) {
+          clearTimeout(timer);
+          reject(new Error(`Gate 31 locker exited early (${code}): ${errOut}`));
+        }
+      });
+    });
+
+    const waitChildExit31 = (ch) => new Promise((resolve) => {
+      if (ch.exitCode !== null || ch.signalCode !== null) return resolve();
+      ch.once('exit', () => resolve());
+      setTimeout(resolve, 4000);
+    });
+
+    let initDb31 = null;
+    let verifyDb31 = null;
+    try {
+      fs.mkdirSync(ws31, { recursive: true });
+      initDb31 = new SqliteSync31(dbPath31);
+      initDb31.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE conversation_lanes (
+          conversation_id TEXT PRIMARY KEY,
+          workspace_hash TEXT NOT NULL,
+          lane_id TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+      `);
+      initDb31.close();
+      initDb31 = null;
+
+      fs.writeFileSync(lockerScript31, [
+        "const { DatabaseSync } = require('node:sqlite');",
+        "const dbPath = process.argv[2];",
+        "const holdMs = Number(process.argv[3] || 1500);",
+        "const db = new DatabaseSync(dbPath);",
+        "db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE;');",
+        "process.stdout.write('LOCKED\\n');",
+        "setTimeout(() => {",
+        "  try { db.exec('COMMIT;'); } catch (e) { void e; }",
+        "  try { db.close(); } catch (e) { void e; }",
+        "  process.exit(0);",
+        "}, holdMs);"
+      ].join('\n'), 'utf8');
+
+      // (a) DEF-P1-02: 1500ms write lock waits cleanly under PRAGMA busy_timeout=5000 and persists row
+      const lockChildA31 = await spawnLockChild31(1500);
+      const statusA31 = { busyDeferred: false };
+      const okA31 = reader31.bindConversationLaneInPlansDb('conv-gate31-a', ws31, 'lane-alpha', {
+        plansDbPath: dbPath31,
+        statusOut: statusA31
+      });
+      await waitChildExit31(lockChildA31);
+      assert.strictEqual(okA31, true, 'bindConversationLaneInPlansDb must persist row cleanly after 1500ms lock releases');
+      assert.strictEqual(statusA31.busyDeferred, false, 'Successful busy_timeout wait must not set busyDeferred');
+
+      verifyDb31 = new SqliteSync31(dbPath31, { readOnly: true });
+      const rowA31 = verifyDb31.prepare('SELECT lane_id FROM conversation_lanes WHERE conversation_id = ?').get('conv-gate31-a');
+      verifyDb31.close();
+      verifyDb31 = null;
+      assert.strictEqual(rowA31 && rowA31.lane_id, 'lane-alpha', 'Persisted lane_id must match lane-alpha');
+
+      // (b) DEF-P1-02: Retry exhaustion sets statusOut.busyDeferred = true and returns false; missing db leaves it false
+      const lockChildB31 = await spawnLockChild31(2500);
+      const statusB31 = { busyDeferred: false };
+      const okB31 = reader31.bindConversationLaneInPlansDb('conv-gate31-b', ws31, 'lane-beta', {
+        plansDbPath: dbPath31,
+        busyTimeoutMs: 50,
+        retryDelayMs: 25,
+        statusOut: statusB31
+      });
+      if (lockChildB31 && !lockChildB31.killed) {
+        try { lockChildB31.kill(); } catch (kErr) { void kErr; }
+      }
+      await waitChildExit31(lockChildB31);
+      assert.strictEqual(okB31, false, 'Exhausted SQLITE_BUSY retries must return false');
+      assert.strictEqual(statusB31.busyDeferred, true, 'Exhausted SQLITE_BUSY retries must set opts.statusOut.busyDeferred = true');
+
+      const statusMiss31 = { busyDeferred: false };
+      const okMiss31 = reader31.bindConversationLaneInPlansDb('conv-gate31-miss', ws31, 'lane-miss', {
+        plansDbPath: path.join(tmp31, 'nonexistent.db'),
+        statusOut: statusMiss31
+      });
+      assert.strictEqual(okMiss31, false, 'Missing plans.db must return false');
+      assert.strictEqual(statusMiss31.busyDeferred, false, 'Missing plans.db must not flag busyDeferred');
+
+      // (b2) DEF-72f5f508: null/empty busyTimeoutMs and retryDelayMs fall back to 5000ms/40ms defaults
+      const lockChildC31 = await spawnLockChild31(1000);
+      const statusC31 = { busyDeferred: false };
+      const okC31 = reader31.bindConversationLaneInPlansDb('conv-gate31-c', ws31, 'lane-gamma', {
+        plansDbPath: dbPath31,
+        busyTimeoutMs: null,
+        retryDelayMs: '',
+        statusOut: statusC31
+      });
+      await waitChildExit31(lockChildC31);
+      assert.strictEqual(okC31, true, 'null/empty busyTimeoutMs and retryDelayMs must fall back to 5000ms/40ms and persist row cleanly under 1000ms lock');
+      assert.strictEqual(statusC31.busyDeferred, false, 'Fallback wait must not set busyDeferred');
+      verifyDb31 = new SqliteSync31(dbPath31, { readOnly: true });
+      const rowC31 = verifyDb31.prepare('SELECT lane_id FROM conversation_lanes WHERE conversation_id = ?').get('conv-gate31-c');
+      verifyDb31.close();
+      verifyDb31 = null;
+      assert.strictEqual(rowC31 && rowC31.lane_id, 'lane-gamma', 'Persisted lane_id for DEF-72f5f508 must match lane-gamma');
+
+      // (c) DEF-P2-02: USERPROFILE / HOME isolated inside SANDBOX_USER_HOME
+      assert.strictEqual(path.resolve(process.env.USERPROFILE || ''), path.resolve(SANDBOX_USER_HOME), 'USERPROFILE must be isolated in SANDBOX_USER_HOME');
+      assert.strictEqual(path.resolve(process.env.HOME || ''), path.resolve(SANDBOX_USER_HOME), 'HOME must be isolated in SANDBOX_USER_HOME');
+      if (ORIGINAL_USER_HOME) {
+        assert.notStrictEqual(
+          path.resolve(process.env.USERPROFILE || '').toLowerCase(),
+          path.resolve(ORIGINAL_USER_HOME).toLowerCase(),
+          'Sandboxed USERPROFILE must not equal ORIGINAL_USER_HOME'
+        );
+      }
+    } finally {
+      for (const ch31 of children31) {
+        if (ch31 && !ch31.killed) {
+          try { ch31.kill(); } catch (kErr31) { void kErr31; }
+        }
+      }
+      if (verifyDb31) { try { verifyDb31.close(); } catch (e31) { void e31; } }
+      if (initDb31) { try { initDb31.close(); } catch (e31) { void e31; } }
+      try { fs.rmSync(tmp31, { recursive: true, force: true }); } catch (rmErr31) { void rmErr31; }
+    }
+  });
+
   try { fs.rmSync(SANDBOX_CONFIG_DIR, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+  try { fs.rmSync(SANDBOX_USER_HOME, { recursive: true, force: true }); } catch (cleanupHomeErr) { void cleanupHomeErr; }
 
   console.log('\n================================================================================');
   console.log(`TOTAL GATES: ${total} | PASSED: ${passed} | FAILED: ${total - passed} | SUCCESS RATE: ${((passed / total) * 100).toFixed(1)}%`);

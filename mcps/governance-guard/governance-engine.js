@@ -23,6 +23,82 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const readline = require('node:readline');
 
+let policyPredicates = null;
+try {
+  policyPredicates = require('./policy_predicates.js');
+} catch (_) {
+  try {
+    policyPredicates = require('../shared/policy_predicates.js');
+  } catch (_) {
+    policyPredicates = null;
+  }
+}
+
+function buildScopedPredicate(predicateInput, context = {}) {
+  if (!policyPredicates) {
+    throw new Error('Policy-as-Code predicate engine (policy_predicates.js) is not available.');
+  }
+  const merged = Object.assign({}, predicateInput || {});
+  if (!merged.scope) {
+    if (context.scope === 'local' || context.scope === 'workspace') {
+      merged.scope = 'workspace';
+    } else if (context.scope === 'global' || context.familyId === 'global' || !context.familyId) {
+      merged.scope = 'global';
+    } else {
+      merged.scope = 'family';
+    }
+  }
+  if (merged.scope === 'family' && !merged.familyId && context.familyId && context.familyId !== 'global') {
+    merged.familyId = context.familyId;
+  }
+  if (merged.scope === 'workspace' && !merged.workspacePath && context.workspacePath) {
+    merged.workspacePath = context.workspacePath;
+  }
+  if (!merged.ruleTag && context.ruleTag) {
+    merged.ruleTag = String(context.ruleTag).trim();
+  }
+  if (!merged.description && context.description) {
+    merged.description = String(context.description).trim();
+  }
+  return policyPredicates.validatePredicate(merged);
+}
+
+function listPolicyPredicates(options = {}) {
+  if (!policyPredicates) {
+    return { storePath: null, exists: false, count: 0, predicates: [] };
+  }
+  const govRoot = options.governanceRoot || getGovernanceRoot();
+  if (options.workspacePath && options.activeOnly !== false) {
+    const active = policyPredicates.loadActivePolicyPredicates(options.workspacePath, {
+      governanceRoot: govRoot,
+      familyId: options.familyId,
+      types: options.types
+    });
+    return {
+      storePath: policyPredicates.resolvePolicyPredicatesPath({ governanceRoot: govRoot }),
+      exists: fs.existsSync(policyPredicates.resolvePolicyPredicatesPath({ governanceRoot: govRoot })),
+      count: active.length,
+      predicates: active
+    };
+  }
+  const store = policyPredicates.loadPolicyPredicateStore({ governanceRoot: govRoot });
+  return {
+    storePath: store.storePath,
+    exists: store.exists,
+    count: store.predicates.length,
+    predicates: store.predicates
+  };
+}
+
+function removePolicyPredicate(idOrFilter, options = {}) {
+  if (!policyPredicates) {
+    return { ok: true, removedCount: 0, removedIds: [], storePath: null };
+  }
+  return policyPredicates.removePolicyPredicate(idOrFilter, {
+    governanceRoot: options.governanceRoot || getGovernanceRoot()
+  });
+}
+
 // 1. Root & Registry Resolution
 function getGovernanceRoot() {
   if (process.env.TEST_GOV_ROOT) {
@@ -1287,6 +1363,41 @@ function auditRuleStructure(candidateText, familyId, phase = 'DURING') {
 }
 
 function validateRule(candidateText, familyId, phase = 'DURING', excludeText = null, options = {}) {
+  let predicateValidation = null;
+  if (options && options.predicate) {
+    predicateValidation = buildScopedPredicate(options.predicate, {
+      scope: options.scope || (familyId === 'global' ? 'global' : 'family'),
+      familyId,
+      workspacePath: options.workspacePath,
+      ruleTag: options.tag,
+      description: candidateText
+    });
+    if (!predicateValidation.ok) {
+      return {
+        isValid: false,
+        valid: false,
+        isRedundant: false,
+        hasConflict: false,
+        error: `Invalid Policy-as-Code predicate: ${predicateValidation.errors.join('; ')}`,
+        predicateValidation,
+        candidateText,
+        familyId
+      };
+    }
+    if (options.predicateOnly === true) {
+      return {
+        isValid: true,
+        valid: true,
+        predicateOnly: true,
+        predicateValidation,
+        isRedundant: false,
+        hasConflict: false,
+        candidateText,
+        familyId
+      };
+    }
+  }
+
   const registry = loadRegistry();
   const family = registry.families[familyId];
   if (!family) {
@@ -3083,8 +3194,48 @@ function commitRule(familyId, ruleText, phase = 'DURING', options = {}) {
       throw new Error(modelAudit.violation);
     }
   }
+
+  let validatedPredicate = null;
+  if (options && options.predicate) {
+    const predCheck = buildScopedPredicate(options.predicate, {
+      scope: options.scope || (familyId === 'global' ? 'global' : 'family'),
+      familyId,
+      workspacePath: options.workspacePath,
+      ruleTag: options.tag,
+      description: ruleText
+    });
+    if (!predCheck.ok) {
+      throw new Error(`Invalid Policy-as-Code predicate: ${predCheck.errors.join('; ')}`);
+    }
+    validatedPredicate = predCheck.normalized;
+    if (options.predicateOnly === true) {
+      const savedPred = policyPredicates.upsertPolicyPredicate(validatedPredicate, {
+        governanceRoot: getGovernanceRoot()
+      });
+      return {
+        success: true,
+        familyId: familyId || validatedPredicate.scope,
+        scope: validatedPredicate.scope,
+        predicateOnly: true,
+        predicate: savedPred.predicate,
+        predicateAction: savedPred.action,
+        predicateStorePath: savedPred.storePath,
+        committedRule: null
+      };
+    }
+  }
+
   if (options && (options.scope === 'global' || options.scope === 'local')) {
-    return commitScopedRule(ruleText, { ...options, familyId, phase });
+    const scopedRes = commitScopedRule(ruleText, { ...options, familyId, phase });
+    if (validatedPredicate) {
+      const savedPred = policyPredicates.upsertPolicyPredicate(validatedPredicate, {
+        governanceRoot: getGovernanceRoot()
+      });
+      scopedRes.predicate = savedPred.predicate;
+      scopedRes.predicateAction = savedPred.action;
+      scopedRes.predicateStorePath = savedPred.storePath;
+    }
+    return scopedRes;
   }
 
   const validation = validateRule(ruleText, familyId, phase, null, options);
@@ -3167,7 +3318,16 @@ function commitRule(familyId, ruleText, phase = 'DURING', options = {}) {
   syncAtomicCopyWorkspaces(familyId);
   invalidateAstCache(familyId);
 
-  return {
+  let savedPred = null;
+  if (validatedPredicate) {
+    const predToStore = Object.assign({}, validatedPredicate);
+    if (!predToStore.ruleTag && compiled.tag) predToStore.ruleTag = compiled.tag;
+    savedPred = policyPredicates.upsertPolicyPredicate(predToStore, {
+      governanceRoot: getGovernanceRoot()
+    });
+  }
+
+  const commitResult = {
     success: true,
     familyId,
     mode: family.mode,
@@ -3176,6 +3336,12 @@ function commitRule(familyId, ruleText, phase = 'DURING', options = {}) {
     ttl: compiled.ttl,
     tag: compiled.tag
   };
+  if (savedPred) {
+    commitResult.predicate = savedPred.predicate;
+    commitResult.predicateAction = savedPred.action;
+    commitResult.predicateStorePath = savedPred.storePath;
+  }
+  return commitResult;
 }
 
 function cascadeGlobalRuleDownwards(compiledRule, options = {}) {
@@ -3830,6 +3996,24 @@ function revokeRule(familyId, options = {}) {
   const ruleIndex = options.ruleIndex !== undefined ? options.ruleIndex : options.index;
   const { ruleQuery, tag, expiredOnly, vector } = options;
 
+  if (options && options.predicateOnly === true) {
+    const filter = options.predicateId || options.id
+      ? { id: options.predicateId || options.id }
+      : (tag ? { ruleTag: String(tag).trim(), familyId: familyId === 'global' ? undefined : familyId } : null);
+    if (!filter) {
+      throw new Error('predicateOnly revoke requires predicateId, id, or tag.');
+    }
+    const rm = removePolicyPredicate(filter);
+    return {
+      success: true,
+      familyId: familyId || 'global',
+      predicateOnly: true,
+      revokedCount: rm.removedCount,
+      removedPredicates: rm.removedIds,
+      predicateStorePath: rm.storePath
+    };
+  }
+
   if (familyId === 'global' || options.scope === 'global') {
     const globalPath = options.globalFilePath || getGlobalGeminiPath();
     if (!fs.existsSync(globalPath)) {
@@ -3862,6 +4046,11 @@ function revokeRule(familyId, options = {}) {
     }
 
     safeGovernanceWrite(globalPath, newLines.join('\n'), false);
+    let removedPredicates = [];
+    if (options.predicateId || tag) {
+      const rm = removePolicyPredicate(options.predicateId ? { id: options.predicateId } : { ruleTag: String(tag).trim() });
+      removedPredicates = rm.removedIds;
+    }
     return {
       success: true,
       scope: 'global',
@@ -3869,6 +4058,7 @@ function revokeRule(familyId, options = {}) {
       revokedCount,
       revokedRule: revokedRules[0],
       revokedRules,
+      removedPredicates,
       remainingLinesCount: newLines.length
     };
   }
@@ -3968,12 +4158,25 @@ function revokeRule(familyId, options = {}) {
   syncAtomicCopyWorkspaces(familyId);
   invalidateAstCache(familyId);
 
+  const removedPredicates = [];
+  if (options.predicateId) {
+    const rm = removePolicyPredicate({ id: options.predicateId });
+    removedPredicates.push(...rm.removedIds);
+  }
+  const revokedTags = new Set(targetRules.map(r => r && r.tag).filter(Boolean));
+  if (tag) revokedTags.add(String(tag).trim());
+  for (const rt of revokedTags) {
+    const rm = removePolicyPredicate({ ruleTag: rt, familyId });
+    removedPredicates.push(...rm.removedIds);
+  }
+
   return {
     success: true,
     familyId,
     revokedCount: targetRules.length,
     revokedRule: targetRules[0] || null,
     revokedRules: targetRules,
+    removedPredicates,
     remainingRulesCount: rules.length - targetRules.length
   };
 }
@@ -3981,6 +4184,35 @@ function revokeRule(familyId, options = {}) {
 function editRule(familyId, options = {}) {
   const ruleIndex = options.ruleIndex !== undefined ? options.ruleIndex : options.index;
   const { ruleQuery, newRuleText, phase } = options;
+
+  let validatedPredicate = null;
+  if (options && options.predicate) {
+    const predCheck = buildScopedPredicate(options.predicate, {
+      scope: options.scope || (familyId === 'global' ? 'global' : 'family'),
+      familyId,
+      workspacePath: options.workspacePath,
+      ruleTag: options.tag,
+      description: newRuleText
+    });
+    if (!predCheck.ok) {
+      throw new Error(`Invalid Policy-as-Code predicate: ${predCheck.errors.join('; ')}`);
+    }
+    validatedPredicate = predCheck.normalized;
+    if (options.predicateOnly === true) {
+      const savedPred = policyPredicates.upsertPolicyPredicate(validatedPredicate, {
+        governanceRoot: getGovernanceRoot()
+      });
+      return {
+        success: true,
+        familyId: familyId || validatedPredicate.scope,
+        predicateOnly: true,
+        predicate: savedPred.predicate,
+        predicateAction: savedPred.action,
+        predicateStorePath: savedPred.storePath
+      };
+    }
+  }
+
   if (!newRuleText || !newRuleText.trim()) {
     throw new Error('New rule text is required for editing.');
   }
@@ -4089,13 +4321,28 @@ function editRule(familyId, options = {}) {
   syncAtomicCopyWorkspaces(familyId);
   invalidateAstCache(familyId);
 
-  return {
+  let savedPred = null;
+  if (validatedPredicate) {
+    const predToStore = Object.assign({}, validatedPredicate);
+    if (!predToStore.ruleTag && effectiveTag) predToStore.ruleTag = effectiveTag;
+    savedPred = policyPredicates.upsertPolicyPredicate(predToStore, {
+      governanceRoot: getGovernanceRoot()
+    });
+  }
+
+  const editResult = {
     success: true,
     familyId,
     previousRule: targetRule,
     updatedRule: replacementLine,
     mode: family.mode
   };
+  if (savedPred) {
+    editResult.predicate = savedPred.predicate;
+    editResult.predicateAction = savedPred.action;
+    editResult.predicateStorePath = savedPred.storePath;
+  }
+  return editResult;
 }
 
 let _discoverCache = null;
@@ -6222,12 +6469,45 @@ function verifyActionCompliance(action, filePaths = [], options = {}) {
     recommendations.push('Use Pure Native Vanilla ECMAScript standard web APIs.');
   }
 
+  // 4. RFC-004 Policy-as-Code Verifier Predicates
+  let policyPredicatesChecked = 0;
+  let policyViolations = [];
+  let policyWarnings = [];
+  if (policyPredicates) {
+    const activePredicates = policyPredicates.loadActivePolicyPredicates(targetWs, {
+      governanceRoot: getGovernanceRoot(),
+      familyId: options.familyId
+    });
+    if (activePredicates.length > 0) {
+      const evalResult = policyPredicates.evaluatePolicyPredicates({
+        predicates: activePredicates,
+        workspaceRoot: targetWs,
+        files: paths,
+        command: action
+      });
+      policyPredicatesChecked = evalResult.checked;
+      for (const v of evalResult.violations) {
+        if ((v.severity || 'error') === 'warn') {
+          policyWarnings.push(v);
+          recommendations.push(`Policy warning [${v.predicateId}/${v.type}]: ${v.message}`);
+        } else {
+          policyViolations.push(v);
+          violations.push(`POLICY_PREDICATE_VIOLATION [${v.predicateId}/${v.type}]: ${v.message}`);
+          recommendations.push(`Resolve policy predicate '${v.predicateId}' (${v.type}) before proceeding.`);
+        }
+      }
+    }
+  }
+
   return {
     compliant: violations.length === 0,
     action,
     pathsCount: paths.length,
     violations,
-    recommendations
+    recommendations,
+    policyPredicatesChecked,
+    policyViolations,
+    policyWarnings
   };
 }
 
@@ -6490,5 +6770,8 @@ module.exports = {
   detectActiveModelFromTranscript,
   auditModelCompliance,
   resolveSyncMode,
-  computeFileSha256
+  computeFileSha256,
+  listPolicyPredicates,
+  removePolicyPredicate,
+  policyPredicates
 };

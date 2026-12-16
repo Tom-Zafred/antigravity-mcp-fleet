@@ -31,7 +31,7 @@ const SERVER_INFO = {
   version: '1.8.0'
 };
 
-const GOV_RUNTIME_FILES = Object.freeze(Array.from(new Set([path.basename(__filename), 'governance-engine.js'])));
+const GOV_RUNTIME_FILES = Object.freeze(Array.from(new Set([path.basename(__filename), 'governance-engine.js', 'policy_predicates.js'])));
 
 function computeToolsHash(toolsList) {
   return crypto.createHash('sha256').update(JSON.stringify(Array.isArray(toolsList) ? toolsList : [])).digest('hex');
@@ -143,7 +143,9 @@ const TOOLS = [
         rule_text: { type: 'string', description: 'Proposed rule text.' },
         phase: { type: 'string', enum: ['BEFORE', 'DURING', 'AFTER'], description: 'Lifecycle phase.' },
         auto_decompose: { type: 'boolean', description: 'Auto-split compound rules.' },
-        scope: { type: 'string', enum: ['family', 'global'], description: 'Rule scope.' }
+        scope: { type: 'string', enum: ['family', 'global'], description: 'Rule scope.' },
+        predicate: { type: 'object', description: 'Optional RFC-004 Policy-as-Code predicate specification.' },
+        predicate_only: { type: 'boolean', description: 'Validate predicate only without prose rule checks.' }
       },
       required: ['family_id', 'rule_text']
     }
@@ -161,6 +163,9 @@ const TOOLS = [
         tag: { type: 'string', description: 'Optional topic tag.' },
         auto_decompose: { type: 'boolean', description: 'Auto-split and commit sub-rules.' },
         scope: { type: 'string', enum: ['family', 'global'], description: 'Rule scope.' },
+        workspace_path: { type: 'string', description: 'Optional workspace path for workspace-scoped predicates.' },
+        predicate: { type: 'object', description: 'Optional RFC-004 Policy-as-Code predicate specification.' },
+        predicate_only: { type: 'boolean', description: 'Persist predicate to policy_predicates.json only with zero GEMINI.md/AGENTS.md prose bloat.' },
         transcript_path: { type: 'string', description: 'Optional transcript.jsonl path for model sentry.' }
       },
       required: ['family_id', 'rule_text']
@@ -263,7 +268,9 @@ const TOOLS = [
         rule_index: { type: 'integer', description: '1-based rule index.' },
         rule_query: { type: 'string', description: 'Substring match for rule.' },
         tag: { type: 'string', description: 'Prune rules with tag.' },
-        expired_only: { type: 'boolean', description: 'Prune expired TTL rules.' }
+        expired_only: { type: 'boolean', description: 'Prune expired TTL rules.' },
+        predicate_id: { type: 'string', description: 'Optional RFC-004 policy predicate ID to remove.' },
+        predicate_only: { type: 'boolean', description: 'Remove only the matching policy predicate without editing prose rule files.' }
       },
       required: ['family_id']
     }
@@ -278,7 +285,9 @@ const TOOLS = [
         rule_index: { type: 'integer', description: '1-based rule index.' },
         rule_query: { type: 'string', description: 'Substring match for rule.' },
         new_rule_text: { type: 'string', description: 'Updated rule text or ANIR.' },
-        phase: { type: 'string', enum: ['BEFORE', 'DURING', 'AFTER'], description: 'Optional phase override.' }
+        phase: { type: 'string', enum: ['BEFORE', 'DURING', 'AFTER'], description: 'Optional phase override.' },
+        predicate: { type: 'object', description: 'Optional RFC-004 Policy-as-Code predicate specification.' },
+        predicate_only: { type: 'boolean', description: 'Upsert predicate only without editing prose rule files.' }
       },
       required: ['family_id', 'new_rule_text']
     }
@@ -413,8 +422,147 @@ const TOOLS = [
   }
 ];
 
+const FACADE_TOOLS = [
+  {
+    name: 'governance_rules',
+    description: 'Rule & Policy-as-Code facade (propose, commit, edit, revoke, simulate, filter, explain, list_predicates, remove_predicate).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['propose', 'commit', 'edit', 'revoke', 'simulate', 'filter', 'explain', 'list_predicates', 'remove_predicate'],
+          description: 'Rule lifecycle action.'
+        },
+        family_id: { type: 'string', description: 'Target family ID.' },
+        rule_text: { type: 'string', description: 'Rule text.' },
+        new_rule_text: { type: 'string', description: 'Updated rule text for edit.' },
+        phase: { type: 'string', enum: ['BEFORE', 'DURING', 'AFTER'], description: 'Lifecycle phase.' },
+        scope: { type: 'string', enum: ['family', 'global'], description: 'Rule scope.' },
+        ttl: { type: 'string', description: 'Optional TTL.' },
+        tag: { type: 'string', description: 'Optional topic tag.' },
+        rule_index: { type: 'integer', description: '1-based rule index.' },
+        rule_query: { type: 'string', description: 'Substring rule query.' },
+        expired_only: { type: 'boolean', description: 'Prune expired rules.' },
+        auto_decompose: { type: 'boolean', description: 'Auto-split compound rules.' },
+        domain: { type: 'string', description: 'Domain filter.' },
+        workspace_path: { type: 'string', description: 'Workspace path.' },
+        file_paths: { type: 'array', items: { type: 'string' }, description: 'Target file paths.' },
+        predicate: { type: 'object', description: 'Optional RFC-004 Policy-as-Code predicate spec.' },
+        predicate_id: { type: 'string', description: 'Predicate ID for removal.' },
+        predicate_only: { type: 'boolean', description: 'Persist/remove predicate only without prose edits.' },
+        active_only: { type: 'boolean', description: 'Filter to active predicates for workspace.' },
+        transcript_path: { type: 'string', description: 'Optional transcript.jsonl path.' },
+        verbose: { type: 'boolean', description: 'Verbose output.' }
+      },
+      required: ['action']
+    }
+  },
+  {
+    name: 'governance_families',
+    description: 'Family & workspace lifecycle facade (create, delete, rename, upgrade_mode, init_workspace, enrol_workspace, switch_family, set_unmanaged, discover, onboard, rollback).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['create', 'delete', 'rename', 'upgrade_mode', 'init_workspace', 'enrol_workspace', 'switch_family', 'set_unmanaged', 'discover', 'onboard', 'rollback'],
+          description: 'Family or workspace action.'
+        },
+        family_id: { type: 'string', description: 'Target family ID.' },
+        family_name: { type: 'string', description: 'New family display name.' },
+        new_display_name: { type: 'string', description: 'Renamed display title.' },
+        new_description: { type: 'string', description: 'Updated family description.' },
+        description: { type: 'string', description: 'Family description.' },
+        mode: { type: 'string', enum: ['machine', 'human'], description: 'Family format mode.' },
+        all: { type: 'boolean', description: 'Apply to all families (upgrade_mode).' },
+        workspace_path: { type: 'string', description: 'Workspace path.' },
+        target_file: { type: 'string', description: 'Target rules filename (default: AGENTS.md).' },
+        sync_mode: { type: 'string', enum: ['auto', 'copy-hash'], description: 'Workspace sync mode.' },
+        workspace_or_snapshot: { type: 'string', description: 'Workspace slug or snapshot ID for rollback.' },
+        search_roots: { type: 'array', items: { type: 'string' }, description: 'Directories to scan.' },
+        auto_enrol: { type: 'boolean', description: 'Auto-enrol discovered workspaces.' },
+        force_rescan: { type: 'boolean', description: 'Force disk rescan.' },
+        apply: { type: 'boolean', description: 'Apply hierarchy onboarding.' },
+        verbose: { type: 'boolean', description: 'Verbose output.' }
+      },
+      required: ['action']
+    }
+  },
+  {
+    name: 'governance_audit',
+    description: 'Inspection, compliance verification, hierarchy audit, and link healing facade (inspect, verify_action, audit_hierarchy, heal_link).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['inspect', 'verify_action', 'audit_hierarchy', 'heal_link'],
+          description: 'Audit or inspection action.'
+        },
+        workspace_path: { type: 'string', description: 'Workspace path.' },
+        prompt_text: { type: 'string', description: 'Optional Turn-1 prompt.' },
+        compact_digest: { type: 'boolean', description: 'Include compact rule digest.' },
+        max_tokens: { type: 'number', description: 'Digest token cap.' },
+        candidate_action: { type: 'string', description: 'Candidate command or action summary.' },
+        file_paths: { type: 'array', items: { type: 'string' }, description: 'Target file paths.' },
+        target_file: { type: 'string', description: 'Target filename for heal_link.' },
+        auto_heal: { type: 'boolean', description: 'Auto-heal during hierarchy audit.' },
+        target_family: { type: 'string', description: 'Optional family filter.' },
+        transcript_path: { type: 'string', description: 'Optional transcript.jsonl path.' },
+        bypass_model_gate: { type: 'boolean', description: 'Skip model sentry in isolated verification.' },
+        verbose: { type: 'boolean', description: 'Verbose output.' }
+      },
+      required: ['action']
+    }
+  }
+];
+
+function resolveGovernanceProfile(argv = process.argv.slice(2), env = process.env) {
+  const list = Array.isArray(argv) ? argv : [];
+  let cliProfile = null;
+  for (let i = 0; i < list.length; i++) {
+    const arg = String(list[i] || '');
+    if (arg === '--profile') {
+      if (i + 1 >= list.length || String(list[i + 1]).startsWith('--')) {
+        throw new Error('Missing value for --profile. Expected "full" or "facade".');
+      }
+      cliProfile = String(list[++i]);
+    } else if (arg.startsWith('--profile=')) {
+      cliProfile = arg.slice('--profile='.length);
+    }
+  }
+  const envProfile = env && typeof env.AGY_GOVERNANCE_PROFILE === 'string' && env.AGY_GOVERNANCE_PROFILE.trim() !== ''
+    ? env.AGY_GOVERNANCE_PROFILE
+    : null;
+  const raw = cliProfile !== null ? cliProfile : envProfile;
+  if (raw === null) return 'full';
+  const normalised = String(raw).trim().toLowerCase();
+  if (normalised !== 'full' && normalised !== 'facade') {
+    throw new Error(`Invalid governance profile "${raw}". Expected "full" or "facade".`);
+  }
+  return normalised;
+}
+
+function getToolsForProfile(profile = resolveGovernanceProfile()) {
+  const resolved = profile === undefined || profile === null ? 'full' : String(profile).trim().toLowerCase();
+  if (resolved === 'full') return TOOLS;
+  if (resolved === 'facade') return FACADE_TOOLS;
+  throw new Error(`Invalid governance profile "${profile}". Expected "full" or "facade".`);
+}
+
+let ACTIVE_PROFILE = 'full';
+try {
+  ACTIVE_PROFILE = resolveGovernanceProfile();
+} catch (err) {
+  if (require.main === module) {
+    console.error(`[GovernanceGuard] ${err.message}`);
+    process.exit(2);
+  }
+}
+
 if (!global.__GOVERNANCE_GUARD_BOOT_TOOLS_HASH__) {
-  global.__GOVERNANCE_GUARD_BOOT_TOOLS_HASH__ = computeToolsHash(TOOLS);
+  global.__GOVERNANCE_GUARD_BOOT_TOOLS_HASH__ = computeToolsHash(getToolsForProfile(ACTIVE_PROFILE));
 }
 
 // 2. Tool Dispatch Handlers
@@ -548,9 +696,13 @@ function handleSetUnmanaged(args) {
 
 function handleProposeRule(args) {
   try {
-    const validation = engine.validateRule(args.rule_text, args.family_id, args.phase || 'DURING', null, {
+    const validation = engine.validateRule(args.rule_text || '', args.family_id, args.phase || 'DURING', null, {
       autoDecompose: args.auto_decompose === true,
-      scope: args.scope
+      scope: args.scope,
+      workspacePath: args.workspace_path,
+      tag: args.tag,
+      predicate: args.predicate,
+      predicateOnly: args.predicate_only === true
     });
     return formatJsonResponse(validation, args);
   } catch (err) {
@@ -560,13 +712,16 @@ function handleProposeRule(args) {
 
 function handleCommitRule(args) {
   try {
-    const result = engine.commitRule(args.family_id, args.rule_text, args.phase || 'DURING', {
+    const result = engine.commitRule(args.family_id, args.rule_text || '', args.phase || 'DURING', {
       ttl: args.ttl,
       tag: args.tag,
       autoDecompose: args.auto_decompose === true,
       scope: args.scope,
       workspacePath: args.workspace_path,
-      transcriptPath: args.transcript_path
+      predicate: args.predicate,
+      predicateOnly: args.predicate_only === true,
+      transcriptPath: args.transcript_path,
+      bypassModelGate: args.bypass_model_gate === true
     });
     return formatJsonResponse(result, args);
   } catch (err) {
@@ -698,7 +853,9 @@ function handleRevokeRule(args) {
       ruleIndex: args.rule_index,
       ruleQuery: args.rule_query,
       tag: args.tag,
-      expiredOnly: args.expired_only
+      expiredOnly: args.expired_only,
+      predicateId: args.predicate_id,
+      predicateOnly: args.predicate_only === true
     });
     return formatJsonResponse(res, args);
   } catch (err) {
@@ -733,7 +890,12 @@ function handleEditRule(args) {
       ruleIndex: args.rule_index,
       ruleQuery: args.rule_query,
       newRuleText: args.new_rule_text,
-      phase: args.phase
+      phase: args.phase,
+      scope: args.scope,
+      workspacePath: args.workspace_path,
+      tag: args.tag,
+      predicate: args.predicate,
+      predicateOnly: args.predicate_only === true
     });
     return formatJsonResponse(res, args);
   } catch (err) {
@@ -822,8 +984,88 @@ function handleUpgradeFamilyMode(args) {
   }
 }
 
+function handleGovernanceRulesFacade(args = {}) {
+  const act = String(args.action || '').trim().toLowerCase();
+  switch (act) {
+    case 'propose': return handleProposeRule(args);
+    case 'commit': return handleCommitRule(args);
+    case 'edit': return handleEditRule(args);
+    case 'revoke': return handleRevokeRule(args);
+    case 'simulate': return handleSimulateRule(args);
+    case 'filter': return handleFilterRules(args);
+    case 'explain': return handleExplain(args);
+    case 'list_predicates':
+      try {
+        return formatJsonResponse(engine.listPolicyPredicates({
+          workspacePath: args.workspace_path,
+          familyId: args.family_id,
+          activeOnly: args.active_only
+        }), args);
+      } catch (err) {
+        return { isError: true, content: [{ type: 'text', text: `List Predicates Error: ${err.message}` }] };
+      }
+    case 'remove_predicate': {
+      const predicateId = args.predicate_id !== undefined && args.predicate_id !== null
+        ? String(args.predicate_id).trim()
+        : '';
+      const tag = args.tag !== undefined && args.tag !== null
+        ? String(args.tag).trim()
+        : '';
+      if (!predicateId && !tag) {
+        return { isError: true, content: [{ type: 'text', text: 'Remove Predicate Error: Either predicate_id or tag is required.' }] };
+      }
+      try {
+        return formatJsonResponse(engine.removePolicyPredicate(
+          predicateId ? { id: predicateId } : { ruleTag: tag, familyId: args.family_id }
+        ), args);
+      } catch (err) {
+        return { isError: true, content: [{ type: 'text', text: `Remove Predicate Error: ${err.message}` }] };
+      }
+    }
+    default:
+      return { isError: true, content: [{ type: 'text', text: `Unknown governance_rules action: ${args.action}` }] };
+  }
+}
+
+function handleGovernanceFamiliesFacade(args = {}) {
+  const act = String(args.action || '').trim().toLowerCase();
+  switch (act) {
+    case 'create': return handleCreateFamily(args);
+    case 'delete': return handleDeleteFamily(args);
+    case 'rename': return handleRenameFamilyDisplay(args);
+    case 'upgrade_mode': return handleUpgradeFamilyMode(args);
+    case 'init_workspace': return handleInitWorkspace(args);
+    case 'enrol_workspace': return handleEnrolWorkspace(args);
+    case 'switch_family': return handleSwitchFamily(args);
+    case 'set_unmanaged': return handleSetUnmanaged(args);
+    case 'discover': return handleDiscoverWorkspaces(args);
+    case 'onboard': return handleOnboardHierarchy(args);
+    case 'rollback': return handleRollback(args);
+    default:
+      return { isError: true, content: [{ type: 'text', text: `Unknown governance_families action: ${args.action}` }] };
+  }
+}
+
+function handleGovernanceAuditFacade(args = {}) {
+  const act = String(args.action || '').trim().toLowerCase();
+  switch (act) {
+    case 'inspect': return handleInspectWorkspace(args);
+    case 'verify_action': return handleVerifyAction(args);
+    case 'audit_hierarchy': return handleAuditHierarchy(args);
+    case 'heal_link': return handleHealLink(args);
+    default:
+      return { isError: true, content: [{ type: 'text', text: `Unknown governance_audit action: ${args.action}` }] };
+  }
+}
+
 function handleToolCall(name, args) {
   switch (name) {
+    case 'governance_rules':
+      return handleGovernanceRulesFacade(args);
+    case 'governance_families':
+      return handleGovernanceFamiliesFacade(args);
+    case 'governance_audit':
+      return handleGovernanceAuditFacade(args);
     case 'governance_inspect_workspace':
       return handleInspectWorkspace(args);
     case 'governance_propose_rule':
@@ -888,9 +1130,9 @@ if (require.main === module) {
     return maxMtime;
   }
 
-  let activeGovModule = { TOOLS, SERVER_INFO, handleToolCall, startIpcServer };
+  let activeGovModule = { TOOLS, FACADE_TOOLS, SERVER_INFO, resolveGovernanceProfile, getToolsForProfile, handleToolCall, startIpcServer };
   let lastLoadedGovMtimeMs = getMaxGovRuntimeMtimeMs();
-  let clientKnownToolsHash = computeToolsHash(TOOLS);
+  let clientKnownToolsHash = computeToolsHash(getToolsForProfile(ACTIVE_PROFILE));
   let lastLoadedToolsHash = clientKnownToolsHash;
   global.__GOVERNANCE_GUARD_SCHEMA_DRIFT__ = false;
 
@@ -926,7 +1168,10 @@ if (require.main === module) {
         if (reloaded && typeof reloaded.handleToolCall === 'function') {
           activeGovModule = reloaded;
           lastLoadedGovMtimeMs = currentMtime;
-          const nextToolsHash = computeToolsHash(reloaded.TOOLS || TOOLS);
+          const nextToolsList = (typeof reloaded.getToolsForProfile === 'function')
+            ? reloaded.getToolsForProfile(ACTIVE_PROFILE)
+            : (reloaded.TOOLS || TOOLS);
+          const nextToolsHash = computeToolsHash(nextToolsList);
           if (nextToolsHash !== lastLoadedToolsHash) {
             lastLoadedToolsHash = nextToolsHash;
             if (nextToolsHash !== clientKnownToolsHash) {
@@ -979,7 +1224,9 @@ if (require.main === module) {
       }
 
       if (req.method === 'tools/list') {
-        const currentTools = (mod && mod.TOOLS) ? mod.TOOLS : TOOLS;
+        const currentTools = (mod && typeof mod.getToolsForProfile === 'function')
+          ? mod.getToolsForProfile(ACTIVE_PROFILE)
+          : getToolsForProfile(ACTIVE_PROFILE);
         clientKnownToolsHash = computeToolsHash(currentTools);
         lastLoadedToolsHash = clientKnownToolsHash;
         global.__GOVERNANCE_GUARD_BOOT_TOOLS_HASH__ = clientKnownToolsHash;
@@ -1386,4 +1633,12 @@ if (require.main === module) {
   startIpcServer();
 }
 
-module.exports = { TOOLS, SERVER_INFO, handleToolCall, startIpcServer };
+module.exports = {
+  TOOLS,
+  FACADE_TOOLS,
+  SERVER_INFO,
+  resolveGovernanceProfile,
+  getToolsForProfile,
+  handleToolCall,
+  startIpcServer
+};

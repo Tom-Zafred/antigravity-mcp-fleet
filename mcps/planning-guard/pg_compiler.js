@@ -23,10 +23,13 @@ const {
   resolvePlanDiskPath
 } = require('./pg_state');
 const {
+  analyzeModelPhaseTransitions,
   buildModelPhases,
   classifyStepModelTier
 } = require('./pg_telemetry');
 const pgVerifier = require('./pg_verifier');
+
+const PATCH_DEFAULT_MAX_LINES = 15;
 
 function parseOpLineRangeFallback(item) {
   if (item && typeof item === 'object') {
@@ -344,7 +347,7 @@ function assertPatchInsideWorkspace(fullPath, workspaceRoot) {
   const resolvedRoot = path.resolve(workspaceRoot);
   let canonRoot = resolvedRoot;
   try {
-    if (fs.existsSync(resolvedRoot)) canonRoot = fs.realpathSync(resolvedRoot);
+    canonRoot = resolveCanonicalWithExistingAncestor(resolvedRoot);
   } catch (err) {
     return {
       ok: false,
@@ -1125,7 +1128,7 @@ function simulateFplanDryRun(mdText, workspaceRoot, profile = 'flash_handoff', e
     const cleanBlk = stripBlindspotSections(blk);
     const nonReplaceText = cleanBlk
       .replace(/<<<REPLACE\r?\n[\s\S]*?\r?\nREPLACE>>>/g, '')
-      .replace(/^\s*\[(?:VERIFY|COMPLETE|CMD|CONTRACT|ASSERT|CALL|PROBE|HYGIENE|SWEEP|FAST_VERIFY|NO_COLLISION)_[^\]]*\]\s*$/gim, '');
+      .replace(/^\s*\[(?:VERIFY|COMPLETE|CMD|CONTRACT|ASSERT|CALL|PROBE|HYGIENE|SWEEP|FAST_VERIFY|NO_COLLISION|POST_CHECK|DEPS|DEPENDS_ON|DEPENDS)_[^\]]*\]\s*$/gim, '');
     const codeFiles = countStepCodeFilesExcludingCompanions(nonReplaceText.match(/\b[A-Za-z0-9_.\-\/\\]+\.(?:js|ts|cs|sql|py|json)\b/g) || []);
     if (profile === 'flash_handoff' && codeFiles.size > 1) {
       errors.push(`Step ${stepNum} (BLOCKED_BY_FPLAN_MULTI_FILE): fplan requires <=1 code file/step (found ${codeFiles.size})`);
@@ -1367,7 +1370,7 @@ function normalizeVerifyCmdForShell(cmd, platform = process.platform) {
 }
 
 function parseHygieneDirective(body, stepNum = 1) {
-  const raw = String(body || '').trim();
+  const raw = String(body || '').trim().replace(/;+\s*$/, '').trim();
   const parts = splitAnirSegments(raw);
   let file = null, bom = null, eol = null, noEmdash = false, noNonAscii = false, freshMini = null;
   const unknownTokens = [];
@@ -1663,20 +1666,34 @@ function evaluateStepHygieneChecks(hygieneList = [], workspaceRoot = '', default
         failures.push(`${rel}: forbidden non-ASCII character (byte > 127) detected (!NONASCII)${detail}`);
       }
       if (rule.freshMini) {
+        const miniSuffixRx = /(?:\.min|-mini)\.[^./\\]+$/i;
+        let sourcePath = full;
         let derivPath = '';
         if (typeof rule.freshMini === 'string') {
-          derivPath = resolveAssertPath(rule.freshMini, workspaceRoot);
+          const otherPath = resolveAssertPath(rule.freshMini, workspaceRoot);
+          if (miniSuffixRx.test(full) && otherPath && !miniSuffixRx.test(otherPath)) {
+            sourcePath = otherPath;
+            derivPath = full;
+          } else {
+            sourcePath = full;
+            derivPath = otherPath;
+          }
+        } else if (miniSuffixRx.test(full)) {
+          derivPath = full;
+          sourcePath = full.replace(/(?:\.min|-mini)(\.[^./\\]+)$/i, '$1');
         } else {
           const ext = path.extname(full);
           derivPath = ext ? full.slice(0, -ext.length) + '.min' + ext : full + '.min';
         }
-        if (!derivPath || !fs.existsSync(derivPath)) {
+        if (!sourcePath || !fs.existsSync(sourcePath)) {
+          failures.push(`${rel}: source file missing for FRESH_MINI (${path.basename(sourcePath || 'unknown')})`);
+        } else if (!derivPath || !fs.existsSync(derivPath)) {
           failures.push(`${rel}: minified derivative missing (${path.basename(derivPath || 'unknown')})`);
         } else {
-          const srcSt = fs.statSync(full);
+          const srcSt = fs.statSync(sourcePath);
           const minSt = fs.statSync(derivPath);
           if (minSt.mtimeMs + 5 < srcSt.mtimeMs) {
-            failures.push(`${rel}: stale minified derivative (${path.basename(derivPath)} older than source)`);
+            failures.push(`${rel}: stale minified derivative (${path.basename(derivPath)} older than source ${path.basename(sourcePath)})`);
           }
         }
       }
@@ -1858,7 +1875,7 @@ function parseStepDepsField(rawStr) {
   if (!s || /^(?:none|nil|null|-)$/i.test(s)) return [];
   const out = [];
   const seen = new Set();
-  const rx = /(?:^|[\s,;|\[])S?(\d+)\b/gi;
+  const rx = /(?:^|[\s,;|\[])(?:STEP_?|S)?(\d+)\b/gi;
   let m;
   while ((m = rx.exec(s)) !== null) {
     const n = parseInt(m[1], 10);
@@ -2660,10 +2677,135 @@ function validateIrOpsDryRunInMemory(irOps, workspaceRoot, opts = {}) {
   };
 }
 
+function parsePostCheckDirective(body, stepNum = 1) {
+  const res = pgVerifier.validatePostCheckDirectiveStrict(body, stepNum);
+  return {
+    stepNum,
+    raw: res.parsed.raw,
+    kind: res.parsed.kind,
+    file: res.parsed.file,
+    mirror: res.parsed.mirror,
+    pattern: res.parsed.pattern,
+    flags: res.parsed.flags,
+    unknownTokens: res.unknownTokens,
+    errors: res.errors
+  };
+}
+
+function evaluateStepPostChecks(postCheckList = [], workspaceRoot = '') {
+  if (!Array.isArray(postCheckList) || postCheckList.length === 0) {
+    return { ok: true, checked: 0, failures: [] };
+  }
+  const failures = [];
+  let checked = 0;
+  const skipDirs = new Set(['node_modules', '.svn', '.git', 'scratch', 'temp', '.gemini']);
+
+  for (const rawRule of postCheckList) {
+    const rule = (rawRule && typeof rawRule === 'object' && rawRule.kind)
+      ? rawRule
+      : parsePostCheckDirective(typeof rawRule === 'string' ? rawRule : (rawRule && rawRule.raw) || '', (rawRule && rawRule.stepNum) || 1);
+    const stepLabel = `[POST_CHECK_${rule.stepNum || 1}]`;
+    if (Array.isArray(rule.errors) && rule.errors.length > 0) {
+      failures.push(...rule.errors);
+      continue;
+    }
+    if (!rule.kind) {
+      failures.push(`${stepLabel}: missing POST_CHECK kind`);
+      continue;
+    }
+
+    checked++;
+    if (rule.kind === 'JSON_VALID') {
+      const fullPath = resolveAssertPath(rule.file, workspaceRoot);
+      if (!fullPath || !fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
+        failures.push(`${stepLabel}: target file missing for JSON_VALID (${rule.file})`);
+        continue;
+      }
+      try {
+        const rawTxt = fs.readFileSync(fullPath, 'utf8');
+        JSON.parse(rawTxt);
+      } catch (jsonErr) {
+        failures.push(`${stepLabel}: invalid JSON in ${rule.file} (${jsonErr.message})`);
+      }
+    } else if (rule.kind === 'MIRROR_PARITY') {
+      const srcPath = resolveAssertPath(rule.file, workspaceRoot);
+      const dstPath = resolveAssertPath(rule.mirror, workspaceRoot);
+      if (!srcPath || !fs.existsSync(srcPath) || !fs.statSync(srcPath).isFile()) {
+        failures.push(`${stepLabel}: source file missing for MIRROR_PARITY (${rule.file})`);
+        continue;
+      }
+      if (!dstPath || !fs.existsSync(dstPath) || !fs.statSync(dstPath).isFile()) {
+        failures.push(`${stepLabel}: mirror file missing for MIRROR_PARITY (${rule.mirror})`);
+        continue;
+      }
+      const b1 = fs.readFileSync(srcPath);
+      const b2 = fs.readFileSync(dstPath);
+      if (Buffer.compare(b1, b2) !== 0) {
+        failures.push(`${stepLabel}: mirror parity mismatch between ${rule.file} and ${rule.mirror}`);
+      }
+    } else if (rule.kind === 'FILE_ABSENT') {
+      const targetPath = resolveAssertPath(rule.file, workspaceRoot);
+      if (targetPath && fs.existsSync(targetPath)) {
+        failures.push(`${stepLabel}: file still exists on disk (${rule.file})`);
+      }
+    } else if (rule.kind === 'REGEX_ABSENT') {
+      const targetPath = resolveAssertPath(rule.file, workspaceRoot);
+      if (!targetPath || !fs.existsSync(targetPath)) {
+        failures.push(`${stepLabel}: target path missing for REGEX_ABSENT (${rule.file})`);
+        continue;
+      }
+      let rx;
+      try {
+        const flags = rule.flags && rule.flags.includes('g') ? rule.flags : `${rule.flags || ''}g`;
+        rx = new RegExp(rule.pattern, flags);
+      } catch (rxErr) {
+        failures.push(`${stepLabel}: invalid regex (${rxErr.message})`);
+        continue;
+      }
+      const hits = [];
+      const scanNode = (curPath, depth) => {
+        if (depth > 6) return;
+        const st = fs.statSync(curPath);
+        if (st.isFile()) {
+          if (st.size > 2 * 1024 * 1024) return;
+          const content = fs.readFileSync(curPath, 'utf8');
+          rx.lastIndex = 0;
+          const m = content.match(rx);
+          if (m && m.length > 0) {
+            const rel = path.relative(workspaceRoot || path.dirname(targetPath), curPath).replace(/\\/g, '/') || path.basename(curPath);
+            hits.push(`${rel}(${m.length})`);
+          }
+          return;
+        }
+        if (!st.isDirectory()) return;
+        for (const ent of fs.readdirSync(curPath, { withFileTypes: true })) {
+          if (ent.isDirectory()) {
+            if (skipDirs.has(ent.name.toLowerCase()) || /^__mock/i.test(ent.name)) continue;
+            scanNode(path.join(curPath, ent.name), depth + 1);
+          } else if (ent.isFile()) {
+            scanNode(path.join(curPath, ent.name), depth + 1);
+          }
+        }
+      };
+      try {
+        scanNode(targetPath, 0);
+      } catch (scanErr) {
+        failures.push(`${stepLabel}: scan error (${scanErr.message})`);
+        continue;
+      }
+      if (hits.length > 0) {
+        failures.push(`${stepLabel}: forbidden pattern /${rule.pattern}/${rule.flags || ''} matched in ${hits.slice(0, 5).join(', ')}`);
+      }
+    }
+  }
+
+  return { ok: failures.length === 0, checked, failures };
+}
+
 function compilePlanToAnir(mdText, workspaceRoot, completedStepNums = new Set(), opts = {}) {
   const ops = [], anchorErrors = [], stepOps = {}, stepDeps = {};
   const stepVerifyCmds = {}, stepContracts = {}, stepAsserts = {}, stepMachineAsserts = {}, stepCompleteFlags = {}, stepCmds = {}, stepCalls = {};
-  const stepProbes = {}, stepHygiene = {}, stepSweeps = {}, stepFastVerify = {}, stepNoCollisions = {};
+  const stepProbes = {}, stepHygiene = {}, stepSweeps = {}, stepPostChecks = {}, stepFastVerify = {}, stepNoCollisions = {};
   const opMetaList = [];
   const explicitOpSteps = new Set();
   const createdByStep = new Map();
@@ -2751,7 +2893,7 @@ function compilePlanToAnir(mdText, workspaceRoot, completedStepNums = new Set(),
   const opPipeRx = /^\s*(?:[-*+]\s*)?`?\[OP_([0-9.]+)\|(EDIT|WRITE|CREATE|DELETE)\|([^|\]]+)(?:\|([^|\]]*))?(?:\|L(\d+)(?:-L?(\d+))?)?(?:\|SHA:([a-f0-9]{6,64}))?(?:\|([^\]]*))?\]`?\s*$/i;
   const anchorRx = /`?TARGET_ANCHOR`?\s*:\s*`([^`\n]+)`\s*\(?\s*in\s+`([^`\n]+)`\s*\)?/i;
   const metaRx = /^\s*\[META(?:\s*:|\s*\|)\s*(.+)\]\s*$/i;
-  const stepTagRx = /^\s*\[(VERIFY|CONTRACT|ASSERT|COMPLETE|CMD|CALL|PROBE|HYGIENE|SWEEP|FAST_VERIFY|NO_COLLISION|DEPS|DEPENDS_ON)_(\d+)(?:\.(\d+))?\s*:\s*(.+)\]\s*$/i;
+  const stepTagRx = /^\s*\[(VERIFY|CONTRACT|ASSERT|COMPLETE|CMD|CALL|PROBE|HYGIENE|SWEEP|FAST_VERIFY|NO_COLLISION|POST_CHECK|DEPS|DEPENDS_ON|DEPENDS)_(\d+)(?:\.(\d+))?\s*:\s*(.+)\]\s*;?\s*$/i;
 
   for (let idx = 0; idx < lines.length; idx++) {
     const line = lines[idx];
@@ -2810,9 +2952,12 @@ function compilePlanToAnir(mdText, workspaceRoot, completedStepNums = new Set(),
       } else if (tagKind === 'NO_COLLISION') {
         if (!stepNoCollisions[sNum]) stepNoCollisions[sNum] = [];
         stepNoCollisions[sNum].push(parseNoCollisionDirective(body, sNum));
+      } else if (tagKind === 'POST_CHECK') {
+        if (!stepPostChecks[sNum]) stepPostChecks[sNum] = [];
+        stepPostChecks[sNum].push(parsePostCheckDirective(body, sNum));
       } else if (tagKind === 'FAST_VERIFY') {
         stepFastVerify[sNum] = normalizeVerifyCmd(body);
-      } else if (tagKind === 'DEPS' || tagKind === 'DEPENDS_ON') {
+      } else if (tagKind === 'DEPS' || tagKind === 'DEPENDS_ON' || tagKind === 'DEPENDS') {
         addStepDeps(sNum, body);
       } else if (tagKind === 'COMPLETE') {
         const vtcM = body.match(/\bverify_tree_change\s*[:=]\s*(true|false)/i);
@@ -2835,7 +2980,7 @@ function compilePlanToAnir(mdText, workspaceRoot, completedStepNums = new Set(),
     if (asm) {
       currentStepNum = parseInt(asm[1], 10);
       const body = asm[2];
-      const depsInlineM = body.match(/\b(?:DEPS|DEPENDS_ON)\s*:\s*([^|\]]+)/i);
+      const depsInlineM = body.match(/\b(?:DEPS|DEPENDS_ON|DEPENDS)\s*:\s*([^|\]]+)/i);
       if (depsInlineM) addStepDeps(currentStepNum, depsInlineM[1]);
       const fM = body.match(/\bFILES?:\s*`?([^|`\]\n]+)`?/i);
       const isSingleFileSpec = /\bFILE:\s*`?([^\s|\]`]+)`?/i.test(body);
@@ -3028,6 +3173,7 @@ function compilePlanToAnir(mdText, workspaceRoot, completedStepNums = new Set(),
     stepProbes,
     stepHygiene,
     stepSweeps,
+    stepPostChecks,
     stepNoCollisions,
     stepFastVerify,
     metaBump,
@@ -3138,6 +3284,23 @@ function extractNodeScriptTargets(cmdStr) {
   return targets;
 }
 
+/**
+ * Collapse contiguous model phases into NEON vs HYDROGEN families to detect cross-family KV-cache ping-pong.
+ */
+function analyzeCrossFamilyPhases(phases) {
+  const collapsedFamilies = [];
+  for (const ph of (Array.isArray(phases) ? phases : [])) {
+    const fam = /^NEON/i.test(String((ph && ph.tier) || '')) ? 'NEON' : 'HYDROGEN';
+    if (collapsedFamilies.length === 0 || collapsedFamilies[collapsedFamilies.length - 1] !== fam) {
+      collapsedFamilies.push(fam);
+    }
+  }
+  return {
+    collapsedFamilies,
+    hasCrossFamilyPingPong: new Set(collapsedFamilies).size < collapsedFamilies.length
+  };
+}
+
 function runAnirV4CcplanLinter(md, steps, anir, workspaceRoot, effectiveProfile = 'hydrogen', options = {}) {
   const issues = [];
   const advisories = [];
@@ -3163,7 +3326,7 @@ function runAnirV4CcplanLinter(md, steps, anir, workspaceRoot, effectiveProfile 
       issues.push(`- **Prose Plan Forbidden Heading (` + '`BLOCKED_BY_PROSE_PLAN_VIOLATION`' + `)**: Rejecting prose heading \`${trimmed}\`. Use pure ANIR-Plan v4.1 opcode tags.${canonicalAnirHint}`);
       break;
     }
-    if (/^\s*(?:\[|TARGET_START:|TARGET_END:|`?TARGET_ANCHOR`?:|<<<REPLACE|REPLACE>>>|```|#{1,6}\s*(?:Blind[- ]?Spot|Edge[- ]?Case)\b)/i.test(ln)) {
+    if (/^\s*(?:\[|`?\[?(?:POST_CHECK|DEPS|DEPENDS_ON|DEPENDS)(?:_\d+(?:\.\d+)?)?\s*:|TARGET_START:|TARGET_END:|`?TARGET_ANCHOR`?:|<<<REPLACE|REPLACE>>>|```|#{1,6}\s*(?:Blind[- ]?Spot|Edge[- ]?Case)\b)/i.test(ln)) {
       consecutiveProse = 0;
       continue;
     }
@@ -3179,6 +3342,15 @@ function runAnirV4CcplanLinter(md, steps, anir, workspaceRoot, effectiveProfile 
     const matched = String(text || '').match(/\b[A-Za-z0-9_.\-\/\\]+\.(?:js|ts|cs|sql|py|json)\b/gi) || [];
     return matched.some(f => path.basename(String(f).replace(/\\/g, '/')).toLowerCase() !== 'checksums.json');
   };
+  const codeEditVerbRx = /\b(?:edit|write|modify|update|patch|refactor|create|rewrite|replace|insert|delete|remove)\b/i;
+  const isStepOpcodeExempt = (sNum, headerLine, nonDirectiveText) => {
+    const filesZero = /\bFILES?\s*:\s*0\b/i.test(headerLine);
+    const kindExempt = /\bKIND\s*:\s*(?:VERIFY|DEPLOY|TEST|BUILD)\b/i.test(headerLine);
+    if (filesZero || kindExempt) return true;
+    const hasExplicitCmd = Boolean(anir.stepCmds && Array.isArray(anir.stepCmds[sNum]) && anir.stepCmds[sNum].length > 0);
+    const hasExplicitVerify = Boolean(anir.stepVerifyCmds && anir.stepVerifyCmds[sNum]);
+    return Boolean(hasExplicitCmd && hasExplicitVerify && !codeEditVerbRx.test(nonDirectiveText));
+  };
   const stepBlocks = strippedMd.split(/(?=^\s*\[STEP_\d+\b|^\s*(?:[-*+]|\d+\.|#{1,6})\s*(?:\*\*)?Step\s+\d+\b)/m);
   const checkedStepNums = new Set();
   for (const blk of stepBlocks) {
@@ -3187,10 +3359,10 @@ function runAnirV4CcplanLinter(md, steps, anir, workspaceRoot, effectiveProfile 
     const sNum = parseInt(sm[1] || sm[2], 10);
     checkedStepNums.add(sNum);
     const nonDirectiveBlk = stripBlindspotSections(blk)
-      .replace(/^\s*\[(?:VERIFY|COMPLETE|CMD|CONTRACT|ASSERT|CALL|PROBE|HYGIENE|SWEEP|FAST_VERIFY|NO_COLLISION|DEPS|DEPENDS_ON)_[^\]]*\]\s*$/gim, '');
-    const filesZero = /\bFILES?\s*:\s*0\b/i.test(blk.split(/\r?\n/)[0]);
+      .replace(/^\s*\[(?:VERIFY|COMPLETE|CMD|CONTRACT|ASSERT|CALL|PROBE|HYGIENE|SWEEP|FAST_VERIFY|NO_COLLISION|POST_CHECK|DEPS|DEPENDS_ON|DEPENDS)_[^\]]*\]\s*;?\s*$/gim, '');
+    const headerLine = blk.split(/\r?\n/)[0] || '';
     const refsCode = hasNonCompanionCodeFileRefs(nonDirectiveBlk);
-    if (!filesZero && refsCode && !(anir.explicitOpSteps && anir.explicitOpSteps.has(sNum))) {
+    if (!isStepOpcodeExempt(sNum, headerLine, nonDirectiveBlk) && refsCode && !(anir.explicitOpSteps && anir.explicitOpSteps.has(sNum))) {
       issues.push(`- **Missing ANIR Opcodes (` + '`BLOCKED_BY_MISSING_ANIR_OPCODES`' + `)**: Step ${sNum} references code files without at least one explicit \`[OP_${sNum}.m: ...]\` line.`);
     }
   }
@@ -3198,8 +3370,7 @@ function runAnirV4CcplanLinter(md, steps, anir, workspaceRoot, effectiveProfile 
     const sNum = i + 1;
     if (checkedStepNums.has(sNum)) continue;
     const sTxt = String(steps[i] || '');
-    const filesZero = /\bFILES?\s*:\s*0\b/i.test(sTxt);
-    if (!filesZero && hasNonCompanionCodeFileRefs(sTxt) && !(anir.explicitOpSteps && anir.explicitOpSteps.has(sNum))) {
+    if (!isStepOpcodeExempt(sNum, sTxt, sTxt) && hasNonCompanionCodeFileRefs(sTxt) && !(anir.explicitOpSteps && anir.explicitOpSteps.has(sNum))) {
       issues.push(`- **Missing ANIR Opcodes (` + '`BLOCKED_BY_MISSING_ANIR_OPCODES`' + `)**: Step ${sNum} references code files without at least one explicit \`[OP_${sNum}.m: ...]\` line.`);
     }
   }
@@ -3459,6 +3630,12 @@ function runAnirV4CcplanLinter(md, steps, anir, workspaceRoot, effectiveProfile 
       } else {
         advisories.push(`[OVERSIZED_OP_SPAN_ADVISORY: ${om.opId} (${om.relFile}) lacks ANCHOR and <<<REPLACE]`);
       }
+    } else if (om.lineSpan > 0 && om.lineSpan <= PATCH_DEFAULT_MAX_LINES && !om.hasReplace) {
+      if (isV41 && options && options.strictPatchPromote === true) {
+        issues.push(`- **Uncompiled Small Patch (` + '`BLOCKED_BY_PATCH_PROMOTE_GATE`' + `)**: \`${om.opId}\` on \`${om.relFile}\` spans ${om.lineSpan} lines (<=${PATCH_DEFAULT_MAX_LINES}L) without a compiled \`<<<REPLACE\` block.`);
+      } else {
+        advisories.push(`[PATCH_PROMOTE_ADVISORY: ${om.opId} (${om.relFile}) spans ${om.lineSpan}L (<=${PATCH_DEFAULT_MAX_LINES}L) without <<<REPLACE; consider compiling as 2-tier PATCH block]`);
+      }
     }
   }
 
@@ -3542,6 +3719,15 @@ function runAnirV4CcplanLinter(md, steps, anir, workspaceRoot, effectiveProfile 
     }
   }
 
+  if (Array.isArray(steps) && steps.length > 0) {
+    const linterPhaseAnalysis = analyzeModelPhaseTransitions(steps, resolvedProfile);
+    const linterCrossFamily = analyzeCrossFamilyPhases(linterPhaseAnalysis.phases);
+    if (!linterCrossFamily.hasCrossFamilyPingPong && linterPhaseAnalysis.phases.length <= 3 && linterPhaseAnalysis.phaseTransitions > 1) {
+      const phaseKind = linterPhaseAnalysis.hasPingPong ? 'intra-family phases' : 'non-repeating phases';
+      advisories.push(`[PHASE_TRANSITION_WARN: ${linterPhaseAnalysis.phaseTransitions} model phase transitions across ${linterPhaseAnalysis.phases.length} ${phaseKind} (${linterPhaseAnalysis.phases.map(p => p.tier).join(' -> ')})]`);
+    }
+  }
+
   if (anir) {
     anir.v41Advisories = advisories;
   }
@@ -3554,7 +3740,8 @@ function auditBlueprintPreflight(steps, planPath, harvestedFiles, workspaceRoot,
   const statSize = diskPath ? (() => { try { return fs.statSync(diskPath).size; } catch (_) { return 0; } })() : 0;
   const md = diskPath ? (() => { try { return fs.readFileSync(diskPath, 'utf-8'); } catch (_) { return ''; } })() : String(args.plan_content || '');
   const effectiveProfile = detectProfileFromPlanContent(md, args.executor_profile) || 'hydrogen';
-  const phases = buildModelPhases(steps, effectiveProfile);
+  const phaseAnalysis = analyzeModelPhaseTransitions(steps, effectiveProfile);
+  const phases = phaseAnalysis.phases;
   const anir = compilePlanToAnir(md, workspaceRoot, completedStepNums, {
     preserveProgress: args.preserve_progress === true,
     irOps: Array.isArray(args.ir_ops) ? args.ir_ops : null
@@ -3590,8 +3777,12 @@ function auditBlueprintPreflight(steps, planPath, harvestedFiles, workspaceRoot,
       issues.push(`- **Step ${i + 1} (` + '`BLOCKED_BY_STEP_SIZING_GATE`' + `)**: Bundles ${filesInStep.size} distinct code files (${Array.from(filesInStep).join(', ')}). Split into smaller steps (<= 3 code files per step).`);
     }
   }
-  if (phases.length > 3) {
-    issues.push(`- **Excessive Model Switching (` + '`BLOCKED_BY_KV_CACHE_PING_PONG`' + `)**: Blueprint alternates across ${phases.length} model phases (> 3-phase limit). Group steps into <= 3 contiguous model phases (e.g. NEON_HIGH -> HYDROGEN_XHIGH -> HYDROGEN_HIGH) to preserve KV-cache locality.`);
+  const { collapsedFamilies, hasCrossFamilyPingPong } = analyzeCrossFamilyPhases(phases);
+  if (hasCrossFamilyPingPong || phases.length > 3) {
+    const detail = hasCrossFamilyPingPong
+      ? `cross-family ping-pong (${collapsedFamilies.join(' -> ')})`
+      : `${phases.length} model phases (> 3-phase limit)`;
+    issues.push(`- **Excessive Model Switching (` + '`BLOCKED_BY_KV_CACHE_PING_PONG`' + `)**: Blueprint alternates across ${phases.length} model phases (${detail}). Group steps into contiguous non-repeating model phases (e.g. NEON_HIGH -> HYDROGEN_XHIGH -> HYDROGEN_HIGH) to preserve KV-cache locality.`);
   }
   // Preflight HYGIENE strict DSL validation (rejects unknown tokens / shell commands)
   for (const [sNumStr, hygArr] of Object.entries(anir.stepHygiene || {})) {
@@ -3636,6 +3827,19 @@ function auditBlueprintPreflight(steps, planPath, harvestedFiles, workspaceRoot,
         );
         if (!createdEarlier && !fs.existsSync(targetAbs)) {
           issues.push(`- **Invalid SWEEP Directive (` + '`BLOCKED_BY_INVALID_SWEEP_DIRECTIVE`' + `)**: Step ${sNumStr} \`[SWEEP_${sNumStr}]\` target path does not exist on disk: \`${rule.dir}\`.`);
+        }
+      }
+    }
+  }
+  // Preflight POST_CHECK strict DSL validation (JSON_VALID, MIRROR_PARITY, FILE_ABSENT, REGEX_ABSENT)
+  for (const [sNumStr, pcArr] of Object.entries(anir.stepPostChecks || {})) {
+    if (!Array.isArray(pcArr)) continue;
+    for (const rule of pcArr) {
+      if (!rule) continue;
+      const strictPc = pgVerifier.validatePostCheckDirectiveStrict(rule.raw || '', parseInt(sNumStr, 10));
+      if (!strictPc.ok) {
+        for (const errMsg of strictPc.errors) {
+          issues.push(`- **Invalid POST_CHECK Directive (` + '`BLOCKED_BY_INVALID_POST_CHECK_DIRECTIVE`' + `)**: ${errMsg}`);
         }
       }
     }
@@ -3698,7 +3902,18 @@ function auditBlueprintPreflight(steps, planPath, harvestedFiles, workspaceRoot,
   }
   const isAnirV4LinterActive = !isSyntheticTestWorkspace(workspaceRoot) || args.enforce_anir_v4 === true || /VER:\s*(?:4\.[012]|5\.0)|ANIR_PLAN\s+v(?:4\.[012]|5\.0)/i.test(md);
   if (isAnirV4LinterActive && md) {
-    issues.push(...runAnirV4CcplanLinter(md, steps, anir, workspaceRoot, effectiveProfile, { enforcePreflightAudit: args.enforce_preflight_audit === true }));
+    issues.push(...runAnirV4CcplanLinter(md, steps, anir, workspaceRoot, effectiveProfile, {
+      enforcePreflightAudit: args.enforce_preflight_audit === true,
+      strictPatchPromote: args.strict_patch_promote === true
+    }));
+  }
+  if (!hasCrossFamilyPingPong && phases.length <= 3 && phaseAnalysis.phaseTransitions > 1 && anir) {
+    const phaseKind = phaseAnalysis.hasPingPong ? 'intra-family phases' : 'non-repeating phases';
+    const warnLine = `[PHASE_TRANSITION_WARN: ${phaseAnalysis.phaseTransitions} model phase transitions across ${phases.length} ${phaseKind} (${phases.map(p => p.tier).join(' -> ')})]`;
+    if (!Array.isArray(anir.v41Advisories)) anir.v41Advisories = [];
+    if (!anir.v41Advisories.some(a => String(a).startsWith('[PHASE_TRANSITION_WARN:'))) {
+      anir.v41Advisories.push(warnLine);
+    }
   }
   if (args.enforce_preflight_audit === true || statSize >= 400) {
     if (!/\b(?:blind[- _]?spot|edge[- _]?case|countermeasures?|pre[- ]?flight)/i.test(md)) {
@@ -3755,7 +3970,7 @@ function normalisePlanBritishEnglish(text) {
     return `\x00PG_SPAN_${idx}\x00`;
   };
   let working = text.replace(
-    /<<<REPLACE[\s\S]*?REPLACE>>>|\[PATCH:[\s\S]*?\[\/PATCH\]|\[(?:STEP_\d+|META|ANIR_PLAN|GROUNDING)[^\]]*\]|\[(?:ISA_OP\||OP_[0-9.]+\s*(?::|\|)|(?:CMD|PROBE|VERIFY|FAST_VERIFY|SWEEP|ASSERT|HYGIENE|NO_COLLISION|CALL)_\d+(?:\.\d+)?\s*:)(?:\[[^\r\n\[\]]*\]|[^\r\n\]])*\]|```[\s\S]*?```|`[^`\r\n]+`|\]\([^)\r\n]+\)|\b(?:https?|file|conversation|artifact__file):\/\/[^\s)\]>]+/g,
+    /<<<REPLACE[\s\S]*?REPLACE>>>|\[PATCH:[\s\S]*?\[\/PATCH\]|\[(?:STEP_\d+|META|ANIR_PLAN|GROUNDING)[^\]]*\]|\[(?:ISA_OP\||OP_[0-9.]+\s*(?::|\|)|(?:CMD|PROBE|VERIFY|FAST_VERIFY|SWEEP|ASSERT|HYGIENE|NO_COLLISION|POST_CHECK|DEPS|DEPENDS_ON|DEPENDS|CALL)_\d+(?:\.\d+)?\s*:)(?:\[[^\r\n\[\]]*\]|[^\r\n\]])*\]|```[\s\S]*?```|`[^`\r\n]+`|\]\([^)\r\n]+\)|\b(?:https?|file|conversation|artifact__file):\/\/[^\s)\]>]+/g,
     protect
   );
   const exactMap = {
@@ -3874,6 +4089,9 @@ module.exports = {
   parseSweepDirective,
   parseNoCollisionDirective,
   findOffendingCharPositions,
+  PATCH_DEFAULT_MAX_LINES,
+  parsePostCheckDirective,
+  evaluateStepPostChecks,
   evaluateStepHygieneChecks,
   evaluateStepSweepChecks,
   queryEncyclopediaKnownTraps,

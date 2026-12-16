@@ -2,7 +2,7 @@
 /**
  * planning-guard: Reference Implementation of RFC-AGY-2026-TWO-STAGE-PLANNING
  * An MCP server enforcing two-stage planning, physical execution gates, and high-performance RAM caching.
- * Zero-dependency pure Node.js stdio JSON-RPC 2.0 server (Flat 8-File Modular Facade).
+ * Zero-dependency pure Node.js stdio JSON-RPC 2.0 server (Flat 15-File Modular Facade).
  *
  * @license MIT
  * @author Tom Zafred
@@ -24,14 +24,21 @@ const pgDb = require('./pg_db');
 const pgCompiler = require('./pg_compiler');
 const pgHandlers = require('./pg_handlers');
 
-const SERVER_VERSION = '5.3.0';
+const SERVER_VERSION = '5.4.0';
 const RUNTIME_MODULE_FILES = Object.freeze([
+  'receipt_hmac.js',
+  'plans_db_contract.js',
+  'policy_predicates.js',
   'pg_state.js',
   'pg_telemetry.js',
   'pg_defects.js',
   'pg_verifier.js',
+  'pg_kpi.js',
+  'pg_db_archives.js',
   'pg_db.js',
   'pg_compiler.js',
+  'pg_handler_cplan.js',
+  'pg_handler_step.js',
   'pg_handlers.js',
   'server.js'
 ]);
@@ -304,13 +311,15 @@ const TOOLS = [
   },
   {
     name: 'planning_amend_step',
-    description: 'Bounded mid-sprint step amendment (STAGE_2_EXECUTION, non-completed step, max 3 amendments & +3 files/sprint).',
+    description: 'Bounded mid-sprint step amendment (STAGE_2_EXECUTION, non-completed step, max 3 structural amendments & +3 added files/sprint; metadata-only hygiene/sweep/assert/verify amendments do not consume the 3-amend structural budget).',
     inputSchema: {
       type: 'object',
       properties: {
         step_number: { type: 'integer', description: 'Non-completed step number (1-indexed)' },
         step: { type: 'integer', description: 'Alias for step_number' },
         add_target_files: { type: 'array', items: { type: 'string' }, description: 'Extra workspace-relative target files (max +3/sprint)' },
+        remove_target_files: { type: 'array', items: { type: 'string' }, description: 'Workspace-relative target files to drop from this step (prunes ops, baselines, and unused leases)' },
+        replace_target_files: { type: 'array', items: { type: 'string' }, description: 'Replacement workspace-relative target files for this step (swaps targets and snapshots fresh baselines)' },
         replace_sweeps: { type: 'array', items: { type: 'string' }, description: 'Replacement SWEEP directive bodies for this step' },
         replace_hygiene: { type: 'array', items: { type: 'string' }, description: 'Replacement HYGIENE directive bodies for this step' },
         replace_asserts: { type: 'array', items: { type: 'string' }, description: 'Replacement ASSERT directive bodies for this step' },
@@ -507,8 +516,58 @@ if (require.main === module) {
   }
   if (cliArgs.includes('--help') || cliArgs.includes('-h')) {
     console.log(`planning-guard v${SERVER_VERSION} - Two-Stage Planning & Bounded Sprint Gate MCP Server`);
-    console.log('Usage: node server.js [--version] [--status [workspace]] [--reset [workspace]] [--help]');
+    console.log('Usage: node server.js [--version] [--status [workspace]] [--reset [workspace]] [--self-test] [--help]');
     console.log('Execution Modes: "go" (1 step) | "go <N>" (Bounded N-step sprint) | "go all" / "sprint" (Batch Goal Mode)');
+    process.exit(0);
+  }
+  if (cliArgs.includes('--self-test')) {
+    const assert = require('node:assert');
+    const os = require('node:os');
+    const exportKeys = Object.keys(module.exports);
+    assert.strictEqual(exportKeys.length, 112, `Expected 112 server exports, got ${exportKeys.length}`);
+    assert.strictEqual(RUNTIME_MODULE_FILES.length, 15, `Expected 15 runtime modules, got ${RUNTIME_MODULE_FILES.length}`);
+    for (const relFile of RUNTIME_MODULE_FILES) {
+      const modPath = path.join(__dirname, relFile);
+      assert.ok(fs.existsSync(modPath), `Missing runtime module on disk: ${relFile}`);
+    }
+    const tmpSelfWs = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-srv-selftest-'));
+    const prevPlansDbEnv = process.env.PLANNING_GUARD_PLANS_DB;
+    const tmpSelfDb = path.join(tmpSelfWs, 'plans.db');
+    process.env.PLANNING_GUARD_PLANS_DB = tmpSelfDb;
+    try {
+      const emptyMetricsRes = handleToolCall('planning_archive', { action: 'metrics', workspace_path: tmpSelfWs });
+      assert.ok(emptyMetricsRes && !emptyMetricsRes.isError, `planning_archive(metrics) empty failed: ${emptyMetricsRes && emptyMetricsRes.content && emptyMetricsRes.content[0] && emptyMetricsRes.content[0].text}`);
+      const emptyText = String(emptyMetricsRes.content[0].text || '');
+      assert.ok(emptyText.includes('[ARCHIVE_METRICS:'), `Expected [ARCHIVE_METRICS:] in empty metrics output: ${emptyText}`);
+
+      const seedRes = pgDb.recordJobMetricsInSqlite(tmpSelfWs, {
+        feature: 'Server Self-Test KPI',
+        wave_num: 1,
+        steps_total: 2,
+        first_pass_steps: 2,
+        turn1_tokens: 12000,
+        tokens_total: 24000,
+        self_heal_count: 0,
+        phase_transitions: 3,
+        plan_bytes: 4096,
+        verify_ms_total: 350,
+        xplan_verdict: 'PASS'
+      }, { dbPath: tmpSelfDb });
+      assert.ok(seedRes && seedRes.ok && seedRes.saved, 'Self-test KPI seed must succeed');
+      const metricsRes = handleToolCall('planning_archive', { action: 'metrics', workspace_path: tmpSelfWs });
+      assert.ok(metricsRes && !metricsRes.isError, `planning_archive(metrics) failed: ${metricsRes && metricsRes.content && metricsRes.content[0] && metricsRes.content[0].text}`);
+      const metricsText = String(metricsRes.content[0].text || '');
+      assert.ok(
+        metricsText.includes('[ARCHIVE_METRICS:') && metricsText.includes('[JOB_METRICS:') && metricsText.includes('[WAVE_KPI:'),
+        `Unexpected metrics output: ${metricsText}`
+      );
+      console.log(`[PG_SERVER_SELF_TEST|PASS|EXPORTS:${exportKeys.length}|MODULES:${RUNTIME_MODULE_FILES.length}|METRICS:OK]`);
+    } finally {
+      try { if (pgDb && typeof pgDb.closeAllPlansDbs === 'function') pgDb.closeAllPlansDbs(); } catch (err) { void err; }
+      if (prevPlansDbEnv === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+      else process.env.PLANNING_GUARD_PLANS_DB = prevPlansDbEnv;
+      try { fs.rmSync(tmpSelfWs, { recursive: true, force: true }); } catch (err) { void err; }
+    }
     process.exit(0);
   }
   if (cliArgs.includes('--status')) {
