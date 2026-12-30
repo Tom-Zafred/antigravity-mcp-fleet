@@ -865,6 +865,138 @@ runGate('1.9 3-Tier Blast-Radius Fence & System/VCS Path Guard', () => {
       assert.strictEqual(fs.existsSync(symlinkTargetFile), false, 'Symlink escape target must not be created');
     }
 
+    // Adversarial dangling symlink escape negative control (skip only EPERM/EACCES on unprivileged Windows)
+    const danglingLink = path.join(fenceWs, 'dangling_escape.js');
+    const danglingTarget = path.join(outsideDir, 'dangling_nonexistent.js');
+    let danglingCreated = false;
+    try {
+      fs.symlinkSync(danglingTarget, danglingLink, 'file');
+      danglingCreated = true;
+    } catch (symErr) {
+      if (symErr.code !== 'EPERM' && symErr.code !== 'EACCES') throw symErr;
+    }
+    if (danglingCreated) {
+      const danglingRes = srv.handleToolCall('planning_safe_write_file', {
+        target_file: danglingLink,
+        content: 'dangling_escape',
+        workspace_path: fenceWs
+      });
+      assert.ok(danglingRes && danglingRes.isError === true, 'Safe write must block dangling symlink escape outside workspace');
+      assert.ok(danglingRes.content[0].text.includes('Tier 1 Workspace Boundary'), 'Must report Tier 1 Workspace Boundary for dangling symlink escape');
+      assert.strictEqual(fs.existsSync(danglingTarget), false, 'Dangling symlink escape target must not be created');
+    }
+
+    // Adversarial symlink loop negative control (skip only EPERM/EACCES on unprivileged Windows)
+    const loopA = path.join(fenceWs, 'loop_a.js');
+    const loopB = path.join(fenceWs, 'loop_b.js');
+    let loopCreated = false;
+    try {
+      fs.symlinkSync(loopB, loopA, 'file');
+      fs.symlinkSync(loopA, loopB, 'file');
+      loopCreated = true;
+    } catch (symErr) {
+      if (symErr.code !== 'EPERM' && symErr.code !== 'EACCES') throw symErr;
+    }
+    if (loopCreated) {
+      const loopRes = srv.handleToolCall('planning_safe_write_file', {
+        target_file: loopA,
+        content: 'loop_escape',
+        workspace_path: fenceWs
+      });
+      assert.ok(loopRes && loopRes.isError === true, 'Safe write must fail closed on symlink loop');
+      assert.ok(loopRes.content[0].text.includes('BLOCKED_BY_SAFE_WRITE_FENCE'), 'Must return BLOCKED_BY_SAFE_WRITE_FENCE for symlink loop');
+    }
+
+    // Cross-platform deterministic unit assertions for normFsKey Linux case-sensitivity vs win32/darwin case-folding
+    const safeWriteMod = require('./pg_handler_safe_write');
+    assert.strictEqual(safeWriteMod.normFsKey('/tmp/WS/escape.js', 'linux'), '/tmp/WS/escape.js', 'normFsKey must preserve case on linux');
+    assert.notStrictEqual(safeWriteMod.normFsKey('/tmp/WS/escape.js', 'linux'), safeWriteMod.normFsKey('/tmp/ws/escape.js', 'linux'), 'normFsKey must distinguish /WS vs /ws on linux');
+    assert.strictEqual(safeWriteMod.normFsKey('C:\\WS\\File.js', 'win32'), 'c:/ws/file.js', 'normFsKey must fold case and normalise slashes on win32');
+    assert.strictEqual(safeWriteMod.normFsKey('/tmp/WS/File.js', 'darwin'), '/tmp/ws/file.js', 'normFsKey must fold case on darwin');
+
+    // Adversarial symlinked-parent relative dangling symlink escape negative control (skip only EPERM/EACCES on unprivileged Windows)
+    const outsideNested = path.join(outsideDir, 'nested_dir');
+    fs.mkdirSync(outsideNested, { recursive: true });
+    const symDirInWs = path.join(fenceWs, 'symdir_escape');
+    const relDanglingLink = path.join(outsideNested, 'rel_dangling.js');
+    const relDanglingTarget = path.join(outsideDir, 'pwn.js');
+    let relDanglingCreated = false;
+    try {
+      fs.symlinkSync(outsideNested, symDirInWs, 'dir');
+      fs.symlinkSync('../pwn.js', relDanglingLink, 'file');
+      relDanglingCreated = true;
+    } catch (symErr) {
+      if (symErr.code !== 'EPERM' && symErr.code !== 'EACCES') throw symErr;
+    }
+    if (relDanglingCreated) {
+      const relDanglingRes = srv.handleToolCall('planning_safe_write_file', {
+        target_file: path.join(symDirInWs, 'rel_dangling.js'),
+        content: 'rel_dangling_escape',
+        workspace_path: fenceWs
+      });
+      assert.ok(relDanglingRes && relDanglingRes.isError === true, 'Safe write must block relative dangling symlink inside symlinked dir');
+      assert.ok(relDanglingRes.content[0].text.includes('Tier 1 Workspace Boundary'), 'Must report Tier 1 Workspace Boundary for symlinked-parent relative dangling symlink');
+      assert.strictEqual(fs.existsSync(relDanglingTarget), false, 'Symlinked-parent relative dangling target must not be created');
+    }
+
+    // Adversarial Linux sibling-case workspace boundary negative control (/ws vs /WS)
+    if (process.platform === 'linux') {
+      const caseParent = fs.mkdtempSync(path.join(osMod.tmpdir(), 'pg_gate19_case_'));
+      const upperSibling = path.join(caseParent, 'WS');
+      const lowerSibling = path.join(caseParent, 'ws');
+      const caseTarget = path.join(upperSibling, 'escape.js');
+      const caseWsHash = cryptoMod.createHash('sha256').update(lowerSibling.toLowerCase().replace(/\\/g, '/')).digest('hex').substring(0, 16);
+      const caseStateFile = path.join(getIsolatedPgHome(home), 'workspaces', `workspace-${caseWsHash}.json`);
+      try {
+        fs.mkdirSync(lowerSibling, { recursive: true });
+        fs.mkdirSync(upperSibling, { recursive: true });
+        const casePlan = path.join(lowerSibling, 'plan.md');
+        const caseTr = path.join(lowerSibling, 'tr.jsonl');
+        fs.writeFileSync(path.join(lowerSibling, 'ok.js'), 'const x = 1;\n', 'utf8');
+        fs.writeFileSync(casePlan, [
+          '# Case Fence Test',
+          '## Blind-Spot / Edge-Case Countermeasures',
+          '* Verify case-sensitive workspace boundary on Linux.',
+          '1. **Step 1: Update ok.js** [WAITING APPROVAL]',
+          '   * `[OP_1.1: EDIT ok.js #L1-L1]`'
+        ].join('\n'), 'utf8');
+        fs.writeFileSync(caseTr, JSON.stringify({
+          source: 'USER_EXPLICIT',
+          content: 'The user changed setting `Model Selection` from None to Gemini 4 Neon (High).'
+        }) + '\n', 'utf8');
+        const cp = srv.handleToolCall('planning_cplan', {
+          feature: 'Gate 1.9 Linux Case Test',
+          plan_path: casePlan,
+          steps: ['Update ok.js (ok.js)'],
+          workspace_path: lowerSibling,
+          transcript_path: caseTr
+        });
+        assert.ok(cp && !cp.isError, 'planning_cplan must succeed for Linux case sandbox');
+        fs.appendFileSync(caseTr, JSON.stringify({
+          source: 'USER_EXPLICIT',
+          content: 'The user changed setting `Model Selection` from Gemini 4 Neon (High) to Gemini Helium (High).'
+        }) + '\n', 'utf8');
+        const ul = srv.handleToolCall('planning_approve_execution', {
+          developer_confirmation: 'go all',
+          workspace_path: lowerSibling,
+          transcript_path: caseTr,
+          bypass_compaction_barrier: true
+        });
+        assert.ok(ul && !ul.isError, 'planning_approve_execution must unlock Linux case sandbox');
+        const caseBlocked = srv.handleToolCall('planning_safe_write_file', {
+          target_file: caseTarget,
+          content: 'case_escape',
+          workspace_path: lowerSibling
+        });
+        assert.ok(caseBlocked && caseBlocked.isError === true, 'Safe write must block sibling-case path on Linux (/ws vs /WS)');
+        assert.ok(caseBlocked.content[0].text.includes('Tier 1 Workspace Boundary'), 'Must report Tier 1 Workspace Boundary for Linux sibling-case path');
+        assert.strictEqual(fs.existsSync(caseTarget), false, 'Linux sibling-case escape target must not be created');
+      } finally {
+        if (fs.existsSync(caseParent)) fs.rmSync(caseParent, { recursive: true, force: true });
+        if (fs.existsSync(caseStateFile)) fs.unlinkSync(caseStateFile);
+      }
+    }
+
     // Positive controls: in-workspace scratch/ok.tmp and test_ok.txt remain allowed
     const inWsScratch = path.join(fenceWs, 'scratch', 'ok.tmp');
     const inWsScratchRes = srv.handleToolCall('planning_safe_write_file', {

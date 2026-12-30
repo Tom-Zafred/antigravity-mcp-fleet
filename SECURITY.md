@@ -32,6 +32,14 @@ Security fixes are maintained for the active three-guard fleet and Universal Fle
 - **Triage & remediation target**: Confirmed high-severity issues are prioritised for a coordinated patch and regression gate within 7 calendar days.
 - **Attribution & credit**: Researchers may opt in to public credit in the resulting GitHub Security Advisory (GHSA) and release notes once a fix is published.
 
+## Community Open-Source & No Bug Bounty
+
+This repository is maintained as a community MIT-licensed open-source toolkit for public benefit. We do not operate a paid bug bounty programme and cannot offer monetary rewards for vulnerability disclosures. Responsible reports that improve the security of the fleet are warmly welcomed and credited publicly where requested.
+
+## Acknowledgements
+
+Thank you to **kta1kri** ([https://github.com/kta1kri](https://github.com/kta1kri)) for reporting the `planning_safe_write_file` workspace-boundary bypass and Linux case-sensitivity edge case.
+
 ## Inspect-Before-Run & Supply-Chain Verification
 
 This repository ships zero external runtime npm dependencies and includes deterministic SHA-256 package manifests (`checksums.json`) for every guard server. Before installing or upgrading in any environment, we recommend inspecting the source from a local clone rather than piping remote scripts into a shell:

@@ -13,7 +13,20 @@ const { invalidateTreeHashCache } = require('./pg_state');
 const { extractTargetFilesForStep } = require('./pg_handler_common');
 const { findShiftLeftQualityViolations } = require('./pg_handler_lanes');
 
-function resolveCanonicalPath(targetPath) {
+const IS_CASE_INSENSITIVE_OS = process.platform === 'win32' || process.platform === 'darwin';
+
+function normFsKey(filePath, platform = process.platform) {
+  const normalized = String(filePath || '').replace(/\\/g, '/');
+  const caseInsensitive = platform === process.platform
+    ? IS_CASE_INSENSITIVE_OS
+    : (platform === 'win32' || platform === 'darwin');
+  return caseInsensitive ? normalized.toLowerCase() : normalized;
+}
+
+function resolveCanonicalPath(targetPath, depth = 0) {
+  if (depth >= 32) {
+    throw new Error(`SYMLINK_LOOP_DETECTED: Exceeded 32 symlink resolution hops for "${targetPath}"`);
+  }
   const resolved = path.resolve(targetPath);
   const trailing = [];
   let cursor = resolved;
@@ -21,7 +34,29 @@ function resolveCanonicalPath(targetPath) {
     try {
       const real = fs.realpathSync(cursor);
       return trailing.length > 0 ? path.join(real, ...trailing.reverse()) : real;
-    } catch (_) {
+    } catch (err) {
+      let lstat = null;
+      try {
+        lstat = fs.lstatSync(cursor);
+      } catch (_) {
+        lstat = null;
+      }
+      if (lstat && lstat.isSymbolicLink()) {
+        const linkTarget = fs.readlinkSync(cursor);
+        const rawLinkDir = path.dirname(cursor);
+        let canonicalLinkDir;
+        try {
+          canonicalLinkDir = fs.realpathSync(rawLinkDir);
+        } catch (_) {
+          canonicalLinkDir = resolveCanonicalPath(rawLinkDir, depth + 1);
+        }
+        const nextAbs = path.resolve(canonicalLinkDir, linkTarget);
+        const reattached = trailing.length > 0 ? path.join(nextAbs, ...trailing.reverse()) : nextAbs;
+        return resolveCanonicalPath(reattached, depth + 1);
+      }
+      if (err && err.code === 'ELOOP') {
+        throw new Error(`SYMLINK_LOOP_DETECTED: Filesystem reported ELOOP for "${cursor}"`);
+      }
       const parent = path.dirname(cursor);
       if (parent === cursor) return resolved;
       trailing.push(path.basename(cursor));
@@ -30,78 +65,84 @@ function resolveCanonicalPath(targetPath) {
   }
 }
 
+function tryResolveCanonicalPath(targetPath) {
+  try {
+    return { ok: true, value: resolveCanonicalPath(targetPath) };
+  } catch (error) {
+    return { ok: false, error };
+  }
+}
+
+function makeSafeWriteBlock(text) {
+  return { isError: true, content: [{ type: 'text', text }] };
+}
+
+function isProtectedGovernancePath(rawResolvedTarget, normTarget) {
+  const isGovName = (name) =>
+    name === 'gemini.md' ||
+    name === 'agents.md' ||
+    name === '.gemini-instructions.md' ||
+    name.endsWith('.anir');
+  const rawBaseLower = path.basename(rawResolvedTarget.replace(/\\/g, '/')).toLowerCase();
+  const baseTargetLower = path.basename(normTarget).toLowerCase();
+  return isGovName(baseTargetLower) || isGovName(rawBaseLower);
+}
+
+function isProtectedSystemPath(normTarget) {
+  return (
+    /(?:^|\/)\.(?:svn|git)(?:\/|$)/i.test(normTarget) ||
+    /^(?:[A-Za-z]:\/?$|\/$)/.test(normTarget) ||
+    /^(?:[A-Za-z]:\/(?:Windows|Program Files|Program Files \(x86\)|System32)|\/(?:etc|bin|sbin|usr|boot|proc|sys))(?:\/|$)/i.test(normTarget)
+  );
+}
+
 function validateSafeWriteGovernanceAndFence(args, entry, state, targetFileRaw) {
   if (state.stage !== 'STAGE_2_EXECUTION') {
     return {
-      errorResult: {
-        isError: true,
-        content: [{
-          type: 'text',
-          text: `[BLOCKED] **BLOCKED_BY_DISCUSSION_MODE**: Cannot modify "${targetFileRaw}". Session is currently locked in ${state.stage}.\n\nYou must present candidate trade-offs and receive developer approval via planning_approve_execution before modifying files.`
-        }]
-      }
+      errorResult: makeSafeWriteBlock(
+        `[BLOCKED] **BLOCKED_BY_DISCUSSION_MODE**: Cannot modify "${targetFileRaw}". Session is currently locked in ${state.stage}.\n\nYou must present candidate trade-offs and receive developer approval via planning_approve_execution before modifying files.`
+      )
     };
   }
-
   if (!targetFileRaw) {
-    return {
-      errorResult: {
-        isError: true,
-        content: [{ type: 'text', text: `[BLOCKED] **INVALID_TARGET_FILE**: target_file path is required.` }]
-      }
-    };
+    return { errorResult: makeSafeWriteBlock('[BLOCKED] **INVALID_TARGET_FILE**: target_file path is required.') };
   }
 
   const rawResolvedTarget = path.isAbsolute(targetFileRaw)
     ? path.resolve(targetFileRaw)
     : path.resolve(entry.workspaceRoot, targetFileRaw);
-  const resolvedTarget = resolveCanonicalPath(rawResolvedTarget);
-  const normTarget = resolvedTarget.replace(/\\/g, '/');
-  const rawBaseLower = path.basename(rawResolvedTarget.replace(/\\/g, '/')).toLowerCase();
-  const baseTargetLower = path.basename(normTarget).toLowerCase();
-
-  const isProtectedGovName = (name) =>
-    name === 'gemini.md' ||
-    name === 'agents.md' ||
-    name === '.gemini-instructions.md' ||
-    name.endsWith('.anir');
-
-  if (
-    !args.allow_governance_override &&
-    (isProtectedGovName(baseTargetLower) || isProtectedGovName(rawBaseLower))
-  ) {
+  const canonTarget = tryResolveCanonicalPath(rawResolvedTarget);
+  if (!canonTarget.ok) {
     return {
-      errorResult: {
-        isError: true,
-        content: [{
-          type: 'text',
-          text: `[BLOCKED] **BLOCKED_BY_GOVERNANCE_LOCK**: Direct raw file mutation of protected governance file "${resolvedTarget}" is forbidden.\n*Remediation*: Use \`governance-guard\` MCP tools (\`governance_commit_rule\`, \`governance_edit_rule\`, \`governance_revoke_rule\`, or \`governance_audit_hierarchy\`) so rules are canonically shaped via \`adaptRuleForAgent\` and \`formatCanonicalAnir\`.`
-        }]
-      }
+      errorResult: makeSafeWriteBlock(
+        `[BLOCKED] **BLOCKED_BY_SAFE_WRITE_FENCE** (Canonical Path Resolution Failed): Refusing to write "${rawResolvedTarget}": ${canonTarget.error.message}`
+      )
+    };
+  }
+  const resolvedTarget = canonTarget.value;
+  const normTarget = resolvedTarget.replace(/\\/g, '/');
+
+  if (!args.allow_governance_override && isProtectedGovernancePath(rawResolvedTarget, normTarget)) {
+    return {
+      errorResult: makeSafeWriteBlock(
+        `[BLOCKED] **BLOCKED_BY_GOVERNANCE_LOCK**: Direct raw file mutation of protected governance file "${resolvedTarget}" is forbidden.\n*Remediation*: Use \`governance-guard\` MCP tools (\`governance_commit_rule\`, \`governance_edit_rule\`, \`governance_revoke_rule\`, or \`governance_audit_hierarchy\`) so rules are canonically shaped via \`adaptRuleForAgent\` and \`formatCanonicalAnir\`.`
+      )
     };
   }
 
-  if (
-    /(?:^|\/)\.(?:svn|git)(?:\/|$)/i.test(normTarget) ||
-    /^(?:[A-Za-z]:\/?$|\/$)/.test(normTarget) ||
-    /^(?:[A-Za-z]:\/(?:Windows|Program Files|Program Files \(x86\)|System32)|\/(?:etc|bin|sbin|usr|boot|proc|sys))(?:\/|$)/i.test(normTarget)
-  ) {
+  if (isProtectedSystemPath(normTarget)) {
     return {
-      errorResult: {
-        isError: true,
-        content: [{
-          type: 'text',
-          text: `[BLOCKED] **BLOCKED_BY_SYSTEM_PATH_GUARD**: Refusing to overwrite protected VCS metadata or operating system path "${resolvedTarget}".`
-        }]
-      }
+      errorResult: makeSafeWriteBlock(
+        `[BLOCKED] **BLOCKED_BY_SYSTEM_PATH_GUARD**: Refusing to overwrite protected VCS metadata or operating system path "${resolvedTarget}".`
+      )
     };
   }
 
   return { resolvedTarget, normTarget };
 }
 
-function checkWorkspaceBoundary(entry, resolvedTarget, wsRootNorm, normTargetLower) {
-  if (fs.existsSync(entry.workspaceRoot) && !normTargetLower.startsWith(wsRootNorm + '/') && normTargetLower !== wsRootNorm) {
+function checkWorkspaceBoundary(entry, resolvedTarget, wsRootNorm, normTargetKey) {
+  if (fs.existsSync(entry.workspaceRoot) && !normTargetKey.startsWith(wsRootNorm + '/') && normTargetKey !== wsRootNorm) {
     return {
       isError: true,
       content: [{
@@ -113,7 +154,7 @@ function checkWorkspaceBoundary(entry, resolvedTarget, wsRootNorm, normTargetLow
   return null;
 }
 
-function checkBlastRadiusScope(entry, state, resolvedTarget, normTargetLower) {
+function checkBlastRadiusScope(entry, state, resolvedTarget, normTargetKey) {
   const brFiles = (state.blast_radius && Array.isArray(state.blast_radius.affected_files))
     ? state.blast_radius.affected_files
     : [];
@@ -132,48 +173,52 @@ function checkBlastRadiusScope(entry, state, resolvedTarget, normTargetLower) {
     }
   }
   if (scopeFiles.length === 0) return null;
-  const allowedSet = scopeFiles.map(f => {
+  const allowedSet = [];
+  for (const f of scopeFiles) {
     const abs = path.isAbsolute(f) ? path.resolve(f) : path.resolve(entry.workspaceRoot, f);
-    return resolveCanonicalPath(abs).replace(/\\/g, '/').toLowerCase();
-  });
+    const canonScope = tryResolveCanonicalPath(abs);
+    if (canonScope.ok) allowedSet.push(normFsKey(canonScope.value));
+  }
   const matchesScope = allowedSet.some(allowed =>
-    normTargetLower === allowed || normTargetLower.startsWith(allowed.replace(/\/+$/, '') + '/')
+    normTargetKey === allowed || normTargetKey.startsWith(allowed.replace(/\/+$/, '') + '/')
   );
   if (matchesScope) return null;
-  return {
-    isError: true,
-    content: [{
-      type: 'text',
-      text: `[BLOCKED] **BLOCKED_BY_SAFE_WRITE_FENCE** (Tier 2 Blast-Radius Scope): Target file "${resolvedTarget}" is outside the approved blueprint blast radius.\n*Remediation*: Update the blueprint via \`planning_cplan\` (\`preserve_progress: true\`) or pass \`bypass_blast_radius: true\`.`
-    }]
-  };
+  return makeSafeWriteBlock(
+    `[BLOCKED] **BLOCKED_BY_SAFE_WRITE_FENCE** (Tier 2 Blast-Radius Scope): Target file "${resolvedTarget}" is outside the approved blueprint blast radius.\n*Remediation*: Update the blueprint via \`planning_cplan\` (\`preserve_progress: true\`) or pass \`bypass_blast_radius: true\`.`
+  );
 }
 
 function checkSafeWriteContentQuality(args, entry, state, targetCtx, fileContent) {
   const { resolvedTarget, normTarget } = targetCtx;
-  const planFileNorm = (state.plan && state.plan.plan_path && !/^sqlite:\/\//i.test(String(state.plan.plan_path).trim()))
-    ? resolveCanonicalPath(path.resolve(entry.workspaceRoot, state.plan.plan_path.replace(/^file:\/\/\//i, ''))).replace(/\\/g, '/').toLowerCase()
-    : '';
-  const normTargetLower = normTarget.toLowerCase();
-  const wsRootNorm = resolveCanonicalPath(entry.workspaceRoot).replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
-  const relToWs = normTargetLower.startsWith(wsRootNorm + '/') ? normTargetLower.slice(wsRootNorm.length + 1) : '';
+  const canonWs = tryResolveCanonicalPath(entry.workspaceRoot);
+  if (!canonWs.ok) {
+    return makeSafeWriteBlock(
+      `[BLOCKED] **BLOCKED_BY_SAFE_WRITE_FENCE** (Canonical Workspace Resolution Failed): Refusing to write "${resolvedTarget}": ${canonWs.error.message}`
+    );
+  }
+  const planFileCanon = (state.plan && state.plan.plan_path && !/^sqlite:\/\//i.test(String(state.plan.plan_path).trim()))
+    ? tryResolveCanonicalPath(path.resolve(entry.workspaceRoot, state.plan.plan_path.replace(/^file:\/\/\//i, '')))
+    : { ok: false };
+  const planFileNorm = planFileCanon.ok ? normFsKey(planFileCanon.value) : '';
+  const normTargetKey = normFsKey(normTarget);
+  const wsRootNorm = normFsKey(canonWs.value).replace(/\/+$/, '');
+  const relToWs = normTargetKey.startsWith(wsRootNorm + '/') ? normTargetKey.slice(wsRootNorm.length + 1) : '';
 
   const rawHome = process.env.USERPROFILE || process.env.HOME || os.homedir() || '';
-  const canonicalHomeNorm = rawHome
-    ? resolveCanonicalPath(rawHome).replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')
-    : '';
+  const homeCanon = rawHome ? tryResolveCanonicalPath(rawHome) : { ok: false };
+  const canonicalHomeNorm = homeCanon.ok ? normFsKey(homeCanon.value).replace(/\/+$/, '') : '';
   const brainRootPrefix = canonicalHomeNorm ? `${canonicalHomeNorm}/.gemini/antigravity/brain/` : '';
   const isAnchoredBrainScratch = Boolean(
     brainRootPrefix &&
-    normTargetLower.startsWith(brainRootPrefix) &&
-    /^[^/]+\/scratch\/.+/.test(normTargetLower.slice(brainRootPrefix.length))
+    normTargetKey.startsWith(brainRootPrefix) &&
+    /^[^/]+\/scratch\/.+/.test(normTargetKey.slice(brainRootPrefix.length))
   );
-  const isPlanFile = Boolean(planFileNorm && normTargetLower === planFileNorm);
+  const isPlanFile = Boolean(planFileNorm && normTargetKey === planFileNorm);
   const isExternalAllowed = isPlanFile || isAnchoredBrainScratch;
 
   // Tier 1 Workspace Boundary: strictly enforced before any in-workspace scratch/test exemptions
   if (!isExternalAllowed && !args.bypass_blast_radius) {
-    const boundaryBlock = checkWorkspaceBoundary(entry, resolvedTarget, wsRootNorm, normTargetLower);
+    const boundaryBlock = checkWorkspaceBoundary(entry, resolvedTarget, wsRootNorm, normTargetKey);
     if (boundaryBlock) return boundaryBlock;
   }
 
@@ -186,7 +231,7 @@ function checkSafeWriteContentQuality(args, entry, state, targetCtx, fileContent
 
   // Tier 2 Blast-Radius Scope
   if (!isExemptScratchOrTest && !args.bypass_blast_radius) {
-    const scopeBlock = checkBlastRadiusScope(entry, state, resolvedTarget, normTargetLower);
+    const scopeBlock = checkBlastRadiusScope(entry, state, resolvedTarget, normTargetKey);
     if (scopeBlock) return scopeBlock;
   }
 
@@ -243,5 +288,7 @@ function handleSafeWriteFile(args, entry, state) {
 }
 
 module.exports = {
-  handleSafeWriteFile
+  handleSafeWriteFile,
+  normFsKey,
+  resolveCanonicalPath
 };

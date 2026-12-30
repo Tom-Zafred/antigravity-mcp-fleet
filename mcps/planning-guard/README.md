@@ -54,6 +54,10 @@ Operating as a **deterministic control plane wrapping a probabilistic LLM**, `pl
 | **Model misrouting, crafted transcript spoofing & mid-sprint prompt drift** | Live stdio mode confines `transcript_path` inside `RESOLVED_BRAIN_DIR` (`isTrustedTranscriptPath` for `transcript.jsonl` / `transcript_full.jsonl`), enforces Pure-Google Neon/Hydrogen routing (`BLOCKED_BY_PLANNER_IN_EXECUTION_SENTRY`), and bounds step amendments (`<= 3` per sprint) | Relies on host transcript telemetry format (`<USER_SETTINGS_CHANGE>` / `PLANNER_RESPONSE.model`) and `AGY_ALLOW_TEST_TRANSCRIPT_PATH` remaining unset in production |
 | **Untrusted `eval()` in installer and verifier** | `install.js` and `verify.js` resolve tool manifests via direct module export or live `stdio` JSON-RPC `tools/list` (4,000 ms timeout) with zero `eval()` | Assumes the installed `planning-guard` JS modules on disk are trusted prior to execution |
 
+### Security Acknowledgements
+
+Thanks to **kta1kri** ([https://github.com/kta1kri](https://github.com/kta1kri)) for responsibly reporting the `planning_safe_write_file` workspace-boundary bypass and the Linux case-sensitivity edge case.
+
 ---
 
 ## 2. State Machine Architecture
