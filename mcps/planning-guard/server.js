@@ -358,19 +358,13 @@ function startStdioServer(activeProfile = 'full') {
   global.__PLANNING_GUARD_PROFILE__ = activeProfile;
   const loader = createHotReloadLoader(activeProfile);
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: false });
-  let closing = false;
-  rl.on('close', () => {
-    if (closing) return;
-    closing = true;
+  rl.once('close', () => {
     const done = () => process.exit(0);
-    if (process.stdout.writableLength > 0 && !process.stdout.destroyed) {
-      const t = setTimeout(done, 2000);
-      if (typeof t.unref === 'function') t.unref();
-      process.stdout.once('error', done);
-      process.stdout.write('', done);
-      return;
-    }
-    done();
+    if (process.stdout.writableLength <= 0 || process.stdout.destroyed) return done();
+    const t = setTimeout(done, 2000);
+    if (typeof t.unref === 'function') t.unref();
+    process.stdout.once('error', done);
+    process.stdout.write('', done);
   });
   rl.on('line', (line) => {
     const trimmed = line.trim();

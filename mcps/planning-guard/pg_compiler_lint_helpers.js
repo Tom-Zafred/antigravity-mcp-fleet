@@ -128,7 +128,7 @@ function checkUnsafePwshCmd(cmdStr, isPureMachineAssert) {
   let smEval;
   while ((smEval = singleEvalRx.exec(cmdStr)) !== null) {
     if (smEval[1].includes('"')) {
-      return 'embedded double quotes inside single-quoted node -e/--eval with (PowerShell 5.1 strips them; write a scratch .js file under <ArtifactDir>/scratch/ instead)';
+      return 'embedded double quotes inside single-quoted node -e/--eval; PowerShell 5.1 strips them (write a scratch .js file under <ArtifactDir>/scratch/ instead)';
     }
     if (/(?:=>|[<>|&]|\\")/.test(smEval[1])) {
       return 'fragile inline node -e single-quoted script containing =>, <, >, |, &, or escaped quotes (use a script file or MCP tool)';

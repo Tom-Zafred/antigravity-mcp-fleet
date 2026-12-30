@@ -846,6 +846,17 @@ function checkAlignFleetApplyScopeFenceAllowance(tmpWs) {
   assert.ok(!blockedUnmanaged.offenders.some((o) => o.toLowerCase().includes('pg_state_constants.js')), 'Managed fleet target must remain allowed');
 }
 
+function checkXplanW2PolishRegressions() {
+  const serverSrc = fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8');
+  const serverLines = serverSrc.replace(/\r?\n$/, '').split(/\r?\n/).length;
+  assert.ok(serverLines <= 400, `server.js must stay <= 400 lines (got ${serverLines})`);
+  assert.ok(serverSrc.includes("rl.once('close'"), "server.js must use compact rl.once('close') stdout-drain handler");
+  const { checkUnsafePwshCmd } = require(path.join(__dirname, 'pg_compiler_lint_helpers.js'));
+  const diag = checkUnsafePwshCmd('node -e \'console.log("hi")\'');
+  assert.ok(typeof diag === 'string' && diag.includes('node -e/--eval; PowerShell 5.1 strips them'), `Expected clean grammar diagnostic, got: ${diag}`);
+  assert.ok(!diag.includes('with ('), `Diagnostic must not contain broken "with (" grammar, got: ${diag}`);
+}
+
 function runWave2QualityGatesChecks() {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pg_w2_gates_'));
   const tmpWs = path.join(tmpRoot, 'ws');
@@ -868,6 +879,7 @@ function runWave2QualityGatesChecks() {
     checkWave4XplanRemediationFixes(tmpWs);
     checkWave5PolishRegressions(tmpWs);
     checkAlignFleetApplyScopeFenceAllowance(tmpWs);
+    checkXplanW2PolishRegressions();
     return { ok: true };
   } finally {
     try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch (rmErr) { void rmErr; }
