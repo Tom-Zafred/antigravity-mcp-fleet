@@ -5,7 +5,7 @@
  *   curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e/raw/uninstall.js | node
  * Or locally:
  *   node uninstall.js [-y]
- * 
+ *
  * Protocol: Pure Node.js (Zero external npm dependencies)
  * Standard: Lege Artis Hardened Teardown Engine (British English en-GB)
  * Author: @Tom-Zafred
@@ -33,80 +33,83 @@ function askConfirmation(question, defaultYes = false) {
   return new Promise((resolve) => {
     let input = process.stdin;
     let cleanup = () => {};
-
     if (!process.stdin.isTTY) {
-      if (process.env.AGY_FORCE_CONIN !== '1') {
-        return resolve(false);
-      }
+      if (process.env.AGY_FORCE_CONIN !== '1') return resolve(false);
       try {
         const ttyPath = process.platform === 'win32' ? '\\\\.\\CONIN$' : '/dev/tty';
         const fd = fs.openSync(ttyPath, 'r');
         input = new fs.ReadStream(null, { fd });
-        cleanup = () => { try { fs.closeSync(fd); } catch (_) {} };
-      } catch (_) {
+        cleanup = () => { try { fs.closeSync(fd); } catch (closeErr) { void closeErr; } };
+      } catch (ttyErr) {
+        void ttyErr;
         return resolve(false);
       }
     }
-
-    const rl = readline.createInterface({
-      input,
-      output: process.stdout
-    });
+    const rl = readline.createInterface({ input, output: process.stdout });
     rl.question(question, (answer) => {
       rl.close();
       cleanup();
       const trimmed = (answer || '').trim().toLowerCase();
-      if (!trimmed) {
-        resolve(defaultYes);
-      } else {
-        resolve(trimmed === 'y' || trimmed === 'yes');
-      }
+      resolve(!trimmed ? defaultYes : (trimmed === 'y' || trimmed === 'yes'));
     });
   });
+}
+
+function listWindowsNodeProcesses() {
+  let output = '';
+  try {
+    output = execSync('wmic process where "name=\'node.exe\'" get ProcessId,CommandLine /format:csv', {
+      encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore']
+    });
+  } catch (wmicErr) {
+    void wmicErr;
+    output = execSync('powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \\"Name=\'node.exe\'\\" | ForEach-Object { \\"NODE,$($_.CommandLine),$($_.ProcessId)\\" }"', {
+      encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore']
+    });
+  }
+  const procs = [];
+  for (const line of output.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)) {
+    const match = line.match(/^[^,]*,(.*),(\d+)$/);
+    if (match) procs.push({ cmdLine: match[1].toLowerCase(), pid: parseInt(match[2], 10) });
+  }
+  return procs;
+}
+
+function countZombieDaemonProcesses(homeDir, serverName, dirsToCheck) {
+  if (process.platform !== 'win32') return 0;
+  let zombieProcessCount = 0;
+  try {
+    const matchedDir = Array.isArray(dirsToCheck) && dirsToCheck.find((d) => d && d.path && path.basename(d.path) === serverName);
+    const targetServerDir = (matchedDir && matchedDir.path) || path.join(homeDir, '.gemini', 'mcp-servers', serverName);
+    for (const proc of listWindowsNodeProcesses()) {
+      const cmdLine = proc.cmdLine;
+      if (proc.pid !== process.pid && isTargetDaemonCmd(cmdLine, targetServerDir)) {
+        zombieProcessCount++;
+      }
+    }
+  } catch (scanErr) { void scanErr; }
+  return zombieProcessCount;
 }
 
 function terminateTargetProcesses(serverName, serverDir) {
   const killedPids = [];
   console.log(`[1/4] Inspecting active system processes for running ${FRIENDLY_NAME} daemons...`);
-
   if (process.platform === 'win32') {
     try {
-      let output = '';
-      try {
-        output = execSync('wmic process where "name=\'node.exe\'" get ProcessId,CommandLine /format:csv', {
-          encoding: 'utf8',
-          stdio: ['pipe', 'pipe', 'ignore']
-        });
-      } catch (_) {
-        output = execSync('powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \\"Name=\'node.exe\'\\" | ForEach-Object { \\"NODE,$($_.CommandLine),$($_.ProcessId)\\" }"', {
-          encoding: 'utf8',
-          stdio: ['pipe', 'pipe', 'ignore']
-        });
-      }
-
-      const lines = output.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-      for (const line of lines) {
-        const match = line.match(/^[^,]*,(.*),(\d+)$/);
-        if (match) {
-          const cmdLine = match[1].toLowerCase();
-          const pid = parseInt(match[2], 10);
-
-          if (pid === process.pid) continue;
-
-          if (isTargetDaemonCmd(cmdLine, serverDir)) {
-            console.log(`  \u2022 Found active daemon process: PID ${pid}`);
-            try { process.kill(pid, 'SIGTERM'); } catch (_) {}
-            try {
-              execSync(`taskkill /F /PID ${pid}`, { stdio: 'ignore' });
-              killedPids.push(pid);
-              console.log(`  \u2713 Successfully terminated PID ${pid}`);
-            } catch (_) {
-              killedPids.push(pid);
-            }
-          }
+      for (const proc of listWindowsNodeProcesses()) {
+        if (proc.pid === process.pid || !isTargetDaemonCmd(proc.cmdLine, serverDir)) continue;
+        console.log(`  - Found active daemon process: PID ${proc.pid}`);
+        try { process.kill(proc.pid, 'SIGTERM'); } catch (termErr) { void termErr; }
+        try {
+          execSync(`taskkill /F /PID ${proc.pid}`, { stdio: 'ignore' });
+          killedPids.push(proc.pid);
+          console.log(`  [OK] Successfully terminated PID ${proc.pid}`);
+        } catch (killErr) {
+          void killErr;
+          killedPids.push(proc.pid);
         }
       }
-    } catch (_) {}
+    } catch (winErr) { void winErr; }
   } else {
     try {
       const psOut = execFileSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] });
@@ -114,43 +117,36 @@ function terminateTargetProcesses(serverName, serverDir) {
         const m = line.trim().match(/^(\d+)\s+(.+)$/);
         if (!m) continue;
         const pid = parseInt(m[1], 10);
-        const cmdLine = m[2];
-        if (!pid || pid === process.pid || !isTargetDaemonCmd(cmdLine, serverDir)) continue;
-        console.log(`  \u2022 Found active daemon process: PID ${pid}`);
+        if (!pid || pid === process.pid || !isTargetDaemonCmd(m[2], serverDir)) continue;
+        console.log(`  - Found active daemon process: PID ${pid}`);
         try {
           process.kill(pid, 'SIGTERM');
           killedPids.push(pid);
-          console.log(`  \u2713 Dispatched termination to PID ${pid}`);
-        } catch (_) {}
+          console.log(`  [OK] Dispatched termination to PID ${pid}`);
+        } catch (termErr) { void termErr; }
       }
-    } catch (_) {}
+    } catch (psErr) { void psErr; }
   }
-
-  if (killedPids.length === 0) {
-    console.log('  \u2713 Zero lingering daemon processes detected in memory.');
-  } else {
-    console.log(`  \u2713 Terminated ${killedPids.length} active daemon process(es).`);
-  }
+  if (killedPids.length === 0) console.log('  [OK] Zero lingering daemon processes detected in memory.');
+  else console.log(`  [OK] Terminated ${killedPids.length} active daemon process(es).`);
   return killedPids;
 }
 
 function unregisterMcpServer(serverName, configPaths) {
   console.log(`[2/4] Unregistering '${serverName}' from MCP configurations...`);
   for (const cfgPath of configPaths) {
-    if (fs.existsSync(cfgPath)) {
-      try {
-        const content = fs.readFileSync(cfgPath, 'utf8');
-        const mcpConfig = JSON.parse(content);
-        if (mcpConfig.mcpServers && mcpConfig.mcpServers[serverName]) {
-          delete mcpConfig.mcpServers[serverName];
-          fs.writeFileSync(cfgPath, JSON.stringify(mcpConfig, null, 2), 'utf8');
-          console.log(`  \u2713 Removed '${serverName}' registration from ${cfgPath}`);
-        } else {
-          console.log(`  - No registration found in ${cfgPath}`);
-        }
-      } catch (err) {
-        console.warn(`  \u26A0\uFE0F Could not parse ${cfgPath}: ${err.message}`);
+    if (!fs.existsSync(cfgPath)) continue;
+    try {
+      const mcpConfig = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      if (mcpConfig.mcpServers && mcpConfig.mcpServers[serverName]) {
+        delete mcpConfig.mcpServers[serverName];
+        fs.writeFileSync(cfgPath, JSON.stringify(mcpConfig, null, 2), 'utf8');
+        console.log(`  [OK] Removed '${serverName}' registration from ${cfgPath}`);
+      } else {
+        console.log(`  - No registration found in ${cfgPath}`);
       }
+    } catch (err) {
+      console.warn(`  [WARN] Could not parse ${cfgPath}: ${err.message}`);
     }
   }
 }
@@ -161,9 +157,9 @@ function purgeDirectories(dirsToPurge) {
     if (fs.existsSync(d.path)) {
       try {
         fs.rmSync(d.path, { recursive: true, force: true });
-        console.log(`  \u2713 Removed ${d.name} (${d.path})`);
+        console.log(`  [OK] Removed ${d.name} (${d.path})`);
       } catch (err) {
-        console.warn(`  \u26A0\uFE0F Could not delete ${d.path}: ${err.message}`);
+        console.warn(`  [WARN] Could not delete ${d.path}: ${err.message}`);
       }
     } else {
       console.log(`  - No ${d.name} directory found.`);
@@ -173,23 +169,43 @@ function purgeDirectories(dirsToPurge) {
 
 function cleanGlobalRules(homeDir) {
   const geminiMdPath = path.join(homeDir, '.gemini', 'GEMINI.md');
-  if (fs.existsSync(geminiMdPath)) {
-    const wasReadOnly = (fs.statSync(geminiMdPath).mode & 0o222) === 0;
+  if (!fs.existsSync(geminiMdPath)) return;
+  const wasReadOnly = (fs.statSync(geminiMdPath).mode & 0o222) === 0;
+  try {
+    if (wasReadOnly) try { fs.chmodSync(geminiMdPath, 0o666); } catch (chmodErr) { void chmodErr; }
+    let content = fs.readFileSync(geminiMdPath, 'utf8');
+    const startTag = '<!-- BEGIN_PLANNING_GUARD_INVARIANTS -->';
+    const endTag = '<!-- END_PLANNING_GUARD_INVARIANTS -->';
+    if (content.includes(startTag) && content.includes(endTag)) {
+      const regex = new RegExp(`\\n*${startTag}[\\s\\S]*?${endTag}\\n*`, 'g');
+      content = content.replace(regex, '\n\n').trim() + '\n';
+      fs.writeFileSync(geminiMdPath, content, 'utf8');
+      console.log('  [OK] Cleaned planning-guard invariants from ~/.gemini/GEMINI.md');
+    }
+  } catch (err) {
+    console.warn(`  [WARN] Could not clean ${geminiMdPath}: ${err.message}`);
+  } finally {
+    if (wasReadOnly) try { fs.chmodSync(geminiMdPath, 0o444); } catch (chmodErr) { void chmodErr; }
+  }
+}
+
+function cleanStage1HostHook(homeDir) {
+  const configDir = path.join(homeDir, '.gemini', 'config');
+  const hookPath = path.join(configDir, 'hooks', 'planning_guard_stage1_hook.js');
+  const hooksJsonPath = path.join(configDir, 'hooks.json');
+  if (fs.existsSync(hookPath)) {
+    try { fs.unlinkSync(hookPath); console.log(`  [OK] Removed Stage-1 host hook (${hookPath})`); } catch (err) { console.warn(`  [WARN] Could not remove ${hookPath}: ${err.message}`); }
+  }
+  if (fs.existsSync(hooksJsonPath)) {
     try {
-      if (wasReadOnly) try { fs.chmodSync(geminiMdPath, 0o666); } catch (_) {}
-      let content = fs.readFileSync(geminiMdPath, 'utf8');
-      const startTag = '<!-- BEGIN_PLANNING_GUARD_INVARIANTS -->';
-      const endTag = '<!-- END_PLANNING_GUARD_INVARIANTS -->';
-      if (content.includes(startTag) && content.includes(endTag)) {
-        const regex = new RegExp(`\\n*${startTag}[\\s\\S]*?${endTag}\\n*`, 'g');
-        content = content.replace(regex, '\n\n').trim() + '\n';
-        fs.writeFileSync(geminiMdPath, content, 'utf8');
-        console.log('  \u2713 Cleaned planning-guard invariants from ~/.gemini/GEMINI.md');
+      const parsed = JSON.parse(fs.readFileSync(hooksJsonPath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && Object.prototype.hasOwnProperty.call(parsed, 'planning-guard-stage1-lock')) {
+        delete parsed['planning-guard-stage1-lock'];
+        fs.writeFileSync(hooksJsonPath, JSON.stringify(parsed, null, 2) + '\n', 'utf8');
+        console.log(`  [OK] Deregistered planning-guard-stage1-lock from ${hooksJsonPath}`);
       }
     } catch (err) {
-      console.warn(`  \u26A0\uFE0F Could not clean ${geminiMdPath}: ${err.message}`);
-    } finally {
-      if (wasReadOnly) try { fs.chmodSync(geminiMdPath, 0o444); } catch (_) {}
+      console.warn(`  [WARN] Could not update ${hooksJsonPath}: ${err.message}`);
     }
   }
 }
@@ -199,75 +215,52 @@ function verifyTeardownLegeArtis(homeDir, serverName, dirsToCheck, configPaths) 
   const auditReport = [];
   let isClean = true;
 
-  // 1. Audit In-Memory Processes
-  let zombieProcessCount = 0;
-  if (process.platform === 'win32') {
-    try {
-      let output = '';
-      try {
-        output = execSync('wmic process where "name=\'node.exe\'" get ProcessId,CommandLine /format:csv', {
-          encoding: 'utf8',
-          stdio: ['pipe', 'pipe', 'ignore']
-        });
-      } catch (_) {
-        output = execSync('powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \\"Name=\'node.exe\'\\" | ForEach-Object { \\"NODE,$($_.CommandLine),$($_.ProcessId)\\" }"', {
-          encoding: 'utf8',
-          stdio: ['pipe', 'pipe', 'ignore']
-        });
-      }
-      const targetServerDir = (Array.isArray(dirsToCheck) && dirsToCheck.find(d => d && d.path && path.basename(d.path) === serverName)?.path) ||
-        path.join(homeDir, '.gemini', 'mcp-servers', serverName);
-      const lines = output.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-      for (const line of lines) {
-        const match = line.match(/^[^,]*,(.*),(\d+)$/);
-        if (match) {
-          const cmdLine = match[1].toLowerCase();
-          const pid = parseInt(match[2], 10);
-          if (pid !== process.pid && isTargetDaemonCmd(cmdLine, targetServerDir)) {
-            zombieProcessCount++;
-          }
-        }
-      }
-    } catch (_) {}
-  }
+  const zombieProcessCount = countZombieDaemonProcesses(homeDir, serverName, dirsToCheck);
   auditReport.push({
-    category: 'Process Lifecycle',
-    target: 'Active In-Memory Daemons',
-    status: zombieProcessCount === 0 ? '\u2705 0 Active Processes' : `\u274C ${zombieProcessCount} Zombie Processes`,
+    category: 'Process Lifecycle', target: 'Active In-Memory Daemons',
+    status: zombieProcessCount === 0 ? '[PASS] 0 Active Processes' : `[FAIL] ${zombieProcessCount} Zombie Processes`,
     passed: zombieProcessCount === 0
   });
   if (zombieProcessCount > 0) isClean = false;
 
-  // 2. Audit MCP Configurations
   for (const cfg of configPaths) {
-    if (fs.existsSync(cfg)) {
-      try {
-        const parsed = JSON.parse(fs.readFileSync(cfg, 'utf8'));
-        const hasKey = Boolean(parsed.mcpServers && parsed.mcpServers[serverName]);
-        auditReport.push({
-          category: 'MCP Configuration',
-          target: path.basename(path.dirname(cfg)) + '/' + path.basename(cfg),
-          status: hasKey ? '\u274C Registered' : '\u2705 Deregistered',
-          passed: !hasKey
-        });
-        if (hasKey) isClean = false;
-      } catch (_) {}
-    }
+    if (!fs.existsSync(cfg)) continue;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(cfg, 'utf8'));
+      const hasKey = Boolean(parsed.mcpServers && parsed.mcpServers[serverName]);
+      auditReport.push({
+        category: 'MCP Configuration', target: path.basename(path.dirname(cfg)) + '/' + path.basename(cfg),
+        status: hasKey ? '[FAIL] Registered' : '[PASS] Deregistered', passed: !hasKey
+      });
+      if (hasKey) isClean = false;
+    } catch (cfgErr) { void cfgErr; }
   }
 
-  // 3. Audit Filesystem Directories
   for (const d of dirsToCheck) {
     const exists = fs.existsSync(d.path);
     auditReport.push({
-      category: 'Filesystem Tree',
-      target: d.name,
-      status: exists ? '\u274C Still Present' : '\u2705 Cleanly Purged',
-      passed: !exists
+      category: 'Filesystem Tree', target: d.name,
+      status: exists ? '[FAIL] Still Present' : '[PASS] Cleanly Purged', passed: !exists
     });
     if (exists) isClean = false;
   }
 
-  // Output Scorecard
+  const hookFileCheck = path.join(homeDir, '.gemini', 'config', 'hooks', 'planning_guard_stage1_hook.js');
+  const hooksJsonCheck = path.join(homeDir, '.gemini', 'config', 'hooks.json');
+  let hookRegistered = false;
+  if (fs.existsSync(hooksJsonCheck)) {
+    try {
+      const parsedHooks = JSON.parse(fs.readFileSync(hooksJsonCheck, 'utf8'));
+      hookRegistered = Boolean(parsedHooks && parsedHooks['planning-guard-stage1-lock']);
+    } catch (hookReadErr) { void hookReadErr; }
+  }
+  const hookClean = !fs.existsSync(hookFileCheck) && !hookRegistered;
+  auditReport.push({
+    category: 'Hook Teardown', target: 'planning-guard-stage1-lock',
+    status: hookClean ? '[PASS] Removed & Deregistered' : '[FAIL] Residual Hook', passed: hookClean
+  });
+  if (!hookClean) isClean = false;
+
   console.log('\n--- POST-FLIGHT AUDIT SCORECARD ---');
   console.log('| Category | Subsystem / Target | Status | Result |');
   console.log('| :--- | :--- | :--- | :---: |');
@@ -275,85 +268,70 @@ function verifyTeardownLegeArtis(homeDir, serverName, dirsToCheck, configPaths) 
     console.log(`| ${item.category} | ${item.target} | ${item.status} | ${item.passed ? 'PASS' : 'FAIL'} |`);
   }
   console.log('-----------------------------------\n');
-
   return isClean;
+}
+
+function confirmUninstallPrompt() {
+  return askConfirmation(
+    'This operation will:\n' +
+    `  1. Terminate all active in-memory background daemons for ${FRIENDLY_NAME}.\n` +
+    `  2. Deregister ${SERVER_NAME} from mcp_config.json.\n` +
+    '  3. Purge tool schemas and server binaries.\n' +
+    '  4. Execute an autonomous post-flight verification audit.\n\n' +
+    `Are you sure you want to completely uninstall ${FRIENDLY_NAME}? [y/N]: `,
+    false
+  );
 }
 
 async function main() {
   console.log('================================================================');
   console.log(`       ANTIGRAVITY ${SERVER_NAME.toUpperCase()} HARDENED UNINSTALLER`);
   console.log('================================================================\n');
-
   const args = process.argv.slice(2);
-  const isForceYes = args.includes('-y') || args.includes('--yes');
-
-  if (!isForceYes) {
-    const confirmed = await askConfirmation(
-      `This operation will:\n` +
-      `  1. Terminate all active in-memory background daemons for ${FRIENDLY_NAME}.\n` +
-      `  2. Deregister ${SERVER_NAME} from mcp_config.json.\n` +
-      `  3. Purge tool schemas and server binaries.\n` +
-      `  4. Execute an autonomous post-flight verification audit.\n\n` +
-      `Are you sure you want to completely uninstall ${FRIENDLY_NAME}? [y/N]: `,
-      false
-    );
+  if (!(args.includes('-y') || args.includes('--yes'))) {
+    const confirmed = await confirmUninstallPrompt();
     if (!confirmed) {
-      console.log('\n\u274C Uninstallation cancelled by operator. Zero files modified.\n');
+      console.log('\n[CANCELLED] Uninstallation cancelled by operator. Zero files modified.\n');
       return;
     }
   }
-
   const home = process.env.USERPROFILE || process.env.HOME || '';
   if (!home) {
-    console.error('\u274C Error: Unable to resolve user home directory.');
+    console.error('[ERROR] Unable to resolve user home directory.');
     process.exit(1);
   }
-
   const mcpServerDir = path.join(home, '.gemini', 'mcp-servers', SERVER_NAME);
   const toolSchemaDir = path.join(home, '.gemini', 'antigravity', 'mcp', SERVER_NAME);
   const mcpConfigPaths = [
     path.join(home, '.gemini', 'antigravity', 'mcp_config.json'),
     path.join(home, '.gemini', 'config', 'mcp_config.json')
   ];
-
   const dirsToPurge = [
     { name: 'Tool schemas', path: toolSchemaDir },
     { name: 'Server binary', path: mcpServerDir },
     { name: 'Workspace State & Status Store', path: path.join(home, '.gemini', 'antigravity', 'planning-guard') }
   ];
-
-  // 1. Process Lifecycle Interception
   terminateTargetProcesses(SERVER_NAME, mcpServerDir);
-
-  // 2. MCP Config Deregistration
   unregisterMcpServer(SERVER_NAME, mcpConfigPaths);
-
-  // 3. Filesystem Purge
   purgeDirectories(dirsToPurge);
-
-  // 4. Invariant Rule Cleanup
+  cleanStage1HostHook(home);
   cleanGlobalRules(home);
-
-  // 5. Autonomous Post-Flight Verification Gate
   const isAuditClean = verifyTeardownLegeArtis(home, SERVER_NAME, dirsToPurge, mcpConfigPaths);
-
+  console.log('================================================================');
   if (isAuditClean) {
-    console.log('================================================================');
-    console.log(`  \u{1F389} LEGE ARTIS VERIFICATION PASSED: ${SERVER_NAME.toUpperCase()} UNINSTALLED!`);
+    console.log(`  [PASS] LEGE ARTIS VERIFICATION PASSED: ${SERVER_NAME.toUpperCase()} UNINSTALLED!`);
     console.log('================================================================\n');
     process.exit(0);
-  } else {
-    console.error('================================================================');
-    console.error('  \u26A0\uFE0F POST-FLIGHT AUDIT FAILED: RESIDUAL ARTEFACTS DETECTED!   ');
-    console.error('================================================================\n');
-    process.exit(1);
   }
+  console.error('  [FAIL] POST-FLIGHT AUDIT FAILED: RESIDUAL ARTEFACTS DETECTED!');
+  console.error('================================================================\n');
+  process.exit(1);
 }
 
 const isDirectExecution = require.main === module || !require.main || module.id === '[stdin]';
 if (isDirectExecution) {
   main().catch((err) => {
-    console.error('\n\u274C Teardown Fatal Error:', err.message);
+    console.error('\n[FATAL] Teardown Fatal Error:', err.message);
     process.exit(1);
   });
 }

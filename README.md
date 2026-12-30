@@ -5,22 +5,22 @@
 **Canonical Repository**: [https://github.com/Tom-Zafred/antigravity-mcp-fleet](https://github.com/Tom-Zafred/antigravity-mcp-fleet)
 **Author**: Tom Zafred (`@Tom-Zafred`)
 **Sponsor**: Biomed Systems Limited (UK) | [https://biobanking.co.uk/contact](https://biobanking.co.uk/contact)
-**Runtime**: Node.js >= 20 (CI verified on Node.js 24 across Linux, macOS, and Windows) | Zero External Runtime Dependencies
-**Licence**: Apache License 2.0 (see [LICENSE](LICENSE) and [NOTICE](NOTICE))
+**Runtime**: Node.js >= 22.5 (Node.js 24 LTS recommended; CI verified on Node.js 24 across Linux, macOS, and Windows) | Zero External Runtime Dependencies
+**Licence**: MIT License (see [LICENSE](LICENSE) and [NOTICE](NOTICE))
 
 A zero-dependency Model Context Protocol (MCP) engineering governance suite for Google Antigravity and compatible MCP clients. Every server runs over local stdio with zero third-party npm runtime dependencies, deterministic SHA-256 package checksum verification, and automated 3-OS continuous integration.
 
 ---
 
-## Fleet Architecture Matrix (69 Registered Tools)
+## Fleet Architecture Matrix (58 Active Registered Tools)
 
 | Guard Server | Version | Tools | Core / Mode Notes | Primary Specification |
 | --- | --- | --- | --- | --- |
 | `workbench-guard` | `v1.12.0` | `27` | `--profile=core` exposes `15` essential tools for lean context budgets; read-only SQLite `plans.db` WAL manifest & receipt hydration, multi-wave `all_waves` & full-file Markdown em-dash/BOM XPLAN audit | [RFC-001](rfcs/Antigravity_RFC_Autonomous_Developer_Workbench.md) / [README](mcps/workbench-guard/README.md) |
-| `session-guard` | `v2.10.1` | `7` | Read-Only SQLite `plans.db` WAL State & Defect Reader, SEP-1865 MCP App cockpit (Plans & Archives tab), context telemetry, rolling-median ETR, Turn-0 halt, unified `NEXT_DROPDOWN`, Wave Queue / Unclosed-Step `/migrate` & `/resume` handoff | [RFC-002](rfcs/Antigravity_RFC_Session_Lifecycle_and_Context_Watchdog.md) / [README](mcps/session-guard/README.md) |
-| `planning-guard` | `v5.4.0` | `13` | Flat 8-file SQLite `plans.db` v5 (SQLite-only default, 5 guarded kernel triggers & tamper sentry, `file_hash_cache`, `plan_archives`, `module_invariants`, `ui_baselines`) & ANIR-ISA v5.0 Plan VM (`pg_db.js` STRICT tables, wave-scoped snapshots, WAL pool, `step_deps` Step DAG, `workspace_state` SSOT, `defect_history_fts` FTS5 defect memory, read-only `plan_view.md`), `112` exports, `planning_archive` + `planning_get_step`, Turn-0 halt, `checksums.json` auto-companion, post-job `VACUUM`, Zero-Nit P0/P1/P2 gate, SQLite HMAC v2 receipts, defect ledger | [RFC-003](rfcs/Antigravity_RFC_Two_Stage_Planning_and_Alignment.md) / [README](mcps/planning-guard/README.md) |
+| `session-guard` | `v2.10.1` | *Superseded* | Retained in-place as legacy package; all context watchdog, SEP-1865 cockpit, and `/migrate` handoff capabilities are consolidated into `planning-guard` `v7.0.0` | [RFC-002](rfcs/Antigravity_RFC_Session_Lifecycle_and_Context_Watchdog.md) / [README](mcps/session-guard/README.md) |
+| `planning-guard` | `v7.0.1` | `9` | Flat 185-File Acyclic DAG, SQLite `plans.db` v8 (SQLite-only default, guarded DAG & append-only kernel triggers, `audit_chain` tamper sentry, `file_hash_cache`, `plan_archives`, V1 boundary auto-handoffs) & ANIR-ISA v5.0 Plan VM (`STRICT` tables, wave-scoped snapshots, WAL pool, `step_deps` Step DAG, `workspace_state` SSOT, `defect_history_fts` FTS5 defect memory, opt-in `plan_view.md`), `9` CQRS tools (+14 compat aliases = `23` `TOOL_HANDLERS`), `--profile=session` (`3` tools, 1 eager `<=650B`), `5` frozen `PUBLIC_API_EXPORTS`, Stage-1 `PreToolUse` hook, `planning_archive`, `planning_get_step`, `planning_session`, `planning_cockpit`, Turn-0 halt, `checksums.json` auto-companion, post-job `VACUUM`, Zero-Nit P0/P1/P2 gate, SQLite HMAC v2 receipts, defect ledger | [RFC-003](rfcs/Antigravity_RFC_Two_Stage_Planning_and_Alignment.md) / [README](mcps/planning-guard/README.md) |
 | `governance-guard` | `v1.8.0` | `22` | Multi-repository rule families, hardlink or `AGY_GOVERNANCE_SYNC_MODE=copy-hash` projection, atomic rollback | [RFC-004](rfcs/Antigravity_RFC_Enterprise_Rule_Governance_Engine.md) / [README](mcps/governance-guard/README.md) |
-| **Universal Fleet Suite (`/agyfleet`)** | `v2.5.0` | `69` total | Single-engine installer, manifest parity verifier, and clean uninstaller | [Fleet Spec](rfcs/Antigravity_Universal_Fleet_Suite.md) / [Bundle README](bundle/README.md) |
+| **Universal Fleet Suite (`/agyfleet`)** | `v3.0.0` | `58` active | Single-engine 3-guard active fleet installer (`27 + 9 + 22`), manifest parity verifier, legacy RFC-002 teardown, and clean uninstaller | [Fleet Spec](rfcs/Antigravity_Universal_Fleet_Suite.md) / [Bundle README](bundle/README.md) |
 
 ### Adversarial Verification Reference Fixture
 
@@ -86,7 +86,7 @@ All security and governance claims in this repository are bounded strictly to lo
 | **Execution Gate (`planning-guard`)** | Deterministic state machine separating Stage 1 planning (`AWAITING_APPROVAL`) from Stage 2 mutation, backed by per-step tree-hash checks and HMAC-SHA256 receipts. | Process-level workflow guardrail for compliant MCP hosts; a user or host with direct local shell access can always edit files outside MCP tools. |
 | **Rule Sync (`governance-guard`)** | Atomic, versioned rule projections across registered repositories using hardlinks or `copy-hash` mode with one-command rollback. | Governs local workspace rule files; does not replace remote VCS branch protection or server-side CI policy checks. |
 | **Ephemeral Fixture Secrets** | `tests/adversarial_verification_fixture.mjs` derives `EPHEMERAL_RUNTIME_SECRET` from `AGY_FIXTURE_RECEIPT_KEY` or `crypto.randomBytes(32)` per run. | Demonstration and test harness only; production deployments must supply host-isolated key material via OS keychain or environment isolation. |
-| **Zero-Dependency Runtime** | All 4 MCP servers and installers run exclusively on built-in Node.js modules with zero `eval()` calls and zero `kill -9` process termination commands. | Relies on the integrity of the host Node.js binary and local operating system account permissions. |
+| **Zero-Dependency Runtime** | All 3 active MCP servers (plus legacy RFC-002) and installers run exclusively on built-in Node.js modules with zero `eval()` calls and zero `kill -9` process termination commands. | Relies on the integrity of the host Node.js binary and local operating system account permissions. |
 
 ---
 
@@ -98,9 +98,9 @@ All 6 canonical Gist mirrors remain synchronised alongside this repository:
 | --- | --- | --- | --- |
 | 1 | `RFC-001` (`workbench-guard` v1.12.0) | `770b1de81b74670f778be1375a3322a7` | [gist.github.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7](https://gist.github.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7) |
 | 2 | `RFC-002` (`session-guard` v2.10.1) | `fd61ce85b081e43de5c3d36fb976e5c6` | [gist.github.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6](https://gist.github.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6) |
-| 3 | `RFC-003` (`planning-guard` v5.4.0) | `8b9baeb32cb2451c2c4d115a4e49ae8e` | [gist.github.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e](https://gist.github.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e) |
+| 3 | `RFC-003` (`planning-guard` v7.0.1) | `8b9baeb32cb2451c2c4d115a4e49ae8e` | [gist.github.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e](https://gist.github.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e) |
 | 4 | `RFC-004` (`governance-guard` v1.8.0) | `7be8e3efcf9b76d27945eaa3dc44ae49` | [gist.github.com/Tom-Zafred/7be8e3efcf9b76d27945eaa3dc44ae49](https://gist.github.com/Tom-Zafred/7be8e3efcf9b76d27945eaa3dc44ae49) |
-| 5 | Universal Fleet Suite (`/agyfleet` v2.5.0) | `e8529ed33c82a4831912de120042cf9d` | [gist.github.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d](https://gist.github.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d) |
+| 5 | Universal Fleet Suite (`/agyfleet` v3.0.0) | `e8529ed33c82a4831912de120042cf9d` | [gist.github.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d](https://gist.github.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d) |
 | 6 | Adversarial Verification Fixture (`v1.1.0`) | `6fd92cfee53d48fcfe10b8cf31689020` | [gist.github.com/Tom-Zafred/6fd92cfee53d48fcfe10b8cf31689020](https://gist.github.com/Tom-Zafred/6fd92cfee53d48fcfe10b8cf31689020) |
 
 ---

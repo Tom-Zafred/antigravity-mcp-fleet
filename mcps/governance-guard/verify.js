@@ -284,8 +284,8 @@ try {
     assert.strictEqual(fs.existsSync(path.join(SANDBOX_ROOT, upRes.rulesFile)), true, 'rules.anir must be generated');
   });
 
-  // Test 13: Pure-Google Neon/Hydrogen Model Sentry, Carbon/Claude RET & Subagent Enum Non-Interference
-  runTest('Neon/Hydrogen Model Sentry, Carbon/Claude RET & Subagent Flash Enum Isolation', () => {
+  // Test 13: RFC-003 v7.0.0 Neon/Carbon(H/M)/Helium Model Sentry, Carbon Low/Claude RET & Subagent Enum Non-Interference
+  runTest('Neon/Carbon(H/M)/Helium Model Sentry, Retired RET & Subagent Flash Enum Isolation', () => {
     const trDir = path.join(SANDBOX_ROOT, 'transcripts');
     fs.mkdirSync(trDir, { recursive: true });
 
@@ -302,23 +302,60 @@ try {
     assert.strictEqual(n4xTel.tierCode, 'N4X', 'Neon XHigh must classify as N4X');
     assert.strictEqual(engine.verifyActionCompliance('svn status', [], { transcriptPath: n4xPath }).compliant, true, 'Neon XHigh must pass model sentry');
 
+    const he4xPath = path.join(trDir, 'he4x.jsonl');
+    fs.writeFileSync(he4xPath, '{"source":"USER_EXPLICIT","content":"changed setting `Model Selection` from None to Gemini Helium (Extra)."}\n', 'utf8');
+    const he4xTel = engine.detectModelTelemetryFromTranscript(he4xPath);
+    assert.strictEqual(he4xTel.tierCode, 'HE4X', 'Helium Extra must classify as HE4X');
+    assert.strictEqual(he4xTel.isHelium, true, 'Helium Extra must set isHelium: true');
+    const he4xAudit = engine.verifyActionCompliance('svn status', [], { transcriptPath: he4xPath });
+    assert.strictEqual(he4xAudit.compliant, true, 'Helium Extra must pass model sentry');
+
+    const he4hPath = path.join(trDir, 'he4h.jsonl');
+    fs.writeFileSync(he4hPath, '{"source":"USER_EXPLICIT","content":"changed setting `Model Selection` from None to Gemini Helium (High)."}\n', 'utf8');
+    const he4hTel = engine.detectModelTelemetryFromTranscript(he4hPath);
+    assert.strictEqual(he4hTel.tierCode, 'HE4H', 'Helium High must classify as HE4H');
+    assert.strictEqual(engine.verifyActionCompliance('svn status', [], { transcriptPath: he4hPath }).compliant, true, 'Helium High must pass model sentry');
+
     const h4xPath = path.join(trDir, 'h4x.jsonl');
     fs.writeFileSync(h4xPath, '{"source":"USER_EXPLICIT","content":"changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh)."}\n', 'utf8');
+    const h4xTel = engine.detectModelTelemetryFromTranscript(h4xPath);
+    assert.strictEqual(h4xTel.tierCode, 'RET', 'Retired Hydrogen XHigh must classify as RET');
     const h4xAudit = engine.verifyActionCompliance('svn status', [], { transcriptPath: h4xPath });
-    assert.strictEqual(h4xAudit.compliant, true, 'Hydrogen XHigh must pass model sentry');
+    assert.strictEqual(h4xAudit.compliant, false, 'Retired Hydrogen XHigh must be blocked');
+    assert.ok(h4xAudit.violations.some(v => v.includes('BLOCKED_BY_RETIRED_OR_WEAK_MODEL')), 'Must emit BLOCKED_BY_RETIRED_OR_WEAK_MODEL for Hydrogen XHigh');
 
     const h4hPath = path.join(trDir, 'h4h.jsonl');
     fs.writeFileSync(h4hPath, '{"source":"USER_EXPLICIT","content":"changed setting `Model Selection` from None to Gemini 4 Hydrogen (High)."}\n', 'utf8');
     const h4hTel = engine.detectModelTelemetryFromTranscript(h4hPath);
-    assert.strictEqual(h4hTel.tierCode, 'H4H', 'Hydrogen High must classify as H4H');
+    assert.strictEqual(h4hTel.tierCode, 'RET', 'Retired Hydrogen High must classify as RET');
+    assert.strictEqual(engine.verifyActionCompliance('svn status', [], { transcriptPath: h4hPath }).compliant, false, 'Retired Hydrogen High must be blocked');
 
     const carbonPath = path.join(trDir, 'carbon.jsonl');
     fs.writeFileSync(carbonPath, '{"source":"USER_EXPLICIT","content":"changed setting `Model Selection` from None to Gemini 4 Carbon (High)."}\n', 'utf8');
     const carbonTel = engine.detectModelTelemetryFromTranscript(carbonPath);
-    assert.strictEqual(carbonTel.tierCode, 'RET', 'Retired Carbon must classify as RET');
-    const carbonAudit = engine.verifyActionCompliance('svn status', [], { transcriptPath: carbonPath });
-    assert.strictEqual(carbonAudit.compliant, false, 'Retired Carbon model must be blocked');
-    assert.ok(carbonAudit.violations.some(v => v.includes('BLOCKED_BY_RETIRED_OR_WEAK_MODEL')), 'Must emit BLOCKED_BY_RETIRED_OR_WEAK_MODEL for Carbon');
+    assert.strictEqual(carbonTel.tierCode, 'C4H', 'Carbon High must classify as C4H');
+    assert.strictEqual(carbonTel.isCarbon, true, 'Carbon High must set isCarbon: true');
+    assert.strictEqual(engine.verifyActionCompliance('svn status', [], { transcriptPath: carbonPath }).compliant, true, 'Carbon High must pass model sentry');
+
+    const carbonMedPath = path.join(trDir, 'carbon_med.jsonl');
+    fs.writeFileSync(carbonMedPath, '{"source":"USER_EXPLICIT","content":"changed setting `Model Selection` from None to Gemini Carbon (Medium)."}\n', 'utf8');
+    const carbonMedTel = engine.detectModelTelemetryFromTranscript(carbonMedPath);
+    assert.strictEqual(carbonMedTel.tierCode, 'C4M', 'Carbon Medium must classify as C4M');
+    assert.strictEqual(engine.verifyActionCompliance('svn status', [], { transcriptPath: carbonMedPath }).compliant, true, 'Carbon Medium must pass model sentry');
+
+    const carbonLowPath = path.join(trDir, 'carbon_low.jsonl');
+    fs.writeFileSync(carbonLowPath, '{"source":"USER_EXPLICIT","content":"changed setting `Model Selection` from None to Gemini Carbon (Low)."}\n', 'utf8');
+    const carbonLowTel = engine.detectModelTelemetryFromTranscript(carbonLowPath);
+    assert.strictEqual(carbonLowTel.tierCode, 'RET', 'Carbon Low must classify as RET');
+    const carbonLowAudit = engine.verifyActionCompliance('svn status', [], { transcriptPath: carbonLowPath });
+    assert.strictEqual(carbonLowAudit.compliant, false, 'Carbon Low must be blocked');
+    assert.ok(carbonLowAudit.violations.some(v => v.includes('BLOCKED_BY_RETIRED_OR_WEAK_MODEL')), 'Must emit BLOCKED_BY_RETIRED_OR_WEAK_MODEL for Carbon Low');
+
+    assert.strictEqual(engine.verifyActionCompliance('Use Gemini Carbon (High) for Stage 1 planning', []).compliant, true, 'Carbon High action text must be permitted');
+    assert.strictEqual(engine.verifyActionCompliance('Use Gemini Carbon (Medium) for Stage 1 planning', []).compliant, true, 'Carbon Medium action text must be permitted');
+    const carbonLowAction = engine.verifyActionCompliance('Use Gemini Carbon (Low) for Stage 1 planning', []);
+    assert.strictEqual(carbonLowAction.compliant, false, 'Carbon Low action text must be blocked');
+    assert.ok(carbonLowAction.violations.some(v => v.includes('BLOCKED_BY_RETIRED_MODEL_ACTION')), 'Must emit BLOCKED_BY_RETIRED_MODEL_ACTION for Carbon Low');
 
     const argonPath = path.join(trDir, 'argon.jsonl');
     fs.writeFileSync(argonPath, '{"source":"USER_EXPLICIT","content":"changed setting `Model Selection` from None to Gemini 4 Argon (High)."}\n', 'utf8');
@@ -335,7 +372,7 @@ try {
     const subagentPath = path.join(trDir, 'subagent.jsonl');
     fs.writeFileSync(
       subagentPath,
-      '{"source":"USER_EXPLICIT","content":"changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh)."}\n' +
+      '{"source":"USER_EXPLICIT","content":"changed setting `Model Selection` from None to Gemini Helium (Extra)."}\n' +
       '{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"invoke_subagent","arguments":{"Model":"flash","TypeName":"research"}}]}\n',
       'utf8'
     );
@@ -1489,6 +1526,143 @@ try {
       try { fs.rmSync(ws28, { recursive: true, force: true }); } catch (cleanErr28b) { void cleanErr28b; }
     }
   });
+
+  // Test 29: RFC-004 Hardening (P1-03 STALE_MCP reset, P1-04 drive-root barrier, P2-01 SEO schema regex, P2-03 CLI Hydrogen banners)
+  testsTotal++;
+  process.stdout.write(`  [Test ${testsTotal}] RFC-004 Hardening (P1-03 reload clear, P1-04 drive-root barrier, P2-01 SEO schema, P2-03 CLI banners)... `);
+  const sandbox29 = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-test29-'));
+  const pipe29 = process.platform === 'win32'
+    ? `\\\\.\\pipe\\antigravity-gov-t29-${process.pid}-${Date.now()}`
+    : path.join(sandbox29, 'antigravity-gov-t29.sock');
+  let child29 = null;
+  const prevTestGovRoot29 = process.env.TEST_GOV_ROOT;
+  try {
+    // (a) P1-03: STALE_MCP clears after tools/list reconciliation (schema drift) AND on subsequent call after code-only reload
+    const srvDir29 = path.join(sandbox29, 'srv');
+    const ws29 = path.join(sandbox29, 'ws29');
+    const govRoot29 = path.join(sandbox29, 'gov_root');
+    fs.mkdirSync(srvDir29, { recursive: true });
+    fs.mkdirSync(ws29, { recursive: true });
+    fs.mkdirSync(govRoot29, { recursive: true });
+    const srvFile29 = path.join(srvDir29, 'server.js');
+    const engFile29 = path.join(srvDir29, 'governance-engine.js');
+    fs.copyFileSync(path.join(__dirname, 'server.js'), srvFile29);
+    fs.copyFileSync(path.join(__dirname, 'governance-engine.js'), engFile29);
+
+    child29 = cp.spawn(process.execPath, [srvFile29], {
+      env: { ...process.env, TEST_GOV_ROOT: govRoot29, GOVERNANCE_GUARD_IPC_PIPE: pipe29 },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true
+    });
+    const msgs29 = [];
+    let buf29 = '';
+    const wait29 = (pred, label) => new Promise((resolve, reject) => {
+      const hit = msgs29.find(pred);
+      if (hit) return resolve(hit);
+      const timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), 5000);
+      const onData = (chunk) => {
+        buf29 += chunk.toString('utf8');
+        let nlIdx;
+        while ((nlIdx = buf29.indexOf('\n')) !== -1) {
+          const ln = buf29.slice(0, nlIdx).trim();
+          buf29 = buf29.slice(nlIdx + 1);
+          if (!ln || ln[0] !== '{') continue;
+          try {
+            const parsed = JSON.parse(ln);
+            msgs29.push(parsed);
+            if (pred(parsed)) {
+              clearTimeout(timer);
+              child29.stdout.off('data', onData);
+              resolve(parsed);
+              return;
+            }
+          } catch (pErr29) { void pErr29; }
+        }
+      };
+      child29.stdout.on('data', onData);
+    });
+
+    child29.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n');
+    await wait29(m => m.id === 1, 't29 initialize');
+    child29.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
+    await wait29(m => m.id === 2, 't29 tools/list');
+
+    // Schema drift + tools/list reconciliation
+    const origSrv29 = fs.readFileSync(srvFile29, 'utf8');
+    fs.writeFileSync(srvFile29, origSrv29.replace("description: 'Inspects workspace family registration", "description: '[T29_DRIFT] Inspects workspace family registration"), 'utf8');
+    const t1Sec29 = (Date.now() + 4000) / 1000;
+    fs.utimesSync(srvFile29, t1Sec29, t1Sec29);
+    child29.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'governance_inspect_workspace', arguments: { workspace_path: ws29 } } }) + '\n');
+    await wait29(m => m.method === 'notifications/tools/list_changed', 't29 tools/list_changed');
+    const driftPayload29 = JSON.parse((await wait29(m => m.id === 3, 't29 drift call')).result.content[0].text);
+    assert.strictEqual(driftPayload29.staleMcp, true, 'Schema drift call must report staleMcp:true');
+
+    child29.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/list', params: {} }) + '\n');
+    await wait29(m => m.id === 4, 't29 tools/list reconcile');
+    child29.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'governance_inspect_workspace', arguments: { workspace_path: ws29 } } }) + '\n');
+    const clearedSchemaPayload29 = JSON.parse((await wait29(m => m.id === 5, 't29 post-reconcile inspect')).result.content[0].text);
+    assert.strictEqual(Boolean(clearedSchemaPayload29.staleMcp), false, 'STALE_MCP must clear after tools/list reconciliation');
+
+    // Code-only hot-reload: one-shot staleMcp:true, cleared on subsequent call
+    fs.writeFileSync(engFile29, fs.readFileSync(engFile29, 'utf8') + '\n// code-only hot-reload t29\n', 'utf8');
+    const t2Sec29 = (Date.now() + 8000) / 1000;
+    fs.utimesSync(engFile29, t2Sec29, t2Sec29);
+    child29.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'governance_inspect_workspace', arguments: { workspace_path: ws29 } } }) + '\n');
+    const codeOnlyFirst29 = JSON.parse((await wait29(m => m.id === 6, 't29 code-only first call')).result.content[0].text);
+    assert.strictEqual(codeOnlyFirst29.staleMcp, true, 'Immediate code-only reload call must report one-shot staleMcp:true');
+    child29.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'governance_inspect_workspace', arguments: { workspace_path: ws29 } } }) + '\n');
+    const codeOnlySecond29 = JSON.parse((await wait29(m => m.id === 7, 't29 code-only second call')).result.content[0].text);
+    assert.strictEqual(Boolean(codeOnlySecond29.staleMcp), false, 'Subsequent call after code-only hot-reload must clear staleMcp');
+
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('t29 daemon failed to exit on EOF')), 3000);
+      child29.once('exit', () => { clearTimeout(timer); resolve(); });
+      child29.stdin.end();
+    });
+
+    // (b) P1-04: Drive-root protection barrier blocks recursive/force root deletion, allows subdirectories
+    process.env.TEST_GOV_ROOT = govRoot29;
+    engine.invalidateAllCaches();
+    const blockWinRoot29 = engine.verifyActionCompliance('Remove-Item -Recurse -Force C:\\', [], { workspacePath: ws29, bypassModelGate: true });
+    assert.strictEqual(blockWinRoot29.compliant, false, 'Remove-Item -Recurse -Force C:\\ must be blocked');
+    assert.ok(blockWinRoot29.violations.some(v => v.includes('BLOCKED_BY_DRIVE_ROOT_PROTECTION_BARRIER')), `Expected BLOCKED_BY_DRIVE_ROOT_PROTECTION_BARRIER for C:\\, got: ${JSON.stringify(blockWinRoot29.violations)}`);
+    const blockPosixRoot29 = engine.verifyActionCompliance('rm -rf /', [], { workspacePath: ws29, bypassModelGate: true });
+    assert.strictEqual(blockPosixRoot29.compliant, false, 'rm -rf / must be blocked');
+    assert.ok(blockPosixRoot29.violations.some(v => v.includes('BLOCKED_BY_DRIVE_ROOT_PROTECTION_BARRIER')), `Expected BLOCKED_BY_DRIVE_ROOT_PROTECTION_BARRIER for /, got: ${JSON.stringify(blockPosixRoot29.violations)}`);
+    const allowSubPosix29 = engine.verifyActionCompliance('rm -rf ./dist_tmp', [], { workspacePath: ws29, bypassModelGate: true });
+    assert.ok(!allowSubPosix29.violations.some(v => v.includes('BLOCKED_BY_DRIVE_ROOT_PROTECTION_BARRIER')), 'Subdirectory rm -rf ./dist_tmp must not trigger drive-root barrier');
+    const allowSubWin29 = engine.verifyActionCompliance('Remove-Item -Recurse -Force C:\\temp\\build_out', [], { workspacePath: ws29, bypassModelGate: true });
+    assert.ok(!allowSubWin29.violations.some(v => v.includes('BLOCKED_BY_DRIVE_ROOT_PROTECTION_BARRIER')), 'Subdirectory C:\\temp\\build_out must not trigger drive-root barrier');
+
+    // (c) P2-01: JSON schema validation rule in agentic-platform must not classify as SEO or trigger Misrouted Directive Sentinel
+    engine.createFamily('agentic-platform', { name: 'Agentic Engineering Platform', mode: 'machine' });
+    const proposeRes29 = engine.validateRule('Strictly validate JSON schema before writing files', 'agentic-platform', 'DURING');
+    assert.notStrictEqual(proposeRes29.domain, 'SEO', `Expected non-SEO domain for JSON schema rule, got: ${JSON.stringify(proposeRes29)}`);
+    const warningsText29 = JSON.stringify(proposeRes29.warnings || []) + JSON.stringify(proposeRes29.misroutedWarning || '');
+    assert.ok(!warningsText29.includes('Misrouted Directive Sentinel'), `JSON schema rule must not trigger Misrouted Directive Sentinel, got: ${warningsText29}`);
+
+    // (d) P2-03: cli.js contains zero stale Stage 2 Hydrogen routing banners
+    const cliSrc29 = fs.readFileSync(path.join(__dirname, 'cli.js'), 'utf8');
+    assert.ok(!/Hydrogen\s*\(High\/XHigh\)/i.test(cliSrc29), 'cli.js must not contain stale Hydrogen (High/XHigh) routing banner');
+    assert.ok(!/Neon High\s*\+\s*Hydrogen High/i.test(cliSrc29), 'cli.js must not contain stale Neon High + Hydrogen High banner');
+
+    testsPassed++;
+    console.log('PASSED [OK]');
+  } catch (err) {
+    console.log('FAILED [FAIL]');
+    console.error(`    Error: ${err.message}`);
+    failures.push({ name: 'RFC-004 Hardening (Test 29)', error: err.message });
+  } finally {
+    if (prevTestGovRoot29 === undefined) delete process.env.TEST_GOV_ROOT;
+    else process.env.TEST_GOV_ROOT = prevTestGovRoot29;
+    engine.invalidateAllCaches();
+    if (child29 && child29.exitCode === null) {
+      try { child29.kill('SIGKILL'); } catch (kErr29) { void kErr29; }
+    }
+    if (fs.existsSync(sandbox29)) {
+      try { fs.rmSync(sandbox29, { recursive: true, force: true }); } catch (rmErr29) { void rmErr29; }
+    }
+  }
 
   console.log('\n================================================================');
   console.log(`VERIFICATION SUMMARY: ${testsPassed} / ${testsTotal} PASSED`);

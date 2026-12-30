@@ -689,8 +689,7 @@ async function main() {
   // Deploy Antigravity Skill
   const skillContent = `---
 name: gov
-description: >-
-  Triggered directly by typing "/gov" or "/gov?" or when asked to manage enterprise project rules, repository families, pre-commit rule validation, multi-repo synchronisation, or 1-click rollback via governance-guard MCP.
+description: "[SKILL:GOV] Trigger: /gov or /gov?. Manage enterprise rules, repo families, validation, sync & rollback via governance-guard."
 ---
 
 # Enterprise Rule Governance Studio (\`/gov\`)

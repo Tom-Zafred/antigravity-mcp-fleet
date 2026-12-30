@@ -24,13 +24,15 @@ const crypto = require('node:crypto');
 const readline = require('node:readline');
 
 let policyPredicates = null;
-try {
-  policyPredicates = require('./policy_predicates.js');
-} catch (_) {
-  try {
-    policyPredicates = require('../shared/policy_predicates.js');
-  } catch (_) {
-    policyPredicates = null;
+for (const predRel of ['./policy_predicates.js', '../shared/policy_predicates.js', '../../shared/policy_predicates.js']) {
+  const predCandidate = path.join(__dirname, predRel);
+  if (fs.existsSync(predCandidate)) {
+    try {
+      policyPredicates = require(predCandidate);
+      break;
+    } catch (_) {
+      policyPredicates = null;
+    }
   }
 }
 
@@ -671,7 +673,7 @@ function detectRuleDomain(clean) {
     return 'FORUM';
   } else if (/\b(?:legal|trademark\w*|competitor\w*|liability|fda|iso\s+certified|companies\s+house)\b/i.test(clean)) {
     return 'LEGAL';
-  } else if (/\b(?:seo|lighthouse|json-ld|microdata|schema|opengraph|sitemap|robots\.txt|hreflang|geo-capsule|llms\.txt|llms-full\.txt|buyer\s+queries|search\s+queries|cannibalisation|serp)\b/i.test(clean)) {
+  } else if (/\b(?:seo|lighthouse|json-ld|microdata|schema\.org|json-ld\s+schema|structured\s+data\s+schema|opengraph|sitemap|robots\.txt|hreflang|geo-capsule|llms\.txt|llms-full\.txt|buyer\s+queries|search\s+queries|cannibalisation|serp)\b/i.test(clean)) {
     return 'SEO';
   } else if (/\b(?:sql|database|sproc|procedure|rec_stat|table_valued|tvp)\b|\b(?:db|sql|select|n\+1)\s+(?:table|query|queries)\b/i.test(clean)) {
     return 'SQL';
@@ -2713,11 +2715,12 @@ function checkGitIgnoreCollision(workspacePath, targetFile = 'AGENTS.md') {
   // 2. Try native 'git check-ignore' if directory is a git repository and wasn't caught by fast-path
   if (fs.existsSync(path.join(resolvedWs, '.git'))) {
     try {
-      const { execSync } = require('node:child_process');
-      const stdout = execSync(`git check-ignore "${targetFile}"`, {
+      const { execFileSync } = require('node:child_process');
+      const stdout = execFileSync('git', ['check-ignore', '--', targetFile], {
         cwd: resolvedWs,
         encoding: 'utf8',
-        stdio: ['pipe', 'pipe', 'ignore']
+        stdio: ['pipe', 'pipe', 'ignore'],
+        windowsHide: true
       }).trim();
       if (stdout) {
         return {
@@ -6258,6 +6261,7 @@ function detectModelTelemetryFromTranscript(transcriptPath) {
     effortTier: 'unknown',
     tierCode: 'UNK',
     isNeon: false,
+    isHelium: false,
     isHydrogen: false,
     isCarbon: false,
     isArgon: false,
@@ -6299,6 +6303,7 @@ function detectModelTelemetryFromTranscript(transcriptPath) {
 
     let modelFamily = 'unknown';
     if (/\bneon\b/i.test(latestModel)) modelFamily = 'neon';
+    else if (/\bhelium\b/i.test(latestModel)) modelFamily = 'helium';
     else if (/\bhydrogen\b/i.test(latestModel)) modelFamily = 'hydrogen';
     else if (/\bcarbon\b/i.test(latestModel)) modelFamily = 'carbon';
     else if (/\b(?:argon|pro|ultra)\b/i.test(latestModel)) modelFamily = 'argon';
@@ -6307,25 +6312,29 @@ function detectModelTelemetryFromTranscript(transcriptPath) {
     else if (/\bopus\b/i.test(latestModel)) modelFamily = 'claude_opus';
 
     let effortTier = 'unknown';
-    if (/\(\s*(?:xhigh|extra(?:\s+high)?)\s*\)|\b(?:xhigh|extra(?:\s+high)?)\s*$/i.test(latestModel)) effortTier = 'xhigh';
+    if (/\(\s*(?:xhigh|extra(?:[\s-]+high)?)\s*\)|\b(?:xhigh|extra(?:[\s-]+high)?)\s*$/i.test(latestModel)) effortTier = 'xhigh';
     else if (/\(\s*(?:high|thinking)\s*\)|\b(?:high|thinking)\s*$/i.test(latestModel)) effortTier = 'high';
     else if (/\(\s*medium\s*\)|\bmedium\s*$/i.test(latestModel)) effortTier = 'medium';
     else if (/\(\s*low\s*\)|\blow\s*$/i.test(latestModel)) effortTier = 'low';
 
     const isRetiredModel =
-      modelFamily === 'carbon' ||
+      modelFamily === 'hydrogen' ||
       modelFamily === 'argon' ||
       modelFamily === 'flash' ||
       modelFamily === 'claude_opus' ||
       modelFamily === 'claude_sonnet';
-    const isWeakEffort = effortTier === 'low' || effortTier === 'medium';
+    const isWeakEffort = modelFamily === 'carbon'
+      ? effortTier === 'low'
+      : (effortTier === 'low' || effortTier === 'medium');
     const tierCode = isRetiredModel || isWeakEffort
       ? 'RET'
       : modelFamily === 'neon'
         ? (effortTier === 'xhigh' ? 'N4X' : 'N4H')
-        : modelFamily === 'hydrogen'
-          ? (effortTier === 'xhigh' ? 'H4X' : 'H4H')
-          : 'UNK';
+        : modelFamily === 'helium'
+          ? (effortTier === 'xhigh' ? 'HE4X' : 'HE4H')
+          : modelFamily === 'carbon'
+            ? (effortTier === 'medium' ? 'C4M' : 'C4H')
+            : 'UNK';
 
     const result = {
       rawLabel: latestModel,
@@ -6333,6 +6342,7 @@ function detectModelTelemetryFromTranscript(transcriptPath) {
       effortTier,
       tierCode,
       isNeon: modelFamily === 'neon',
+      isHelium: modelFamily === 'helium',
       isHydrogen: modelFamily === 'hydrogen',
       isCarbon: modelFamily === 'carbon',
       isArgon: modelFamily === 'argon',
@@ -6340,7 +6350,7 @@ function detectModelTelemetryFromTranscript(transcriptPath) {
       isClaudeSonnet: modelFamily === 'claude_sonnet',
       isClaudeOpus: modelFamily === 'claude_opus',
       isXHighEffort: effortTier === 'xhigh',
-      isLowEffort: effortTier === 'low' || effortTier === 'medium',
+      isLowEffort: isWeakEffort,
       isRetiredModel
     };
     if (_transcriptModelCache.size > 32) _transcriptModelCache.clear();
@@ -6355,6 +6365,7 @@ function detectActiveModelFromTranscript(transcriptPath) {
   const tel = detectModelTelemetryFromTranscript(transcriptPath);
   if (!tel.rawLabel) return null;
   if (tel.isNeon) return 'neon';
+  if (tel.isHelium) return 'helium';
   if (tel.isHydrogen) return 'hydrogen';
   if (tel.isCarbon || tel.isClaudeOpus) return 'carbon';
   if (tel.isFlash) return 'flash';
@@ -6373,8 +6384,8 @@ function auditModelCompliance(options = {}) {
     return {
       compliant: false,
       telemetry: tel,
-      violation: `BLOCKED_BY_RETIRED_OR_WEAK_MODEL: Active model '${tel.rawLabel}' is retired or insufficient. Switch Model Selection to Gemini 4 Hydrogen (High / XHigh) for execution, or Gemini 4 Neon (High / XHigh) for Stage 1 planning.`,
-      recommendation: 'Switch Model Selection dropdown to Gemini 4 Hydrogen (High / XHigh) for execution (or Gemini 4 Neon High for planning / [MODEL: NEON_HIGH] steps).'
+      violation: `BLOCKED_BY_RETIRED_OR_WEAK_MODEL: Active model '${tel.rawLabel}' is retired or insufficient. Switch Model Selection to Gemini Helium (High / Extra) or Gemini 4 Neon (High) for execution, or Gemini 4 Neon (High) / Gemini Carbon (High / Medium) for Stage 1 planning.`,
+      recommendation: 'Switch Model Selection dropdown to Gemini Helium (High / Extra) for execution, or Gemini 4 Neon (High) / Gemini Carbon (High / Medium) for Stage 1 planning.'
     };
   }
   return { compliant: true, telemetry: tel, violation: null, recommendation: null };
@@ -6409,7 +6420,7 @@ function verifyActionCompliance(action, filePaths = [], options = {}) {
   const violations = [];
   const recommendations = [];
 
-  // 0. Hydrogen / Retired-Model Sentry (Argon, Flash & Low/Medium retired)
+  // 0. Helium / Neon / Carbon (H/M) Model Sentry (Hydrogen, Argon, Flash, Carbon Low & Neon/Helium Low/Medium blocked)
   if (!options.bypassModelGate) {
     const modelAudit = auditModelCompliance(options);
     if (!modelAudit.compliant && modelAudit.violation) {
@@ -6417,18 +6428,28 @@ function verifyActionCompliance(action, filePaths = [], options = {}) {
       recommendations.push(modelAudit.recommendation);
     }
     if (!options.transcriptPath) {
-      const retiredActionMatch = String(action || '').match(/\b(?:claude\s+(?:sonnet|opus)(?:\s+[0-9.]+)?|gemini\s+(?:3\.1|2\.5)(?:\s+(?:pro|flash|ultra))?|gemini\s+3\.8\s+flash|gemini\s+(?:argon|carbon|pro|ultra)|gpt-4(?:o|[\s-]?turbo)?|gpt-3\.5|gpt-oss)\b/i);
+      const retiredActionMatch = String(action || '').match(/\b(?:claude\s+(?:sonnet|opus)(?:\s+[0-9.]+)?\b|gemini\s+(?:3\.1|2\.5)(?:\s+(?:pro|flash|ultra))?\b|gemini\s+3\.8\s+flash\b|gemini\s+(?:4\s+)?(?:hydrogen|argon|pro|ultra)\b|gemini\s+(?:4\s+)?carbon(?:\s*\(\s*low\s*\)|\s+low\b)|gpt-4(?:o|[\s-]?turbo)?\b|gpt-3\.5\b|gpt-oss\b)/i);
       if (retiredActionMatch) {
-        violations.push(`BLOCKED_BY_RETIRED_MODEL_ACTION: Candidate action references retired model '${retiredActionMatch[0]}'. Use Gemini 4 Neon (High) for Stage 1 planning or Gemini 4 Hydrogen (High / XHigh) for Stage 2 execution.`);
-        recommendations.push('Replace retired model references with Gemini 4 Neon (High) for Stage 1 planning or Gemini 4 Hydrogen (High / XHigh) for Stage 2 execution.');
+        violations.push(`BLOCKED_BY_RETIRED_MODEL_ACTION: Candidate action references retired model '${retiredActionMatch[0]}'. Use Gemini 4 Neon (High) or Gemini Carbon (High / Medium) for Stage 1 planning, or Gemini Helium (High / Extra) / Gemini 4 Neon (High) for Stage 2 execution.`);
+        recommendations.push('Replace retired model references with Gemini 4 Neon (High) / Gemini Carbon (High / Medium) for Stage 1 planning or Gemini Helium (High / Extra) for Stage 2 execution.');
       }
     }
   }
 
-  // 1. Prohibited Git command & Windows SVN Anti-Swarm/Worktree checks
+  // 1. Prohibited Git command, Drive-Root Destruction Barrier & Windows SVN Anti-Swarm/Worktree checks
   if (normAction.includes('git commit') || normAction.includes('git push') || normAction.includes('git add')) {
     violations.push('Prohibited Git command in SVN repository (RFC-003 VCS Invariant).');
     recommendations.push('Use SVN commands: svn status, svn add, or svn commit per repository instructions.');
+  }
+
+  const rawActionCmd = String(action || '');
+  const hasDestructiveVerb = /(?:^|[\s;&|`(])(?:remove-item|rmdir|rm|rd|del|ri)\b/i.test(rawActionCmd);
+  const hasRecursiveOrForceFlag = /(?:^|\s)(?:-recurse\b|-r\b|-rf\b|-fr\b|-force\b|-fo\b|-[a-z]*r[a-z]*f[a-z]*\b|-[a-z]*f[a-z]*r[a-z]*\b|\/s\b|\/q\b)/i.test(rawActionCmd);
+  const targetsWindowsDriveRoot = /(?:^|[\s"'=])[a-z]:[\\/]+(?:\*)?(?:$|[\s"';&|)])/i.test(rawActionCmd);
+  const targetsPosixRoot = /(?:^|\s)["']?\/(?:\*)?["']?(?:$|[\s;&|)])/.test(rawActionCmd);
+  if (hasDestructiveVerb && hasRecursiveOrForceFlag && (targetsWindowsDriveRoot || targetsPosixRoot)) {
+    violations.push('BLOCKED_BY_DRIVE_ROOT_PROTECTION_BARRIER: Destructive recursive/force command targets a Windows drive root or POSIX root filesystem.');
+    recommendations.push('Target an explicit non-root subdirectory path and prefer node fs.rmSync with verified absolute containment.');
   }
 
   const targetWs = options.workspacePath || process.cwd();

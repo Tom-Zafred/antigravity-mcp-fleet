@@ -2,10 +2,10 @@
 /**
  * uninstall.js: Universal Antigravity Fleet Suite Symmetrical Teardown Engine
  * 
- * Orchestrates clean, symmetrical, and risk-free uninstallation of the Antigravity Defensive Fleet:
+ * Orchestrates clean, symmetrical, and risk-free uninstallation of the Antigravity Defensive Fleet (3-Guard active fleet + legacy RFC-002 teardown):
  *   - RFC-001 (workbench-guard): Sub-ms Search, Compiler Gate & AST Linter
- *   - RFC-002 (session-guard): Context Health Watchdog & Inactivity Watchdog
- *   - RFC-003 (planning-guard): Deterministic Two-Stage Gate & Anti-Synthetic Tripwires
+ *   - RFC-002 (session-guard): Legacy standalone Context Health Watchdog (merged into RFC-003; retained for clean teardown)
+ *   - RFC-003 (planning-guard): Deterministic Two-Stage Gate, Unified Session Guard & Anti-Synthetic Tripwires
  *   - RFC-004 (governance-guard): Multi-Repo ANIR Engine & Git Pre-Commit Sentinels
  * 
  * Invariants:
@@ -29,9 +29,11 @@ const readline = require('node:readline');
 const { execSync } = require('node:child_process');
 
 // --- 1. CONSTANTS & FLEET IDENTIFIERS ---
-const FLEET_VERSION = '2.5.0';
+const FLEET_VERSION = '3.0.0';
 const SUITE_NAME = 'Antigravity Universal Fleet Suite';
-const FLEET_GUARDS = ['workbench-guard', 'session-guard', 'planning-guard', 'governance-guard'];
+const ACTIVE_FLEET_GUARDS = ['workbench-guard', 'planning-guard', 'governance-guard'];
+const LEGACY_FLEET_GUARDS = ['session-guard'];
+const FLEET_GUARDS = [...ACTIVE_FLEET_GUARDS, ...LEGACY_FLEET_GUARDS];
 
 const HOME_DIR = os.homedir();
 const GEMINI_DIR = path.join(HOME_DIR, '.gemini');
@@ -50,13 +52,13 @@ const IS_WINDOWS = process.platform === 'win32';
 const SUPPORTS_UNICODE = !IS_WINDOWS || !!process.env.WT_SESSION || process.env.TERM_PROGRAM === 'vscode';
 
 const GLYPHS = {
-  pass: SUPPORTS_UNICODE ? '✔' : '[OK]',
-  fail: SUPPORTS_UNICODE ? '❌' : '[FAIL]',
-  warn: SUPPORTS_UNICODE ? '⚠️' : '[WARN]',
-  shield: SUPPORTS_UNICODE ? '🛡️' : '[SEC]',
-  trash: SUPPORTS_UNICODE ? '🗑️' : '[RM]',
-  broom: SUPPORTS_UNICODE ? '🧹' : '[CLEAN]',
-  box: SUPPORTS_UNICODE ? '📦' : '[PKG]'
+  pass: SUPPORTS_UNICODE ? '\u2714' : '[OK]',
+  fail: SUPPORTS_UNICODE ? '\u274C' : '[FAIL]',
+  warn: SUPPORTS_UNICODE ? '\u26A0\uFE0F' : '[WARN]',
+  shield: SUPPORTS_UNICODE ? '\u{1F6E1}\uFE0F' : '[SEC]',
+  trash: SUPPORTS_UNICODE ? '\u{1F5D1}\uFE0F' : '[RM]',
+  broom: SUPPORTS_UNICODE ? '\u{1F9F9}' : '[CLEAN]',
+  box: SUPPORTS_UNICODE ? '\u{1F4E6}' : '[PKG]'
 };
 
 // --- 2. PIPED EXECUTION TTY READER ---
@@ -405,6 +407,37 @@ function cleanShellProfiles() {
   return cleanedProfiles;
 }
 
+function cleanStage1HostHook(homeDir = HOME_DIR) {
+  const cleaned = [];
+  const configDir = path.join(homeDir, '.gemini', 'config');
+  const hookPath = path.join(configDir, 'hooks', 'planning_guard_stage1_hook.js');
+  const hooksJsonPath = path.join(configDir, 'hooks.json');
+
+  if (fs.existsSync(hookPath)) {
+    try {
+      fs.unlinkSync(hookPath);
+      cleaned.push(hookPath);
+    } catch (err) {
+      console.warn(`  [WARN] Could not remove Stage-1 host hook file: ${err.message}`);
+    }
+  }
+
+  if (fs.existsSync(hooksJsonPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(hooksJsonPath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Object.prototype.hasOwnProperty.call(parsed, 'planning-guard-stage1-lock')) {
+        delete parsed['planning-guard-stage1-lock'];
+        atomicWriteFileSync(hooksJsonPath, JSON.stringify(parsed, null, 2) + '\n');
+        cleaned.push(`${hooksJsonPath}#planning-guard-stage1-lock`);
+      }
+    } catch (err) {
+      console.warn(`  [WARN] Could not update hooks.json during Stage-1 hook cleanup: ${err.message}`);
+    }
+  }
+
+  return cleaned;
+}
+
 // --- 8. FILESYSTEM REMOVAL HELPERS ---
 function purgeFleetFiles(purgeBackups = false) {
   const removedItems = [];
@@ -451,6 +484,12 @@ function purgeFleetFiles(purgeBackups = false) {
         } catch (_) {}
       }
     }
+  }
+
+  // Remove Stage-1 host PreToolUse hook and deregister planning-guard-stage1-lock
+  const cleanedHooks = cleanStage1HostHook(HOME_DIR);
+  if (cleanedHooks.length > 0) {
+    removedItems.push(...cleanedHooks);
   }
 
   // Remove staging directory if present
@@ -546,7 +585,7 @@ async function runUninstaller(options = {}) {
     if (agRes.exists) {
       console.log(`  ${GLYPHS.pass} Antigravity config: ${agRes.excisedCount} fleet guard(s) cleanly excised`);
     } else {
-      console.log(`  ℹ️ Antigravity config: file not present, skipping`);
+      console.log(`  \u2139\uFE0F Antigravity config: file not present, skipping`);
     }
 
     const cfgRes = exciseGuardFromConfig(CONFIG_MCP_PATH);
@@ -558,7 +597,7 @@ async function runUninstaller(options = {}) {
     if (clRes.exists) {
       console.log(`  ${GLYPHS.pass} Claude Desktop config: ${clRes.excisedCount} fleet guard(s) cleanly excised`);
     } else {
-      console.log(`  ℹ️ Claude Desktop config: file not present, skipping`);
+      console.log(`  \u2139\uFE0F Claude Desktop config: file not present, skipping`);
     }
 
     // -------------------------------------------------------------
@@ -619,9 +658,12 @@ module.exports = {
   terminateActiveDaemons,
   terminateUnixPidGracefully,
   exciseGuardFromConfig,
+  cleanStage1HostHook,
   cleanShellProfiles,
   purgeFleetFiles,
   createPreTeardownSnapshot,
+  ACTIVE_FLEET_GUARDS,
+  LEGACY_FLEET_GUARDS,
   FLEET_GUARDS
 };
 

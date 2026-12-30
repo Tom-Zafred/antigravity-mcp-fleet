@@ -278,12 +278,16 @@ async function main() {
   ];
 
   const skillDir = path.join(home, '.gemini', 'config', 'skills', 'chat-migrate');
+  const preserveChatMigrate = isChatMigrateOwnedByPlanningGuardV7(home);
 
   const dirsToPurge = [
     { name: 'Tool schemas', path: toolSchemaDir },
-    { name: 'Chat-migrate skill', path: skillDir },
+    ...(preserveChatMigrate ? [] : [{ name: 'Chat-migrate skill', path: skillDir }]),
     { name: 'Server binary', path: mcpServerDir }
   ];
+  if (preserveChatMigrate) {
+    console.log('[INFO] Preserved chat-migrate skill (owned by planning-guard v7).');
+  }
 
   // 1. Process Lifecycle Interception
   terminateTargetProcesses(SERVER_NAME, mcpServerDir);
@@ -310,6 +314,17 @@ async function main() {
   }
 }
 
+function isChatMigrateOwnedByPlanningGuardV7(home) {
+  if (!home) return false;
+  if (fs.existsSync(path.join(home, '.gemini', 'mcp-servers', 'planning-guard', 'pg_install_v7_migrate.js'))) return true;
+  if (fs.existsSync(path.join(home, '.gemini', 'antigravity', 'planning-guard', 'v7_migration.json'))) return true;
+  const skillMd = path.join(home, '.gemini', 'config', 'skills', 'chat-migrate', 'SKILL.md');
+  try {
+    if (fs.existsSync(skillMd) && fs.readFileSync(skillMd, 'utf8').includes('planning-guard v7')) return true;
+  } catch (err) { void err; }
+  return false;
+}
+
 const isDirectExecution = require.main === module || !require.main || module.id === '[stdin]';
 if (isDirectExecution) {
   main().catch((err) => {
@@ -324,5 +339,6 @@ module.exports = {
   terminateTargetProcesses,
   unregisterMcpServer,
   purgeDirectories,
-  verifyTeardownLegeArtis
+  verifyTeardownLegeArtis,
+  isChatMigrateOwnedByPlanningGuardV7
 };

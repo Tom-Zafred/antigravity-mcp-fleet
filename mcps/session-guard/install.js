@@ -256,6 +256,19 @@ function sha256NormalizedText(text) {
   return crypto.createHash('sha256').update(normalized, 'utf8').digest('hex');
 }
 
+function writeFileIfChanged(destPath, content) {
+  const nextBuf = Buffer.from(String(content), 'utf8');
+  if (fs.existsSync(destPath)) {
+    try {
+      const nextHash = crypto.createHash('sha256').update(nextBuf).digest('hex');
+      const curHash = crypto.createHash('sha256').update(fs.readFileSync(destPath)).digest('hex');
+      if (curHash === nextHash) return false;
+    } catch (readErr) { void readErr; }
+  }
+  fs.writeFileSync(destPath, nextBuf);
+  return true;
+}
+
 function verifyRemoteChecksum(fileName, content, checksumsMap) {
   const files = (checksumsMap && typeof checksumsMap === 'object' && checksumsMap.files && typeof checksumsMap.files === 'object')
     ? checksumsMap.files
@@ -309,6 +322,14 @@ async function getFileContent(fileName, candidateLocalPaths) {
 async function main() {
   console.log('================================================================');
   console.log(`       ANTIGRAVITY ${FRIENDLY_NAME.toUpperCase()} TURNKEY INSTALLER`);
+  console.log('================================================================\n');
+  console.log('================================================================');
+  console.log('  [DEPRECATED / SUPERSEDED] RFC-002 session-guard v2.10.1');
+  console.log('  session-guard is retained in-place as a legacy package and has');
+  console.log('  been consolidated into RFC-003 planning-guard v7.0.0 (which');
+  console.log('  provides native context telemetry, session handoff & archives).');
+  console.log('  Recommended upgrade: planning-guard v7.0.0 / Universal Fleet');
+  console.log('  Suite v3.0.0 (https://gist.github.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e).');
   console.log('================================================================\n');
 
   const args = process.argv.slice(2);
@@ -382,23 +403,26 @@ async function main() {
     if (killedPre > 0) console.log(`  \u2713 Terminated ${killedPre} stale in-memory ${SERVER_NAME} daemon(s)`);
   }
 
+  let written = 0;
+  let skipped = 0;
+  const recordWrite = (didWrite) => { if (didWrite) written++; else skipped++; };
   const localCandidates = [__dirname, process.cwd()];
   const requiredCompanions = ['context_telemetry.js', 'plans_db_contract.js', 'sg_plans_reader.js', 'cockpit.html'];
   for (const rc of requiredCompanions) {
     const rcText = await getFileContent(rc, localCandidates.map(d => path.join(d, rc)));
-    fs.writeFileSync(path.join(mcpServerDir, rc), rcText, 'utf8');
+    recordWrite(writeFileIfChanged(path.join(mcpServerDir, rc), rcText));
   }
 
   const raw = await getFileContent('server.js', localCandidates.map(d => path.join(d, 'server.js')));
-  fs.writeFileSync(path.join(mcpServerDir, 'server.js'), raw, 'utf8');
+  recordWrite(writeFileIfChanged(path.join(mcpServerDir, 'server.js'), raw));
 
   const companionFiles = ['verify.js', 'install.js', 'uninstall.js', 'instructions.md', 'README.md', 'NOTICE', 'LICENSE'];
   for (const cf of companionFiles) {
     try {
       const cText = await getFileContent(cf, localCandidates.map(d => path.join(d, cf)));
-      fs.writeFileSync(path.join(mcpServerDir, cf), cText, 'utf8');
+      recordWrite(writeFileIfChanged(path.join(mcpServerDir, cf), cText));
       if (cf === 'instructions.md') {
-        fs.writeFileSync(path.join(toolSchemaDir, 'instructions.md'), cText, 'utf8');
+        recordWrite(writeFileIfChanged(path.join(toolSchemaDir, 'instructions.md'), cText));
       }
     } catch (err) {
       if (err && /CHECKSUM_MISMATCH/.test(String(err.message))) throw err;
@@ -409,7 +433,8 @@ async function main() {
   const pkgContent = localPkg
     ? fs.readFileSync(localPkg, 'utf8')
     : JSON.stringify({ name: SERVER_NAME, version: '2.10.1', description: 'Session Lifecycle & Context Watchdog MCP (Cockpit Plans & Archives WAL Bridge)', main: 'server.js', license: 'MIT' }, null, 2) + '\n';
-  fs.writeFileSync(path.join(mcpServerDir, 'package.json'), pkgContent, 'utf8');
+  recordWrite(writeFileIfChanged(path.join(mcpServerDir, 'package.json'), pkgContent));
+  console.log(`  [OK] Deployed runtime package (written=${written}, skipped=${skipped} unchanged)`);
 
   function extractServerToolsViaStdio(serverPath, timeoutMs = 4000) {
     const initReq = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {} } });
@@ -479,7 +504,7 @@ async function main() {
   console.log('[5/5] Deploying deterministic chat-migrate skill...');
   const skillFile = path.join(skillDir, 'SKILL.md');
   const bareSkillContent = buildChatMigrateSkillContent();
-  fs.writeFileSync(skillFile, bareSkillContent, 'utf8');
+  writeFileIfChanged(skillFile, bareSkillContent);
 
   // 5b. Heal Plugin JSON UTF-8 BOMs, Workstation health_status .tmp & Mock Lineage Entries, then Refresh Live LS
   const bomHealRes = healPluginJsonBomFiles({ homeDir: home });
@@ -502,7 +527,7 @@ async function main() {
   console.log('================================================================');
   console.log('\nOperational Features:');
   console.log('  \u2022 Real-Time Watchdog: Single-pass PLANNER_RESPONSE.model + byte-0 cursor (<5ms delta).');
-  console.log('  \u2022 Live Token Budgets (v2.10.1): N4H (22T/180k), N4X (14T/160k), H4H (44T/230k), H4X (36T/220k), SEP-1865 Cockpit Plans & Archives WAL Bridge, TTL-Pause Attribution, Rolling-Median ETR, EST:$, V_OUT, ACT:MIGRATE_CACHE_RESET, M:RET, Anti-Zombie Resume, Read-Only SQLite plans.db WAL State & Defect Reader, Wave Queue & Unclosed-Step Handoff, Unified NEXT_DROPDOWN, Turn-0 Wrong-Model Halt, AWAITING_XPLAN Neon Routing & STALE_MCP.');
+  console.log('  \u2022 Live Token Budgets (v2.10.1): N4H (22T/180k), N4X (14T/160k), HE4H (44T/230k), HE4X (36T/220k), SEP-1865 Cockpit Plans & Archives WAL Bridge, TTL-Pause Attribution, Rolling-Median ETR, EST:$, V_OUT, ACT:MIGRATE_CACHE_RESET, M:RET, Anti-Zombie Resume, Read-Only SQLite plans.db WAL State & Defect Reader, Wave Queue & Unclosed-Step Handoff, Unified NEXT_DROPDOWN, Turn-0 Wrong-Model Halt, AWAITING_XPLAN Neon Routing & STALE_MCP.');
   console.log('  \u2022 Turnkey Sprint Baton Pass: 1-call Eager /resume with embedded [PG_GATE], stage-aware routing & <=25-line ANIR SKILL.md.');
   console.log('  \u2022 Crash-Amplifier Defence: Zero WAL locks, dead-PPID MCP reaper, EPERM-retried atomic writes, BOM/ledger self-heal & 64 KB + F-fatal LS tail trap.');
   console.log('  \u2022 Conversation DAG Lineage: Multi-session parent-child tree reconstruction.');
@@ -528,11 +553,11 @@ function buildChatMigrateSkillContent() {
     '## `/migrate` (On `ST:WARN` / `UP:MIGRATE` / `ACT:MIGRATE_CACHE_RESET`)',
     '1. `[PRE:DEFECT_FIRST]` Keep unpatched defects/tracebacks as Item #1 of `pending_tasks`; distil verified lessons via `workbench_encyclopedia_learn` (`!SILENT_BUG_LOSS`).',
     '2. `[CALL]` `mcp_session-guard_session_export_state(conversation_id, workspace_path, module_name, completed_milestones, pending_tasks, format: "anir")` -> `<6 KB` packet, `[MODEL_ROUTING]`, `[SPRINT_READY]`, `[WAVE_QUEUE]`, `[UNCLOSED_STEP_WARNING]`.',
-    '3. `[OUT:en-GB]` Report `NEXT_DROPDOWN` (`Gemini 4 Neon (High)` for Stage 1 / `AWAITING_XPLAN` / `XPLAN_PASSED` / `[MODEL: NEON_HIGH]`; `Gemini 4 Hydrogen (XHigh / High)` for Stage 2) and surface any `[UNCLOSED_STEP_WARNING]`. Instruct: Archive -> New Chat -> `/resume`.',
+    '3. `[OUT:en-GB]` Report `NEXT_DROPDOWN` (`Gemini 4 Neon (High)` for Stage 1 / `AWAITING_XPLAN` / `XPLAN_PASSED` / `[MODEL: NEON_HIGH]`; `Gemini Helium (High)` for `HELIUM_HIGH` or `Gemini Helium (Extra)` for `HELIUM_XHIGH`) and surface any `[UNCLOSED_STEP_WARNING]`. Instruct: Archive -> New Chat -> `/resume`.',
     '',
     '## `/resume` (Turn 1 Successor Chat - 1-Call Fast-Path)',
-    '1. `[TURN0_MODEL_GUARD+CALL:1]` Enforce Turn-0 wrong-model halt BEFORE any file read: check `Model Selection` vs expected stage (`Neon (High/XHigh)` for Stage 1 / `cplan` / `xplan`; `Hydrogen (High/XHigh)` for Stage 2 `sprint` unless `[MODEL: NEON_HIGH]`); on wrong model/effort emit `[BLOCKED] **TURN0_WRONG_MODEL_HALT**` and stop without reading repository files. Otherwise call `mcp_session-guard_session_get_health(conversation_id: "<Conversation-ID>", workspace_path: "<ActiveWorkspacePath>", resume: true, format: "anir")` -> `[SG2|...]` + `[ANIR:RESUME]` + `[PG_GATE]` + `[SPRINT_READY]` + `[WAVE_QUEUE]` + `[UNCLOSED_STEP_WARNING]` + `[BS07_DRIFT_WARNING]` (`<5 ms`).',
-    '2. `[AUTO_STAGE1_OR_SKIP]` `!ASK_TO_PLAN`: when user runs `/resume cplan` (or Stage-1 planning is queued in `pending_tasks`), immediately execute queued Stage-1 `cplan` (write blueprint + lock via `planning_cplan` + **STOP** in `AWAITING_APPROVAL`) without asking permission. Never call `planning_get_status()`, read `.gemini-instructions.md`, or scan `brain/`/`channels/` unless `session_get_health` fails or emits `[RESUME_NOTICE: ...]`.',
+    '1. `[TURN0_MODEL_GUARD+CALL:1]` Enforce Turn-0 wrong-model halt BEFORE any file read: check `Model Selection` vs expected stage (`Gemini 4 Neon (High)` / `Gemini 4 Neon (XHigh)` for Stage 1 / `cplan` / `xplan`; `Gemini Helium (High)` (`HELIUM_HIGH`) or `Gemini Helium (Extra)` (`HELIUM_XHIGH`) for Stage 2 `sprint` unless `[MODEL: NEON_HIGH]`); on wrong model/effort emit `[BLOCKED] **TURN0_WRONG_MODEL_HALT**` and stop without reading repository files. Otherwise call `mcp_session-guard_session_get_health(conversation_id: "<Conversation-ID>", workspace_path: "<ActiveWorkspacePath>", resume: true, format: "anir")` -> `[SG2|...]` + `[ANIR:RESUME]` + `[PG_GATE]` + `[SPRINT_READY]` + `[WAVE_QUEUE]` + `[UNCLOSED_STEP_WARNING]` + `[BS07_DRIFT_WARNING]` (`<5 ms`).',
+    '2. `[AUTO_STAGE1_OR_SKIP]` `!ASK_TO_PLAN`: when user runs `/resume cplan` (or Stage-1 planning is queued in `pending_tasks`), immediately execute queued Stage-1 `cplan` (write blueprint + lock via `planning_cplan` + **STOP** in `AWAITING_APPROVAL`) without asking permission. Strictly forbid calling `planning_get_status()` alongside `session_get_health(resume: true)`, reading `.gemini-instructions.md`, or scanning `brain/`/`channels/` unless `session_get_health` fails or emits `[RESUME_NOTICE: ...]`. Also forbid re-reading `plan.md` alongside `planning_approve_execution` when `[PRE_CACHE_INTACT]` is active.',
     '3. `[OUT:en-GB]` Concise rehydration summary: parent link, milestones, roadmap, SVN status, `[PG_GATE]`, `[WAVE_QUEUE]`, unclosed-step notice & model routing.'
   ].join('\n') + '\n';
 }
@@ -662,6 +687,7 @@ module.exports = {
   healWorkstationArtifacts,
   buildChatMigrateSkillContent,
   sha256NormalizedText,
+  writeFileIfChanged,
   verifyRemoteChecksum,
   terminateUnixPidGracefully,
   main

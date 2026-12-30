@@ -3,19 +3,19 @@
   "algorithm": "sha256-lf",
   "gistId": "fd61ce85b081e43de5c3d36fb976e5c6",
   "files": {
-    "Antigravity_RFC_Session_Lifecycle_and_Context_Watchdog.md": "5667a841b5f19fb3dda75932ca4cf850690b2b445a8da474015ff66b12684f18",
+    "Antigravity_RFC_Session_Lifecycle_and_Context_Watchdog.md": "2f57b372fbda63260aab7fa707d17f665114ea4955e8b6f6cc22959be49ee45c",
     "LICENSE": "a86c56ae1cb16fed0db8fa14805154ceea4121f0289f8a316a5abc62fb47f51e",
     "NOTICE": "e4a443a997d410d32a9d7f326b85006832c6f2fd9e3ea7ae6cb073be1244767f",
-    "README.md": "08611349cb3e33b4b75a2682b952269cfac3a82fa647ae842e12ce1db34d0d07",
+    "README.md": "02bd9c7b12d44b65fbed423c8a4ab1af8c4daffeb879768341d7a17601ecc92f",
     "cockpit.html": "7bca3dcfd21aae4492ac83a6628cf2fbcacd0ce832b6ef9a51f787d1daeed5d7",
-    "context_telemetry.js": "409d677538c5eb086aa9a85252bb486d615c32bb1fac513e00c3101a5c4ea78d",
-    "install.js": "c45986b583dabb5742e0c558653d641ff9b80a838ef5b436de5f9d636d0e358e",
-    "instructions.md": "82dcd623ed9775e4154ab3693ee5fb3a77b2bc7fc9e807c3fd14d560c3e0b09a",
+    "context_telemetry.js": "b4537bfe4bf74b2bdb68db5337b850a623941ca644693139cd11ce343c1cef27",
+    "install.js": "170795a7268350cb1d72499e58f574d2958848c5c0e1bfc9f2dee0f7684acf1d",
+    "instructions.md": "08d950a3ba8901e25a00a8c8b6b1d2466843b1ab5db33be31d2bf726c0f296d8",
     "package.json": "d473f4f484398dcec331bd069daa0a60bad5cafc0b84576d3f12ec62f1b41eae",
-    "plans_db_contract.js": "70c2fd436c19928ed9b0282931bd7917d5e187a0b0012f1440ac1f8702b082a6",
-    "server.js": "70b165c396109d1337c5eb9fc5f30a1d313a1ca7800b634b9b626b5d4064b719",
-    "sg_plans_reader.js": "4bec14c5f05a77ccef212141d0d875130e4a15aa43d89d1ac3e1c24032a89ace",
-    "uninstall.js": "6673a0d1435a39f9f20bd9659d392d1d152b780dd515ddf8a3e56378a3e1ad5f",
-    "verify.js": "7fb33ecc62a2b7ba1157431030deaaa421cc03b0f5b3bd44ad59a72b31a69a62"
+    "plans_db_contract.js": "5702d9628a431b221598f2ecde483d7d6cc3fccab5890c2cf1075769e154c96f",
+    "server.js": "15a5378d4fd26e6467f64747f2d5685594c1dda6e36d966d420952718a4bad43",
+    "sg_plans_reader.js": "f7b022e90aec7216fdf8a88254ae9fff282e4c0ff2a9340216b00e516f544a37",
+    "uninstall.js": "85ed933e5ee1105cc5a57c5af8679d3cbdc021820fe1dbecfd62fe9a66aef71f",
+    "verify.js": "d3a5a4a8df537e5b8a97c72301ba7038c1aa7df51daf9442fc563111ec48f8d8"
   }
 }

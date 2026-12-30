@@ -1,10 +1,13 @@
 {
   "name": "planning-guard",
-  "version": "5.4.0",
-  "description": "Deterministic Two-Stage Planning Gate (Flat 8-File DAG), SQLite Relational Plan Engine (plans.db v5 WITHOUT ROWID, GENERATED HUD, DAG triggers, immutable audit_chain, crash-safe ir_blobs GC, active step risk, file_hash_cache, planning_archive, plan_view.md & VACUUM), ANIR-ISA v5.0 Plan VM, Turn-0 Model Halt, Auto-Companion Scope & Bounded Sprint MCP Server",
+  "version": "7.0.1",
+  "description": "Flat 185-File Acyclic DAG, SQLite plans.db v8 (WITHOUT ROWID, GENERATED HUD, DAG triggers, immutable audit_chain, ir_blobs GC, active step risk, file_hash_cache, V1 auto-handoffs, planning_archive, plan_view.md & VACUUM), 9 CQRS Tools (+14 compat aliases), --profile=session (3 tools), SEP-1865 Cockpit, frozen PUBLIC_API_EXPORTS, ANIR-ISA v5.0 Plan VM, Stage-1 PreToolUse hook, Turn-0 Halt & Bounded Sprint MCP Server",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test tests/*.test.js",
+    "test:tiered": "node verify.js --tier=all",
+    "test:full": "node verify.js"
   },
   "author": "Tom Zafred",
   "funding": {

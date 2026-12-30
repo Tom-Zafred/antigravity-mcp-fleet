@@ -587,7 +587,7 @@ function printUsage() {
 ================================================================
 Author: @Tom-Zafred | Maintained by Biomed Systems Ltd (UK)
 Specification Standard: British English (en-GB)
-Model Routing: Stage 1 Neon (High/XHigh) | Stage 2 Neon (High) + Hydrogen (High/XHigh)
+Model Routing: Stage 1 Neon (High/XHigh) | Stage 2 Neon (High) + Gemini Helium (High/Extra)
 
 Current Workspace: ${currentWs}
 Active Family:     ${resolvedFamily}
@@ -725,7 +725,7 @@ async function executeAction(action, actionArgs = null) {
         if (modelAudit.telemetry && modelAudit.telemetry.rawLabel) {
           console.log(`Model Sentry:      ${modelAudit.compliant ? '\u{1F7E2} COMPLIANT' : '\u{1F534} BLOCKED'} (${modelAudit.telemetry.rawLabel} [${modelAudit.telemetry.tierCode}])`);
         } else {
-          console.log('Model Sentry:      \u{1F7E2} READY (Neon High/XHigh planning / Neon High + Hydrogen High\u00B7XHigh execution; Carbon/Claude/Argon/Flash/Low/Medium retired)');
+          console.log('Model Sentry:      \u{1F7E2} READY (Neon High/XHigh planning / Neon High + Gemini Helium High\u00B7Extra execution; Hydrogen/Carbon/Claude/Argon/Flash/Low/Medium retired)');
         }
 
         // Link Integrity Check
@@ -2062,7 +2062,7 @@ async function runInteractiveStudio() {
 ================================================================
 Author: @Tom-Zafred | Maintained by Biomed Systems Ltd (UK)
 Specification Standard: British English (en-GB)
-Model Routing: Stage 1 Neon (High/XHigh) | Stage 2 Neon (High) + Hydrogen (High/XHigh)
+Model Routing: Stage 1 Neon (High/XHigh) | Stage 2 Neon (High) + Gemini Helium (High/Extra)
 
 Active Workspace: ${currentWs}
 Active Family:    ${activeFamilyStr}

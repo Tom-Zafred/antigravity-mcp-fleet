@@ -191,6 +191,9 @@ function normaliseModelTier(tierStr) {
   if (raw.includes('neon') || /^n4[hlmx]?$/.test(raw) || raw.startsWith('n4')) {
     return { family: 'neon', exact };
   }
+  if (raw.includes('helium') || /^he4[hlmx]?$/.test(raw) || raw.startsWith('he4')) {
+    return { family: 'helium', exact };
+  }
   if (raw.includes('hydrogen') || /^h4[hlmx]?$/.test(raw) || raw.startsWith('h4')) {
     return { family: 'hydrogen', exact };
   }

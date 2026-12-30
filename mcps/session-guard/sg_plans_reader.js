@@ -395,12 +395,36 @@ function createPlansReader(deps = {}) {
       return cached.meta;
     }
     const tblRows = db.prepare(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('workspace_state', 'programs', 'waves')"
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('workspace_state', 'programs', 'waves', 'conversation_lanes', 'plan_archives')"
     ).all();
     const tblSet = new Set(tblRows.map(r => String(r && r.name)));
     const hasWaveTables = tblSet.has("programs") && tblSet.has("waves");
+    const hasConversationLanes = tblSet.has("conversation_lanes");
+    const hasPlanArchives = tblSet.has("plan_archives");
+    let hasProgramTwoTierCols = false;
+    let hasWaveTwoTierCols = false;
+    let hasWavePlanPathCol = false;
+    if (hasWaveTables) {
+      try {
+        const progCols = db.prepare("PRAGMA table_xinfo(programs)").all();
+        const progNames = new Set(progCols.map(c => String(c && c.name).toLowerCase()));
+        hasProgramTwoTierCols = ["program_slug", "program_md_path", "program_dir", "total_waves"]
+          .every(c => progNames.has(c));
+      } catch (err) {
+        void err;
+      }
+      try {
+        const waveCols = db.prepare("PRAGMA table_xinfo(waves)").all();
+        const waveNames = new Set(waveCols.map(c => String(c && c.name).toLowerCase()));
+        hasWavePlanPathCol = waveNames.has("plan_path");
+        hasWaveTwoTierCols = ["wave_md_path", "phase_label", "summary"]
+          .every(c => waveNames.has(c));
+      } catch (err) {
+        void err;
+      }
+    }
     if (!tblSet.has("workspace_state")) {
-      const meta = { hasTable: false, hasHudCols: false, hasStepCountCols: false, hasWaveTables };
+      const meta = { hasTable: false, hasHudCols: false, hasStepCountCols: false, hasWaveTables, hasProgramTwoTierCols, hasWaveTwoTierCols, hasWavePlanPathCol, hasConversationLanes, hasPlanArchives };
       plansDbHudSchemaCache.set(resolved, { statSig, meta });
       return meta;
     }
@@ -409,7 +433,7 @@ function createPlansReader(deps = {}) {
     const hasHudCols = ["stage", "workflow_phase", "active_feature", "plan_nonce", "next_step"]
       .every(c => colNames.has(c));
     const hasStepCountCols = colNames.has("total_steps") && colNames.has("completed_steps_count");
-    const meta = { hasTable: true, hasHudCols, hasStepCountCols, hasWaveTables };
+    const meta = { hasTable: true, hasHudCols, hasStepCountCols, hasWaveTables, hasProgramTwoTierCols, hasWaveTwoTierCols, hasWavePlanPathCol, hasConversationLanes, hasPlanArchives };
     plansDbHudSchemaCache.set(resolved, { statSig, meta });
     return meta;
   }
@@ -463,6 +487,105 @@ function createPlansReader(deps = {}) {
     }
   }
 
+  function readHudStateOnDb(db, schemaMeta, ctx) {
+    if (!schemaMeta || !schemaMeta.hasTable || !schemaMeta.hasHudCols) {
+      return { missingCols: true };
+    }
+    const normLower = ctx.normLower;
+    const laneId = ctx.laneId;
+    const partitionKey = ctx.partitionKey;
+    const stepCountSelect = schemaMeta.hasStepCountCols ? ", total_steps, completed_steps_count" : "";
+    const selectSql = `
+      SELECT workspace_hash, workspace_root, stage, workflow_phase, active_feature,
+             plan_nonce, next_step, next_step_model, execution_mode, working_tree_hash, updated_at${stepCountSelect}
+      FROM workspace_state
+    `;
+    let row = db.prepare(`${selectSql} WHERE workspace_hash = ? LIMIT 1`).get(partitionKey);
+    if (!row && laneId === "default") {
+      row = db.prepare(`${selectSql} WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ? LIMIT 1`).get(normLower);
+    }
+    if (!row) return null;
+
+    const updatedAt = row.updated_at || "";
+    const updatedAtMs = updatedAt ? (Date.parse(updatedAt) || 0) : 0;
+    const hudState = {
+      lane_id: laneId,
+      stage: row.stage || "STAGE_1_DISCUSSION",
+      workflow_phase: row.workflow_phase || "DISCUSSION",
+      active_feature: row.active_feature || null,
+      plan_nonce: row.plan_nonce || null,
+      next_step: row.next_step != null ? Number(row.next_step) : null,
+      next_step_model: row.next_step_model || null,
+      execution_mode: row.execution_mode || null,
+      working_tree_hash: row.working_tree_hash || null,
+      updated_at: updatedAt
+    };
+    if (schemaMeta.hasStepCountCols) {
+      hudState.total_steps = row.total_steps != null ? Number(row.total_steps) : 0;
+      hudState.completed_steps_count = row.completed_steps_count != null ? Number(row.completed_steps_count) : 0;
+    }
+    if (schemaMeta.hasWaveTables) {
+      try {
+        const progColsSql = schemaMeta.hasProgramTwoTierCols
+          ? "program_id, active_wave, program_slug, program_md_path, program_dir, total_waves"
+          : "program_id, active_wave";
+        let progRow = db.prepare(
+          `SELECT ${progColsSql} FROM programs WHERE workspace_hash = ? LIMIT 1`
+        ).get(partitionKey);
+        if (!progRow && laneId === "default") {
+          progRow = db.prepare(
+            `SELECT ${progColsSql} FROM programs WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ? LIMIT 1`
+          ).get(normLower);
+        }
+        if (progRow && progRow.program_id) {
+          const waveColsList = ["wave_num", "label", "status", "remediation_pass_count"];
+          if (schemaMeta.hasWavePlanPathCol) waveColsList.push("plan_path");
+          if (schemaMeta.hasWaveTwoTierCols) waveColsList.push("wave_md_path", "phase_label");
+          const waveRows = db.prepare(
+            `SELECT ${waveColsList.join(", ")} FROM waves WHERE program_id = ? ORDER BY wave_num ASC`
+          ).all(progRow.program_id);
+          if (Array.isArray(waveRows) && waveRows.length > 0) {
+            const activeWaveNum = Number(progRow.active_wave) || 1;
+            const mappedWaves = waveRows.map(w => {
+              const entry = {
+                wave_num: Number(w.wave_num) || 1,
+                label: w.label || `Wave ${Number(w.wave_num) || 1}`,
+                status: w.status || "PENDING",
+                remediation_pass_count: Number(w.remediation_pass_count) || 0
+              };
+              if (schemaMeta.hasWavePlanPathCol && w.plan_path) entry.plan_path = String(w.plan_path);
+              if (schemaMeta.hasWaveTwoTierCols) {
+                if (w.wave_md_path) entry.wave_md_path = String(w.wave_md_path);
+                if (w.phase_label) entry.phase_label = String(w.phase_label);
+              }
+              return entry;
+            });
+            const activeWaveEntry = mappedWaves.find(w => w.wave_num === activeWaveNum) || null;
+            hudState.wave_program = {
+              active_wave: activeWaveNum,
+              total_waves: schemaMeta.hasProgramTwoTierCols && Number(progRow.total_waves) > 0
+                ? Math.max(Number(progRow.total_waves), mappedWaves.length)
+                : mappedWaves.length,
+              ...(schemaMeta.hasProgramTwoTierCols && progRow.program_slug ? { program_slug: String(progRow.program_slug) } : {}),
+              ...(schemaMeta.hasProgramTwoTierCols && progRow.program_md_path ? { program_md_path: String(progRow.program_md_path) } : {}),
+              ...(schemaMeta.hasProgramTwoTierCols && progRow.program_dir ? { program_dir: String(progRow.program_dir) } : {}),
+              ...(activeWaveEntry && activeWaveEntry.wave_md_path ? { active_wave_md_path: String(activeWaveEntry.wave_md_path) } : {}),
+              waves: mappedWaves
+            };
+          }
+        }
+      } catch (err) {
+        void err; // Non-fatal: partial/older wave schema
+      }
+    }
+    return {
+      state: hudState,
+      updatedAt,
+      updatedAtMs,
+      source: "sqlite_hud"
+    };
+  }
+
   function readPlanningHudFromSqlite(wsPath, opts = {}) {
     try {
       if (!wsPath || typeof wsPath !== "string") return null;
@@ -479,7 +602,8 @@ function createPlansReader(deps = {}) {
         const schemaMeta = getPlansDbHudSchemaMeta(db, plansDbPath);
         if (!schemaMeta.hasTable) return null;
 
-        if (!schemaMeta.hasHudCols) {
+        const hudRes = readHudStateOnDb(db, schemaMeta, { normLower, laneId, partitionKey });
+        if (hudRes && hudRes.missingCols) {
           if (db) {
             try { db.close(); } catch (err) { void err; }
             db = null;
@@ -487,73 +611,7 @@ function createPlansReader(deps = {}) {
           const fb = readPlanningStateFromSqlite(wsPath, { ...opts, laneId, partitionKey });
           return fb ? { ...fb, source: "pre_v5_fallback" } : null;
         }
-
-        const stepCountSelect = schemaMeta.hasStepCountCols ? ", total_steps, completed_steps_count" : "";
-        const selectSql = `
-          SELECT workspace_hash, workspace_root, stage, workflow_phase, active_feature,
-                 plan_nonce, next_step, next_step_model, execution_mode, working_tree_hash, updated_at${stepCountSelect}
-          FROM workspace_state
-        `;
-        let row = db.prepare(`${selectSql} WHERE workspace_hash = ? LIMIT 1`).get(partitionKey);
-        if (!row && laneId === "default") {
-          row = db.prepare(`${selectSql} WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ? LIMIT 1`).get(normLower);
-        }
-        if (!row) return null;
-
-        const updatedAt = row.updated_at || "";
-        const updatedAtMs = updatedAt ? (Date.parse(updatedAt) || 0) : 0;
-        const hudState = {
-          lane_id: laneId,
-          stage: row.stage || "STAGE_1_DISCUSSION",
-          workflow_phase: row.workflow_phase || "DISCUSSION",
-          active_feature: row.active_feature || null,
-          plan_nonce: row.plan_nonce || null,
-          next_step: row.next_step != null ? Number(row.next_step) : null,
-          next_step_model: row.next_step_model || null,
-          execution_mode: row.execution_mode || null,
-          working_tree_hash: row.working_tree_hash || null,
-          updated_at: updatedAt
-        };
-        if (schemaMeta.hasStepCountCols) {
-          hudState.total_steps = row.total_steps != null ? Number(row.total_steps) : 0;
-          hudState.completed_steps_count = row.completed_steps_count != null ? Number(row.completed_steps_count) : 0;
-        }
-        if (schemaMeta.hasWaveTables) {
-          try {
-            let progRow = db.prepare(
-              "SELECT program_id, active_wave FROM programs WHERE workspace_hash = ? LIMIT 1"
-            ).get(partitionKey);
-            if (!progRow && laneId === "default") {
-              progRow = db.prepare(
-                "SELECT program_id, active_wave FROM programs WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ? LIMIT 1"
-              ).get(normLower);
-            }
-            if (progRow && progRow.program_id) {
-              const waveRows = db.prepare(
-                "SELECT wave_num, label, status, remediation_pass_count FROM waves WHERE program_id = ? ORDER BY wave_num ASC"
-              ).all(progRow.program_id);
-              if (Array.isArray(waveRows) && waveRows.length > 0) {
-                hudState.wave_program = {
-                  active_wave: Number(progRow.active_wave) || 1,
-                  waves: waveRows.map(w => ({
-                    wave_num: Number(w.wave_num) || 1,
-                    label: w.label || `Wave ${Number(w.wave_num) || 1}`,
-                    status: w.status || "PENDING",
-                    remediation_pass_count: Number(w.remediation_pass_count) || 0
-                  }))
-                };
-              }
-            }
-          } catch (err) {
-            void err; // Non-fatal: partial/older wave schema
-          }
-        }
-        return {
-          state: hudState,
-          updatedAt,
-          updatedAtMs,
-          source: "sqlite_hud"
-        };
+        return hudRes;
       } finally {
         if (db) {
           try { db.close(); } catch (err) { void err; }
@@ -901,6 +959,45 @@ function createPlansReader(deps = {}) {
     }
   }
 
+  function readArchiveSummaryOnDb(db, schemaMeta, ctx) {
+    if (!schemaMeta || !schemaMeta.hasPlanArchives) return null;
+    const rows = db.prepare(`
+      SELECT collection_name, retention_mode, expires_at
+      FROM plan_archives
+      WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
+    `).all(ctx.wsHash, ctx.normLower);
+    if (!Array.isArray(rows) || rows.length === 0) return null;
+
+    let pinnedCount = 0;
+    let rollingCount = 0;
+    let expiringSoonCount = 0;
+    const collSet = new Set();
+    const soonCutoffMs = Date.now() + (7 * 86400000);
+    for (const r of rows) {
+      if (r && r.retention_mode === "permanent") {
+        pinnedCount++;
+        if (r.collection_name && String(r.collection_name).trim()) {
+          collSet.add(String(r.collection_name).trim());
+        }
+      } else {
+        rollingCount++;
+        if (r && r.expires_at) {
+          const expMs = Date.parse(r.expires_at);
+          if (Number.isFinite(expMs) && expMs <= soonCutoffMs) {
+            expiringSoonCount++;
+          }
+        }
+      }
+    }
+    return {
+      totalCount: rows.length,
+      pinnedCount,
+      rollingCount,
+      collections: Array.from(collSet).sort(),
+      expiringSoonCount
+    };
+  }
+
   function readArchiveSummaryFromSqlite(wsPath, opts = {}) {
     try {
       if (!wsPath || typeof wsPath !== "string") return null;
@@ -915,43 +1012,8 @@ function createPlansReader(deps = {}) {
       try {
         db = openPlansDbReadOnly(plansDbPath);
         if (!db) return null;
-        const tbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'plan_archives'").get();
-        if (!tbl) return null;
-        const rows = db.prepare(`
-          SELECT collection_name, retention_mode, expires_at
-          FROM plan_archives
-          WHERE workspace_hash = ? OR LOWER(REPLACE(workspace_root, '\\', '/')) = ?
-        `).all(wsHash, normLower);
-        if (!Array.isArray(rows) || rows.length === 0) return null;
-
-        let pinnedCount = 0;
-        let rollingCount = 0;
-        let expiringSoonCount = 0;
-        const collSet = new Set();
-        const soonCutoffMs = Date.now() + (7 * 86400000);
-        for (const r of rows) {
-          if (r && r.retention_mode === "permanent") {
-            pinnedCount++;
-            if (r.collection_name && String(r.collection_name).trim()) {
-              collSet.add(String(r.collection_name).trim());
-            }
-          } else {
-            rollingCount++;
-            if (r && r.expires_at) {
-              const expMs = Date.parse(r.expires_at);
-              if (Number.isFinite(expMs) && expMs <= soonCutoffMs) {
-                expiringSoonCount++;
-              }
-            }
-          }
-        }
-        return {
-          totalCount: rows.length,
-          pinnedCount,
-          rollingCount,
-          collections: Array.from(collSet).sort(),
-          expiringSoonCount
-        };
+        const schemaMeta = getPlansDbHudSchemaMeta(db, plansDbPath);
+        return readArchiveSummaryOnDb(db, schemaMeta, { wsHash, normLower });
       } finally {
         if (db) {
           try { db.close(); } catch (err) { void err; }
@@ -961,6 +1023,148 @@ function createPlansReader(deps = {}) {
       void err;
       return null;
     }
+  }
+
+  function hydrateResumePlansDbSnapshot(wsPath, opts = {}) {
+    const safeOpts = (opts && typeof opts === "object") ? opts : {};
+    const result = { pgState: null, archiveSummary: null, laneBound: false, openCount: 0 };
+    if (!wsPath || typeof wsPath !== "string") return result;
+
+    const plansDbPath = resolvePlansDbPath(safeOpts);
+    const wsHash = hashWorkspacePath(wsPath);
+    const normLower = path.resolve(wsPath).toLowerCase().replace(/\\/g, "/");
+    const explicitLane = safeOpts.laneId || safeOpts.lane_id || safeOpts.lane || safeOpts.channel_name;
+    const laneId = (explicitLane && String(explicitLane).trim())
+      ? normalizeLaneId(stripWorkspaceHashLanePrefix(explicitLane, wsHash))
+      : "default";
+    const partitionKey = safeOpts.partitionKey || computeLanePartitionKey(wsPath, laneId);
+    const convId = String(safeOpts.conversationId || safeOpts.conversation_id || "").trim();
+    const needsLaneBind = Boolean(convId && convId !== "active-successor-session" && wsHash);
+
+    const fallbackToLegacyState = () => loadPlanningGuardWorkspaceState(wsPath, {
+      ...safeOpts,
+      hudOnly: false,
+      preferHud: false,
+      laneId,
+      partitionKey
+    });
+
+    if (!plansDbPath || !fs.existsSync(plansDbPath)) {
+      result.pgState = fallbackToLegacyState();
+      return result;
+    }
+    const DatabaseSync = getSessionSqliteDatabaseSync();
+    if (!DatabaseSync) {
+      result.pgState = fallbackToLegacyState();
+      return result;
+    }
+
+    const parseNonNegIntOpt = (raw, fallback) => {
+      if (typeof raw !== "number" && typeof raw !== "string") return fallback;
+      if (typeof raw === "string" && raw.trim() === "") return fallback;
+      const num = Number(raw);
+      return Number.isFinite(num) && num >= 0 ? Math.trunc(num) : fallback;
+    };
+    const isSqliteBusyErr = (err) => {
+      const msg = `${err && err.code ? err.code : ""} ${err && err.errstr ? err.errstr : ""} ${err && err.message ? err.message : ""}`;
+      return (err && typeof err.errcode === "number" && (err.errcode & 0xff) === 5) || /SQLITE_BUSY|database is locked/i.test(msg);
+    };
+
+    const busyTimeoutMs = parseNonNegIntOpt(safeOpts.busyTimeoutMs, 5000);
+    const busyPragma = busyTimeoutMs === 5000
+      ? "PRAGMA busy_timeout = 5000;"
+      : `PRAGMA busy_timeout = ${busyTimeoutMs};`;
+    const maxAttempts = 3;
+    const retryDelayMs = parseNonNegIntOpt(safeOpts.retryDelayMs, 40);
+
+    let hudRes = null;
+    let needsFallback = false;
+    let readCompleted = false;
+    let sawBusy = false;
+
+    if (needsLaneBind) {
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        let db = null;
+        try {
+          result.openCount += 1;
+          db = new DatabaseSync(plansDbPath);
+          db.exec(busyPragma);
+          const schemaMeta = getPlansDbHudSchemaMeta(db, plansDbPath);
+          if (schemaMeta.hasConversationLanes) {
+            const nowIso = new Date().toISOString();
+            db.prepare(`
+              INSERT INTO conversation_lanes (conversation_id, workspace_hash, lane_id, updated_at)
+              VALUES (?, ?, ?, ?)
+              ON CONFLICT(conversation_id) DO UPDATE SET
+                workspace_hash = excluded.workspace_hash,
+                lane_id = excluded.lane_id,
+                updated_at = excluded.updated_at
+            `).run(convId, wsHash, laneId, nowIso);
+            result.laneBound = true;
+          }
+          hudRes = readHudStateOnDb(db, schemaMeta, { normLower, laneId, partitionKey });
+          try {
+            result.archiveSummary = readArchiveSummaryOnDb(db, schemaMeta, { wsHash, normLower });
+          } catch (archErr) {
+            void archErr;
+            result.archiveSummary = null;
+          }
+          readCompleted = true;
+          break;
+        } catch (err) {
+          if (!isSqliteBusyErr(err)) {
+            needsFallback = true;
+            break;
+          }
+          sawBusy = true;
+          if (attempt < maxAttempts && retryDelayMs > 0) {
+            try {
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, retryDelayMs * attempt);
+            } catch (sleepErr) { void sleepErr; }
+          }
+        } finally {
+          if (db) {
+            try { db.close(); } catch (err) { void err; }
+          }
+        }
+      }
+      if (sawBusy && !readCompleted && safeOpts.statusOut && typeof safeOpts.statusOut === "object") {
+        safeOpts.statusOut.busyDeferred = true;
+      }
+    }
+
+    if (!readCompleted && !needsFallback) {
+      let db = null;
+      try {
+        result.openCount += 1;
+        db = openPlansDbReadOnly(plansDbPath);
+        if (db) {
+          const schemaMeta = getPlansDbHudSchemaMeta(db, plansDbPath);
+          hudRes = readHudStateOnDb(db, schemaMeta, { normLower, laneId, partitionKey });
+          try {
+            result.archiveSummary = readArchiveSummaryOnDb(db, schemaMeta, { wsHash, normLower });
+          } catch (archErr) {
+            void archErr;
+            result.archiveSummary = null;
+          }
+          readCompleted = true;
+        }
+      } catch (err) {
+        void err;
+        needsFallback = true;
+      } finally {
+        if (db) {
+          try { db.close(); } catch (err) { void err; }
+        }
+      }
+    }
+
+    if (hudRes && hudRes.state) {
+      result.pgState = hudRes.state;
+    } else if (needsFallback || !readCompleted || !hudRes || hudRes.missingCols) {
+      result.pgState = fallbackToLegacyState();
+    }
+    return result;
   }
 
   function loadPlanningGuardWorkspaceState(wsPath, opts = {}) {
@@ -1013,7 +1217,7 @@ function createPlansReader(deps = {}) {
   function buildSprintReadyTag(sr) {
     if (!sr || typeof sr !== "object") return "";
     const feat = sanitizeAnirToken(sr.active_feature || "SPRINT", 6);
-    return `[SPRINT_READY: FEATURE := ${feat} | STAGE := ${sr.stage || "STAGE_2_EXECUTION"} | STEP := ${sr.next_step}/${sr.total_steps} | MODEL := ${sr.recommended_dropdown || "Gemini 4 Hydrogen (XHigh)"} | PLAN := ${sr.plan_path || "NONE"} | TREE := ${sr.working_tree_hash || "untracked"} | NONCE := ${sr.plan_nonce || "none"} | READY_CMD := sprint]`;
+    return `[SPRINT_READY: FEATURE := ${feat} | STAGE := ${sr.stage || "STAGE_2_EXECUTION"} | STEP := ${sr.next_step}/${sr.total_steps} | MODEL := ${sr.recommended_dropdown || "Gemini 4 Hydrogen (XHigh)"} | LANE := ${sr.lane_id || "default"} | PRE_CACHE_ON_APPROVE=true | PLAN := ${sr.plan_path || "NONE"} | TREE := ${sr.working_tree_hash || "untracked"} | NONCE := ${sr.plan_nonce || "none"} | READY_CMD := sprint]`;
   }
 
   return {
@@ -1033,6 +1237,7 @@ function createPlansReader(deps = {}) {
     buildEmptyPlansAndArchives,
     readCockpitPlansAndArchivesFromSqlite,
     readArchiveSummaryFromSqlite,
+    hydrateResumePlansDbSnapshot,
     loadPlanningGuardWorkspaceState,
     buildSprintReadyTag
   };

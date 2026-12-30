@@ -21,6 +21,242 @@ try {
   if (!err || err.code !== 'MODULE_NOT_FOUND') throw err;
 }
 
+let codeHygiene = null;
+try {
+  codeHygiene = require('./code_hygiene');
+} catch (err) {
+  if (!err || err.code !== 'MODULE_NOT_FOUND') throw err;
+}
+
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return', 'case', 'throw', 'typeof', 'void', 'delete', 'in', 'of', 'await', 'yield', 'new', 'else', 'do'
+]);
+
+const REGEX_PRECEDING_CHARS = new Set([
+  '', '(', ',', '=', ':', '[', '!', '&', '|', '?', '{', '}', ';', '+', '-', '*', '%', '~', '^', '<', '>'
+]);
+
+function defaultMaskJsNonCodeLiterals(code, options = {}) {
+  const src = String(code || '');
+  const len = src.length;
+  const maskStrings = options.maskStrings !== false;
+  const maskComments = options.maskComments !== false;
+  const maskRegex = options.maskRegex !== false;
+  const out = [];
+  let inBlock = false;
+  let inLine = false;
+  let inStr = null;
+  let inRx = false;
+  let inRxClass = false;
+  let prevNonWs = '';
+  let currentWord = '';
+  let lastWord = '';
+  let wordAfterDot = false;
+  const templateBraces = [];
+
+  for (let i = 0; i < len; i++) {
+    const ch = src[i];
+    const next = i + 1 < len ? src[i + 1] : '';
+
+    if (ch === '\n' || ch === '\r') {
+      if (inLine) inLine = false;
+      if (inRx) { inRx = false; inRxClass = false; }
+      if (currentWord) {
+        lastWord = wordAfterDot ? '' : currentWord;
+        currentWord = '';
+        wordAfterDot = false;
+      }
+      out.push(ch);
+      continue;
+    }
+
+    if (inBlock) {
+      if (ch === '*' && next === '/') {
+        inBlock = false;
+        i++;
+        out.push(maskComments ? '  ' : '*/');
+      } else {
+        out.push(maskComments ? ' ' : ch);
+      }
+      continue;
+    }
+
+    if (inLine) {
+      out.push(maskComments ? ' ' : ch);
+      continue;
+    }
+
+    if (inStr) {
+      if (ch === '\\' && next) {
+        if (next === '\n' || next === '\r') {
+          out.push(maskStrings ? ' ' : ch);
+        } else {
+          i++;
+          out.push(maskStrings ? '  ' : (ch + next));
+        }
+      } else if (inStr === '`' && ch === '$' && next === '{') {
+        templateBraces.push(0);
+        inStr = null;
+        prevNonWs = '{';
+        currentWord = '';
+        lastWord = '';
+        wordAfterDot = false;
+        i++;
+        out.push(maskStrings ? '  ' : '${');
+      } else if (ch === inStr) {
+        inStr = null;
+        out.push(ch);
+        prevNonWs = ch;
+        currentWord = '';
+        lastWord = '';
+        wordAfterDot = false;
+      } else {
+        out.push(maskStrings ? ' ' : ch);
+      }
+      continue;
+    }
+
+    if (inRx) {
+      if (ch === '\\' && next) {
+        if (next === '\n' || next === '\r') {
+          out.push(maskRegex ? ' ' : ch);
+        } else {
+          i++;
+          out.push(maskRegex ? '  ' : (ch + next));
+        }
+      } else if (ch === '[') {
+        inRxClass = true;
+        out.push(maskRegex ? ' ' : ch);
+      } else if (ch === ']') {
+        inRxClass = false;
+        out.push(maskRegex ? ' ' : ch);
+      } else if (ch === '/' && !inRxClass) {
+        inRx = false;
+        out.push('/');
+        prevNonWs = '/';
+        currentWord = '';
+        lastWord = '';
+        wordAfterDot = false;
+      } else {
+        out.push(maskRegex ? ' ' : ch);
+      }
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      if (currentWord) {
+        lastWord = wordAfterDot ? '' : currentWord;
+        currentWord = '';
+        wordAfterDot = false;
+      }
+      inBlock = true;
+      i++;
+      out.push(maskComments ? '  ' : '/*');
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      if (currentWord) {
+        lastWord = wordAfterDot ? '' : currentWord;
+        currentWord = '';
+        wordAfterDot = false;
+      }
+      inLine = true;
+      i++;
+      out.push(maskComments ? '  ' : '//');
+      continue;
+    }
+
+    if (ch === '"' || ch === "'" || ch === '`') {
+      if (currentWord) {
+        lastWord = wordAfterDot ? '' : currentWord;
+        currentWord = '';
+        wordAfterDot = false;
+      }
+      inStr = ch;
+      out.push(ch);
+      continue;
+    }
+
+    if (ch === '/') {
+      const prevWord = currentWord ? (wordAfterDot ? '' : currentWord) : lastWord;
+      if (REGEX_PRECEDING_CHARS.has(prevNonWs) || REGEX_PRECEDING_KEYWORDS.has(prevWord)) {
+        inRx = true;
+        inRxClass = false;
+        currentWord = '';
+        lastWord = '';
+        wordAfterDot = false;
+        out.push('/');
+        continue;
+      }
+    }
+
+    if (ch === '{') {
+      if (templateBraces.length > 0) templateBraces[templateBraces.length - 1]++;
+      currentWord = '';
+      lastWord = '';
+      wordAfterDot = false;
+      prevNonWs = '{';
+      out.push('{');
+      continue;
+    }
+
+    if (ch === '}') {
+      if (templateBraces.length > 0) {
+        if (templateBraces[templateBraces.length - 1] > 0) {
+          templateBraces[templateBraces.length - 1]--;
+          currentWord = '';
+          lastWord = '';
+          wordAfterDot = false;
+          prevNonWs = '}';
+          out.push('}');
+        } else {
+          templateBraces.pop();
+          inStr = '`';
+          currentWord = '';
+          lastWord = '';
+          wordAfterDot = false;
+          prevNonWs = '}';
+          out.push(maskStrings ? ' ' : '}');
+        }
+        continue;
+      }
+      currentWord = '';
+      lastWord = '';
+      wordAfterDot = false;
+      prevNonWs = '}';
+      out.push('}');
+      continue;
+    }
+
+    if (ch === ' ' || ch === '\t' || ch === '\uFEFF') {
+      if (currentWord) {
+        lastWord = wordAfterDot ? '' : currentWord;
+        currentWord = '';
+        wordAfterDot = false;
+      }
+      out.push(ch);
+      continue;
+    }
+
+    if (/[A-Za-z0-9_$]/.test(ch)) {
+      if (!currentWord) wordAfterDot = (prevNonWs === '.');
+      currentWord += ch;
+      prevNonWs = ch;
+      out.push(ch);
+      continue;
+    }
+
+    currentWord = '';
+    lastWord = '';
+    wordAfterDot = false;
+    prevNonWs = ch;
+    out.push(ch);
+  }
+
+  return out.join('');
+}
+
 function createXplanAuditEngine(deps = {}) {
   const safeDeps = (deps && typeof deps === 'object') ? deps : {};
   const contract = safeDeps.plansDbContract !== undefined ? safeDeps.plansDbContract : plansDbContract;
@@ -36,6 +272,9 @@ function createXplanAuditEngine(deps = {}) {
   const USER_HOME = typeof safeDeps.USER_HOME === 'string'
     ? safeDeps.USER_HOME
     : (process.env.USERPROFILE || process.env.HOME || '');
+  const receiptHmac = (safeDeps.receiptHmac && typeof safeDeps.receiptHmac === 'object')
+    ? safeDeps.receiptHmac
+    : null;
 
   const getPlansDbPathForReadOnly = typeof safeDeps.getPlansDbPathForReadOnly === 'function'
     ? safeDeps.getPlansDbPathForReadOnly
@@ -82,7 +321,7 @@ function createXplanAuditEngine(deps = {}) {
 
   const maskJsNonCodeLiterals = typeof safeDeps.maskJsNonCodeLiterals === 'function'
     ? safeDeps.maskJsNonCodeLiterals
-    : (code) => String(code || '');
+    : defaultMaskJsNonCodeLiterals;
 
   const parseTrailingJsonOutput = typeof safeDeps.parseTrailingJsonOutput === 'function'
     ? safeDeps.parseTrailingJsonOutput
@@ -205,7 +444,8 @@ function createXplanAuditEngine(deps = {}) {
         byFile.set(absKey, {
           isTrackedModified: true,
           addedText: parsed.addedText,
-          addedLineNumbers: parsed.addedLineNumbers
+          addedLineNumbers: parsed.addedLineNumbers,
+          deletedLineCount: Number.isFinite(Number(parsed.deletedLineCount)) ? Math.max(0, Math.trunc(Number(parsed.deletedLineCount))) : 0
         });
       }
       return byFile;
@@ -322,14 +562,18 @@ function createXplanAuditEngine(deps = {}) {
       const tbl = roDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'wave_manifests'").get();
       if (!tbl) return [];
       const ctx = resolveLanePartitionContext(workspaceRoot, opts);
+      const wmCols = new Set(
+        roDb.prepare('PRAGMA table_info(wave_manifests)').all().map(c => String((c && c.name) || '').toLowerCase())
+      );
+      const verdictColSql = wmCols.has('xplan_verdict') ? ', xplan_verdict' : '';
       let rows = roDb.prepare(`
-        SELECT wave_num, manifest_json, archived_at FROM wave_manifests
+        SELECT wave_num, manifest_json, archived_at${verdictColSql} FROM wave_manifests
         WHERE workspace_hash = ?
         ORDER BY wave_num ASC
       `).all(ctx.partitionKey);
       if (rows.length === 0 && !ctx.explicitHash && !ctx.isNamedLane) {
         rows = roDb.prepare(`
-          SELECT wave_num, manifest_json, archived_at FROM wave_manifests
+          SELECT wave_num, manifest_json, archived_at${verdictColSql} FROM wave_manifests
           WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ?
             AND workspace_hash NOT LIKE '%--%'
           ORDER BY wave_num ASC
@@ -344,7 +588,15 @@ function createXplanAuditEngine(deps = {}) {
               ? Number(parsed.wave_num)
               : Number(r.wave_num);
             const archivedAt = String(r.archived_at || parsed.archived_at || '').trim();
-            out.push({ ...parsed, wave_num: wNum, ...(archivedAt ? { archived_at: archivedAt } : {}) });
+            const rowVerdict = r.xplan_verdict !== undefined && r.xplan_verdict !== null
+              ? String(r.xplan_verdict).trim()
+              : (parsed.xplan_verdict !== undefined && parsed.xplan_verdict !== null ? String(parsed.xplan_verdict).trim() : '');
+            out.push({
+              ...parsed,
+              wave_num: wNum,
+              ...(archivedAt ? { archived_at: archivedAt } : {}),
+              ...(rowVerdict ? { xplan_verdict: rowVerdict } : {})
+            });
           }
         } catch (parseErr) {
           void parseErr;
@@ -372,17 +624,30 @@ function createXplanAuditEngine(deps = {}) {
         roDb.prepare('PRAGMA table_info(plan_archives)').all().map(c => String((c && c.name) || '').toLowerCase())
       );
       if (!arcCols.has('coverage_json') || !arcCols.has('status')) return [];
+      const passedOnly = Boolean(opts && opts.passedOnly === true);
+      const beforeWaveNum = (opts && Number.isFinite(Number(opts.beforeWaveNum)) && Number(opts.beforeWaveNum) > 0)
+        ? Math.trunc(Number(opts.beforeWaveNum))
+        : 0;
+      const hasWaveNumCol = arcCols.has('wave_num');
+      const statusFilterSql = passedOnly
+        ? "status = 'XPLAN_PASSED'"
+        : "status IN ('XPLAN_PASSED', 'SUPERSEDED')";
+      const waveFilterSql = (beforeWaveNum > 0 && hasWaveNumCol)
+        ? (passedOnly
+          ? ` AND wave_num IS NOT NULL AND wave_num < ${beforeWaveNum}`
+          : ` AND (wave_num IS NULL OR wave_num < ${beforeWaveNum})`)
+        : ((passedOnly && beforeWaveNum > 0) ? ' AND 0 = 1' : '');
       const ctx = resolveLanePartitionContext(workspaceRoot, opts);
       let rows = roDb.prepare(`
         SELECT coverage_json FROM plan_archives
-        WHERE workspace_hash = ? AND status IN ('XPLAN_PASSED', 'SUPERSEDED')
+        WHERE workspace_hash = ? AND ${statusFilterSql}${waveFilterSql}
       `).all(ctx.partitionKey);
       if (rows.length === 0 && !ctx.explicitHash && !ctx.isNamedLane) {
         rows = roDb.prepare(`
           SELECT coverage_json FROM plan_archives
           WHERE LOWER(REPLACE(workspace_root, '\\', '/')) = ?
             AND workspace_hash NOT LIKE '%--%'
-            AND status IN ('XPLAN_PASSED', 'SUPERSEDED')
+            AND ${statusFilterSql}${waveFilterSql}
         `).all(ctx.wsNormLower);
       }
       const out = [];
@@ -778,6 +1043,696 @@ function createXplanAuditEngine(deps = {}) {
     }
   }
 
+  const PATH_LEAK_PLACEHOLDER_USERS = new Set([
+    'user', 'username', 'alice', 'bob', 'example', 'sample', 'test', 'runner',
+    'vscode', 'public', 'default', 'admin', 'root', 'ubuntu', 'dev',
+    'operator', 'anonymous', 'guest'
+  ]);
+  const PATH_LEAK_WEB_SEGMENTS = new Set([
+    'dashboard', 'about', 'index', 'home', 'login', 'logout', 'signin', 'signup',
+    'register', 'profile', 'settings', 'account', 'overview', 'feed', 'explore',
+    'search', 'help', 'support', 'contact', 'pricing', 'docs', 'blog', 'news',
+    'welcome', 'landing', 'portal', 'page', 'pages', 'api', 'assets', 'static',
+    'auth', 'callback', 'health', 'status', 'terms', 'privacy', 'faq'
+  ]);
+  const PATH_LEAK_WEB_ATTR_RX = /\b(?:href|to|action|route|pathname|redirect|routerLink|navLink|permalink)\s*[:=]\s*["'`]?$/i;
+
+  function scanPersonalPathLeaks(content, rawPath, options = {}) {
+    const text = typeof content === 'string' ? content : String(content || '');
+    if (!text) return [];
+    const opts = options && typeof options === 'object' ? options : {};
+    const includeAlice = Boolean(opts.includeAlice);
+    const skipComments = opts.skipComments !== false;
+    const rawStr = String(rawPath || '').trim();
+    const normPath = rawStr.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+    if (normPath) {
+      if (/(?:^|\/)scratch\//.test(normPath)) {
+        return [];
+      }
+      if (/(?:^|\/)\.gemini\/(?:config|antigravity)\//.test(normPath)) {
+        return [];
+      }
+    }
+    const baseName = rawStr ? (rawStr.split(/[\\/]/).pop() || '') : '';
+    const baseLower = baseName.toLowerCase();
+    if (baseLower) {
+      if (/^(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml)$/i.test(baseLower) || /\.lock$/i.test(baseLower)) {
+        return [];
+      }
+      if (/(?:\.min|-mini)\.(?:js|mjs|cjs|css)$/i.test(baseLower) || /\.map$/i.test(baseLower)) {
+        return [];
+      }
+      if (baseLower.startsWith('test_') || /^verify(?:\.[^.]+)?$/i.test(baseLower)) {
+        return [];
+      }
+    }
+
+    const ext = path.extname(baseLower);
+    const isJsExt = /\.(?:js|mjs|cjs|ts|tsx|jsx)$/i.test(baseLower);
+    const isDocLike = ext === '.md' || ext === '.txt';
+    const workText = (skipComments && isJsExt)
+      ? maskJsNonCodeLiterals(text, { maskStrings: false, maskComments: true, maskRegex: true })
+      : text;
+    const rawLines = text.split(/\r?\n/);
+    const workLines = workText.split(/\r?\n/);
+    const hits = [];
+
+    const isWinDrivePrefix = (prefix) => /(?:^|[^A-Za-z0-9_])[A-Za-z]:$/.test(prefix);
+
+    const checkRules = [
+      {
+        label: 'WIN_USER_PATH',
+        rx: /(?:^|[^A-Za-z0-9_])([A-Za-z]:(?:\\\\|[\\/])+[Uu]sers(?:\\\\|[\\/])+([A-Za-z0-9_.-]+)(?:(?:\\\\|[\\/])[^\s"'`)<>\]};,]*)?)/g,
+        filter: (_prefix, seg) => {
+          const low = seg.toLowerCase();
+          if (includeAlice && low === 'alice') return false;
+          return PATH_LEAK_PLACEHOLDER_USERS.has(low);
+        }
+      },
+      {
+        label: 'WIN_DEV_PATH',
+        rx: /(?:^|[^A-Za-z0-9_])([D-Z]:(?:\\\\|[\\/])+(?:Backup|Repositories|WORKS)(?:\\\\|[\\/])+([A-Za-z0-9_.-]+)(?:(?:\\\\|[\\/])[^\s"'`)<>\]};,]*)?)/gi,
+        filter: () => false
+      },
+      {
+        label: 'WSL_USER_PATH',
+        rx: /(?:^|file:\/\/|[\s"'`(=:,;\[{>])(\/mnt\/[a-z]\/[Uu]sers\/([A-Za-z0-9_.-]+)(?:\/[^\s"'`)<>\]};,]*)?)/g,
+        filter: (prefix, seg) => isWinDrivePrefix(prefix) || PATH_LEAK_PLACEHOLDER_USERS.has(seg.toLowerCase())
+      },
+      {
+        label: 'MACOS_USER_PATH',
+        rx: /(?:^|file:\/\/|[\s"'`(=:,;\[{>])(\/Users\/([A-Za-z0-9_.-]+)(?:\/[^\s"'`)<>\]};,]*)?)/g,
+        filter: (prefix, seg) => isWinDrivePrefix(prefix) || PATH_LEAK_PLACEHOLDER_USERS.has(seg.toLowerCase()) || PATH_LEAK_WEB_ATTR_RX.test(prefix)
+      },
+      {
+        label: 'LINUX_USER_PATH',
+        rx: /(?:^|file:\/\/|[\s"'`(=:,;\[{>])(\/home\/([A-Za-z0-9_.-]+)(?:\/[^\s"'`)<>\]};,]*)?)/g,
+        filter: (prefix, seg) => {
+          if (isWinDrivePrefix(prefix)) return true;
+          const low = seg.toLowerCase();
+          const segNoExt = low.replace(/\.(?:html?|php|aspx?)$/i, '');
+          return PATH_LEAK_PLACEHOLDER_USERS.has(low) || PATH_LEAK_WEB_SEGMENTS.has(segNoExt) || PATH_LEAK_WEB_ATTR_RX.test(prefix);
+        }
+      }
+    ];
+
+    for (let i = 0; i < rawLines.length && hits.length < 8; i++) {
+      const rawLine = rawLines[i];
+      if (!rawLine || !rawLine.trim()) continue;
+      if (skipComments) {
+        if (/^\s*(?:\/\/|\/\*|\*\/|\*(?:\s|$)|<!--)/.test(rawLine)) continue;
+        if (!isDocLike && /^\s*(?:#|--|;)/.test(rawLine)) continue;
+      }
+
+      let line = workLines[i] !== undefined ? workLines[i] : rawLine;
+      if (skipComments && !isJsExt && !baseLower && /\b(?:const|let|var|return|throw|new|match|test|exec|replace|search|split)\b/.test(line)) {
+        line = maskJsNonCodeLiterals(line, { maskStrings: false, maskComments: true, maskRegex: true });
+      }
+      if (!line.trim()) continue;
+      const noUrl = line.replace(/\bhttps?:\/\/[^\s"'`)<>\]}]+/gi, ' ');
+
+      for (const rule of checkRules) {
+        rule.rx.lastIndex = 0;
+        let m;
+        while ((m = rule.rx.exec(noUrl)) !== null) {
+          const matchedPath = m[1];
+          const seg = m[2] || '';
+          const leadLen = m[0].length - matchedPath.length;
+          const prefix = noUrl.slice(0, m.index + leadLen);
+          if (rule.filter(prefix, seg)) continue;
+          hits.push({ label: rule.label, match: matchedPath, line: i + 1 });
+          if (hits.length >= 8) break;
+        }
+        if (hits.length >= 8) break;
+      }
+    }
+    return hits;
+  }
+
+  function splitTopLevelCsv(chunk) {
+    const items = [];
+    let braceDepth = 0;
+    let bracketDepth = 0;
+    let parenDepth = 0;
+    let start = 0;
+    for (let i = 0; i < chunk.length; i++) {
+      const ch = chunk[i];
+      if (ch === '{') braceDepth++;
+      else if (ch === '}' && braceDepth > 0) braceDepth--;
+      else if (ch === '[') bracketDepth++;
+      else if (ch === ']' && bracketDepth > 0) bracketDepth--;
+      else if (ch === '(') parenDepth++;
+      else if (ch === ')' && parenDepth > 0) parenDepth--;
+      else if (ch === ',' && braceDepth === 0 && bracketDepth === 0 && parenDepth === 0) {
+        items.push(chunk.slice(start, i));
+        start = i + 1;
+      }
+    }
+    items.push(chunk.slice(start));
+    return items;
+  }
+
+  function findBalancedDelimiterEnd(text, openIdx, openCh, closeCh) {
+    let depth = 0;
+    for (let i = openIdx; i < text.length; i++) {
+      if (text[i] === openCh) depth++;
+      else if (text[i] === closeCh) {
+        depth--;
+        if (depth === 0) return i;
+      }
+    }
+    return -1;
+  }
+
+  function findBalancedBlockEnd(text, openBraceIdx) {
+    return findBalancedDelimiterEnd(text, openBraceIdx, '{', '}');
+  }
+
+  function parseDestructuredBindingNames(innerText) {
+    const syms = [];
+    for (const rawItem of splitTopLevelCsv(innerText)) {
+      const item = rawItem.trim();
+      if (!item || item.startsWith('...')) continue;
+      const lhs = item.split('=')[0].trim();
+      const colonIdx = lhs.indexOf(':');
+      const propName = (colonIdx !== -1 ? lhs.slice(0, colonIdx) : lhs).trim();
+      if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(propName)) {
+        syms.push(propName);
+      }
+    }
+    return syms;
+  }
+
+  function parseTargetVarExportNames(declText, isDestructured) {
+    const names = [];
+    let isDynamic = false;
+    for (const rawItem of splitTopLevelCsv(declText)) {
+      const item = rawItem.trim();
+      if (!item) continue;
+      if (!isDestructured && item.startsWith('...')) continue;
+      const lhsRaw = item.split('=')[0].trim();
+      const lhs = isDestructured ? lhsRaw.replace(/^\.\.\.\s*/, '') : lhsRaw;
+      if (!lhs) continue;
+      const colonIdx = lhs.indexOf(':');
+      const exported = isDestructured
+        ? (colonIdx !== -1 ? lhs.slice(colonIdx + 1) : lhs).trim()
+        : (colonIdx !== -1 ? lhs.slice(0, colonIdx) : lhs).trim();
+      if (isDestructured && (exported.startsWith('{') || exported.startsWith('['))) {
+        isDynamic = true;
+        continue;
+      }
+      if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(exported)) {
+        names.push(exported);
+      }
+    }
+    return { names, isDynamic };
+  }
+
+  function parseEsmNamedSpecifiers(clause) {
+    const syms = [];
+    let checkDefault = false;
+    const trimmed = clause.trim();
+    if (!trimmed) return { syms, checkDefault };
+
+    let rest = trimmed;
+    const braceStart = rest.indexOf('{');
+    if (braceStart !== -1) {
+      const beforeBrace = rest.slice(0, braceStart).replace(/,\s*$/, '').trim();
+      if (beforeBrace && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(beforeBrace)) {
+        checkDefault = true;
+      }
+      const braceEnd = rest.lastIndexOf('}');
+      if (braceEnd > braceStart) {
+        const inside = rest.slice(braceStart + 1, braceEnd);
+        for (const rawSpec of splitTopLevelCsv(inside)) {
+          const spec = rawSpec.trim();
+          if (!spec || /^type\s+/.test(spec)) continue;
+          const asMatch = /^([A-Za-z_$][A-Za-z0-9_$]*)\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*$/.exec(spec);
+          if (asMatch) {
+            syms.push(asMatch[1]);
+          } else if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(spec)) {
+            syms.push(spec);
+          }
+        }
+      }
+      return { syms, checkDefault };
+    }
+
+    if (!rest.startsWith('*') && /^[A-Za-z_$][A-Za-z0-9_$]*(?:\s*,\s*\*\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*)?$/.test(rest)) {
+      checkDefault = true;
+    }
+    return { syms, checkDefault };
+  }
+
+  function resolveLocalJsModuleTarget(fromDir, rawSpecifier) {
+    const cleanSpec = String(rawSpecifier || '').split(/[?#]/)[0].trim();
+    if (!cleanSpec || (!cleanSpec.startsWith('./') && !cleanSpec.startsWith('../') && cleanSpec !== '.' && cleanSpec !== '..')) {
+      return null;
+    }
+    const base = path.resolve(fromDir, cleanSpec);
+    const tryFile = (cand) => {
+      try {
+        if (fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;
+      } catch (err) {
+        void err;
+      }
+      return '';
+    };
+
+    const direct = tryFile(base);
+    if (direct) return { resolved: direct, isJson: /\.json$/i.test(direct), spec: cleanSpec };
+
+    const exts = ['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.json'];
+    for (const ext of exts) {
+      const hit = tryFile(base + ext);
+      if (hit) return { resolved: hit, isJson: ext === '.json', spec: cleanSpec };
+    }
+
+    const remapPairs = [
+      [/\.js$/i, ['.ts', '.tsx', '.jsx']],
+      [/\.mjs$/i, ['.mts']],
+      [/\.cjs$/i, ['.cts']]
+    ];
+    for (const [extRx, replacements] of remapPairs) {
+      if (!extRx.test(base)) continue;
+      for (const rep of replacements) {
+        const hit = tryFile(base.replace(extRx, rep));
+        if (hit) return { resolved: hit, isJson: false, spec: cleanSpec };
+      }
+    }
+
+    try {
+      if (fs.existsSync(base) && fs.statSync(base).isDirectory()) {
+        for (const ext of exts) {
+          const hit = tryFile(path.join(base, 'index' + ext));
+          if (hit) return { resolved: hit, isJson: ext === '.json', spec: cleanSpec };
+        }
+      }
+    } catch (err) {
+      void err;
+    }
+
+    return { resolved: '', isJson: false, spec: cleanSpec };
+  }
+
+  function collectTryCatchRanges(maskedCode) {
+    const ranges = [];
+    const tryRx = /(?:^|[^\w$.])try\s*\{/g;
+    let m;
+    while ((m = tryRx.exec(maskedCode)) !== null) {
+      const openIdx = m.index + m[0].length - 1;
+      const closeIdx = findBalancedBlockEnd(maskedCode, openIdx);
+      if (closeIdx !== -1) ranges.push([openIdx, closeIdx]);
+    }
+    const catchRx = /(?:^|[^\w$.])catch\b/g;
+    while ((m = catchRx.exec(maskedCode)) !== null) {
+      let pos = m.index + m[0].length;
+      while (pos < maskedCode.length && /\s/.test(maskedCode[pos])) pos++;
+      if (maskedCode[pos] === '(') {
+        const parenEnd = findBalancedDelimiterEnd(maskedCode, pos, '(', ')');
+        if (parenEnd === -1) continue;
+        pos = parenEnd + 1;
+        while (pos < maskedCode.length && /\s/.test(maskedCode[pos])) pos++;
+      }
+      if (maskedCode[pos] === '{') {
+        const closeIdx = findBalancedBlockEnd(maskedCode, pos);
+        if (closeIdx !== -1) ranges.push([pos, closeIdx]);
+      }
+    }
+    return ranges;
+  }
+
+  function isOffsetInRanges(offset, ranges) {
+    for (let i = 0; i < ranges.length; i++) {
+      if (offset >= ranges[i][0] && offset <= ranges[i][1]) return true;
+    }
+    return false;
+  }
+
+  function extractLocalJsImports(rawCode, maskedBoth) {
+    const refs = [];
+    const consumedRequirePositions = new Set();
+    const tryCatchRanges = collectTryCatchRanges(maskedBoth);
+
+    const destructReqRx = /(?:^|[;\n{}])\s*(?:const|let|var)\s*\{([^}]*)\}\s*=\s*require\s*\(\s*(['"`])(\s*)\2\s*\)/g;
+    let m;
+    while ((m = destructReqRx.exec(maskedBoth)) !== null) {
+      const closeQuoteIdx = maskedBoth.lastIndexOf(m[2], m.index + m[0].length - 1);
+      const specStart = closeQuoteIdx - m[3].length;
+      const openQuoteIdx = specStart - 1;
+      const reqOffset = maskedBoth.lastIndexOf('require', openQuoteIdx);
+      if (openQuoteIdx < 0 || reqOffset < m.index) continue;
+      consumedRequirePositions.add(reqOffset);
+      const spec = rawCode.slice(specStart, closeQuoteIdx);
+      if (!spec.startsWith('./') && !spec.startsWith('../') && spec !== '.' && spec !== '..') continue;
+      refs.push({
+        spec,
+        symbols: parseDestructuredBindingNames(m[1]),
+        checkDefault: false,
+        inTryCatch: isOffsetInRanges(reqOffset, tryCatchRanges)
+      });
+    }
+
+    const memberReqRx = /(?:^|[^\w$.])require\s*\(\s*(['"`])(\s*)\1\s*\)\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)/g;
+    while ((m = memberReqRx.exec(maskedBoth)) !== null) {
+      const reqOffset = maskedBoth.indexOf('require', m.index);
+      consumedRequirePositions.add(reqOffset);
+      const closeParenIdx = maskedBoth.indexOf(')', reqOffset);
+      const quoteStart = maskedBoth.indexOf(m[1], reqOffset);
+      if (quoteStart === -1 || closeParenIdx === -1) continue;
+      const spec = rawCode.slice(quoteStart + 1, quoteStart + 1 + m[2].length);
+      if (!spec.startsWith('./') && !spec.startsWith('../') && spec !== '.' && spec !== '..') continue;
+      refs.push({
+        spec,
+        symbols: [m[3]],
+        checkDefault: false,
+        inTryCatch: isOffsetInRanges(reqOffset, tryCatchRanges)
+      });
+    }
+
+    const bareReqRx = /(?:^|[^\w$.])require\s*\(\s*(['"`])(\s*)\1\s*\)/g;
+    while ((m = bareReqRx.exec(maskedBoth)) !== null) {
+      const reqOffset = maskedBoth.indexOf('require', m.index);
+      if (consumedRequirePositions.has(reqOffset)) continue;
+      const quoteStart = maskedBoth.indexOf(m[1], reqOffset);
+      if (quoteStart === -1) continue;
+      const spec = rawCode.slice(quoteStart + 1, quoteStart + 1 + m[2].length);
+      if (!spec.startsWith('./') && !spec.startsWith('../') && spec !== '.' && spec !== '..') continue;
+      refs.push({
+        spec,
+        symbols: [],
+        checkDefault: false,
+        inTryCatch: isOffsetInRanges(reqOffset, tryCatchRanges)
+      });
+    }
+
+    const esmClauseRx = /(?:^|[;\n}])\s*import\s+(?:(type)\s+)?([A-Za-z_$*{}][A-Za-z0-9_$,*\s{}]*?)\s+from\s*(['"`])(\s*)\3/g;
+    while ((m = esmClauseRx.exec(maskedBoth)) !== null) {
+      if (m[1]) continue;
+      const quoteStart = maskedBoth.lastIndexOf(m[3], m.index + m[0].length - 1);
+      const specStart = quoteStart - m[4].length;
+      const spec = rawCode.slice(specStart, specStart + m[4].length);
+      if (!spec.startsWith('./') && !spec.startsWith('../') && spec !== '.' && spec !== '..') continue;
+      const parsed = parseEsmNamedSpecifiers(m[2]);
+      refs.push({ spec, symbols: parsed.syms, checkDefault: parsed.checkDefault, inTryCatch: false });
+    }
+
+    const esmSideEffectRx = /(?:^|[;\n}])\s*import\s*(['"`])(\s*)\1/g;
+    while ((m = esmSideEffectRx.exec(maskedBoth)) !== null) {
+      const quoteStart = maskedBoth.indexOf(m[1], m.index);
+      const spec = rawCode.slice(quoteStart + 1, quoteStart + 1 + m[2].length);
+      if (!spec.startsWith('./') && !spec.startsWith('../') && spec !== '.' && spec !== '..') continue;
+      refs.push({ spec, symbols: [], checkDefault: false, inTryCatch: false });
+    }
+
+    const dynImportRx = /(?:^|[^\w$.])import\s*\(\s*(['"`])(\s*)\1\s*\)/g;
+    while ((m = dynImportRx.exec(maskedBoth)) !== null) {
+      const impOffset = maskedBoth.indexOf('import', m.index);
+      const quoteStart = maskedBoth.indexOf(m[1], impOffset);
+      const spec = rawCode.slice(quoteStart + 1, quoteStart + 1 + m[2].length);
+      if (!spec.startsWith('./') && !spec.startsWith('../') && spec !== '.' && spec !== '..') continue;
+      refs.push({
+        spec,
+        symbols: [],
+        checkDefault: false,
+        inTryCatch: isOffsetInRanges(impOffset, tryCatchRanges)
+      });
+    }
+
+    const reexportRx = /(?:^|[;\n}])\s*export\s+(?:(type)\s+)?(\*(?:\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*)?|\{[^}]*\})\s+from\s*(['"`])(\s*)\3/g;
+    while ((m = reexportRx.exec(maskedBoth)) !== null) {
+      if (m[1]) continue;
+      const quoteStart = maskedBoth.lastIndexOf(m[3], m.index + m[0].length - 1);
+      const specStart = quoteStart - m[4].length;
+      const spec = rawCode.slice(specStart, specStart + m[4].length);
+      if (!spec.startsWith('./') && !spec.startsWith('../') && spec !== '.' && spec !== '..') continue;
+      if (m[2].startsWith('*')) {
+        refs.push({ spec, symbols: [], checkDefault: false, inTryCatch: false });
+      } else {
+        const parsed = parseEsmNamedSpecifiers(m[2]);
+        refs.push({ spec, symbols: parsed.syms, checkDefault: false, inTryCatch: false });
+      }
+    }
+
+    return refs;
+  }
+
+  function parseLocalJsExportSurface(targetPath, cache) {
+    const cacheKey = process.platform === 'win32' ? targetPath.toLowerCase() : targetPath;
+    if (cache.has(cacheKey)) return cache.get(cacheKey);
+
+    let raw = '';
+    try {
+      raw = fs.readFileSync(targetPath, 'utf8');
+    } catch (err) {
+      void err;
+      const fallback = { isDynamic: true, isPureEsm: false, exports: new Set() };
+      cache.set(cacheKey, fallback);
+      return fallback;
+    }
+
+    const masked = maskJsNonCodeLiterals(raw, { maskStrings: true, maskComments: true, maskRegex: true });
+    const exportsSet = new Set();
+    let isDynamic = false;
+    let hasCjsMarker = false;
+    let hasEsmMarker = false;
+
+    if (
+      /\bObject\s*\.\s*(?:assign|defineProperty|defineProperties)\s*\(\s*(?:module\s*\.\s*)?exports\b/.test(masked) ||
+      /\bReflect\s*\.\s*set\s*\(\s*(?:module\s*\.\s*)?exports\b/.test(masked) ||
+      /(?:^|[^\w$.])(?:module\s*\.\s*)?exports\s*\[/.test(masked) ||
+      /(?:^|[;\n}])\s*export\s*\*\s+from\b/.test(masked)
+    ) {
+      isDynamic = true;
+    }
+
+    const modAssignRx = /(?:^|[^\w$.])module\s*\.\s*exports\s*=(?!=)\s*/g;
+    let m;
+    while ((m = modAssignRx.exec(masked)) !== null) {
+      hasCjsMarker = true;
+      const rhsIdx = m.index + m[0].length;
+      if (masked[rhsIdx] === '{') {
+        const closeIdx = findBalancedBlockEnd(masked, rhsIdx);
+        if (closeIdx === -1) {
+          isDynamic = true;
+        } else {
+          const body = masked.slice(rhsIdx + 1, closeIdx);
+          for (const rawEntry of splitTopLevelCsv(body)) {
+            const entry = rawEntry.trim();
+            if (!entry) continue;
+            if (entry.startsWith('...') || entry.startsWith('[') || entry.startsWith("'") || entry.startsWith('"')) {
+              isDynamic = true;
+              continue;
+            }
+            const keyMatch = /^(?:async\s+)?(?:get\s+|set\s+)?(?:\*\s*)?([A-Za-z_$][A-Za-z0-9_$]*)\s*(?=[(:,\s}]|$)/.exec(entry);
+            if (keyMatch) {
+              exportsSet.add(keyMatch[1]);
+            }
+          }
+        }
+      } else {
+        isDynamic = true;
+      }
+    }
+
+    const propExportRx = /(?:^|[^\w$.])(?:module\s*\.\s*)?exports\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*=(?!=)/g;
+    while ((m = propExportRx.exec(masked)) !== null) {
+      hasCjsMarker = true;
+      exportsSet.add(m[1]);
+    }
+
+    const esmDeclRx = /(?:^|[;\n}])\s*export\s+(?:declare\s+)?(?:async\s+)?(?:function(?:\s*\*\s*|\s+)|(?:abstract\s+class|class|const\s+enum|enum)\s+)([A-Za-z_$][A-Za-z0-9_$]*)\b/g;
+    while ((m = esmDeclRx.exec(masked)) !== null) {
+      hasEsmMarker = true;
+      exportsSet.add(m[1]);
+    }
+
+    const esmVarRx = /(?:^|[;\n}])\s*export\s+(?:declare\s+)?(?:const|let|var)\s+/g;
+    while ((m = esmVarRx.exec(masked)) !== null) {
+      hasEsmMarker = true;
+      let pos = m.index + m[0].length;
+      if (masked[pos] === '{') {
+        const endBrace = findBalancedBlockEnd(masked, pos);
+        if (endBrace !== -1) {
+          const parsed = parseTargetVarExportNames(masked.slice(pos + 1, endBrace), true);
+          if (parsed.isDynamic) isDynamic = true;
+          for (const nm of parsed.names) {
+            exportsSet.add(nm);
+          }
+        } else {
+          isDynamic = true;
+        }
+      } else if (masked[pos] === '[') {
+        const endBracket = findBalancedDelimiterEnd(masked, pos, '[', ']');
+        if (endBracket !== -1) {
+          for (const rawItem of splitTopLevelCsv(masked.slice(pos + 1, endBracket))) {
+            const item = rawItem.trim();
+            if (!item) continue;
+            const lhs = item.split('=')[0].trim().replace(/^\.\.\.\s*/, '');
+            if (!lhs) continue;
+            if (lhs.startsWith('[') || lhs.startsWith('{')) {
+              isDynamic = true;
+              continue;
+            }
+            if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(lhs)) {
+              exportsSet.add(lhs);
+            }
+          }
+        } else {
+          isDynamic = true;
+        }
+      } else {
+        let braceDepth = 0;
+        let parenDepth = 0;
+        let bracketDepth = 0;
+        let endPos = masked.length;
+        for (let k = pos; k < masked.length; k++) {
+          const ch = masked[k];
+          if (ch === '{') braceDepth++;
+          else if (ch === '}' && braceDepth > 0) braceDepth--;
+          else if (ch === '(') parenDepth++;
+          else if (ch === ')' && parenDepth > 0) parenDepth--;
+          else if (ch === '[') bracketDepth++;
+          else if (ch === ']' && bracketDepth > 0) bracketDepth--;
+          else if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0 && (ch === ';' || ch === '\n')) {
+            if (ch === ';') {
+              endPos = k;
+              break;
+            }
+            const prevTrim = masked.slice(pos, k).trimEnd();
+            if (!prevTrim.endsWith(',') && !prevTrim.endsWith('=')) {
+              endPos = k;
+              break;
+            }
+          }
+        }
+        const parsed = parseTargetVarExportNames(masked.slice(pos, endPos), false);
+        if (parsed.isDynamic) isDynamic = true;
+        for (const nm of parsed.names) {
+          exportsSet.add(nm);
+        }
+      }
+    }
+
+    const esmListRx = /(?:^|[;\n}])\s*export\s+(?:(type)\s+)?\{([^}]*)\}/g;
+    while ((m = esmListRx.exec(masked)) !== null) {
+      if (m[1]) continue;
+      hasEsmMarker = true;
+      for (const rawSpec of splitTopLevelCsv(m[2])) {
+        const spec = rawSpec.trim();
+        if (!spec || /^type\s+/.test(spec)) continue;
+        const asMatch = /^[A-Za-z_$][A-Za-z0-9_$]*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)$/.exec(spec);
+        if (asMatch) {
+          exportsSet.add(asMatch[1]);
+        } else if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(spec)) {
+          exportsSet.add(spec);
+        }
+      }
+    }
+
+    if (/(?:^|[;\n}])\s*export\s*\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)\s+from\b/.test(masked)) {
+      hasEsmMarker = true;
+      const nsRe = /(?:^|[;\n}])\s*export\s*\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)\s+from\b/g;
+      while ((m = nsRe.exec(masked)) !== null) {
+        exportsSet.add(m[1]);
+      }
+    }
+
+    if (/(?:^|[;\n}])\s*export\s+default\b/.test(masked)) {
+      hasEsmMarker = true;
+      exportsSet.add('default');
+    }
+
+    const info = {
+      isDynamic,
+      isPureEsm: hasEsmMarker && !hasCjsMarker,
+      exports: exportsSet
+    };
+    cache.set(cacheKey, info);
+    return info;
+  }
+
+  function auditLocalModuleContracts(files, wsRoot) {
+    const fileList = Array.isArray(files) ? files : [];
+    const rootDir = resolveWorkspacePath(wsRoot || '.');
+    const jsContractExtRx = /\.(?:js|mjs|cjs|ts|tsx)$/i;
+    const minBundleRx = /(?:\.min|-mini)\.(?:js|mjs|cjs|ts|tsx|css)$/i;
+    const targetCache = new Map();
+    const seen = new Set();
+    const findings = [];
+    let missingExportCount = 0;
+
+    const pushFinding = (file, target, symbol, reason) => {
+      if (reason === 'MISSING_EXPORT' && missingExportCount >= 30) return;
+      if (findings.length >= 30) return;
+      const key = `${file}\0${target}\0${symbol}\0${reason}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      if (reason === 'MISSING_EXPORT') missingExportCount++;
+      findings.push({ file, target, symbol, reason });
+    };
+
+    for (const rawFile of fileList) {
+      if (findings.length >= 30) break;
+      if (!rawFile || typeof rawFile !== 'string') continue;
+      const absFile = path.isAbsolute(rawFile) ? path.resolve(rawFile) : path.resolve(rootDir, rawFile);
+      const baseName = path.basename(absFile);
+      if (!jsContractExtRx.test(baseName) || minBundleRx.test(baseName)) continue;
+      let st = null;
+      try {
+        if (!fs.existsSync(absFile)) continue;
+        st = fs.statSync(absFile);
+      } catch (err) {
+        void err;
+        continue;
+      }
+      if (!st || !st.isFile()) continue;
+
+      let rawCode = '';
+      try {
+        rawCode = fs.readFileSync(absFile, 'utf8');
+      } catch (err) {
+        void err;
+        continue;
+      }
+      const relFile = path.relative(rootDir, absFile).replace(/\\/g, '/') || baseName;
+      const fromDir = path.dirname(absFile);
+      const maskedBoth = maskJsNonCodeLiterals(rawCode, { maskStrings: true, maskComments: true, maskRegex: true });
+      const refs = extractLocalJsImports(rawCode, maskedBoth);
+
+      for (const ref of refs) {
+        if (findings.length >= 30) break;
+        const resolvedInfo = resolveLocalJsModuleTarget(fromDir, ref.spec);
+        if (!resolvedInfo) continue;
+        if (!resolvedInfo.resolved) {
+          if (!ref.inTryCatch) {
+            pushFinding(relFile, resolvedInfo.spec, '', 'MISSING_TARGET');
+          }
+          continue;
+        }
+        if (resolvedInfo.isJson) continue;
+        if (/\.(?:ts|tsx|mts|cts)$/i.test(resolvedInfo.resolved)) continue;
+        if ((!ref.symbols || ref.symbols.length === 0) && !ref.checkDefault) continue;
+
+        const surface = parseLocalJsExportSurface(resolvedInfo.resolved, targetCache);
+        if (surface.isDynamic) continue;
+
+        for (const sym of ref.symbols) {
+          if (sym === 'default' && !surface.isPureEsm) continue;
+          if (!surface.exports.has(sym)) {
+            pushFinding(relFile, resolvedInfo.spec, sym, 'MISSING_EXPORT');
+            if (findings.length >= 30) break;
+          }
+        }
+        if (ref.checkDefault && surface.isPureEsm && !surface.exports.has('default')) {
+          pushFinding(relFile, resolvedInfo.spec, 'default', 'MISSING_EXPORT');
+        }
+      }
+    }
+
+    return findings;
+  }
+
   function runXplanAudit(args, callback) {
     const startTime = Date.now();
     const wsRoot = resolveWorkspacePath((args && (args.workspace_path || args.target_dir)) || '.');
@@ -852,7 +1807,6 @@ function createXplanAuditEngine(deps = {}) {
       }
     }
 
-    const allWaves = Boolean(args && args.all_waves === true);
     const rawWaveDir = args && args.wave_manifests_dir ? String(args.wave_manifests_dir).trim() : '';
     const waveUriMatch = /^sqlite:\/\/wave_manifests(?:\/([^/?#]+)(?:\/wave-(\d+))?)?\/?$/i.exec(rawWaveDir);
     const isSqliteWaveUri = Boolean(waveUriMatch) || /^sqlite:\/\//i.test(rawWaveDir);
@@ -864,6 +1818,26 @@ function createXplanAuditEngine(deps = {}) {
       workspaceHash: explicitSprintHash || explicitWaveHash
     });
     const wsHash = laneCtx.partitionKey;
+    let preloadedDbWaveManifests = null;
+    let allWaves = false;
+    if (args && args.all_waves === true) {
+      allWaves = true;
+    } else if (!args || args.all_waves === undefined) {
+      if (!isSqliteWaveUri || waveUriMatch) {
+        try {
+          preloadedDbWaveManifests = listWaveManifestsFromPlansDb(wsRoot, {
+            dbPath: args && args.plans_db_path,
+            ...(explicitWaveHash ? { workspaceHash: explicitWaveHash } : {}),
+            ...(laneCtx.laneId !== 'default' ? { laneId: laneCtx.laneId } : {})
+          });
+          if (Array.isArray(preloadedDbWaveManifests) && preloadedDbWaveManifests.length > 0) {
+            allWaves = true;
+          }
+        } catch (autoWaveErr) {
+          void autoWaveErr;
+        }
+      }
+    }
     let waveDir = '';
     if (allWaves && !isSqliteWaveUri) {
       if (rawWaveDir) {
@@ -906,11 +1880,13 @@ function createXplanAuditEngine(deps = {}) {
     };
     if (allWaves) {
       let dbWaveManifests = (!isSqliteWaveUri || waveUriMatch)
-        ? listWaveManifestsFromPlansDb(wsRoot, {
-          dbPath: args && args.plans_db_path,
-          ...(explicitWaveHash ? { workspaceHash: explicitWaveHash } : {}),
-          ...(laneCtx.laneId !== 'default' ? { laneId: laneCtx.laneId } : {})
-        })
+        ? (Array.isArray(preloadedDbWaveManifests)
+          ? preloadedDbWaveManifests.slice()
+          : listWaveManifestsFromPlansDb(wsRoot, {
+            dbPath: args && args.plans_db_path,
+            ...(explicitWaveHash ? { workspaceHash: explicitWaveHash } : {}),
+            ...(laneCtx.laneId !== 'default' ? { laneId: laneCtx.laneId } : {})
+          }))
         : [];
       if (explicitWaveNum > 0) {
         dbWaveManifests = dbWaveManifests.filter(w => Number(w && w.wave_num) === explicitWaveNum);
@@ -1261,40 +2237,53 @@ function createXplanAuditEngine(deps = {}) {
       ...(explicitWaveHash ? { workspaceHash: explicitWaveHash } : (explicitSprintHash ? { workspaceHash: explicitSprintHash } : {})),
       ...(laneCtx.laneId !== 'default' ? { laneId: laneCtx.laneId } : {})
     };
-    const archivedFiles = listArchivedFilesFromPlansDb(wsRoot, priorLookupOpts);
-    const priorWaveNormSet = new Set();
-    const addPriorWavePath = (rawPath) => {
-      for (const part of String(rawPath || '').split(',')) {
-        const cleaned = part.trim().replace(/^['"`]+|['"`]+$/g, '').trim();
-        if (!cleaned) continue;
-        const resolved = path.isAbsolute(cleaned) ? path.resolve(cleaned) : path.resolve(wsRoot, cleaned);
-        const norm = resolved.toLowerCase();
-        if (!sprintTargetNormSet.has(norm)) priorWaveNormSet.add(norm);
-      }
-    };
     const currentWaveNumForPrior = (args && Number.isFinite(Number(args.wave_num)) && Number(args.wave_num) > 0)
       ? Math.trunc(Number(args.wave_num))
       : ((manifest && Number.isFinite(Number(manifest.wave_num)) && Number(manifest.wave_num) > 0)
         ? Math.trunc(Number(manifest.wave_num))
         : 0);
+    const archivedFiles = listArchivedFilesFromPlansDb(wsRoot, priorLookupOpts);
+    const archivedPriorFiles = (!allWaves && currentWaveNumForPrior > 0)
+      ? listArchivedFilesFromPlansDb(wsRoot, { ...priorLookupOpts, beforeWaveNum: currentWaveNumForPrior, passedOnly: true })
+      : [];
+    const archivedPriorNormSet = new Set(
+      archivedPriorFiles.map(p => (path.isAbsolute(p) ? path.resolve(p) : path.resolve(wsRoot, p)).toLowerCase())
+    );
+    const priorWaveNormSet = new Set();
+    const priorWavePassedNormSet = new Set();
+    const addPriorWavePath = (rawPath, isPassed = false) => {
+      for (const part of String(rawPath || '').split(',')) {
+        const cleaned = part.trim().replace(/^['"`]+|['"`]+$/g, '').trim();
+        if (!cleaned) continue;
+        const resolved = path.isAbsolute(cleaned) ? path.resolve(cleaned) : path.resolve(wsRoot, cleaned);
+        const norm = resolved.toLowerCase();
+        if (!sprintTargetNormSet.has(norm)) {
+          priorWaveNormSet.add(norm);
+          if (isPassed) priorWavePassedNormSet.add(norm);
+        }
+      }
+    };
     try {
       const dbPriorWaves = listWaveManifestsFromPlansDb(wsRoot, priorLookupOpts);
       for (const pwm of dbPriorWaves) {
         if (!pwm || typeof pwm !== 'object') continue;
         const pwmNum = Number(pwm.wave_num) || 0;
         if (currentWaveNumForPrior > 0 && pwmNum >= currentWaveNumForPrior) continue;
+        const pwmVerdict = String(pwm.xplan_verdict || '').trim().toUpperCase();
+        const isPassedWave = pwmVerdict === 'PASS' || pwmVerdict === 'XPLAN_PASSED';
         for (const mf of (Array.isArray(pwm.mutated_files) ? pwm.mutated_files : [])) {
-          addPriorWavePath(mf);
+          addPriorWavePath(mf, isPassedWave);
         }
       }
     } catch (pwErr) {
       void pwErr;
     }
     for (const relOrAbs of archivedFiles) {
-      addPriorWavePath(relOrAbs);
+      const resolvedArc = path.isAbsolute(relOrAbs) ? path.resolve(relOrAbs) : path.resolve(wsRoot, relOrAbs);
+      const resolvedNorm = resolvedArc.toLowerCase();
+      addPriorWavePath(relOrAbs, archivedPriorNormSet.has(resolvedNorm));
       if (allWaves) {
-        const resolvedArc = path.isAbsolute(relOrAbs) ? path.resolve(relOrAbs) : path.resolve(wsRoot, relOrAbs);
-        auditedScopeNormSet.add(resolvedArc.toLowerCase());
+        auditedScopeNormSet.add(resolvedNorm);
       }
     }
     const siblingLaneLeasedMap = listSiblingLaneLeasedFilesFromPlansDb(wsRoot, {
@@ -1338,12 +2327,19 @@ function createXplanAuditEngine(deps = {}) {
       return checkSegs.some(seg => IGNORED_UNVERSIONED_DIRS.has(seg.toLowerCase()));
     };
     const uncoveredDirtyFiles = [];
+    const priorWaveCoveredDirtyFiles = [];
+    let priorWavesCoveredCount = 0;
     for (const [absNorm, info] of vcsTrackedDirtyMap.entries()) {
       if (auditedScopeNormSet.has(absNorm)) continue;
       const relFromWs = path.relative(wsRoot, info.full).replace(/\\/g, '/');
       if (!relFromWs || relFromWs.startsWith('..')) continue;
       if (hasIgnoredDirSegment(relFromWs, false)) continue;
       if (recordSiblingLaneFile(absNorm, relFromWs)) continue;
+      if (priorWavePassedNormSet.has(absNorm)) {
+        priorWaveCoveredDirtyFiles.push(relFromWs);
+        priorWavesCoveredCount++;
+        continue;
+      }
       uncoveredDirtyFiles.push(relFromWs);
     }
     const collectNestedFiles = (dirPath, depth = 0, out = []) => {
@@ -1361,13 +2357,243 @@ function createXplanAuditEngine(deps = {}) {
       }
       return out;
     };
+    const isJsModuleName = (name) => /\.(?:js|cjs|mjs)$/i.test(String(name || ''));
+    const extractQuotedJsEntries = (body) => {
+      const entries = new Set();
+      const litRx = /'([^']+)'|"([^"]+)"/g;
+      let m;
+      while ((m = litRx.exec(String(body || ''))) !== null) {
+        const val = String(m[1] || m[2] || '').trim().replace(/\\/g, '/');
+        if (!val) continue;
+        const base = path.posix.basename(val);
+        if (isJsModuleName(base)) entries.add(base);
+      }
+      return entries;
+    };
+    const extractAllowedLocalImportKeys = (src) => {
+      const entries = new Set();
+      const declMatch = /(?:^|[\s;])(?:const|let|var)\s+allowedLocalImports\s*=\s*\{/.exec(String(src || ''));
+      if (!declMatch) return entries;
+      let idx = declMatch.index + declMatch[0].length - 1;
+      let depth = 0;
+      let inQuote = '';
+      let lineBuf = '';
+      for (; idx < src.length; idx++) {
+        const ch = src[idx];
+        if (inQuote) {
+          if (ch === '\\') {
+            lineBuf += ch + (src[idx + 1] || '');
+            idx++;
+            continue;
+          }
+          if (ch === inQuote) inQuote = '';
+          lineBuf += ch;
+          continue;
+        }
+        if (ch === '/' && src[idx + 1] === '/') {
+          while (idx < src.length && src[idx] !== '\n') idx++;
+          lineBuf = '';
+          continue;
+        }
+        if (ch === '/' && src[idx + 1] === '*') {
+          idx += 2;
+          while (idx < src.length && !(src[idx] === '*' && src[idx + 1] === '/')) idx++;
+          idx++;
+          continue;
+        }
+        if (ch === '\'' || ch === '"') {
+          inQuote = ch;
+          lineBuf += ch;
+          continue;
+        }
+        if (ch === '{') {
+          depth++;
+          if (depth === 1) lineBuf = '';
+          continue;
+        }
+        if (ch === '}') {
+          depth--;
+          if (depth === 0) break;
+          continue;
+        }
+        if (depth === 1) {
+          if (ch === '\n' || ch === ',') {
+            const km = /^\s*(?:'([^']+)'|"([^"]+)"|([A-Za-z0-9_.-]+))\s*:/.exec(lineBuf);
+            const rawKey = km ? (km[1] || km[2] || km[3] || '') : '';
+            if (isJsModuleName(rawKey)) entries.add(path.posix.basename(rawKey));
+            lineBuf = '';
+          } else {
+            lineBuf += ch;
+          }
+        }
+      }
+      if (lineBuf) {
+        const km = /^\s*(?:'([^']+)'|"([^"]+)"|([A-Za-z0-9_.-]+))\s*:/.exec(lineBuf);
+        const rawKey = km ? (km[1] || km[2] || km[3] || '') : '';
+        if (isJsModuleName(rawKey)) entries.add(path.posix.basename(rawKey));
+      }
+      return entries;
+    };
+    const extractArrayBlockAfter = (src, startIdx) => {
+      const openIdx = src.indexOf('[', startIdx);
+      if (openIdx < 0) return '';
+      let depth = 0;
+      let i = openIdx;
+      while (i < src.length) {
+        const ch = src[i];
+        const next = src[i + 1];
+        if (ch === '/' && next === '/') {
+          i += 2;
+          while (i < src.length && src[i] !== '\n') i++;
+          continue;
+        }
+        if (ch === '/' && next === '*') {
+          i += 2;
+          while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) i++;
+          i += 2;
+          continue;
+        }
+        if (ch === '\'' || ch === '"' || ch === '`') {
+          const quote = ch;
+          i++;
+          while (i < src.length) {
+            if (src[i] === '\\') {
+              i += 2;
+              continue;
+            }
+            if (src[i] === quote) {
+              i++;
+              break;
+            }
+            i++;
+          }
+          continue;
+        }
+        if (ch === '[') depth++;
+        else if (ch === ']') {
+          depth--;
+          if (depth === 0) return src.slice(openIdx, i + 1);
+        }
+        i++;
+      }
+      return '';
+    };
+    const loadDirCompanionEntries = (dirAbs, cache) => {
+      const key = path.resolve(dirAbs).toLowerCase();
+      if (cache.has(key)) return cache.get(key);
+      const out = { checksums: new Set(), companions: new Set() };
+      const checksumsPath = path.join(dirAbs, 'checksums.json');
+      if (fs.existsSync(checksumsPath)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(checksumsPath, 'utf8'));
+          if (parsed && parsed.files && typeof parsed.files === 'object') {
+            for (const k of Object.keys(parsed.files)) {
+              if (isJsModuleName(k)) out.checksums.add(path.posix.basename(k.replace(/\\/g, '/')));
+            }
+          }
+        } catch (chkErr) {
+          void chkErr;
+        }
+      }
+      const installPath = path.join(dirAbs, 'install.js');
+      if (fs.existsSync(installPath)) {
+        try {
+          const src = fs.readFileSync(installPath, 'utf8');
+          const compRx = /(?:^|[\s;])(?:const|let|var)\s+(?:companionFiles|[A-Z0-9_]*COMPANION_FILES)\s*=\s*(?:Object\.freeze\s*\(\s*)?\[([\s\S]*?)\]/g;
+          let cm;
+          while ((cm = compRx.exec(src)) !== null) {
+            for (const entry of extractQuotedJsEntries(cm[1])) out.companions.add(entry);
+          }
+        } catch (compErr) {
+          void compErr;
+        }
+      }
+      cache.set(key, out);
+      return out;
+    };
+    const loadSharedContractSources = (rootDir) => {
+      const sources = new Set();
+      const syncPath = path.join(rootDir, 'scripts', 'sync_shared_contracts.js');
+      if (!fs.existsSync(syncPath)) return sources;
+      try {
+        const src = fs.readFileSync(syncPath, 'utf8');
+        const mStart = src.search(/(?:const|let|var)\s+SHARED_CONTRACT_MANIFEST\s*=/);
+        if (mStart < 0) return sources;
+        const block = extractArrayBlockAfter(src, mStart);
+        const srcRx = /\bsource\s*:\s*['"](shared\/[^'"]+\.js)['"]/g;
+        let sm;
+        while ((sm = srcRx.exec(block)) !== null) {
+          sources.add(sm[1].replace(/\\/g, '/'));
+        }
+      } catch (scErr) {
+        void scErr;
+      }
+      return sources;
+    };
+    const loadDirPackageRegistries = (dirAbs, cache) => {
+      const key = path.resolve(dirAbs).toLowerCase();
+      if (cache.has(key)) return cache.get(key);
+      const registries = [];
+      const checksumsPath = path.join(dirAbs, 'checksums.json');
+      if (fs.existsSync(checksumsPath)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(checksumsPath, 'utf8'));
+          if (parsed && parsed.files && typeof parsed.files === 'object') {
+            const jsKeys = new Set();
+            for (const k of Object.keys(parsed.files)) {
+              if (isJsModuleName(k)) jsKeys.add(path.posix.basename(k.replace(/\\/g, '/')));
+            }
+            if (jsKeys.size > 0) registries.push({ label: 'checksums.json', entries: jsKeys });
+          }
+        } catch (regErr) {
+          void regErr;
+        }
+      }
+      const installPath = path.join(dirAbs, 'install.js');
+      if (fs.existsSync(installPath)) {
+        try {
+          const src = fs.readFileSync(installPath, 'utf8');
+          const arrRx = /(?:^|[\s;])(?:const|let|var)\s+([A-Z0-9_]*(?:DEPLOY_FILES|RUNTIME_FILES))\s*=\s*(?:Object\.freeze\s*\(\s*)?\[([\s\S]*?)\]/g;
+          let am;
+          while ((am = arrRx.exec(src)) !== null) {
+            const entries = extractQuotedJsEntries(am[2]);
+            if (entries.size > 0) registries.push({ label: `install.js:${am[1]}`, entries });
+          }
+        } catch (regErr) {
+          void regErr;
+        }
+      }
+      const verifyPath = path.join(dirAbs, 'verify.js');
+      if (fs.existsSync(verifyPath)) {
+        try {
+          const src = fs.readFileSync(verifyPath, 'utf8');
+          const arrRx = /(?:^|[\s;])(?:const|let|var)\s+([A-Z0-9_]*RUNTIME_FILES)\s*=\s*(?:Object\.freeze\s*\(\s*)?\[([\s\S]*?)\]/g;
+          let am;
+          while ((am = arrRx.exec(src)) !== null) {
+            const entries = extractQuotedJsEntries(am[2]);
+            if (entries.size > 0) registries.push({ label: `verify.js:${am[1]}`, entries });
+          }
+          const allowKeys = extractAllowedLocalImportKeys(src);
+          if (allowKeys.size > 0) registries.push({ label: 'verify.js:allowedLocalImports', entries: allowKeys });
+        } catch (regErr) {
+          void regErr;
+        }
+      }
+      cache.set(key, registries);
+      return registries;
+    };
     const unversionedRoot = [];
     const unversionedNested = [];
     const unversionedPriorWave = [];
+    const unversionedPlannedDeliverables = [];
+    const unversionedRegisteredModules = [];
+    const unvRegCache = new Map();
+    const unvCompCache = new Map();
+    const sharedContractSources = loadSharedContractSources(wsRoot);
     const seenUnv = new Set();
     const considerUnversionedFile = (fullFile) => {
       const absNorm = path.resolve(fullFile).toLowerCase();
-      if (seenUnv.has(absNorm) || sprintTargetNormSet.has(absNorm)) return;
+      if (seenUnv.has(absNorm)) return;
       const relFromWs = path.relative(wsRoot, fullFile).replace(/\\/g, '/');
       if (!relFromWs || relFromWs.startsWith('..')) return;
       if (hasIgnoredDirSegment(relFromWs, false)) return;
@@ -1377,7 +2603,13 @@ function createXplanAuditEngine(deps = {}) {
       }
       seenUnv.add(absNorm);
       const baseName = path.basename(fullFile);
-      if (priorWaveNormSet.has(absNorm) && !BACKUP_EXT_RX.test(baseName) && !SHELL_REDIR_DEBRIS_RX.test(baseName)) {
+      const isDebrisName = BACKUP_EXT_RX.test(baseName) || SHELL_REDIR_DEBRIS_RX.test(baseName);
+      if (sprintTargetNormSet.has(absNorm)) {
+        if (!isDebrisName) {
+          unversionedPlannedDeliverables.push(relFromWs);
+          return;
+        }
+      } else if (priorWaveNormSet.has(absNorm) && !isDebrisName) {
         unversionedPriorWave.push(relFromWs);
         return;
       }
@@ -1386,9 +2618,76 @@ function createXplanAuditEngine(deps = {}) {
         return;
       }
       const parentNorm = path.dirname(path.resolve(fullFile)).toLowerCase();
-      if (sprintTouchedDirs.has(parentNorm) || BACKUP_EXT_RX.test(baseName)) {
+      if (sprintTouchedDirs.has(parentNorm) || isDebrisName) {
+        if (!isDebrisName && isJsModuleName(baseName)) {
+          const regs = loadDirPackageRegistries(path.dirname(fullFile), unvRegCache);
+          if (regs.length > 0 && regs.every(r => r.entries.has(baseName))) {
+            unversionedRegisteredModules.push(relFromWs);
+            return;
+          }
+          const comp = loadDirCompanionEntries(path.dirname(fullFile), unvCompCache);
+          if (comp.checksums.has(baseName) && comp.companions.has(baseName)) {
+            unversionedRegisteredModules.push(relFromWs);
+            return;
+          }
+          if (sharedContractSources.has(relFromWs)) {
+            unversionedRegisteredModules.push(relFromWs);
+            return;
+          }
+          if (/(?:^|\/)tests\/[^/]+\.(?:test|spec)\.(?:js|cjs|mjs)$/i.test(relFromWs)) {
+            const pkgDir = path.dirname(path.dirname(fullFile));
+            if (fs.existsSync(path.join(pkgDir, 'package.json')) || fs.existsSync(path.join(pkgDir, 'verify.js'))) {
+              unversionedRegisteredModules.push(relFromWs);
+              return;
+            }
+          }
+        }
+        if (!isDebrisName && /(?:^|\/)tests\/(?:fixtures|helpers)\//i.test(relFromWs)) {
+          const testsSegIdx = relFromWs.toLowerCase().lastIndexOf('/tests/');
+          const pkgRel = testsSegIdx >= 0 ? relFromWs.slice(0, testsSegIdx) : '';
+          const pkgDir = pkgRel ? path.join(wsRoot, pkgRel) : wsRoot;
+          if (fs.existsSync(path.join(pkgDir, 'package.json')) || fs.existsSync(path.join(pkgDir, 'verify.js'))) {
+            unversionedRegisteredModules.push(relFromWs);
+            return;
+          }
+        }
         unversionedNested.push(relFromWs);
       }
+    };
+    const auditUnregisteredNewModules = (candidateFiles, rootDir) => {
+      const violations = [];
+      const regCache = new Map();
+      const compCache = new Map();
+      const seenCand = new Set();
+      for (const rawFile of (candidateFiles || [])) {
+        if (!rawFile) continue;
+        const absFile = path.isAbsolute(rawFile) ? path.resolve(rawFile) : path.resolve(rootDir, rawFile);
+        const normKey = absFile.toLowerCase();
+        if (seenCand.has(normKey)) continue;
+        seenCand.add(normKey);
+        if (!fs.existsSync(absFile)) continue;
+        let st = null;
+        try { st = fs.statSync(absFile); } catch (stErr) { void stErr; continue; }
+        if (!st || !st.isFile()) continue;
+        const rel = path.relative(rootDir, absFile).replace(/\\/g, '/');
+        if (!rel || rel.startsWith('..')) continue;
+        if (/(?:^|\/)(?:tests?|__tests__|fixtures|scratch|node_modules|\.git|\.svn)\//i.test(rel)) continue;
+        const baseName = path.basename(absFile);
+        if (!isJsModuleName(baseName)) continue;
+        if (/^(?:verify|install|uninstall)\.js$/i.test(baseName)) continue;
+        if (/^(?:test_[^/]*|[^/]*\.(?:test|spec)\.(?:js|cjs|mjs))$/i.test(baseName)) continue;
+        if (/(?:\.min|-mini)\.(?:js|cjs|mjs)$/i.test(baseName)) continue;
+        if (BACKUP_EXT_RX.test(baseName) || SHELL_REDIR_DEBRIS_RX.test(baseName)) continue;
+        const comp = loadDirCompanionEntries(path.dirname(absFile), compCache);
+        if (comp.checksums.has(baseName) && comp.companions.has(baseName)) continue;
+        const registries = loadDirPackageRegistries(path.dirname(absFile), regCache);
+        if (registries.length === 0) continue;
+        const missingFrom = registries.filter(r => !r.entries.has(baseName)).map(r => r.label);
+        if (missingFrom.length > 0) {
+          violations.push({ file: rel, missing_from: missingFrom });
+        }
+      }
+      return violations;
     };
     for (const rel of rawUnversionedEntries) {
       const full = path.resolve(vcsRoot, rel);
@@ -1441,8 +2740,11 @@ function createXplanAuditEngine(deps = {}) {
     const bomRequiredExtRx = /\.(?:js|css|cs|aspx|ashx|sql)$/i;
     const textCrlfExtRx = /\.(?:js|mjs|cjs|ts|tsx|jsx|css|cs|aspx|ashx|ascx|master|sql|py|json|xml|config|yml|yaml|md|txt)$/i;
     const textNonAsciiExtRx = /\.(?:js|mjs|cjs|ts|tsx|jsx|cs|sql|py|json|md|yml|yaml|ps1|sh|css|txt)$/i;
+    const minifiedBundleRx = /(?:\.min|-mini)\.(?:js|css)$/i;
     const encodingPolicy = detectWorkspaceEncodingPolicy(wsRoot);
     const filePolicyCache = new Map();
+    const addedLinesByFile = new Map();
+    const diffInfoByRel = new Map();
     const batchedSvnDiffs = (vcs && vcs.vcsType === 'svn' && sprintFiles.length > 0)
       ? collectBatchedSvnAddedLines(vcsRoot)
       : null;
@@ -1452,6 +2754,7 @@ function createXplanAuditEngine(deps = {}) {
       const rel = path.relative(wsRoot, file).replace(/\\/g, '/') || path.basename(file);
       const ext = path.extname(file).toLowerCase();
       const baseName = path.basename(file);
+      const isMinifiedBundle = minifiedBundleRx.test(baseName);
       const rawBuf = fs.readFileSync(file);
       const code = rawBuf.toString('utf8');
       const needsDiffInfo = ext === '.js' || ext === '.mjs' || ext === '.cjs' || ext === '.py' || secretScanExtRx.test(ext) || textNonAsciiExtRx.test(ext) || /^\.env/i.test(baseName);
@@ -1488,6 +2791,15 @@ function createXplanAuditEngine(deps = {}) {
           dInfo = extractAddedDiffLinesForFile(file);
         }
       }
+      if (dInfo && dInfo.addedText) {
+        addedLinesByFile.set(rel, dInfo.addedText.split(/\r?\n/));
+      }
+      diffInfoByRel.set(rel, {
+        isTrackedModified: Boolean(dInfo && dInfo.isTrackedModified),
+        isTrackedClean: Boolean(dInfo && dInfo.isTrackedClean),
+        addedLineNumbers: (dInfo && Array.isArray(dInfo.addedLineNumbers)) ? dInfo.addedLineNumbers : [],
+        deletedLineCount: Number.isFinite(Number(dInfo && dInfo.deletedLineCount)) ? Math.max(0, Math.trunc(Number(dInfo.deletedLineCount))) : 0
+      });
       const scanText = dInfo.isTrackedModified ? dInfo.addedText : code;
 
       if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
@@ -1495,50 +2807,52 @@ function createXplanAuditEngine(deps = {}) {
         if (synErr) {
           diffLintFails.push(`${rel}:syntax(${synErr.message.slice(0, 60)})`);
         }
-        const maskedFull = maskJsNonCodeLiterals(code);
-        let jqScanText = maskedFull;
-        if (dInfo.isTrackedModified && Array.isArray(dInfo.addedLineNumbers)) {
-          const maskedLines = maskedFull.split(/\r?\n/);
-          jqScanText = dInfo.addedLineNumbers.map(n => maskedLines[n - 1] || '').join('\n');
-        }
-        const isGuard = (baseName === 'server.js' || baseName === 'verify.js' || baseName === 'install.js') && /(?:workbench|session|planning|governance)-guard/i.test(file);
-        if (!isGuard && jqRx.test(jqScanText.replace(/\$\(\$_\.[a-zA-Z0-9_]+\)/g, ''))) {
-          diffLintFails.push(`${rel}:jQuery`);
-        }
-        const addedLineSet = (dInfo.isTrackedModified && Array.isArray(dInfo.addedLineNumbers))
-          ? new Set(dInfo.addedLineNumbers)
-          : null;
-        const emptyCatchRx = /(?:^|[^\w$.])catch\s*(?:\([^)]+\))?\s*\{\s*\}/g;
-        let hasEmptyCatch = false;
-        let scanPos = 0;
-        let scanLine = 1;
-        let ecMatch;
-        while ((ecMatch = emptyCatchRx.exec(maskedFull)) !== null) {
-          if (!addedLineSet) {
-            hasEmptyCatch = true;
-            break;
+        if (!isMinifiedBundle) {
+          const maskedFull = maskJsNonCodeLiterals(code);
+          let jqScanText = maskedFull;
+          if (dInfo.isTrackedModified && Array.isArray(dInfo.addedLineNumbers)) {
+            const maskedLines = maskedFull.split(/\r?\n/);
+            jqScanText = dInfo.addedLineNumbers.map(n => maskedLines[n - 1] || '').join('\n');
           }
-          const matchLead = ecMatch[0].startsWith('catch') ? 0 : 1;
-          const matchOffset = ecMatch.index + matchLead;
-          for (let k = scanPos; k < matchOffset; k++) {
-            if (maskedFull.charCodeAt(k) === 10) scanLine++;
+          const isGuard = (baseName === 'server.js' || baseName === 'verify.js' || baseName === 'install.js') && /(?:workbench|session|planning|governance)-guard/i.test(file);
+          if (!isGuard && jqRx.test(jqScanText.replace(/\$\(\$_\.[a-zA-Z0-9_]+\)/g, ''))) {
+            diffLintFails.push(`${rel}:jQuery`);
           }
-          scanPos = matchOffset;
-          let endLine = scanLine;
-          const matchEnd = ecMatch.index + ecMatch[0].length;
-          for (let k = matchOffset; k < matchEnd; k++) {
-            if (maskedFull.charCodeAt(k) === 10) endLine++;
-          }
-          for (let ln = scanLine; ln <= endLine; ln++) {
-            if (addedLineSet.has(ln)) {
+          const addedLineSet = (dInfo.isTrackedModified && Array.isArray(dInfo.addedLineNumbers))
+            ? new Set(dInfo.addedLineNumbers)
+            : null;
+          const emptyCatchRx = /(?:^|[^\w$.])catch\s*(?:\([^)]+\))?\s*\{\s*\}/g;
+          let hasEmptyCatch = false;
+          let scanPos = 0;
+          let scanLine = 1;
+          let ecMatch;
+          while ((ecMatch = emptyCatchRx.exec(maskedFull)) !== null) {
+            if (!addedLineSet) {
               hasEmptyCatch = true;
               break;
             }
+            const matchLead = ecMatch[0].startsWith('catch') ? 0 : 1;
+            const matchOffset = ecMatch.index + matchLead;
+            for (let k = scanPos; k < matchOffset; k++) {
+              if (maskedFull.charCodeAt(k) === 10) scanLine++;
+            }
+            scanPos = matchOffset;
+            let endLine = scanLine;
+            const matchEnd = ecMatch.index + ecMatch[0].length;
+            for (let k = matchOffset; k < matchEnd; k++) {
+              if (maskedFull.charCodeAt(k) === 10) endLine++;
+            }
+            for (let ln = scanLine; ln <= endLine; ln++) {
+              if (addedLineSet.has(ln)) {
+                hasEmptyCatch = true;
+                break;
+              }
+            }
+            if (hasEmptyCatch) break;
           }
-          if (hasEmptyCatch) break;
-        }
-        if (hasEmptyCatch) {
-          diffLintFails.push(`${rel}:empty_catch`);
+          if (hasEmptyCatch) {
+            diffLintFails.push(`${rel}:empty_catch`);
+          }
         }
       } else if (ext === '.json') {
         try {
@@ -1557,17 +2871,32 @@ function createXplanAuditEngine(deps = {}) {
         });
       }
 
-      if (secretScanExtRx.test(ext) || /^\.env/i.test(baseName)) {
+      if (!isMinifiedBundle && (secretScanExtRx.test(ext) || /^\.env/i.test(baseName))) {
         for (const sc of secretChecks) {
           if (sc.label === 'PRIV_KEY' && (baseName.startsWith('test_') || baseName === 'verify.js' || baseName === 'server.js')) continue;
           if (sc.rx.test(scanText)) diffLintFails.push(`${rel}:${sc.label}`);
+        }
+        const pathLeaks = scanPersonalPathLeaks(scanText, file);
+        if (pathLeaks.length > 0) {
+          const hit = pathLeaks[0];
+          const realLine = (dInfo.isTrackedModified && Array.isArray(dInfo.addedLineNumbers) && dInfo.addedLineNumbers[hit.line - 1])
+            ? dInfo.addedLineNumbers[hit.line - 1]
+            : hit.line;
+          diffLintFails.push(`${rel}:PERSONAL_PATH_LEAK(L${realLine})`);
         }
       }
 
       if (checkHygiene) {
         const fileEncodingPolicy = resolveEncodingPolicyForFile(file, wsRoot, encodingPolicy, filePolicyCache);
-        const hasDoubleBom = rawBuf.length >= 6 && rawBuf[0] === 0xEF && rawBuf[1] === 0xBB && rawBuf[2] === 0xBF && rawBuf[3] === 0xEF && rawBuf[4] === 0xBB && rawBuf[5] === 0xBF;
-        const hasSingleBom = !hasDoubleBom && rawBuf.length >= 3 && rawBuf[0] === 0xEF && rawBuf[1] === 0xBB && rawBuf[2] === 0xBF;
+        const bomState = (codeHygiene && typeof codeHygiene.detectUtf8BomState === 'function')
+          ? codeHygiene.detectUtf8BomState(rawBuf)
+          : null;
+        const hasDoubleBom = bomState
+          ? bomState.hasDoubleBom
+          : (rawBuf.length >= 6 && rawBuf[0] === 0xEF && rawBuf[1] === 0xBB && rawBuf[2] === 0xBF && rawBuf[3] === 0xEF && rawBuf[4] === 0xBB && rawBuf[5] === 0xBF);
+        const hasSingleBom = bomState
+          ? (!bomState.hasDoubleBom && bomState.hasSingleBom)
+          : (!hasDoubleBom && rawBuf.length >= 3 && rawBuf[0] === 0xEF && rawBuf[1] === 0xBB && rawBuf[2] === 0xBF);
         const isEncryptedSql = ext === '.sql' && /(?:^|[-_])encrypted\.sql$/i.test(baseName);
         if (hasDoubleBom) {
           hygieneFails.push(`${rel}:DOUBLE_BOM`);
@@ -1577,7 +2906,10 @@ function createXplanAuditEngine(deps = {}) {
           if (hasSingleBom && (ext === '.json' || ext === '.md' || isEncryptedSql)) hygieneFails.push(`${rel}:SINGLE_BOM`);
           else if (!hasSingleBom && rawBuf.length > 0 && bomRequiredExtRx.test(ext) && !isEncryptedSql) hygieneFails.push(`${rel}:MISSING_BOM`);
         }
-        if (/\.(?:js|mjs|cjs|ts|cs|sql|py|json|md)$/i.test(ext) && !isEncryptedSql && code.includes('\u2014')) {
+        const hasEmDash = (codeHygiene && typeof codeHygiene.scanEmDashPositions === 'function')
+          ? codeHygiene.scanEmDashPositions(code, 1).total > 0
+          : code.includes('\u2014');
+        if (/\.(?:js|mjs|cjs|ts|cs|sql|py|json|md)$/i.test(ext) && !isEncryptedSql && hasEmDash) {
           hygieneFails.push(`${rel}:EMDASH`);
         }
         if (!fileEncodingPolicy.requireUtf8Bom && textNonAsciiExtRx.test(ext) && !isEncryptedSql) {
@@ -1609,7 +2941,7 @@ function createXplanAuditEngine(deps = {}) {
         if (fileEncodingPolicy.requireCrlf && textCrlfExtRx.test(ext) && !isEncryptedSql && /(?:^|[^\r])\n/.test(code)) {
           hygieneFails.push(`${rel}:BARE_LF`);
         }
-        if ((ext === '.js' || ext === '.css') && !/(?:\.min|-mini)\.(?:js|css)$/i.test(baseName)) {
+        if ((ext === '.js' || ext === '.css') && !isMinifiedBundle) {
           const stem = path.basename(file, ext);
           const dir = path.dirname(file);
           const siblingCandidates = [`${stem}.min${ext}`, `${stem}-mini${ext}`];
@@ -1637,6 +2969,173 @@ function createXplanAuditEngine(deps = {}) {
         'items = json.loads(sys.stdin.read() or "[]")',
         'fails = []',
         'ident_rx = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")',
+        'target_cache = {}',
+        'def _collect_target_names(node, defs):',
+        '    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):',
+        '        defs.add(node.name)',
+        '        return False',
+        '    if hasattr(ast, "TypeAlias") and isinstance(node, ast.TypeAlias):',
+        '        defs.add(node.name.id)',
+        '        return False',
+        '    if isinstance(node, ast.Assign):',
+        '        for tgt in node.targets:',
+        '            if isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Call) and isinstance(tgt.value.func, ast.Name) and tgt.value.func.id in ("globals", "locals"):',
+        '                return True',
+        '            for sub in ast.walk(tgt):',
+        '                if isinstance(sub, ast.Name):',
+        '                    defs.add(sub.id)',
+        '            if isinstance(tgt, ast.Name) and tgt.id == "__all__":',
+        '                if isinstance(node.value, (ast.List, ast.Tuple, ast.Set)) and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in node.value.elts):',
+        '                    for e in node.value.elts:',
+        '                        defs.add(e.value)',
+        '                else:',
+        '                    return True',
+        '        return False',
+        '    if isinstance(node, ast.AugAssign):',
+        '        if isinstance(node.target, ast.Name):',
+        '            defs.add(node.target.id)',
+        '            if node.target.id == "__all__":',
+        '                return True',
+        '        return False',
+        '    if isinstance(node, ast.AnnAssign):',
+        '        if isinstance(node.target, ast.Name):',
+        '            defs.add(node.target.id)',
+        '        return False',
+        '    if isinstance(node, ast.Import):',
+        '        for a in node.names:',
+        '            defs.add(a.asname or a.name.split(".")[0])',
+        '        return False',
+        '    if isinstance(node, ast.ImportFrom):',
+        '        for a in node.names:',
+        '            if a.name == "*":',
+        '                return True',
+        '            defs.add(a.asname or a.name)',
+        '        return False',
+        '    if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):',
+        '        fn = node.value.func',
+        '        if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id == "__all__" and fn.attr in ("append", "extend", "insert"):',
+        '            return True',
+        '        if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Call) and isinstance(fn.value.func, ast.Name) and fn.value.func.id in ("globals", "locals") and fn.attr in ("update", "setdefault"):',
+        '            return True',
+        '        if isinstance(fn, ast.Name) and fn.id in ("setattr", "globals"):',
+        '            return True',
+        '    if isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.With, ast.AsyncWith, ast.Try)) or (hasattr(ast, "TryStar") and isinstance(node, ast.TryStar)):',
+        '        dyn = False',
+        '        for attr in ("body", "orelse", "finalbody"):',
+        '            for child in getattr(node, attr, []) or []:',
+        '                if _collect_target_names(child, defs):',
+        '                    dyn = True',
+        '        for h in getattr(node, "handlers", []) or []:',
+        '            for child in getattr(h, "body", []) or []:',
+        '                if _collect_target_names(child, defs):',
+        '                    dyn = True',
+        '        return dyn',
+        '    return False',
+        'def inspect_py_target(tpath):',
+        '    key = os.path.normcase(os.path.abspath(tpath))',
+        '    if key in target_cache:',
+        '        return target_cache[key]',
+        '    try:',
+        '        with open(tpath, "r", encoding="utf-8-sig") as tfh:',
+        '            tsrc = tfh.read()',
+        '        ttree = ast.parse(tsrc, filename=tpath)',
+        '    except Exception:',
+        '        res = (True, set())',
+        '        target_cache[key] = res',
+        '        return res',
+        '    defs = set()',
+        '    is_dyn = False',
+        '    for stmt in ttree.body:',
+        '        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == "__getattr__":',
+        '            is_dyn = True',
+        '        if _collect_target_names(stmt, defs):',
+        '            is_dyn = True',
+        '    res = (is_dyn, defs)',
+        '    target_cache[key] = res',
+        '    return res',
+        'def _is_import_error_handler_type(t):',
+        '    if t is None:',
+        '        return True',
+        '    if isinstance(t, ast.Name):',
+        '        return t.id in ("ImportError", "ModuleNotFoundError", "Exception")',
+        '    if isinstance(t, ast.Attribute):',
+        '        return t.attr in ("ImportError", "ModuleNotFoundError", "Exception")',
+        '    if isinstance(t, ast.Tuple):',
+        '        return any(_is_import_error_handler_type(e) for e in t.elts)',
+        '    return False',
+        'def _audit_py_rel_imports(node, fpath, rel, in_import_error_try):',
+        '    if isinstance(node, ast.ImportFrom) and (getattr(node, "level", 0) or 0) >= 1:',
+        '        level = int(node.level)',
+        '        mod_name = node.module or ""',
+        '        mod_spec = ("." * level) + mod_name',
+        '        base_dir = os.path.dirname(os.path.abspath(fpath))',
+        '        for _ in range(level - 1):',
+        '            base_dir = os.path.dirname(base_dir)',
+        '        if mod_name:',
+        '            cand_base = os.path.join(base_dir, *mod_name.split("."))',
+        '            cand_py = cand_base + ".py"',
+        '            cand_init = os.path.join(cand_base, "__init__.py")',
+        '            target_py = None',
+        '            pkg_dir = None',
+        '            if os.path.isfile(cand_py):',
+        '                target_py = cand_py',
+        '            elif os.path.isfile(cand_init):',
+        '                target_py = cand_init',
+        '                pkg_dir = cand_base',
+        '            elif os.path.isdir(cand_base):',
+        '                pkg_dir = cand_base',
+        '            else:',
+        '                if not in_import_error_try:',
+        '                    fails.append(f"{rel}:CONTRACT_DRIFT(MISSING_TARGET:{mod_spec})")',
+        '                return',
+        '            if target_py:',
+        '                is_dyn, t_defs = inspect_py_target(target_py)',
+        '                if not is_dyn:',
+        '                    for alias in node.names:',
+        '                        if alias.name == "*":',
+        '                            continue',
+        '                        if pkg_dir and (os.path.isfile(os.path.join(pkg_dir, alias.name + ".py")) or os.path.isdir(os.path.join(pkg_dir, alias.name))):',
+        '                            continue',
+        '                        if alias.name not in t_defs and not in_import_error_try:',
+        '                            fails.append(f"{rel}:CONTRACT_DRIFT(MISSING_EXPORT:{alias.name}@{mod_spec})")',
+        '            elif pkg_dir and not in_import_error_try:',
+        '                for alias in node.names:',
+        '                    if alias.name == "*":',
+        '                        continue',
+        '                    if not (os.path.isfile(os.path.join(pkg_dir, alias.name + ".py")) or os.path.isdir(os.path.join(pkg_dir, alias.name))):',
+        '                        fails.append(f"{rel}:CONTRACT_DRIFT(MISSING_TARGET:{mod_spec}.{alias.name})")',
+        '        else:',
+        '            init_py = os.path.join(base_dir, "__init__.py")',
+        '            has_init = os.path.isfile(init_py)',
+        '            is_dyn, t_defs = inspect_py_target(init_py) if has_init else (False, set())',
+        '            for alias in node.names:',
+        '                if alias.name == "*":',
+        '                    continue',
+        '                if os.path.isfile(os.path.join(base_dir, alias.name + ".py")) or os.path.isdir(os.path.join(base_dir, alias.name)):',
+        '                    continue',
+        '                if not has_init:',
+        '                    if not in_import_error_try:',
+        '                        fails.append(f"{rel}:CONTRACT_DRIFT(MISSING_TARGET:{mod_spec}{alias.name})")',
+        '                elif not is_dyn and not in_import_error_try and alias.name not in t_defs:',
+        '                    fails.append(f"{rel}:CONTRACT_DRIFT(MISSING_EXPORT:{alias.name}@{mod_spec})")',
+        '        return',
+        '    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):',
+        '        for child in getattr(node, "body", []) or []:',
+        '            _audit_py_rel_imports(child, fpath, rel, False)',
+        '        return',
+        '    if isinstance(node, ast.Try) or (hasattr(ast, "TryStar") and isinstance(node, ast.TryStar)):',
+        '        catches_imp = any(_is_import_error_handler_type(h.type) for h in (getattr(node, "handlers", []) or []))',
+        '        for child in getattr(node, "body", []) or []:',
+        '            _audit_py_rel_imports(child, fpath, rel, in_import_error_try or catches_imp)',
+        '        for attr in ("orelse", "finalbody"):',
+        '            for child in getattr(node, attr, []) or []:',
+        '                _audit_py_rel_imports(child, fpath, rel, in_import_error_try)',
+        '        for h in getattr(node, "handlers", []) or []:',
+        '            for child in getattr(h, "body", []) or []:',
+        '                _audit_py_rel_imports(child, fpath, rel, in_import_error_try)',
+        '        return',
+        '    for child in ast.iter_child_nodes(node):',
+        '        _audit_py_rel_imports(child, fpath, rel, in_import_error_try)',
         'for it in items:',
         '    fpath = it["file"]',
         '    rel = it["rel"]',
@@ -1653,6 +3152,7 @@ function createXplanAuditEngine(deps = {}) {
         '    except SyntaxError as se:',
         '        fails.append(f"{rel}:py_syntax(L{se.lineno}:{str(se.msg)[:50]})")',
         '        continue',
+        '    _audit_py_rel_imports(tree, fpath, rel, False)',
         '    if os.path.basename(fpath) == "__init__.py":',
         '        continue',
         '    used = set()',
@@ -1731,6 +3231,10 @@ function createXplanAuditEngine(deps = {}) {
       }
     }
 
+    for (const c of auditLocalModuleContracts(sprintFiles, wsRoot)) {
+      diffLintFails.push(`${c.file}:CONTRACT_DRIFT(${c.reason}:${c.symbol ? c.symbol + '@' : ''}${c.target})`);
+    }
+
     // 4. TEST_DIFF anti-falsification check (fail closed on audit errors)
     let testDiffStatus = 'OK';
     try {
@@ -1745,42 +3249,151 @@ function createXplanAuditEngine(deps = {}) {
     }
 
     // 4b. GATE_REGRESSION check comparing current test gate counts against prior wave manifests
-    const extractGateCountFromManifest = (m) => {
-      if (!m || typeof m !== 'object') return 0;
+    const toComponentRoot = (rawPath) => {
+      if (!rawPath || typeof rawPath !== 'string') return '';
+      const norm = rawPath.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+      if (/^[a-z]:\//.test(norm) || norm.startsWith('/')) return '';
+      const parts = norm.split('/').filter(Boolean);
+      if (parts.length >= 2 && (parts[0] === 'mcps' || parts[0] === 'packages')) {
+        return `${parts[0]}/${parts[1]}`;
+      }
+      return parts.length >= 1 ? parts[0] : '';
+    };
+    const extractSuitePathsFromText = (txt, outSet) => {
+      if (!txt || typeof txt !== 'string') return;
+      for (const match of txt.matchAll(/([A-Za-z0-9_.\-\/\\]+\.(?:js|mjs|cjs|ts|py|ps1))\b/gi)) {
+        const norm = String(match[1] || '').replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+        if (/(?:^|\/)(?:verify|test|spec)[^/]*\.(?:js|mjs|cjs|ts|py|ps1)$|(?:verify|test|spec)\.(?:js|mjs|cjs|ts|py|ps1)$/i.test(norm)) {
+          outSet.add(norm);
+        }
+      }
+    };
+    const extractManifestComponentSet = (m) => {
+      const comps = new Set();
+      if (!m || typeof m !== 'object') return comps;
+      if (Array.isArray(m.mutated_files)) {
+        for (const f of m.mutated_files) {
+          const root = toComponentRoot(f);
+          if (root) comps.add(root);
+        }
+      }
+      return comps;
+    };
+    const extractVerifySuiteKeysFromManifest = (m) => {
+      const explicit = new Set();
+      const components = extractManifestComponentSet(m);
+      if (!m || typeof m !== 'object') return { explicit, components };
+      extractSuitePathsFromText(m.verify_cmd, explicit);
+      extractSuitePathsFromText(m.verify_command, explicit);
+      extractSuitePathsFromText(m.suite, explicit);
+      extractSuitePathsFromText(m.test_suite, explicit);
+      if (Array.isArray(m.steps)) {
+        for (const st of m.steps) {
+          if (!st || typeof st !== 'object') continue;
+          extractSuitePathsFromText(st.verify_cmd, explicit);
+          extractSuitePathsFromText(st.verify_command, explicit);
+          extractSuitePathsFromText(st.verification_proof, explicit);
+          extractSuitePathsFromText(st.summary, explicit);
+        }
+      }
+      for (const ep of explicit) {
+        const root = toComponentRoot(ep);
+        if (root) components.add(root);
+      }
+      return { explicit, components };
+    };
+    const hasSuiteKeyOverlap = (scopeA, scopeB) => {
+      if (!scopeA || !scopeB) return true;
+      const aExp = scopeA.explicit || new Set();
+      const bExp = scopeB.explicit || new Set();
+      const aComp = scopeA.components || new Set();
+      const bComp = scopeB.components || new Set();
+      if (aExp.size > 0 && bExp.size > 0) {
+        for (const k of aExp) {
+          if (bExp.has(k)) return true;
+        }
+        return false;
+      }
+      const aNormComp = aExp.size > 0 ? new Set([...aExp].map(toComponentRoot).filter(Boolean)) : aComp;
+      const bNormComp = bExp.size > 0 ? new Set([...bExp].map(toComponentRoot).filter(Boolean)) : bComp;
+      if (aNormComp.size === 0 || bNormComp.size === 0) return true;
+      for (const k of aNormComp) {
+        if (bNormComp.has(k)) return true;
+      }
+      return false;
+    };
+    const extractStepGateCount = (st) => {
+      if (!st || typeof st !== 'object') return 0;
       let best = 0;
       const consider = (val) => {
         const n = Number(val);
         if (Number.isFinite(n) && n > best) best = Math.trunc(n);
       };
-      consider(m.gate_count);
-      consider(m.gates_passed);
-      consider(m.passed_gates);
-      consider(m.total_gates);
-      consider(m.tests_passed);
-      if (m.metrics && typeof m.metrics === 'object') {
-        consider(m.metrics.gate_count);
-        consider(m.metrics.gates_passed);
-        consider(m.metrics.passed_gates);
-        consider(m.metrics.tests_passed);
+      consider(st.gates_passed);
+      consider(st.gate_count);
+      consider(st.passed_gates);
+      consider(st.verify_passed);
+      consider(st.pass_count);
+      const textHint = `${st.verification_proof || ''} ${st.summary || ''}`;
+      for (const mKv of textHint.matchAll(/\b(?:passed|gates_passed|pass_count|total\s+gates)\s*[=:]\s*(\d{1,5})\b/gi)) {
+        consider(mKv[1]);
       }
-      if (Array.isArray(m.steps)) {
+      for (const mRatio of textHint.matchAll(/\b(\d{1,5})\/\1\s*(?:gates?|tests?)?\s*pass(?:ed)?\b/gi)) {
+        consider(mRatio[1]);
+      }
+      for (const mCount of textHint.matchAll(/\b(\d{1,5})\s+(?:gates?|tests?)\s+pass(?:ed)?\b/gi)) {
+        consider(mCount[1]);
+      }
+      return best;
+    };
+    const extractGateCountFromManifest = (m, targetScope) => {
+      if (!m || typeof m !== 'object') return 0;
+      const manifestScope = extractVerifySuiteKeysFromManifest(m);
+      const hasTargetScope = Boolean(
+        targetScope &&
+        ((targetScope.explicit && targetScope.explicit.size > 0) ||
+          (targetScope.components && targetScope.components.size > 0))
+      );
+      let best = 0;
+      const consider = (val) => {
+        const n = Number(val);
+        if (Number.isFinite(n) && n > best) best = Math.trunc(n);
+      };
+      const manifestTopMatches = !hasTargetScope || hasSuiteKeyOverlap(targetScope, manifestScope);
+      let matchedStepWithExplicitScope = false;
+      if (Array.isArray(m.steps) && m.steps.length > 0) {
+        let anyStepHasExplicit = false;
         for (const st of m.steps) {
           if (!st || typeof st !== 'object') continue;
-          consider(st.gates_passed);
-          consider(st.gate_count);
-          consider(st.passed_gates);
-          consider(st.verify_passed);
-          consider(st.pass_count);
-          const textHint = `${st.verification_proof || ''} ${st.summary || ''}`;
-          for (const mKv of textHint.matchAll(/\b(?:passed|gates_passed|pass_count|total\s+gates)\s*[=:]\s*(\d{1,5})\b/gi)) {
-            consider(mKv[1]);
+          const stepExplicit = new Set();
+          extractSuitePathsFromText(st.verify_cmd, stepExplicit);
+          extractSuitePathsFromText(st.verify_command, stepExplicit);
+          extractSuitePathsFromText(st.verification_proof, stepExplicit);
+          extractSuitePathsFromText(st.summary, stepExplicit);
+          if (stepExplicit.size > 0) anyStepHasExplicit = true;
+          const stepScope = stepExplicit.size > 0
+            ? { explicit: stepExplicit, components: new Set([...stepExplicit].map(toComponentRoot).filter(Boolean)) }
+            : manifestScope;
+          if (!hasTargetScope || hasSuiteKeyOverlap(targetScope, stepScope)) {
+            if (stepExplicit.size > 0) matchedStepWithExplicitScope = true;
+            consider(extractStepGateCount(st));
           }
-          for (const mRatio of textHint.matchAll(/\b(\d{1,5})\/\1\s*(?:gates?|tests?)?\s*pass(?:ed)?\b/gi)) {
-            consider(mRatio[1]);
-          }
-          for (const mCount of textHint.matchAll(/\b(\d{1,5})\s+(?:gates?|tests?)\s+pass(?:ed)?\b/gi)) {
-            consider(mCount[1]);
-          }
+        }
+        if (hasTargetScope && anyStepHasExplicit) {
+          return matchedStepWithExplicitScope ? best : 0;
+        }
+      }
+      if (manifestTopMatches) {
+        consider(m.gate_count);
+        consider(m.gates_passed);
+        consider(m.passed_gates);
+        consider(m.total_gates);
+        consider(m.tests_passed);
+        if (m.metrics && typeof m.metrics === 'object') {
+          consider(m.metrics.gate_count);
+          consider(m.metrics.gates_passed);
+          consider(m.metrics.passed_gates);
+          consider(m.metrics.tests_passed);
         }
       }
       return best;
@@ -1796,20 +3409,31 @@ function createXplanAuditEngine(deps = {}) {
       const currentWaveNum = (manifest && Number.isFinite(Number(manifest.wave_num)) && Number(manifest.wave_num) > 0)
         ? Math.trunc(Number(manifest.wave_num))
         : Math.max(...priorWaveSource.map(w => Number(w && w.wave_num) || 0), 0);
+      let currentSuiteScope = extractVerifySuiteKeysFromManifest(manifest);
+      if (currentSuiteScope.explicit.size === 0 && currentSuiteScope.components.size === 0) {
+        const mergedExp = new Set();
+        const mergedComp = new Set();
+        for (const cw of priorWaveSource.filter(w => Number(w && w.wave_num) === currentWaveNum)) {
+          const sc = extractVerifySuiteKeysFromManifest(cw);
+          for (const k of sc.explicit) mergedExp.add(k);
+          for (const k of sc.components) mergedComp.add(k);
+        }
+        currentSuiteScope = { explicit: mergedExp, components: mergedComp };
+      }
       const currentGateCount = (args && Number.isFinite(Number(args.current_gate_count)) && Number(args.current_gate_count) > 0)
         ? Math.trunc(Number(args.current_gate_count))
         : Math.max(
-          extractGateCountFromManifest(manifest),
+          extractGateCountFromManifest(manifest, currentSuiteScope),
           ...priorWaveSource
             .filter(w => Number(w && w.wave_num) === currentWaveNum)
-            .map(w => extractGateCountFromManifest(w)),
+            .map(w => extractGateCountFromManifest(w, currentSuiteScope)),
           0
         );
       let priorMaxGateCount = 0;
       for (const pw of priorWaveSource) {
         const pwNum = Number(pw && pw.wave_num) || 0;
         if (currentWaveNum > 0 && pwNum > 0 && pwNum >= currentWaveNum) continue;
-        const gCnt = extractGateCountFromManifest(pw);
+        const gCnt = extractGateCountFromManifest(pw, currentSuiteScope);
         if (gCnt > priorMaxGateCount) priorMaxGateCount = gCnt;
       }
       if (priorMaxGateCount > 0 && currentGateCount > 0 && currentGateCount < priorMaxGateCount) {
@@ -1820,6 +3444,8 @@ function createXplanAuditEngine(deps = {}) {
 
     // 4c. Optional compact changed-file/symbol diff summary (include_summary: true)
     const includeSummary = Boolean(args && args.include_summary === true);
+    const includeCallerMap = !(args && args.include_caller_map === false);
+    const diffCallerMap = includeCallerMap ? buildDiffCallerMap(sprintFiles, addedLinesByFile, wsRoot) : [];
     let diffSummaryEntries = null;
     if (includeSummary) {
       diffSummaryEntries = [];
@@ -1849,6 +3475,313 @@ function createXplanAuditEngine(deps = {}) {
       }
     }
 
+    const BLOAT_CODE_EXTS = new Set(['.js', '.cjs', '.mjs', '.ts', '.tsx', '.jsx', '.py', '.cs']);
+    const BLOAT_SKIP_KW = new Set(['if', 'for', 'while', 'switch', 'catch', 'else', 'try', 'finally', 'do', 'return', 'new', 'typeof', 'with']);
+
+    function isProductionCodeForBloatAudit(relPath) {
+      const norm = String(relPath || '').replace(/\\/g, '/');
+      if (!norm) return false;
+      const lower = norm.toLowerCase();
+      const base = path.posix.basename(lower);
+      if (base === 'verify.js') return false;
+      if (/^test_[^/]+\.[^.]+$/.test(base)) return false;
+      if (/\.(?:test|spec|min)\.[^.]+$/.test(base) || /-mini\.[^.]+$/.test(base)) return false;
+      if (/(^|\/)(tests|scratch)\//.test(lower)) return false;
+      return BLOAT_CODE_EXTS.has(path.posix.extname(base));
+    }
+
+    function scanSignaturePendingLine(line, startCol, state) {
+      let parenDepth = state.parenDepth;
+      let sawParen = state.sawParen;
+      let typeBraceDepth = state.typeBraceDepth || 0;
+      let prevNonWs = state.prevNonWs || '';
+      let bodyDelta = 0;
+      let sawBodyBlock = false;
+      let aborted = false;
+      for (let c = startCol; c < line.length; c++) {
+        const ch = line[c];
+        if (ch === '(') {
+          parenDepth++;
+          sawParen = true;
+        } else if (ch === ')') {
+          if (parenDepth > 0) parenDepth--;
+        } else if (parenDepth === 0) {
+          if (typeBraceDepth > 0) {
+            if (ch === '{') typeBraceDepth++;
+            else if (ch === '}') typeBraceDepth--;
+          } else if (ch === '{') {
+            if (bodyDelta === 0 && !sawBodyBlock && (prevNonWs === ':' || prevNonWs === '|' || prevNonWs === '&' || prevNonWs === '<')) {
+              typeBraceDepth = 1;
+            } else {
+              bodyDelta++;
+              sawBodyBlock = true;
+            }
+          } else if (ch === '}') {
+            if (bodyDelta > 0) bodyDelta--;
+          } else if (ch === ';' && bodyDelta === 0) {
+            aborted = true;
+            break;
+          }
+        }
+        if (ch !== ' ' && ch !== '\t') prevNonWs = ch;
+      }
+      return { parenDepth, sawParen, typeBraceDepth, prevNonWs, bodyDelta, sawBodyBlock, aborted };
+    }
+
+    function findOversizedJsFunctions(rawContent, maxFnLoc, ext) {
+      const maskedLines = maskJsNonCodeLiterals(rawContent).split(/\r?\n/);
+      const isCs = ext === '.cs';
+      const hits = [];
+      const fnDeclRx = /^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\*?\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/;
+      const fnAssignRx = /^\s*(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:function\*?\s*\(|\([^)]*\)\s*=>|[A-Za-z_$][A-Za-z0-9_$]*\s*=>)/;
+      const methodRx = /^\s*(?:public\s+|private\s+|protected\s+|static\s+|async\s+|override\s+|abstract\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*\([^;]*\)\s*(?::\s*[^{;]+)?\{/;
+      const modMethodRx = /^\s*(?:(?:public|private|protected|static|async|override|abstract)\s+)+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/;
+      const csMethodRx = /^\s*(?:(?:public|private|protected|internal|static|async|override|virtual|sealed|abstract|new|partial)\s+)+(?:[A-Za-z_][A-Za-z0-9_.<>?,\[\]\s]*?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>{};]+>)?\s*\(/;
+      const stack = [];
+      let pending = null;
+      let braceDepth = 0;
+
+      for (let i = 0; i < maskedLines.length; i++) {
+        const line = maskedLines[i];
+        const opens = (line.match(/\{/g) || []).length;
+        const closes = (line.match(/\}/g) || []).length;
+        const nextDepth = braceDepth + opens - closes;
+        const m = (!pending || pending.parenDepth === 0)
+          ? (fnDeclRx.exec(line)
+            || fnAssignRx.exec(line)
+            || (isCs ? csMethodRx.exec(line) : null)
+            || methodRx.exec(line)
+            || modMethodRx.exec(line))
+          : null;
+        const fnName = m ? m[1] : '';
+
+        if (fnName && !BLOAT_SKIP_KW.has(fnName)) {
+          pending = null;
+          const parenPos = m[0].indexOf('(');
+          const startCol = parenPos >= 0 ? (m.index + parenPos) : (m.index + m[0].length);
+          const scanned = scanSignaturePendingLine(line, startCol, { parenDepth: 0, sawParen: false, typeBraceDepth: 0, prevNonWs: '' });
+          if (!scanned.aborted) {
+            if (scanned.parenDepth === 0 && scanned.bodyDelta > 0) {
+              stack.push({ name: fnName, startLine: i + 1, baseDepth: nextDepth - scanned.bodyDelta, enteredBody: true });
+            } else if (!(scanned.parenDepth === 0 && scanned.sawBodyBlock && scanned.bodyDelta === 0)) {
+              pending = { name: fnName, startLine: i + 1, parenDepth: scanned.parenDepth, sawParen: scanned.sawParen, typeBraceDepth: scanned.typeBraceDepth, prevNonWs: scanned.prevNonWs };
+            }
+          }
+        } else if (pending) {
+          const scanned = scanSignaturePendingLine(line, 0, pending);
+          if (scanned.aborted || ((i + 1) - pending.startLine > 20)) {
+            pending = null;
+          } else if (scanned.parenDepth === 0 && scanned.bodyDelta > 0) {
+            stack.push({ name: pending.name, startLine: pending.startLine, baseDepth: nextDepth - scanned.bodyDelta, enteredBody: true });
+            pending = null;
+          } else if (scanned.parenDepth === 0 && scanned.sawBodyBlock && scanned.bodyDelta === 0) {
+            pending = null;
+          } else {
+            pending = { name: pending.name, startLine: pending.startLine, parenDepth: scanned.parenDepth, sawParen: scanned.sawParen, typeBraceDepth: scanned.typeBraceDepth, prevNonWs: scanned.prevNonWs };
+          }
+        }
+
+        braceDepth = nextDepth;
+        while (stack.length > 0 && stack[stack.length - 1].enteredBody && braceDepth <= stack[stack.length - 1].baseDepth) {
+          const done = stack.pop();
+          const fnLoc = (i + 1) - done.startLine + 1;
+          if (fnLoc > maxFnLoc) {
+            hits.push({ name: done.name, loc: fnLoc, start_line: done.startLine, end_line: i + 1 });
+          }
+        }
+      }
+      return hits;
+    }
+
+    function maskPyNonCodeLiterals(rawContent) {
+      const src = String(rawContent || '');
+      const out = [];
+      let i = 0;
+      let mode = 'code';
+      while (i < src.length) {
+        const ch = src[i];
+        if (ch === '\r' || ch === '\n') {
+          out.push(ch);
+          if (mode === 'comment' || mode === 'sq' || mode === 'dq') mode = 'code';
+          i++;
+          continue;
+        }
+        if (mode === 'code') {
+          if (ch === '#') {
+            mode = 'comment';
+            out.push(' ');
+            i++;
+          } else if ((ch === '"' || ch === "'") && src[i + 1] === ch && src[i + 2] === ch) {
+            mode = ch === '"' ? 'tdq' : 'tsq';
+            out.push('_', ' ', ' ');
+            i += 3;
+          } else if (ch === '"' || ch === "'") {
+            mode = ch === '"' ? 'dq' : 'sq';
+            out.push('_');
+            i++;
+          } else {
+            out.push(ch);
+            i++;
+          }
+        } else if (mode === 'comment') {
+          out.push(' ');
+          i++;
+        } else if (ch === '\\' && i + 1 < src.length) {
+          if (src[i + 1] === '\r' && src[i + 2] === '\n') {
+            out.push(' ', '\r', '\n');
+            i += 3;
+          } else if (src[i + 1] === '\r' || src[i + 1] === '\n') {
+            out.push(' ', src[i + 1]);
+            i += 2;
+          } else {
+            out.push(' ', ' ');
+            i += 2;
+          }
+        } else if (mode === 'sq' || mode === 'dq') {
+          if (ch === (mode === 'dq' ? '"' : "'")) mode = 'code';
+          out.push(' ');
+          i++;
+        } else {
+          const q = mode === 'tdq' ? '"' : "'";
+          if (ch === q && src[i + 1] === q && src[i + 2] === q) {
+            mode = 'code';
+            out.push(' ', ' ', ' ');
+            i += 3;
+          } else {
+            out.push(' ');
+            i++;
+          }
+        }
+      }
+      return out.join('');
+    }
+
+    function findOversizedPyFunctions(rawContent, maxFnLoc) {
+      const lines = maskPyNonCodeLiterals(rawContent).split(/\r?\n/);
+      const hits = [];
+      const defRx = /^(\s*)(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/;
+      const stack = [];
+      const flushTop = () => {
+        const done = stack.pop();
+        const span = done.lastCodeLine - done.startLine + 1;
+        if (span > maxFnLoc) hits.push({ name: done.name, loc: span, start_line: done.startLine, end_line: done.lastCodeLine });
+      };
+
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const trimmed = line.trim();
+        const indent = line.search(/\S/);
+        if (trimmed && !trimmed.startsWith('#')) {
+          while (stack.length > 0 && indent <= stack[stack.length - 1].indent) {
+            flushTop();
+          }
+        }
+        const m = defRx.exec(line);
+        if (m) {
+          for (const frame of stack) frame.lastCodeLine = i + 1;
+          stack.push({ name: m[2], indent: m[1].length, startLine: i + 1, lastCodeLine: i + 1 });
+        } else if (trimmed && !trimmed.startsWith('#')) {
+          for (const frame of stack) frame.lastCodeLine = i + 1;
+        }
+      }
+      while (stack.length > 0) flushTop();
+      return hits;
+    }
+
+    function auditScopedAntiBloatWarnings(filesList, rootDir, opts = {}, diffInfoMap = null) {
+      const maxFileLoc = Number.isFinite(Number(opts.max_file_loc)) && Number(opts.max_file_loc) > 0 ? Math.trunc(Number(opts.max_file_loc)) : 400;
+      const maxFnLoc = Number.isFinite(Number(opts.max_fn_loc)) && Number(opts.max_fn_loc) > 0 ? Math.trunc(Number(opts.max_fn_loc)) : 80;
+      const diffOnlyBloat = opts.diff_only_bloat !== false;
+      const warnings = [];
+      const seen = new Set();
+      let suppressedLegacyCount = 0;
+      for (const f of (filesList || [])) {
+        const rawEntry = String(f || '').trim();
+        if (!rawEntry) continue;
+        const abs = path.isAbsolute(rawEntry) ? path.resolve(rawEntry) : path.resolve(rootDir, rawEntry);
+        const rel = path.relative(rootDir, abs).replace(/\\/g, '/');
+        if (!rel || rel.startsWith('..') || seen.has(rel) || !isProductionCodeForBloatAudit(rel)) continue;
+        seen.add(rel);
+        if (!fs.existsSync(abs)) continue;
+        let st;
+        try { st = fs.statSync(abs); } catch (stErr) { void stErr; continue; }
+        if (!st || !st.isFile()) continue;
+        const diffInfo = (diffInfoMap instanceof Map) ? diffInfoMap.get(rel) : null;
+        const isTracked = Boolean(diffInfo && diffInfo.isTrackedModified);
+        const addedNums = (diffInfo && Array.isArray(diffInfo.addedLineNumbers)) ? diffInfo.addedLineNumbers : [];
+        const raw = fs.readFileSync(abs, 'utf8');
+        const loc = raw.length === 0 ? 0 : raw.replace(/\r?\n$/, '').split(/\r?\n/).length;
+        const ext = path.extname(rel).toLowerCase();
+        const allOversizedFns = ext === '.py'
+          ? findOversizedPyFunctions(raw, maxFnLoc)
+          : findOversizedJsFunctions(raw, maxFnLoc, ext);
+        if (diffOnlyBloat && isTracked) {
+          const hasAdded = !diffInfo.isTrackedClean && addedNums.length > 0;
+          const deletedCount = Number.isFinite(Number(diffInfo.deletedLineCount)) ? Math.max(0, Math.trunc(Number(diffInfo.deletedLineCount))) : 0;
+          const touchedFns = hasAdded
+            ? allOversizedFns.filter(fn => {
+              const endLn = Number.isFinite(fn.end_line) ? fn.end_line : (fn.start_line + fn.loc - 1);
+              return addedNums.some(ln => ln >= fn.start_line && ln <= endLn);
+            })
+            : [];
+          const crossedFileLimit = hasAdded && loc > maxFileLoc && (loc - addedNums.length + deletedCount) <= maxFileLoc;
+          if (crossedFileLimit || touchedFns.length > 0) {
+            warnings.push({
+              file: rel,
+              loc,
+              max_file_loc: maxFileLoc,
+              max_fn_loc: maxFnLoc,
+              oversized_fns: touchedFns
+            });
+          } else if (loc > maxFileLoc || allOversizedFns.length > 0) {
+            suppressedLegacyCount++;
+          }
+          continue;
+        }
+        if (loc > maxFileLoc || allOversizedFns.length > 0) {
+          warnings.push({
+            file: rel,
+            loc,
+            max_file_loc: maxFileLoc,
+            max_fn_loc: maxFnLoc,
+            oversized_fns: allOversizedFns
+          });
+        }
+      }
+      return { warnings, maxFileLoc, maxFnLoc, diffOnlyBloat, suppressedLegacyCount };
+    }
+
+    const bloatAudit = auditScopedAntiBloatWarnings(sprintFiles, wsRoot, args || {}, diffInfoByRel);
+    const bloatWarnings = bloatAudit.warnings;
+
+    const newModuleCandidateMap = new Map();
+    const addNewModCandidate = (absPath) => {
+      const resolved = path.resolve(absPath);
+      const norm = resolved.toLowerCase();
+      if (!newModuleCandidateMap.has(norm)) newModuleCandidateMap.set(norm, resolved);
+    };
+    for (const f of sprintFiles) {
+      const absF = path.isAbsolute(f) ? path.resolve(f) : path.resolve(wsRoot, f);
+      const absNorm = absF.toLowerCase();
+      let isNew = vcsUntrackedNormSet.has(absNorm) || vcsAddedNormSet.has(absNorm);
+      if (!isNew && vcsUntrackedNormSet.size > 0) {
+        for (const unv of vcsUntrackedNormSet) {
+          if (absNorm.startsWith(unv + path.sep) || absNorm.startsWith(unv + '/')) {
+            isNew = true;
+            break;
+          }
+        }
+      }
+      if (isNew) addNewModCandidate(absF);
+    }
+    for (const relP of unversionedPlannedDeliverables) {
+      addNewModCandidate(path.resolve(wsRoot, relP));
+    }
+    const unregisteredNewModules = auditUnregisteredNewModules(Array.from(newModuleCandidateMap.values()), wsRoot);
+    const moduleRegistryStatus = unregisteredNewModules.length === 0
+      ? 'OK'
+      : `UNREGISTERED_NEW_MODULE(${unregisteredNewModules.length})`;
+
     const diffLintStatus = diffLintFails.length === 0 ? 'OK' : `DIFF_LINT_FAIL(${diffLintFails.length})`;
     const hygieneStatus = hygieneFails.length === 0 ? 'OK' : `HYGIENE_FAIL(${hygieneFails.length})`;
     const freshnessStatus = freshnessFails.length === 0 ? 'OK' : `FRESHNESS_FAIL(${freshnessFails.length})`;
@@ -1869,6 +3802,9 @@ function createXplanAuditEngine(deps = {}) {
     if (freshnessFails.length > 0) findings.push(`FRESHNESS: ${freshnessFails.join('; ')}`);
     if (unversionedRoot.length > 0) findings.push(`UNVERSIONED_ROOT: ${unversionedRoot.join(', ')}`);
     if (unversionedNested.length > 0) findings.push(`UNVERSIONED_NESTED: ${unversionedNested.join(', ')}`);
+    for (const unreg of unregisteredNewModules) {
+      findings.push(`UNREGISTERED_NEW_MODULE(P1): ${unreg.file} missing from ${unreg.missing_from.join(',')}`);
+    }
     if (uncoveredDirtyFiles.length > 0) findings.push(`UNCOVERED_DIRTY_FILES=${uncoveredDirtyFiles.length} (${uncoveredDirtyFiles.slice(0, 10).join(', ')})`);
     if (siblingLaneLeasedFiles.length > 0) findings.push(`SIBLING_LANE_LEASED=${siblingLaneLeasedFiles.length} (${siblingLaneLeasedEntries.slice(0, 10).map(e => `${e.path}@${e.lane_id}`).join(', ')})`);
 
@@ -1888,9 +3824,141 @@ function createXplanAuditEngine(deps = {}) {
       gateRegressionStatus !== 'OK' ||
       unversionedRoot.length > 0 ||
       unversionedNested.length > 0 ||
+      unregisteredNewModules.length > 0 ||
       (hasActiveLaneScope && uncoveredDirtyFiles.length > 0)
     );
     const verdict = hasFailure ? 'FAIL' : (planParity === 'SKIP_MANIFEST_PARITY' ? 'SKIP_MANIFEST_PARITY' : 'PASS');
+    const filesOverride = Boolean(Array.isArray(args && args.files) && args.files.length > 0);
+    const debrisCount = unversionedRoot.length + unversionedNested.length;
+    const receiptTimestamp = new Date().toISOString();
+    const treeHashObj = crypto.createHash('sha256');
+    treeHashObj.update(`${laneCtx.baseWsHash}|${laneCtx.laneId}|${unversionedStatus}\n`);
+    const sortedAuditFiles = [...new Set(sprintFiles.map(f => String(f || '').replace(/\\/g, '/')))].sort();
+    const hunkEntries = [];
+    for (const relF of sortedAuditFiles) {
+      try {
+        const absF = path.isAbsolute(relF) ? path.resolve(relF) : path.resolve(wsRoot, relF);
+        const relNorm = path.relative(wsRoot, absF).replace(/\\/g, '/') || path.basename(absF);
+        let fileLineCount = 0;
+        let contentDigest = 'EMPTY';
+        if (fs.existsSync(absF) && fs.statSync(absF).isFile()) {
+          const fBuf = fs.readFileSync(absF);
+          const fh = crypto.createHash('sha256').update(fBuf).digest('hex').slice(0, 16);
+          treeHashObj.update(`${relF}:${fh}\n`);
+          const addedArr = addedLinesByFile.get(relNorm);
+          if (Array.isArray(addedArr) && addedArr.length > 0) {
+            fileLineCount = addedArr.length;
+            contentDigest = crypto.createHash('sha256').update(`${fh}|${addedArr.join('\n')}`).digest('hex').slice(0, 16);
+          } else {
+            const absNormF = absF.toLowerCase();
+            let isUntrackedOrAdded = vcsUntrackedNormSet.has(absNormF) || vcsAddedNormSet.has(absNormF);
+            if (!isUntrackedOrAdded && vcsUntrackedNormSet.size > 0) {
+              for (const unv of vcsUntrackedNormSet) {
+                if (absNormF.startsWith(unv + path.sep) || absNormF.startsWith(unv + '/')) {
+                  isUntrackedOrAdded = true;
+                  break;
+                }
+              }
+            }
+            if (isUntrackedOrAdded) {
+              const fTxt = fBuf.toString('utf8');
+              fileLineCount = fTxt.length === 0 ? 0 : fTxt.replace(/\r?\n$/, '').split(/\r?\n/).length;
+            }
+            contentDigest = fh;
+          }
+        } else {
+          treeHashObj.update(`${relF}:MISSING\n`);
+          contentDigest = 'MISSING';
+        }
+        hunkEntries.push({ relNorm, lineCount: fileLineCount, contentDigest });
+      } catch (thErr) {
+        void thErr;
+        treeHashObj.update(`${relF}:ERR\n`);
+        hunkEntries.push({ relNorm: relF, lineCount: 0, contentDigest: 'ERR' });
+      }
+    }
+    hunkEntries.sort((a, b) => (a.relNorm < b.relNorm ? -1 : (a.relNorm > b.relNorm ? 1 : 0)));
+    const hunkHashObj = crypto.createHash('sha256');
+    let totalAddedLines = 0;
+    for (const he of hunkEntries) {
+      totalAddedLines += he.lineCount;
+      hunkHashObj.update(`${he.relNorm}|${he.lineCount}|${he.contentDigest}\n`);
+    }
+    const diffHunkDigest = hunkHashObj.digest('hex').slice(0, 16);
+    const workingTreeHash = treeHashObj.digest('hex').slice(0, 16);
+    const receiptWsKey = `${laneCtx.baseWsHash}--${laneCtx.laneId}`;
+    const receiptCmdKey = `xplan_audit|parity=${planParity}|all_waves=${allWaves ? 1 : 0}|waves=${wavesAudited}|debris=${debrisCount}|hunk=${diffHunkDigest}`;
+    const receiptOverrides = filesOverride ? ['files_override'] : [];
+    const receiptLiveHome = (typeof safeDeps.USER_HOME === 'string' && safeDeps.USER_HOME)
+      ? safeDeps.USER_HOME
+      : (process.env.USERPROFILE || process.env.HOME || '');
+    const receiptSig = (receiptHmac && typeof receiptHmac.computeReceiptSignature === 'function')
+      ? receiptHmac.computeReceiptSignature(
+          receiptWsKey,
+          workingTreeHash,
+          verdict,
+          verdict === 'PASS' ? 0 : 1,
+          sprintFiles.length,
+          debrisCount,
+          receiptCmdKey,
+          receiptOverrides,
+          receiptTimestamp,
+          { homeDir: receiptLiveHome }
+        )
+      : '';
+    const xplanReceipt = {
+      protocol_version: (receiptHmac && receiptHmac.RECEIPT_PROTOCOL_VERSION) || 'AGY_RECEIPT_V2',
+      workspace_hash: laneCtx.baseWsHash,
+      lane_id: laneCtx.laneId,
+      verdict,
+      plan_parity: planParity,
+      all_waves: Boolean(allWaves),
+      files_override: filesOverride,
+      debris_count: debrisCount,
+      waves_audited: wavesAudited,
+      files_audited: sprintFiles.length,
+      working_tree_hash: workingTreeHash,
+      diff_hunk_digest: diffHunkDigest,
+      status: verdict,
+      exit_code: verdict === 'PASS' ? 0 : 1,
+      passed_count: sprintFiles.length,
+      failed_count: debrisCount,
+      command: receiptCmdKey,
+      overrides_used: receiptOverrides,
+      timestamp: receiptTimestamp,
+      receipt_sig: receiptSig
+    };
+    if (receiptSig) {
+      const envPgHome = process.env.PLANNING_GUARD_HOME_DIR && String(process.env.PLANNING_GUARD_HOME_DIR).trim();
+      const pgHomeDir = envPgHome
+        ? path.resolve(envPgHome)
+        : (receiptLiveHome ? path.join(receiptLiveHome, '.gemini', 'antigravity', 'planning-guard') : '');
+      if (pgHomeDir) {
+        try {
+          const recDir = path.join(pgHomeDir, 'xplan_receipts');
+          fs.mkdirSync(recDir, { recursive: true });
+          const recPath = path.join(recDir, `${laneCtx.baseWsHash}--${laneCtx.laneId}.json`);
+          let preserveExistingAllWaves = false;
+          if (!allWaves && fs.existsSync(recPath)) {
+            try {
+              const existing = JSON.parse(fs.readFileSync(recPath, 'utf8'));
+              if (existing && existing.all_waves === true && existing.working_tree_hash === xplanReceipt.working_tree_hash && existing.receipt_sig) {
+                preserveExistingAllWaves = true;
+              }
+            } catch (readRecErr) {
+              void readRecErr;
+            }
+          }
+          if (!preserveExistingAllWaves) {
+            const tmpRec = `${recPath}.${process.pid}.tmp`;
+            fs.writeFileSync(tmpRec, JSON.stringify(xplanReceipt, null, 2) + '\n', 'utf8');
+            fs.renameSync(tmpRec, recPath);
+          }
+        } catch (recErr) {
+          void recErr;
+        }
+      }
+    }
     const elapsed = Date.now() - startTime;
 
     if (fmt === 'json') {
@@ -1901,20 +3969,45 @@ function createXplanAuditEngine(deps = {}) {
         freshness: freshnessStatus,
         test_diff: testDiffStatus,
         gate_regression: gateRegressionStatus,
+        module_registry: moduleRegistryStatus,
+        ...(unregisteredNewModules.length > 0 ? { unregistered_new_modules: unregisteredNewModules } : {}),
         unversioned: unversionedStatus,
+        ...(unversionedPlannedDeliverables.length > 0 ? {
+          unversioned_planned_deliverables: unversionedPlannedDeliverables.length,
+          unversioned_planned_paths: unversionedPlannedDeliverables
+        } : {}),
+        ...(unversionedRegisteredModules.length > 0 ? {
+          unversioned_registered_modules: unversionedRegisteredModules.length,
+          unversioned_registered_paths: unversionedRegisteredModules
+        } : {}),
         prior_wave_unversioned_files: unversionedPriorWave.length,
         ...(unversionedPriorWave.length > 0 ? { prior_wave_unversioned_paths: unversionedPriorWave } : {}),
+        ...(priorWavesCoveredCount > 0 ? { prior_waves_covered: priorWavesCoveredCount, prior_waves_covered_paths: priorWaveCoveredDirtyFiles } : {}),
         uncovered_dirty_files: uncoveredDirtyFiles.length,
         ...(uncoveredDirtyFiles.length > 0 ? { uncovered_dirty_paths: uncoveredDirtyFiles } : {}),
         sibling_lane_leased_files: siblingLaneLeasedFiles.length,
         ...(siblingLaneLeasedFiles.length > 0 ? { sibling_lane_leased_paths: siblingLaneLeasedFiles, sibling_lane_leases: siblingLaneLeasedEntries } : {}),
+        diff_hunk_digest: diffHunkDigest,
         verdict,
         waves_audited: wavesAudited,
         files_audited: sprintFiles.length,
+        dirty_files: vcsTrackedDirtyMap.size,
         findings,
+        xplan_receipt: xplanReceipt,
         elapsed_ms: elapsed
       };
       if (includeSummary) jsonPayload.summary = diffSummaryEntries;
+      if (diffCallerMap.length > 0) jsonPayload.diff_caller_map = diffCallerMap;
+      if (bloatWarnings.length > 0) {
+        jsonPayload.bloat_warnings = bloatWarnings;
+        jsonPayload.bloat_warning_count = bloatWarnings.length;
+      }
+      if (bloatAudit.suppressedLegacyCount > 0) {
+        jsonPayload.bloat_suppressed_legacy_count = bloatAudit.suppressedLegacyCount;
+      }
+      if (bloatWarnings.length > 0 || bloatAudit.suppressedLegacyCount > 0) {
+        jsonPayload.diff_only_bloat = bloatAudit.diffOnlyBloat;
+      }
       return callback({
         isError: false,
         content: [{
@@ -1924,22 +4017,414 @@ function createXplanAuditEngine(deps = {}) {
       });
     }
 
+    const trimUtf8ToBytes = (str, maxB) => {
+      if (maxB <= 0) return '';
+      const buf = Buffer.from(String(str || ''), 'utf8');
+      if (buf.length <= maxB) return String(str || '');
+      let end = maxB;
+      while (end > 0 && (buf[end] & 0xC0) === 0x80) end--;
+      return buf.subarray(0, end).toString('utf8');
+    };
+    const boundHeaderUnversionedPaths = (hdr, maxListChars) => {
+      return hdr.replace(/UNVERSIONED=(UNVERSIONED(?:_ROOT|_NESTED)?)\(([^)]+)\)/, (fullM, tag, listStr) => {
+        if (listStr.length <= maxListChars) return fullM;
+        const items = listStr.split(',').filter(Boolean);
+        const kept = [];
+        let used = 0;
+        for (let i = 0; i < items.length; i++) {
+          const next = items[i];
+          const addLen = next.length + (kept.length > 0 ? 1 : 0);
+          if (kept.length > 0 && used + addLen > Math.max(24, maxListChars - 16)) {
+            return `UNVERSIONED=${tag}(${kept.join(',')},...+${items.length - i})`;
+          }
+          kept.push(next);
+          used += addLen;
+        }
+        return `UNVERSIONED=${tag}(${trimUtf8ToBytes(listStr, maxListChars)}...)`;
+      });
+    };
+    const capXplanInlineOutput = (header, detailBlocks, tailBlocks, maxBytes) => {
+      const numMax = (maxBytes === null || maxBytes === undefined || maxBytes === '') ? NaN : Number(maxBytes);
+      const cap = (Number.isFinite(numMax) && numMax > 0)
+        ? Math.max(512, Math.min(65536, Math.trunc(numMax)))
+        : 4096;
+      const limit = cap - 1;
+      const tailText = tailBlocks.join('\n');
+      const fullText = [header, ...detailBlocks.map(b => b.text), ...tailBlocks].join('\n');
+      const origBytes = Buffer.byteLength(fullText, 'utf8');
+      if (origBytes < cap) return fullText;
+      let safeHeader = boundHeaderUnversionedPaths(header, 160);
+      const tailBytes = Buffer.byteLength(tailText, 'utf8');
+      if (Buffer.byteLength(safeHeader, 'utf8') + tailBytes + 128 > limit) {
+        safeHeader = boundHeaderUnversionedPaths(safeHeader, 48);
+      }
+      if (Buffer.byteLength(safeHeader, 'utf8') + tailBytes + 96 > limit) {
+        const hdrBudget = Math.max(64, limit - tailBytes - 96);
+        safeHeader = `${trimUtf8ToBytes(safeHeader, Math.max(1, hdrBudget - 4))}...]`;
+      }
+      const makeNotice = (droppedList) => `[OUTPUT_TRUNCATED: original=${origBytes}B | cap=${cap}B | dropped=${droppedList.length ? droppedList.join(',') : 'header'}]`;
+      const headerBytes = Buffer.byteLength(safeHeader, 'utf8');
+      const tailSepBytes = tailBlocks.length > 0 ? 2 : 1;
+      const kept = [];
+      const keptKeys = [];
+      const dropped = [];
+      let usedKeptBytes = 0;
+      let budgetExhausted = false;
+      for (let i = 0; i < detailBlocks.length; i++) {
+        const blk = detailBlocks[i];
+        if (budgetExhausted) {
+          dropped.push(blk.key);
+          continue;
+        }
+        const restKeys = detailBlocks.slice(i + 1).map(b => b.key);
+        const fullAvail = limit - headerBytes - tailBytes - Buffer.byteLength(makeNotice([...dropped, ...restKeys]), 'utf8') - tailSepBytes - usedKeptBytes - 1;
+        const blkBytes = Buffer.byteLength(blk.text, 'utf8');
+        if (blkBytes <= fullAvail) {
+          kept.push(blk.text);
+          keptKeys.push(blk.key);
+          usedKeptBytes += blkBytes + 1;
+          continue;
+        }
+        const futureDropped = [...dropped, `${blk.key}(truncated)`, ...restKeys];
+        const truncBudget = limit - headerBytes - tailBytes - Buffer.byteLength(makeNotice(futureDropped), 'utf8') - tailSepBytes - usedKeptBytes - 1;
+        if (truncBudget >= 64) {
+          const prefix = trimUtf8ToBytes(blk.text, truncBudget - 4);
+          const truncText = `${prefix}...]`.replace(/\]\.\.\.\]$/, '...]');
+          kept.push(truncText);
+          keptKeys.push(blk.key);
+          usedKeptBytes += Buffer.byteLength(truncText, 'utf8') + 1;
+          dropped.push(`${blk.key}(truncated)`);
+          budgetExhausted = true;
+        } else {
+          dropped.push(blk.key);
+          budgetExhausted = true;
+        }
+      }
+      let notice = makeNotice(dropped);
+      let out = [safeHeader, ...kept, notice, ...tailBlocks].join('\n');
+      while (Buffer.byteLength(out, 'utf8') >= cap && kept.length > 0) {
+        kept.pop();
+        const poppedKey = keptKeys.pop();
+        const truncTag = `${poppedKey}(truncated)`;
+        const truncIdx = dropped.indexOf(truncTag);
+        if (truncIdx !== -1) dropped[truncIdx] = poppedKey;
+        else if (!dropped.includes(poppedKey)) dropped.push(poppedKey);
+        notice = makeNotice(dropped);
+        out = [safeHeader, ...kept, notice, ...tailBlocks].join('\n');
+      }
+      if (Buffer.byteLength(out, 'utf8') >= cap) {
+        const hdrBudget = Math.max(32, limit - Buffer.byteLength(notice, 'utf8') - tailBytes - 6);
+        safeHeader = `${trimUtf8ToBytes(safeHeader, Math.max(1, hdrBudget - 4))}...]`;
+        out = [safeHeader, notice, ...tailBlocks].join('\n');
+      }
+      return out;
+    };
+
     const waveSegment = (allWaves || wavesAudited > 0) ? ` | WAVES=${wavesAudited}` : '';
     const gateRegSegment = gateRegressionStatus !== 'OK' ? ` | GATE_REGRESSION=${gateRegressionStatus}` : '';
+    const modRegSegment = moduleRegistryStatus !== 'OK' ? ` | MODULE_REGISTRY=${moduleRegistryStatus}` : '';
+    const plannedDelivSegment = unversionedPlannedDeliverables.length > 0 ? ` | UNVERSIONED_PLANNED_DELIVERABLE=${unversionedPlannedDeliverables.length}` : '';
+    const regModSegment = unversionedRegisteredModules.length > 0 ? ` | UNVERSIONED_REGISTERED_MODULE=${unversionedRegisteredModules.length}` : '';
     const priorWaveUnvSegment = unversionedPriorWave.length > 0 ? ` | PRIOR_WAVE_UNVERSIONED=${unversionedPriorWave.length}` : '';
+    const priorWavesCoveredSegment = priorWavesCoveredCount > 0 ? ` | PRIOR_WAVES_COVERED=${priorWavesCoveredCount}` : '';
     const uncoveredSegment = uncoveredDirtyFiles.length > 0 ? ` | UNCOVERED_DIRTY_FILES=${uncoveredDirtyFiles.length}` : '';
     const siblingLeaseSegment = siblingLaneLeasedFiles.length > 0 ? ` | SIBLING_LANE_LEASED=${siblingLaneLeasedFiles.length}` : '';
-    let text = `[XPLAN_AUDIT | PLAN_PARITY=${planParity} | DIFF_LINT=${diffLintStatus} | HYGIENE=${hygieneStatus} | FRESHNESS=${freshnessStatus} | TEST_DIFF=${testDiffStatus}${gateRegSegment} | UNVERSIONED=${unversionedStatus}${priorWaveUnvSegment}${uncoveredSegment}${siblingLeaseSegment} | VERDICT=${verdict}${waveSegment} | FILES=${sprintFiles.length} | ${elapsed}ms]`;
+    const bloatSegment = bloatWarnings.length > 0 ? ` | BLOAT_WARN=${bloatWarnings.length}` : '';
+    const headerLine = `[XPLAN_AUDIT | PLAN_PARITY=${planParity} | DIFF_LINT=${diffLintStatus} | HYGIENE=${hygieneStatus} | FRESHNESS=${freshnessStatus} | TEST_DIFF=${testDiffStatus}${gateRegSegment}${modRegSegment} | UNVERSIONED=${unversionedStatus}${plannedDelivSegment}${regModSegment}${priorWaveUnvSegment}${priorWavesCoveredSegment}${uncoveredSegment}${siblingLeaseSegment}${bloatSegment} | VERDICT=${verdict}${waveSegment} | FILES=${sprintFiles.length} | DIRTY=${vcsTrackedDirtyMap.size} | ${elapsed}ms]`;
+    const detailBlocks = [];
     if (findings.length > 0) {
-      text += `\n[XPLAN_FINDINGS: ${findings.join(' || ')}]`;
+      detailBlocks.push({ key: 'FINDINGS', text: `[XPLAN_FINDINGS: ${findings.join(' || ')}]` });
+    }
+    if (unversionedPlannedDeliverables.length > 0) {
+      detailBlocks.push({ key: 'UNVERSIONED_PLANNED', text: `[UNVERSIONED_PLANNED: ${unversionedPlannedDeliverables.join(', ')}]` });
+    }
+    if (bloatWarnings.length > 0) {
+      const bloatStr = bloatWarnings.map(w => {
+        const parts = [];
+        if (w.loc > w.max_file_loc) parts.push(`${w.loc}>${w.max_file_loc}`);
+        for (const fn of (w.oversized_fns || [])) parts.push(`${fn.name}:${fn.loc}>${w.max_fn_loc}`);
+        return `${w.file}(${parts.join(', ')})`;
+      }).join(' ; ');
+      detailBlocks.push({ key: 'BLOAT_WARN', text: `[XPLAN_BLOAT_WARN: ${bloatStr}]` });
     }
     if (includeSummary) {
       const sumStr = (diffSummaryEntries && diffSummaryEntries.length > 0)
         ? diffSummaryEntries.map(s => `${s.file}(${s.lines}L${s.symbols.length ? ':' + s.symbols.join(',') : ''})`).join(' ; ')
         : 'NONE';
-      text += `\n[XPLAN_SUMMARY: ${sumStr}]`;
+      detailBlocks.push({ key: 'SUMMARY', text: `[XPLAN_SUMMARY: ${sumStr}]` });
     }
+    if (diffCallerMap.length > 0) {
+      const mapStr = diffCallerMap.map(m => `${m.symbol}->${m.callers.join(',')}`).join(' | ');
+      detailBlocks.push({ key: 'DIFF_CALLER_MAP', text: `[DIFF_CALLER_MAP: ${mapStr}]` });
+    }
+    const tailBlocks = [
+      `[DIFF_HUNK_DIGEST: ${diffHunkDigest} | FILES=${sprintFiles.length} | CHANGED_LINES=${totalAddedLines}]`,
+      `[XPLAN_RECEIPT: sig=${receiptSig ? receiptSig.slice(0, 12) : 'NONE'} | hunk=${diffHunkDigest} | all_waves=${Boolean(allWaves)} | files_override=${filesOverride}]`
+    ];
+    const rawMaxOutputBytes = args ? args.max_output_bytes : undefined;
+    const parsedMaxOutputBytes = (rawMaxOutputBytes === null || rawMaxOutputBytes === undefined || rawMaxOutputBytes === '') ? NaN : Number(rawMaxOutputBytes);
+    const requestedMaxOutputBytes = (Number.isFinite(parsedMaxOutputBytes) && parsedMaxOutputBytes > 0) ? parsedMaxOutputBytes : 4096;
+    const text = capXplanInlineOutput(headerLine, detailBlocks, tailBlocks, requestedMaxOutputBytes);
     callback({ isError: false, content: [{ type: 'text', text }] });
+  }
+
+  const GENERIC_CALLER_MAP_SYMS = new Set([
+    'main', 'init', 'run', 'get', 'set', 'add', 'del', 'put', 'pop', 'push',
+    'test', 'load', 'save', 'open', 'close', 'read', 'write', 'start', 'stop',
+    'reset', 'clear', 'parse', 'format', 'render', 'update', 'create', 'delete',
+    'handle', 'helper', 'handler', 'setup', 'cleanup', 'default', 'constructor',
+    'tostring', 'valueof', 'index', 'export', 'exports', 'module', 'require',
+    'config', 'build', 'check', 'verify', 'assert', 'execute', 'callback',
+    'resolve', 'reject', 'result', 'error', 'data', 'info', 'log', 'warn', 'debug',
+    'flush'
+  ]);
+
+  function resolveCallerMapLangFamily(relPath) {
+    const norm = String(relPath || '').toLowerCase();
+    if (/\.(?:js|cjs|mjs|ts|tsx|jsx)$/.test(norm)) {
+      return {
+        globs: ['*.js', '*.cjs', '*.mjs', '*.ts', '*.tsx', '*.jsx'],
+        extRx: /\.(?:js|cjs|mjs|ts|tsx|jsx)$/i
+      };
+    }
+    if (/\.py$/.test(norm)) {
+      return {
+        globs: ['*.py'],
+        extRx: /\.py$/i
+      };
+    }
+    if (/\.cs$/.test(norm)) {
+      return {
+        globs: ['*.cs'],
+        extRx: /\.cs$/i
+      };
+    }
+    return {
+      globs: ['*.js', '*.cjs', '*.mjs', '*.ts', '*.tsx', '*.jsx', '*.py', '*.cs'],
+      extRx: /\.(?:js|cjs|mjs|ts|tsx|jsx|py|cs)$/i
+    };
+  }
+
+  function isExcludedCallerMapPath(relPath) {
+    const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+    if (!norm) return true;
+    if (norm === 'scratch' || norm.startsWith('scratch/') || norm.includes('/scratch/')) return true;
+    if (norm.includes('node_modules/') || norm.includes('/.svn/') || norm.startsWith('.svn/') || norm.includes('/.git/') || norm.startsWith('.git/')) return true;
+    if (/(?:\.min|-mini)\.(?:js|cjs|mjs|ts|css)$/i.test(norm)) return true;
+    return false;
+  }
+
+  function walkCallerCodeFiles(dirAbs, rootAbs, outFiles, limit = 1500) {
+    if (outFiles.length >= limit) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dirAbs, { withFileTypes: true });
+    } catch (dirErr) {
+      void dirErr;
+      return;
+    }
+    for (const ent of entries) {
+      if (outFiles.length >= limit) break;
+      const full = path.join(dirAbs, ent.name);
+      const rel = path.relative(rootAbs, full).replace(/\\/g, '/');
+      if (ent.isDirectory()) {
+        const low = ent.name.toLowerCase();
+        if (low === 'node_modules' || low === '.svn' || low === '.git' || low === 'scratch') continue;
+        walkCallerCodeFiles(full, rootAbs, outFiles, limit);
+      } else if (ent.isFile()) {
+        if (isExcludedCallerMapPath(rel)) continue;
+        if (/\.(?:js|cjs|mjs|ts|tsx|jsx|py|cs)$/i.test(ent.name)) {
+          outFiles.push({ full, rel });
+        }
+      }
+    }
+  }
+
+  function buildDiffCallerMap(filesList, addedMapOrObj, rootDir) {
+    const safeRoot = rootDir ? path.resolve(rootDir) : process.cwd();
+    const safeFiles = Array.isArray(filesList) ? filesList : [];
+    const symDefExtractRx = /^(?:\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function\*?|class)\s+([A-Za-z_$][A-Za-z0-9_$]*)|(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][A-Za-z0-9_$]*\s*=>)|\s*(?:module\.)?exports\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=|\s*export\s+(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=|\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\()/;
+    const candidates = [];
+    const seenSyms = new Set();
+    const addCandidate = (rawSym, relFile) => {
+      const sym = String(rawSym || '').trim();
+      if (!sym || sym.length < 4) return;
+      if (GENERIC_CALLER_MAP_SYMS.has(sym.toLowerCase())) return;
+      if (seenSyms.has(sym)) return;
+      seenSyms.add(sym);
+      candidates.push({ symbol: sym, file: String(relFile || '').replace(/\\/g, '/').replace(/^\.\//, '') });
+    };
+
+    const addedEntries = addedMapOrObj instanceof Map
+      ? Array.from(addedMapOrObj.entries())
+      : (addedMapOrObj && typeof addedMapOrObj === 'object' ? Object.entries(addedMapOrObj) : []);
+    for (const [rawRel, rawLines] of addedEntries) {
+      if (candidates.length >= 12) break;
+      const relNorm = path.isAbsolute(rawRel)
+        ? path.relative(safeRoot, rawRel).replace(/\\/g, '/')
+        : String(rawRel || '').replace(/\\/g, '/').replace(/^\.\//, '');
+      if (isExcludedCallerMapPath(relNorm)) continue;
+      const lineArr = Array.isArray(rawLines) ? rawLines : String(rawLines || '').split(/\r?\n/);
+      for (const item of lineArr) {
+        if (candidates.length >= 12) break;
+        const lineTxt = (item && typeof item === 'object') ? String(item.text || '') : String(item || '');
+        const m = symDefExtractRx.exec(lineTxt);
+        const sym = m ? (m[1] || m[2] || m[3] || m[4] || m[5]) : '';
+        if (sym) addCandidate(sym, relNorm);
+      }
+    }
+
+    if (candidates.length === 0) {
+      for (const f of safeFiles.slice(0, 25)) {
+        if (candidates.length >= 12) break;
+        const absF = path.isAbsolute(f) ? f : path.resolve(safeRoot, f);
+        if (!fs.existsSync(absF)) continue;
+        let st;
+        try { st = fs.statSync(absF); } catch (stErr) { void stErr; continue; }
+        if (!st.isFile()) continue;
+        const relNorm = path.relative(safeRoot, absF).replace(/\\/g, '/') || path.basename(absF);
+        if (isExcludedCallerMapPath(relNorm)) continue;
+        let txt = '';
+        try { txt = fs.readFileSync(absF, 'utf8'); } catch (rdErr) { void rdErr; continue; }
+        const lines = txt.split(/\r?\n/);
+        for (const ln of lines) {
+          if (candidates.length >= 12) break;
+          const m = symDefExtractRx.exec(ln);
+          const sym = m ? (m[1] || m[2] || m[3] || m[4] || m[5]) : '';
+          if (sym) addCandidate(sym, relNorm);
+        }
+      }
+    }
+
+    if (candidates.length === 0) return [];
+
+    let nodeWalkCache = null;
+    const getNodeWalkFiles = () => {
+      if (nodeWalkCache) return nodeWalkCache;
+      nodeWalkCache = [];
+      walkCallerCodeFiles(safeRoot, safeRoot, nodeWalkCache, 1500);
+      return nodeWalkCache;
+    };
+
+    const callerMap = [];
+    let rgAvailable = true;
+    for (const cand of candidates.slice(0, 12)) {
+      const sym = cand.symbol;
+      const defRelLower = cand.file.toLowerCase();
+      const langFamily = resolveCallerMapLangFamily(cand.file);
+      const rgLangArgs = [];
+      for (const g of langFamily.globs) {
+        rgLangArgs.push('-g', g);
+      }
+      const callers = [];
+      const seenCallSites = new Set();
+      const defLineRx = new RegExp(`^\\s*(?:export\\s+(?:default\\s+)?)?(?:async\\s+)?(?:function\\*?|class|const|let|var|def)\\s+${sym.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
+
+      const localDefFiles = new Set();
+      const rawHits = [];
+
+      const recordRawMatch = (relPath, lineNum, lineTxt) => {
+        const cleanRel = String(relPath || '').replace(/\\/g, '/').replace(/^\.\//, '');
+        if (!cleanRel || isExcludedCallerMapPath(cleanRel)) return;
+        if (!langFamily.extRx.test(cleanRel)) return;
+        const trimmed = String(lineTxt || '').trim();
+        if (trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('*') || trimmed.startsWith('#')) return;
+        const cleanLower = cleanRel.toLowerCase();
+        if (cleanLower === defRelLower) return;
+        if (defLineRx.test(lineTxt)) {
+          localDefFiles.add(cleanLower);
+          return;
+        }
+        rawHits.push({ cleanRel, cleanLower, lineNum });
+      };
+
+      const flushRawHits = () => {
+        for (const h of rawHits) {
+          if (callers.length >= 5) break;
+          if (localDefFiles.has(h.cleanLower)) continue;
+          const site = `${h.cleanRel}:L${h.lineNum}`;
+          if (seenCallSites.has(site)) continue;
+          seenCallSites.add(site);
+          callers.push(site);
+        }
+      };
+
+      let usedFallback = !rgAvailable;
+      if (rgAvailable) {
+        try {
+          const rgOut = execFileSync('rg', [
+            '-n', '--no-heading', '--color', 'never', '-w',
+            '-g', '!node_modules/**',
+            '-g', '!.svn/**',
+            '-g', '!.git/**',
+            '-g', '!scratch/**',
+            '-g', '!*.min.*',
+            '-g', '!*-mini.*',
+            ...rgLangArgs,
+            sym,
+            safeRoot
+          ], {
+            timeout: 3000,
+            encoding: 'utf8',
+            maxBuffer: 2 * 1024 * 1024,
+            windowsHide: true
+          });
+          const outLines = String(rgOut || '').split(/\r?\n/);
+          for (const row of outLines) {
+            if (!row) continue;
+            const match = row.match(/^(.*?):(\d+):(.*)$/);
+            if (!match) continue;
+            const relHit = path.isAbsolute(match[1])
+              ? path.relative(safeRoot, match[1]).replace(/\\/g, '/')
+              : match[1].replace(/\\/g, '/');
+            recordRawMatch(relHit, match[2], match[3]);
+          }
+          flushRawHits();
+        } catch (rgErr) {
+          if (rgErr && rgErr.status === 1) {
+            // Zero matches from rg; no fallback needed
+          } else if (rgErr && rgErr.code === 'ENOENT') {
+            rgAvailable = false;
+            usedFallback = true;
+          } else {
+            usedFallback = true;
+          }
+        }
+      }
+
+      if (usedFallback) {
+        const wordRx = new RegExp(`\\b${sym.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
+        const codeFiles = getNodeWalkFiles();
+        for (const cf of codeFiles) {
+          if (callers.length >= 5) break;
+          if (!langFamily.extRx.test(cf.rel)) continue;
+          if (cf.rel.toLowerCase() === defRelLower) continue;
+          let content = '';
+          try { content = fs.readFileSync(cf.full, 'utf8'); } catch (rdErr) { void rdErr; continue; }
+          if (!content.includes(sym)) continue;
+          const lines = content.split(/\r?\n/);
+          let hasLocalDef = false;
+          for (let i = 0; i < lines.length; i++) {
+            const trimmed = lines[i].trim();
+            if (trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('*') || trimmed.startsWith('#')) continue;
+            if (defLineRx.test(lines[i])) { hasLocalDef = true; break; }
+          }
+          if (hasLocalDef) continue;
+          for (let i = 0; i < lines.length; i++) {
+            if (callers.length >= 5) break;
+            if (wordRx.test(lines[i])) {
+              recordRawMatch(cf.rel, i + 1, lines[i]);
+            }
+          }
+        }
+        flushRawHits();
+      }
+
+      if (callers.length > 0) {
+        callerMap.push({ symbol: sym, file: cand.file, callers });
+      }
+    }
+    return callerMap;
   }
 
   return {
@@ -1954,6 +4439,9 @@ function createXplanAuditEngine(deps = {}) {
     listArchivedFilesFromPlansDb,
     listSiblingLaneLeasedFilesFromPlansDb,
     readPlannedOpsFromPlansDb,
+    scanPersonalPathLeaks,
+    auditLocalModuleContracts,
+    buildDiffCallerMap,
     runXplanAudit
   };
 }

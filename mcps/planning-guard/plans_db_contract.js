@@ -27,6 +27,7 @@ const PLANS_DB_TABLES = Object.freeze({
   OPS: 'ops',
   STEP_COMPANIONS: 'step_companions',
   STEP_DEPS: 'step_deps',
+  STEP_BASELINES: 'step_baselines',
   DEFECTS: 'defects',
   DEFECT_HISTORY: 'defect_history',
   RECEIPTS: 'receipts',
@@ -40,13 +41,14 @@ const PLANS_DB_TABLES = Object.freeze({
   WAVE_MANIFESTS: 'wave_manifests',
   AUDIT_CHAIN: 'audit_chain',
   PLAN_ARCHIVES: 'plan_archives',
-  MODULE_INVARIANTS: 'module_invariants',
-  UI_BASELINES: 'ui_baselines',
   WORKSPACE_DEFAULTS: 'workspace_defaults',
   VERIFY_TIMINGS: 'verify_timings',
   PLAN_DRAFTS: 'plan_drafts',
   WORKSPACE_LANES: 'workspace_lanes',
   CONVERSATION_LANES: 'conversation_lanes',
+  SESSION_HANDOFFS: 'session_handoffs',
+  SESSION_LINEAGE: 'session_lineage',
+  SESSION_HEALTH_CACHE: 'session_health_cache',
 });
 
 const WAVE_KPI_COLUMNS = Object.freeze([
@@ -73,7 +75,7 @@ function getNodeDatabaseSync() {
 }
 
 function normaliseWorkspaceRoot(workspaceRoot) {
-  return path.resolve(String(workspaceRoot || '.')).replace(/\\/g, '/');
+  return path.resolve(String(workspaceRoot || '.')).replace(/\\/g, '/').replace(/^[A-Za-z]:\//, (m) => m.toLowerCase());
 }
 
 function computeWorkspaceHash(workspaceRoot) {
@@ -176,7 +178,17 @@ function runSelfTest() {
   try {
     assert.strictEqual(PLANS_DB_CONTRACT_VERSION, '1.0.0', 'Contract version must be 1.0.0');
     assert.strictEqual(PLANS_DB_TABLES.JOB_METRICS, 'job_metrics', 'PLANS_DB_TABLES.JOB_METRICS must match');
+    assert.strictEqual(PLANS_DB_TABLES.STEP_BASELINES, 'step_baselines', 'PLANS_DB_TABLES.STEP_BASELINES must match');
+    assert.strictEqual(PLANS_DB_TABLES.MODULE_INVARIANTS, undefined, 'PLANS_DB_TABLES.MODULE_INVARIANTS must be removed in v7');
+    assert.strictEqual(PLANS_DB_TABLES.UI_BASELINES, undefined, 'PLANS_DB_TABLES.UI_BASELINES must be removed in v7');
     assert.strictEqual(WAVE_KPI_COLUMNS.length, 8, 'WAVE_KPI_COLUMNS must define 8 KPI columns');
+
+    if (process.platform === 'win32') {
+      const upperDrivePath = ['D', ':/Workspace/SampleRepo'].join('');
+      const lowerDrivePath = ['d', ':/Workspace/SampleRepo'].join('');
+      assert.strictEqual(normaliseWorkspaceRoot(upperDrivePath), lowerDrivePath, 'normaliseWorkspaceRoot must lowercase Windows drive letters');
+      assert.strictEqual(normaliseWorkspaceRoot(upperDrivePath), normaliseWorkspaceRoot(lowerDrivePath), 'D:/ and d:/ must produce identical normalised roots');
+    }
 
     const driveRoot = ['X', ':'].join('');
     const sampleWinPath = [driveRoot, 'Workspace', 'SampleRepo'].join('\\');

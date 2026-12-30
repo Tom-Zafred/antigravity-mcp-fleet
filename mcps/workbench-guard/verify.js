@@ -601,6 +601,19 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
     );
     assert.ok(docReport1.includes('last_ls_exit_tail.log'), 'Doctor Section 4 must surface crash tail log');
     assert.ok(docReport1.includes('panic: simulated runtime heap exhaustion'), 'Doctor Section 4 must surface FATAL line');
+    const pgDir16 = path.join(tmpHome, '.gemini', 'antigravity', 'planning-guard');
+    fs.mkdirSync(pgDir16, { recursive: true });
+    fs.writeFileSync(
+      path.join(pgDir16, 'last_ls_exit_tail.log'),
+      '[LS_EXIT|2026-11-21T00:00:00Z|code=3]\nF1121 00:00:00.000001 777 panic: pg-primary crash tail marker\n',
+      'utf8'
+    );
+    let docReportPg16 = '';
+    srv.runWorkspaceDoctor(
+      { workspace_path: tmpWs, home_dir: tmpHome, conversations_dir: tmpConvDir, auto_heal: false },
+      res => { docReportPg16 = res.content[0].text; }
+    );
+    assert.ok(docReportPg16.includes('pg-primary crash tail marker'), 'Doctor Section 4 must prefer planning-guard/last_ls_exit_tail.log over legacy session-guard fallback');
     assert.ok(docReport1.includes('STALLED PLUGIN LOCKS: 2'), 'Doctor Section 4 must report .old.*.tmp locks');
     assert.ok(docReport1.includes('Protobuf Telemetry Audit**: 15 closed DB(s) scanned (1 active WAL skipped)'), 'Doctor Section 5 must surface protobuf audit');
 
@@ -781,6 +794,43 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
     const minBuf2 = fs.readFileSync(cssMinNoBomLf);
     assert.strictEqual(minBuf2[0] === 0xEF && minBuf2[1] === 0xBB && minBuf2[2] === 0xBF, false, 'preserve_bom: false must strip UTF-8 BOM bytes');
     assert.strictEqual(minBuf2.toString('utf8').includes('\r\n'), false, 'eol: lf must emit zero CRLF sequences');
+
+    // (1b) CSS W3C spacing preservation (calc/@media/@container/minmax/grid) + Terser ASCII parity & schema
+    const minimiserTool = srv.TOOLS.find(t => t.name === 'workbench_asset_minimiser');
+    assert.ok(minimiserTool && minimiserTool.inputSchema && minimiserTool.inputSchema.properties && minimiserTool.inputSchema.properties.ascii_only && minimiserTool.inputSchema.properties.ascii_only.type === 'boolean', 'workbench_asset_minimiser inputSchema must expose boolean ascii_only property');
+    const complexCssSrc = path.join(tmp18, 'layout.css');
+    const complexCssMin = path.join(tmp18, 'layout.min.css');
+    const complexCss = [
+      '.panel { height: calc(100vh - 94px); padding-top: calc(16px + var(--stb-offset)); margin: calc(1.5rem - 10px); }',
+      '.grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(200px, 2fr); background-position: 50% 50%; }',
+      '@media (min-width: 941px) and (max-width: 1240px) { .panel { width: clamp(1rem, 2vw + 1rem, 3rem); } }',
+      '@container(width < 600px) { .grid { grid-template-columns: [main-start] 1fr [main-end]; } }',
+      '@supports selector(:not(.disabled)) { .panel { opacity: 1; } }'
+    ].join('\n');
+    fs.writeFileSync(complexCssSrc, complexCss, 'utf8');
+    const complexRes = await new Promise(resolve => {
+      srv.runAssetMinimiser({ source_path: complexCssSrc, output_path: complexCssMin }, resolve);
+    });
+    assert.ok(!complexRes.isError, 'Complex CSS minification must succeed');
+    const complexOut = fs.readFileSync(complexCssMin, 'utf8');
+    assert.ok(complexOut.includes('calc(100vh - 94px)'), `calc subtraction spacing must stay intact: ${complexOut}`);
+    assert.ok(complexOut.includes('calc(16px + var(--stb-offset))'), `calc addition spacing must stay intact: ${complexOut}`);
+    assert.ok(complexOut.includes('calc(1.5rem - 10px)'), `calc decimal subtraction spacing must stay intact: ${complexOut}`);
+    assert.ok(complexOut.includes('and (max-width:1240px)') || complexOut.includes('and (max-width: 1240px)'), `@media logical 'and (' spacing must stay intact: ${complexOut}`);
+    assert.ok(complexOut.includes('@container(width < 600px)'), `@container( comparison spacing without space before '(' must stay intact: ${complexOut}`);
+    assert.ok(complexOut.includes('@supports selector(:not(.disabled))'), `@supports selector(:not(.disabled)) must not false-positive into fallback: ${complexOut}`);
+    assert.ok(/minmax\(0,\s*1fr\)\s+minmax\(200px,\s*2fr\)/.test(complexOut), `minmax() adjacent grid track spacing must stay intact: ${complexOut}`);
+    assert.ok(complexOut.includes('50% 50%'), `percentage token spacing must stay intact: ${complexOut}`);
+
+    const asciiJsSrc = path.join(tmp18, 'caret.js');
+    const asciiJsMin = path.join(tmp18, 'caret.min.js');
+    fs.writeFileSync(asciiJsSrc, "export function caret() { return '\\u25BC'; }\n", 'utf8');
+    const asciiJsRes = await new Promise(resolve => {
+      srv.runAssetMinimiser({ source_path: asciiJsSrc, output_path: asciiJsMin }, resolve);
+    });
+    assert.ok(!asciiJsRes.isError, 'JS minification with unicode escape must succeed');
+    const asciiJsOut = fs.readFileSync(asciiJsMin, 'utf8');
+    assert.strictEqual(/[^\x00-\x7F]/.test(asciiJsOut), false, `Default JS minification must remain 100% 7-bit ASCII: ${asciiJsOut}`);
 
     // (2) workbench_verify_pre_commit_gate: diff_only positive & negative tests
     const untrackedLegacy = path.join(tmp18, 'legacy_untracked.js');
@@ -1606,6 +1656,10 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
     assert.strictEqual(fallbackBase.baselineTierMatched, false, 'Unmatched tier must flag baselineTierMatched=false');
     assert.strictEqual(fallbackBase.baselineTierSlug, 'gemini-4-hydrogen-high', 'Fallback must select newest closed DB');
     assert.strictEqual(fallbackBase.fixedOverheadTokens, 24700);
+    assert.strictEqual(ct.normaliseModelTier('HE4H').family, 'helium', 'HE4H must normalise to helium family');
+    assert.strictEqual(ct.normaliseModelTier('HE4X').family, 'helium', 'HE4X must normalise to helium family');
+    assert.strictEqual(ct.normaliseModelTier('gemini-helium-high').family, 'helium', 'gemini-helium-high must normalise to helium family');
+    assert.strictEqual(ct.normaliseModelTier('gemini-4-hydrogen-high').family, 'hydrogen', 'Legacy hydrogen DB slug must stay readable as hydrogen family');
 
     // Deduplicated plugin/skill/MCP Token-Diet test
     const fakeHome = path.join(tmp20, 'home');
@@ -2419,7 +2473,7 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
       CREATE TABLE ops (op_id TEXT PRIMARY KEY, step_id TEXT NOT NULL, program_id TEXT NOT NULL, op_code TEXT NOT NULL, verb TEXT NOT NULL, target_file TEXT NOT NULL);
       CREATE TABLE sprint_manifests (workspace_hash TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, manifest_json TEXT NOT NULL, updated_at TEXT NOT NULL);
       CREATE TABLE wave_manifests (wave_manifest_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER NOT NULL, xplan_verdict TEXT, archived_at TEXT NOT NULL, manifest_json TEXT NOT NULL);
-      CREATE TABLE plan_archives (archive_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER, steps_total INTEGER, archived_at TEXT NOT NULL, coverage_json TEXT);
+      CREATE TABLE plan_archives (archive_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER, status TEXT, steps_total INTEGER, archived_at TEXT NOT NULL, coverage_json TEXT);
     `);
 
     const wmWave1 = {
@@ -2536,6 +2590,47 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
     srv26.runXplanAudit({ workspace_path: ws26, plans_db_path: dbPath26, all_waves: true, format: 'json' }, res => { prosePassJson = JSON.parse(res.content[0].text); });
     assert.strictEqual(prosePassJson.verdict, 'PASS', `Prose 'Remediation Pass 1: 46 gates passed' must PASS, got: ${JSON.stringify(prosePassJson)}`);
     assert.strictEqual(prosePassJson.gate_regression, 'OK', `Prose 'Remediation Pass 1' must not trigger false GATE_REGRESSION, got: ${prosePassJson.gate_regression}`);
+
+    // (5d) Regression coverage (DEF-01acfa36): suite-scoped GATE_REGRESSION avoids cross-component false positives while catching same-suite drops
+    db26.prepare('UPDATE wave_manifests SET manifest_json = ? WHERE wave_manifest_id = ?')
+      .run(JSON.stringify({
+        wave_num: 1,
+        xplan_verdict: 'PASS',
+        gate_count: 63,
+        archived_at: '2026-01-01T00:00:00.000Z',
+        mutated_files: ['src/clean_mod.js'],
+        steps: [{ step: 1, summary: 'mcps/planning-guard/verify.js passed 63/63 gates', gates_passed: 63 }]
+      }), `${wsHash26}:W1`);
+    db26.prepare('UPDATE sprint_manifests SET manifest_json = ? WHERE workspace_hash = ?')
+      .run(JSON.stringify({
+        version: '5.3.0',
+        workspace_root: ws26,
+        wave_num: 2,
+        total_steps: 1,
+        mutated_files: ['src/clean_mod.js'],
+        steps: [{ step: 1, summary: 'mcps/laba-playwright/verify.js passed 8/8 gates', gates_passed: 8 }]
+      }), wsHash26);
+    let disjointSuiteJson = null;
+    srv26.runXplanAudit({ workspace_path: ws26, plans_db_path: dbPath26, all_waves: true, format: 'json' }, res => { disjointSuiteJson = JSON.parse(res.content[0].text); });
+    assert.strictEqual(disjointSuiteJson.verdict, 'PASS', `Disjoint cross-component suites must PASS, got: ${JSON.stringify(disjointSuiteJson)}`);
+    assert.strictEqual(disjointSuiteJson.gate_regression, 'OK', `Disjoint suites must report gate_regression=OK, got: ${disjointSuiteJson.gate_regression}`);
+
+    db26.prepare('UPDATE wave_manifests SET manifest_json = ? WHERE wave_manifest_id = ?')
+      .run(JSON.stringify({
+        wave_num: 1,
+        xplan_verdict: 'PASS',
+        gate_count: 63,
+        archived_at: '2026-01-01T00:00:00.000Z',
+        mutated_files: ['src/clean_mod.js'],
+        steps: [
+          { step: 1, summary: 'mcps/planning-guard/verify.js passed 63/63 gates', gates_passed: 63 },
+          { step: 2, summary: 'mcps/laba-playwright/verify.js passed 12/12 gates', gates_passed: 12 }
+        ]
+      }), `${wsHash26}:W1`);
+    let sameSuiteFailJson = null;
+    srv26.runXplanAudit({ workspace_path: ws26, plans_db_path: dbPath26, all_waves: true, format: 'json' }, res => { sameSuiteFailJson = JSON.parse(res.content[0].text); });
+    assert.strictEqual(sameSuiteFailJson.verdict, 'FAIL', `Same-suite gate drop must FAIL, got: ${JSON.stringify(sameSuiteFailJson)}`);
+    assert.strictEqual(sameSuiteFailJson.gate_regression, 'GATE_REGRESSION(8<12)', `Expected GATE_REGRESSION(8<12), got: ${sameSuiteFailJson.gate_regression}`);
 
     // (5c) Regression coverage (DEF-a9810320): active sprint_manifests matched by plan_nonce supersedes historical deleted files in wave_manifests
     db26.prepare('UPDATE wave_manifests SET manifest_json = ? WHERE wave_manifest_id = ?')
@@ -2757,7 +2852,7 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
       CREATE TABLE ops (op_id TEXT PRIMARY KEY, step_id TEXT NOT NULL, program_id TEXT NOT NULL, op_code TEXT NOT NULL, verb TEXT NOT NULL, target_file TEXT NOT NULL);
       CREATE TABLE sprint_manifests (workspace_hash TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, manifest_json TEXT NOT NULL, updated_at TEXT NOT NULL);
       CREATE TABLE wave_manifests (wave_manifest_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER NOT NULL, xplan_verdict TEXT, archived_at TEXT NOT NULL, manifest_json TEXT NOT NULL);
-      CREATE TABLE plan_archives (archive_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER, steps_total INTEGER, archived_at TEXT NOT NULL, coverage_json TEXT);
+      CREATE TABLE plan_archives (archive_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER, status TEXT, steps_total INTEGER, archived_at TEXT NOT NULL, coverage_json TEXT);
     `);
     const svnHash27 = crypto.createHash('sha256').update(path.resolve(svnWs27).toLowerCase().replace(/\\/g, '/')).digest('hex').slice(0, 16);
     db27.prepare('INSERT INTO sprint_manifests (workspace_hash, workspace_root, manifest_json, updated_at) VALUES (?, ?, ?, ?)')
@@ -2895,6 +2990,68 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
       format: 'anir'
     });
     assert.ok(xplanAnirRes27.content[0].text.includes('UNCOVERED_DIRTY_FILES=1') && xplanAnirRes27.content[0].text.includes('PLAN_PARITY=OK'), `DEF-A6: ANIR output must report UNCOVERED_DIRTY_FILES=1 & PLAN_PARITY=OK, got: ${xplanAnirRes27.content[0].text}`);
+
+    // 7b. Prior XPLAN_PASSED wave files reported via prior_waves_covered instead of uncovered_dirty_files when all_waves=false
+    const priorWaveSvn27 = path.join(svnWs27, 'src', 'prior_wave27.js');
+    fs.writeFileSync(priorWaveSvn27, 'function priorFn() { return 1; }\nmodule.exports = { priorFn };\n', 'utf8');
+    execFileSync27('svn', ['add', priorWaveSvn27], { cwd: svnWs27, stdio: 'ignore', timeout: 20000, windowsHide: true });
+    execFileSync27('svn', ['commit', priorWaveSvn27, '-m', 'add prior_wave27'], { cwd: svnWs27, stdio: 'ignore', timeout: 20000, windowsHide: true });
+    fs.writeFileSync(priorWaveSvn27, 'function priorFn() { return 2; }\nmodule.exports = { priorFn };\n', 'utf8');
+    db27.prepare('INSERT INTO wave_manifests (wave_manifest_id, workspace_hash, workspace_root, wave_num, xplan_verdict, archived_at, manifest_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run('WM-27-1', svnHash27, svnWs27, 1, 'PASS', '2026-01-01T00:00:00.000Z', JSON.stringify({ wave_num: 1, xplan_verdict: 'PASS', mutated_files: ['src/prior_wave27.js'] }));
+    const xplanPriorJsonRes27 = await callTool27('workbench_xplan_audit', {
+      workspace_path: svnWs27,
+      sprint_manifest_path: svnManifest27,
+      plans_db_path: plansDb27,
+      wave_num: 2,
+      all_waves: false,
+      format: 'json'
+    });
+    const xplanPriorJson27 = JSON.parse(xplanPriorJsonRes27.content[0].text);
+    assert.strictEqual(xplanPriorJson27.prior_waves_covered, 1, `Prior PASS wave file must report prior_waves_covered=1, got: ${xplanPriorJsonRes27.content[0].text}`);
+    assert.strictEqual(xplanPriorJson27.uncovered_dirty_files, 1, `Unowned stray dirty file must still report uncovered_dirty_files=1, got: ${xplanPriorJsonRes27.content[0].text}`);
+    assert.ok(xplanPriorJson27.uncovered_dirty_paths.includes('src/uncovered_dirty27.js') && !xplanPriorJson27.uncovered_dirty_paths.includes('src/prior_wave27.js'), `Prior PASS wave file must be excluded from uncovered_dirty_paths: ${JSON.stringify(xplanPriorJson27.uncovered_dirty_paths)}`);
+    const xplanPriorAnirRes27 = await callTool27('workbench_xplan_audit', {
+      workspace_path: svnWs27,
+      sprint_manifest_path: svnManifest27,
+      plans_db_path: plansDb27,
+      wave_num: 2,
+      all_waves: false,
+      format: 'anir'
+    });
+    assert.ok(xplanPriorAnirRes27.content[0].text.includes('PRIOR_WAVES_COVERED=1') && xplanPriorAnirRes27.content[0].text.includes('UNCOVERED_DIRTY_FILES=1'), `ANIR output must report PRIOR_WAVES_COVERED=1 & UNCOVERED_DIRTY_FILES=1, got: ${xplanPriorAnirRes27.content[0].text}`);
+
+    // 7c. SUPERSEDED plan_archives row and wave_num IS NULL row must NOT suppress uncovered_dirty_files
+    const supersededSvn27 = path.join(svnWs27, 'src', 'superseded27.js');
+    fs.writeFileSync(supersededSvn27, 'function supFn() { return 1; }\nmodule.exports = { supFn };\n', 'utf8');
+    const nullWaveSvn27 = path.join(svnWs27, 'src', 'null_wave27.js');
+    fs.writeFileSync(nullWaveSvn27, 'function nwFn() { return 1; }\nmodule.exports = { nwFn };\n', 'utf8');
+    const arcPassedSvn27 = path.join(svnWs27, 'src', 'arc_passed27.js');
+    fs.writeFileSync(arcPassedSvn27, 'function apFn() { return 1; }\nmodule.exports = { apFn };\n', 'utf8');
+    execFileSync27('svn', ['add', supersededSvn27, nullWaveSvn27, arcPassedSvn27], { cwd: svnWs27, stdio: 'ignore', timeout: 20000, windowsHide: true });
+    execFileSync27('svn', ['commit', supersededSvn27, nullWaveSvn27, arcPassedSvn27, '-m', 'add arc test files'], { cwd: svnWs27, stdio: 'ignore', timeout: 20000, windowsHide: true });
+    fs.writeFileSync(supersededSvn27, 'function supFn() { return 2; }\nmodule.exports = { supFn };\n', 'utf8');
+    fs.writeFileSync(nullWaveSvn27, 'function nwFn() { return 2; }\nmodule.exports = { nwFn };\n', 'utf8');
+    fs.writeFileSync(arcPassedSvn27, 'function apFn() { return 2; }\nmodule.exports = { apFn };\n', 'utf8');
+    db27.prepare('INSERT INTO plan_archives (archive_id, workspace_hash, workspace_root, wave_num, status, steps_total, archived_at, coverage_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run('ARC-27-SUP', svnHash27, svnWs27, 1, 'SUPERSEDED', 1, '2026-01-01T00:00:00.000Z', JSON.stringify({ files_touched: ['src/superseded27.js'] }));
+    db27.prepare('INSERT INTO plan_archives (archive_id, workspace_hash, workspace_root, wave_num, status, steps_total, archived_at, coverage_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run('ARC-27-NULL', svnHash27, svnWs27, null, 'XPLAN_PASSED', 1, '2026-01-01T00:00:00.000Z', JSON.stringify({ files_touched: ['src/null_wave27.js'] }));
+    db27.prepare('INSERT INTO plan_archives (archive_id, workspace_hash, workspace_root, wave_num, status, steps_total, archived_at, coverage_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run('ARC-27-PASS', svnHash27, svnWs27, 1, 'XPLAN_PASSED', 1, '2026-01-01T00:00:00.000Z', JSON.stringify({ files_touched: ['src/arc_passed27.js'] }));
+    const xplanSupJsonRes27 = await callTool27('workbench_xplan_audit', {
+      workspace_path: svnWs27,
+      sprint_manifest_path: svnManifest27,
+      plans_db_path: plansDb27,
+      wave_num: 2,
+      all_waves: false,
+      format: 'json'
+    });
+    const xplanSupJson27 = JSON.parse(xplanSupJsonRes27.content[0].text);
+    assert.strictEqual(xplanSupJson27.prior_waves_covered, 2, `Only XPLAN_PASSED wave<2 files (wave_manifests + plan_archives) must report prior_waves_covered=2, got: ${xplanSupJsonRes27.content[0].text}`);
+    assert.ok(xplanSupJson27.uncovered_dirty_paths.includes('src/superseded27.js'), `SUPERSEDED plan_archives row must still trigger uncovered_dirty_files: ${JSON.stringify(xplanSupJson27.uncovered_dirty_paths)}`);
+    assert.ok(xplanSupJson27.uncovered_dirty_paths.includes('src/null_wave27.js'), `wave_num IS NULL plan_archives row must still trigger uncovered_dirty_files: ${JSON.stringify(xplanSupJson27.uncovered_dirty_paths)}`);
+    assert.ok(!xplanSupJson27.uncovered_dirty_paths.includes('src/arc_passed27.js'), `XPLAN_PASSED prior wave plan_archives row must be excluded from uncovered_dirty_paths: ${JSON.stringify(xplanSupJson27.uncovered_dirty_paths)}`);
 
     const gate27Elapsed = Date.now() - gate27Start;
     results.push({ name: gate27Name, status: 'PASSED', elapsed: gate27Elapsed, error: null });
@@ -3250,7 +3407,7 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
       CREATE TABLE ops (op_id TEXT PRIMARY KEY, step_id TEXT NOT NULL, program_id TEXT NOT NULL, op_code TEXT NOT NULL, verb TEXT NOT NULL, target_file TEXT NOT NULL);
       CREATE TABLE sprint_manifests (workspace_hash TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, manifest_json TEXT NOT NULL, updated_at TEXT NOT NULL);
       CREATE TABLE wave_manifests (wave_manifest_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER NOT NULL, xplan_verdict TEXT, archived_at TEXT NOT NULL, manifest_json TEXT NOT NULL);
-      CREATE TABLE plan_archives (archive_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER, steps_total INTEGER, archived_at TEXT NOT NULL, coverage_json TEXT);
+      CREATE TABLE plan_archives (archive_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER, status TEXT, steps_total INTEGER, archived_at TEXT NOT NULL, coverage_json TEXT);
       CREATE TABLE workspace_lanes (
         workspace_hash TEXT NOT NULL,
         lane_id TEXT NOT NULL,
@@ -3621,7 +3778,7 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
       CREATE TABLE ops (op_id TEXT PRIMARY KEY, step_id TEXT NOT NULL, program_id TEXT NOT NULL, op_code TEXT NOT NULL, verb TEXT NOT NULL, target_file TEXT NOT NULL);
       CREATE TABLE sprint_manifests (workspace_hash TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, manifest_json TEXT NOT NULL, updated_at TEXT NOT NULL);
       CREATE TABLE wave_manifests (wave_manifest_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER NOT NULL, xplan_verdict TEXT, archived_at TEXT NOT NULL, manifest_json TEXT NOT NULL);
-      CREATE TABLE plan_archives (archive_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER, steps_total INTEGER, archived_at TEXT NOT NULL, coverage_json TEXT);
+      CREATE TABLE plan_archives (archive_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER, status TEXT, steps_total INTEGER, archived_at TEXT NOT NULL, coverage_json TEXT);
       CREATE TABLE workspace_lanes (
         workspace_hash TEXT NOT NULL,
         lane_id TEXT NOT NULL,
@@ -3919,9 +4076,10 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
       'receipt_hmac.js': [],
       'plans_db_contract.js': [],
       'context_telemetry.js': [],
+      'code_hygiene.js': [],
       'policy_predicates.js': [],
       'wg_encyclopedia.js': [],
-      'wg_xplan_audit.js': ['./plans_db_contract'],
+      'wg_xplan_audit.js': ['./plans_db_contract', './code_hygiene'],
       'server.js': ['./receipt_hmac', './plans_db_contract', './context_telemetry.js', './policy_predicates', './wg_encyclopedia', './wg_xplan_audit']
     };
     const normMod = (spec) => spec.replace(/^\.\//, '').replace(/\.js$/, '') + '.js';
@@ -4192,6 +4350,16 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
     const hitDir34 = await callTool34('workbench_fast_search', { query: 'needleDeepToken34', path: tmp34 });
     assert.ok(!hitDir34.isError && hitDir34.content[0].text.includes('1 matches') && hitDir34.content[0].text.includes('needleDeepToken34'), `Directory-scoped search must not cache 0-match results across nested edits: ${hitDir34.content[0].text}`);
 
+    // (b2) Default max_results caps at 20 with compact overflow tip; explicit max_results: 30 expands cleanly
+    const manyFile34 = path.join(tmp34, 'many34.js');
+    const manyLines34 = Array.from({ length: 35 }, (_, i) => `const capToken34_${i} = ${i};`).join('\n') + '\n';
+    fs.writeFileSync(manyFile34, manyLines34, 'utf8');
+    const cappedDef34 = await callTool34('workbench_fast_search', { query: 'capToken34_', path: manyFile34 });
+    assert.ok(!cappedDef34.isError && cappedDef34.content[0].text.includes('(20 matches'), `Default workbench_fast_search must cap at 20 matches, got: ${cappedDef34.content[0].text}`);
+    assert.ok(cappedDef34.content[0].text.includes('Use compact: true or pass max_results to expand.'), `Capped output must include compact overflow tip, got: ${cappedDef34.content[0].text}`);
+    const expanded30_34 = await callTool34('workbench_fast_search', { query: 'capToken34_', path: manyFile34, max_results: 30 });
+    assert.ok(!expanded30_34.isError && expanded30_34.content[0].text.includes('(30 matches'), `Explicit max_results: 30 must return 30 matches, got: ${expanded30_34.content[0].text}`);
+
     // (c) DEF-e80bf775: statSync error during LruSearchCache.get() invalidates entry and returns null
     const cache34 = new srv34.LruSearchCache(10, 60000);
     cache34.set('rg', 'statErr34', singleFile34, {}, 'cached-payload-34', [singleFile34]);
@@ -4222,6 +4390,2182 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
     console.error(`  [Gate ${total}] ${gate34Name}... FAILED [ERR] (${gate34Elapsed}ms): ${err.message}`);
   } finally {
     try { fs.rmSync(tmp34, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+  }
+
+  // Gate 35: workbench_xplan_audit DIFF_LINT Minified Bundle Exclusion (*-mini.js / *.min.js / *-mini.css / *.min.css) with Preserved HYGIENE & FRESHNESS
+  total++;
+  const gate35Name = '1.35 workbench_xplan_audit DIFF_LINT Minified Bundle Exclusion with Preserved HYGIENE & FRESHNESS';
+  const gate35Start = Date.now();
+  const tmp35 = fs.mkdtempSync(path.join(os.tmpdir(), 'wbg-gate35-'));
+  try {
+    const srv35 = require(SERVER_PATH);
+    const withBom35 = (txt) => Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from(txt, 'utf8')]);
+    const runAudit35 = (wsDir, targetFiles) => new Promise((resolve) => {
+      srv35.runXplanAudit({ workspace_path: wsDir, files: targetFiles, format: 'json' }, (res) => {
+        resolve(JSON.parse(res.content[0].text));
+      });
+    });
+
+    let hasGit35 = false;
+    try { cp.execFileSync('git', ['--version'], { stdio: 'ignore', windowsHide: true }); hasGit35 = true; } catch (gitErr) { void gitErr; }
+    let hasSvn35 = false;
+    try {
+      cp.execFileSync('svnadmin', ['--version'], { stdio: 'ignore', windowsHide: true });
+      cp.execFileSync('svn', ['--version'], { stdio: 'ignore', windowsHide: true });
+      hasSvn35 = true;
+    } catch (svnErr) { void svnErr; }
+    assert.ok(hasGit35 || hasSvn35, 'At least one VCS CLI (git or svn) must be available for Gate 35');
+
+    const legacyOriginBase35 = [
+      'function initLegacyPatient() {',
+      '  $(\'#legacyBox\').show();',
+      '  $.ajax({ url: \'/api/ping\' });',
+      '  jQuery(\'#old\').hide();',
+      '  try { legacyRun(); } catch (e) {}',
+      '}',
+      ''
+    ].join('\n');
+    const legacyMiniBase35 = 'function initLegacyPatient(){$(\'#legacyBox\').show();$.ajax({url:\'/api/ping\'});jQuery(\'#old\').hide();try{legacyRun()}catch(e){}}';
+    const legacyMiniUpdated35 = legacyMiniBase35 + 'function formatDisplayName(s){return String(s||\'\').trim();}';
+    const generalBase35 = [
+      'function initLegacyGeneral() {',
+      '  $(document).ready(function () { return true; });',
+      '  try { generalInit(); } catch (e) {}',
+      '}',
+      ''
+    ].join('\n');
+    const generalMinBase35 = 'function initLegacyGeneral(){$(document).ready(function(){return!0});try{generalInit()}catch(e){}}';
+    const generalMinUpdated35 = generalMinBase35 + 'function cleanGeneralUtil(v){return Number(v)||0;}';
+    const themeBase35 = '.card { color: #111; }\n';
+    const themeMinUpdated35 = '.card{color:#111}.clean-badge{display:inline-block}';
+
+    if (hasGit35) {
+      const gitWs35 = path.join(tmp35, 'git_ws_35');
+      fs.mkdirSync(gitWs35, { recursive: true });
+      const gOpts35 = { cwd: gitWs35, stdio: 'ignore', windowsHide: true };
+      const ec35 = path.join(gitWs35, '.editorconfig');
+      const patientOrigin35 = path.join(gitWs35, 'PatientOrigin.js');
+      const patientMini35 = path.join(gitWs35, 'Patient-mini.js');
+      const generalJs35 = path.join(gitWs35, 'general.js');
+      const generalMinJs35 = path.join(gitWs35, 'general.min.js');
+      const themeCss35 = path.join(gitWs35, 'theme.css');
+      const themeMiniCss35 = path.join(gitWs35, 'theme-mini.css');
+      const themeMinCss35 = path.join(gitWs35, 'theme.min.css');
+
+      fs.writeFileSync(ec35, '[*]\ncharset = utf-8-bom\n', 'utf8');
+      fs.writeFileSync(patientOrigin35, withBom35(legacyOriginBase35));
+      fs.writeFileSync(patientMini35, withBom35(legacyMiniBase35 + '\n'));
+      fs.writeFileSync(generalJs35, withBom35(generalBase35));
+      fs.writeFileSync(generalMinJs35, withBom35(generalMinBase35 + '\n'));
+      fs.writeFileSync(themeCss35, withBom35(themeBase35));
+      fs.writeFileSync(themeMiniCss35, withBom35('.card{color:#111}\n'));
+      fs.writeFileSync(themeMinCss35, withBom35('.card{color:#111}\n'));
+
+      cp.execFileSync('git', ['init'], gOpts35);
+      cp.execFileSync('git', ['config', 'user.email', 'verify-harness-local'], gOpts35);
+      cp.execFileSync('git', ['config', 'user.name', 'Test'], gOpts35);
+      cp.execFileSync('git', ['add', '.'], gOpts35);
+      cp.execFileSync('git', ['commit', '-m', 'baseline legacy assets'], gOpts35);
+
+      const cleanPatient35 = legacyOriginBase35 + 'function formatDisplayName(s) {\n  return String(s || \'\').trim();\n}\n';
+      const cleanGeneral35 = generalBase35 + 'function cleanGeneralUtil(v) {\n  return Number(v) || 0;\n}\n';
+      const cleanTheme35 = themeBase35 + '.clean-badge { display: inline-block; }\n';
+
+      // (1) Clean unminified edit + 1-line re-minification of *-mini.js, *.min.js, *-mini.css, *.min.css -> PASS
+      fs.writeFileSync(patientOrigin35, withBom35(cleanPatient35));
+      fs.writeFileSync(generalJs35, withBom35(cleanGeneral35));
+      fs.writeFileSync(themeCss35, withBom35(cleanTheme35));
+      const freshSec35 = (Date.now() + 2000) / 1000;
+      fs.writeFileSync(patientMini35, withBom35(legacyMiniUpdated35 + '\n'));
+      fs.writeFileSync(generalMinJs35, withBom35(generalMinUpdated35 + '\n'));
+      fs.writeFileSync(themeMiniCss35, withBom35(themeMinUpdated35 + '\n'));
+      fs.writeFileSync(themeMinCss35, withBom35(themeMinUpdated35 + '\n'));
+      for (const f of [patientMini35, generalMinJs35, themeMiniCss35, themeMinCss35]) {
+        fs.utimesSync(f, freshSec35, freshSec35);
+      }
+
+      const passGit35 = await runAudit35(gitWs35, [patientOrigin35, patientMini35, generalJs35, generalMinJs35, themeCss35, themeMiniCss35, themeMinCss35]);
+      assert.strictEqual(passGit35.verdict, 'PASS', `Clean source diff + 1-line minified bundles must PASS, got: ${JSON.stringify(passGit35)}`);
+      assert.strictEqual(passGit35.diff_lint, 'OK', `Minified bundles must not trigger DIFF_LINT_FAIL, got: ${JSON.stringify(passGit35)}`);
+      assert.strictEqual(passGit35.hygiene, 'OK', `Clean BOM minified bundles must pass hygiene, got: ${JSON.stringify(passGit35)}`);
+      assert.strictEqual(passGit35.freshness, 'OK', `Fresh minified bundles must pass freshness, got: ${JSON.stringify(passGit35)}`);
+
+      // (2) Added jQuery + empty_catch in unminified PatientOrigin.js -> FAIL on PatientOrigin.js only, never Patient-mini.js
+      fs.writeFileSync(patientOrigin35, withBom35(cleanPatient35 + 'function badAdded() { $(\'#newLeak\').show(); try { return 1; } catch (err) {} }\n'));
+      fs.writeFileSync(patientMini35, withBom35(legacyMiniUpdated35 + 'function badAdded(){$(\'#newLeak\').show();try{return 1}catch(err){}}\n'));
+      fs.utimesSync(patientMini35, freshSec35 + 1, freshSec35 + 1);
+      const dirtySrcGit35 = await runAudit35(gitWs35, [patientOrigin35, patientMini35]);
+      assert.strictEqual(dirtySrcGit35.verdict, 'FAIL', 'Added jQuery/empty_catch in unminified source must FAIL');
+      assert.ok(dirtySrcGit35.diff_lint.startsWith('DIFF_LINT_FAIL('), `Expected DIFF_LINT_FAIL, got: ${JSON.stringify(dirtySrcGit35)}`);
+      assert.ok(dirtySrcGit35.findings.some(f => f.includes('PatientOrigin.js:jQuery')), `Expected PatientOrigin.js:jQuery, got: ${JSON.stringify(dirtySrcGit35.findings)}`);
+      assert.ok(dirtySrcGit35.findings.some(f => f.includes('PatientOrigin.js:empty_catch')), `Expected PatientOrigin.js:empty_catch, got: ${JSON.stringify(dirtySrcGit35.findings)}`);
+      assert.strictEqual(dirtySrcGit35.findings.some(f => f.includes('Patient-mini.js')), false, `Patient-mini.js must not be flagged in findings, got: ${JSON.stringify(dirtySrcGit35.findings)}`);
+      fs.writeFileSync(patientOrigin35, withBom35(cleanPatient35));
+      fs.writeFileSync(patientMini35, withBom35(legacyMiniUpdated35 + '\n'));
+      fs.utimesSync(patientMini35, freshSec35 + 2, freshSec35 + 2);
+
+      // (3) Preserved HYGIENE on minified bundles: MISSING_BOM and EMDASH
+      fs.writeFileSync(patientMini35, legacyMiniUpdated35 + '\n', 'utf8');
+      fs.writeFileSync(themeMiniCss35, themeMinUpdated35 + '\n', 'utf8');
+      fs.utimesSync(patientMini35, freshSec35 + 3, freshSec35 + 3);
+      fs.utimesSync(themeMiniCss35, freshSec35 + 3, freshSec35 + 3);
+      const noBomMinGit35 = await runAudit35(gitWs35, [patientOrigin35, patientMini35, themeCss35, themeMiniCss35]);
+      assert.strictEqual(noBomMinGit35.verdict, 'FAIL', 'Minified bundles missing UTF-8 BOM must FAIL');
+      assert.ok(noBomMinGit35.hygiene.startsWith('HYGIENE_FAIL('), `Expected HYGIENE_FAIL, got: ${JSON.stringify(noBomMinGit35)}`);
+      assert.ok(noBomMinGit35.findings.some(f => f.includes('Patient-mini.js:MISSING_BOM')), `Expected Patient-mini.js:MISSING_BOM, got: ${JSON.stringify(noBomMinGit35.findings)}`);
+      assert.ok(noBomMinGit35.findings.some(f => f.includes('theme-mini.css:MISSING_BOM')), `Expected theme-mini.css:MISSING_BOM, got: ${JSON.stringify(noBomMinGit35.findings)}`);
+
+      fs.writeFileSync(themeMiniCss35, withBom35(themeMinUpdated35 + '\n'));
+      fs.writeFileSync(patientMini35, withBom35(legacyMiniUpdated35 + '/* note \u2014 x */\n'));
+      fs.utimesSync(patientMini35, freshSec35 + 4, freshSec35 + 4);
+      fs.utimesSync(themeMiniCss35, freshSec35 + 4, freshSec35 + 4);
+      const emDashMinGit35 = await runAudit35(gitWs35, [patientOrigin35, patientMini35, themeCss35, themeMiniCss35]);
+      assert.strictEqual(emDashMinGit35.verdict, 'FAIL', 'Minified bundle with em-dash must FAIL hygiene');
+      assert.ok(emDashMinGit35.hygiene.startsWith('HYGIENE_FAIL('), `Expected HYGIENE_FAIL for EMDASH, got: ${JSON.stringify(emDashMinGit35)}`);
+      assert.ok(emDashMinGit35.findings.some(f => f.includes('Patient-mini.js:EMDASH')), `Expected Patient-mini.js:EMDASH, got: ${JSON.stringify(emDashMinGit35.findings)}`);
+      fs.writeFileSync(patientMini35, withBom35(legacyMiniUpdated35 + '\n'));
+
+      // (4) Preserved FRESHNESS on stale minified bundles
+      const staleSec35 = (Date.now() - 60000) / 1000;
+      const nowSec35 = Date.now() / 1000;
+      fs.utimesSync(patientOrigin35, nowSec35, nowSec35);
+      fs.utimesSync(themeCss35, nowSec35, nowSec35);
+      fs.utimesSync(patientMini35, staleSec35, staleSec35);
+      fs.utimesSync(themeMiniCss35, staleSec35, staleSec35);
+      const staleMinGit35 = await runAudit35(gitWs35, [patientOrigin35, patientMini35, themeCss35, themeMiniCss35]);
+      assert.strictEqual(staleMinGit35.verdict, 'FAIL', 'Stale minified bundles must FAIL freshness');
+      assert.ok(staleMinGit35.freshness.startsWith('FRESHNESS_FAIL('), `Expected FRESHNESS_FAIL, got: ${JSON.stringify(staleMinGit35)}`);
+      assert.ok(staleMinGit35.findings.some(f => f.includes('Patient-mini.js<PatientOrigin.js')), `Expected Patient-mini.js<PatientOrigin.js, got: ${JSON.stringify(staleMinGit35.findings)}`);
+      assert.ok(staleMinGit35.findings.some(f => f.includes('theme-mini.css<theme.css')), `Expected theme-mini.css<theme.css, got: ${JSON.stringify(staleMinGit35.findings)}`);
+      fs.utimesSync(patientMini35, freshSec35 + 5, freshSec35 + 5);
+      fs.utimesSync(themeMiniCss35, freshSec35 + 5, freshSec35 + 5);
+
+      // (5) Preserved JS syntax check on malformed minified JS bundle
+      fs.writeFileSync(generalMinJs35, withBom35('function brokenMin({\n'));
+      fs.utimesSync(generalMinJs35, freshSec35 + 6, freshSec35 + 6);
+      const badSyntaxMinGit35 = await runAudit35(gitWs35, [generalJs35, generalMinJs35]);
+      assert.strictEqual(badSyntaxMinGit35.verdict, 'FAIL', 'Malformed JS syntax inside general.min.js must FAIL');
+      assert.ok(badSyntaxMinGit35.diff_lint.startsWith('DIFF_LINT_FAIL('), `Expected DIFF_LINT_FAIL on broken JS syntax, got: ${JSON.stringify(badSyntaxMinGit35)}`);
+      assert.ok(badSyntaxMinGit35.findings.some(f => f.includes('general.min.js:syntax(')), `Expected general.min.js:syntax(, got: ${JSON.stringify(badSyntaxMinGit35.findings)}`);
+    }
+
+    if (hasSvn35) {
+      const svnRepo35 = path.join(tmp35, 'svn_repo_35');
+      const svnWs35 = path.join(tmp35, 'svn_ws_35');
+      cp.execFileSync('svnadmin', ['create', svnRepo35], { stdio: 'ignore', timeout: 20000, windowsHide: true });
+      const svnRepoUrl35 = 'file:///' + svnRepo35.replace(/\\/g, '/').replace(/^([A-Za-z]:)/, (m, d) => d);
+      cp.execFileSync('svn', ['checkout', svnRepoUrl35, svnWs35], { stdio: 'ignore', timeout: 20000, windowsHide: true });
+      const svnEc35 = path.join(svnWs35, '.editorconfig');
+      const svnOrigin35 = path.join(svnWs35, 'PatientOrigin.js');
+      const svnMini35 = path.join(svnWs35, 'Patient-mini.js');
+      fs.writeFileSync(svnEc35, '[*]\ncharset = utf-8-bom\n', 'utf8');
+      fs.writeFileSync(svnOrigin35, withBom35(legacyOriginBase35));
+      fs.writeFileSync(svnMini35, withBom35(legacyMiniBase35 + '\n'));
+      cp.execFileSync('svn', ['add', '--force', '.editorconfig', 'PatientOrigin.js', 'Patient-mini.js'], { cwd: svnWs35, stdio: 'ignore', timeout: 20000, windowsHide: true });
+      cp.execFileSync('svn', ['commit', '-m', 'baseline svn legacy assets'], { cwd: svnWs35, stdio: 'ignore', timeout: 20000, windowsHide: true });
+
+      const svnFreshSec35 = (Date.now() + 2000) / 1000;
+      fs.writeFileSync(svnOrigin35, withBom35(legacyOriginBase35 + 'function formatDisplayName(s) {\n  return String(s || \'\').trim();\n}\n'));
+      fs.writeFileSync(svnMini35, withBom35(legacyMiniUpdated35 + '\n'));
+      fs.utimesSync(svnMini35, svnFreshSec35, svnFreshSec35);
+
+      const passSvn35 = await runAudit35(svnWs35, [svnOrigin35, svnMini35]);
+      assert.strictEqual(passSvn35.verdict, 'PASS', `SVN clean source diff + 1-line -mini.js diff must PASS, got: ${JSON.stringify(passSvn35)}`);
+      assert.strictEqual(passSvn35.diff_lint, 'OK', `SVN 1-line -mini.js diff must not trigger DIFF_LINT_FAIL, got: ${JSON.stringify(passSvn35)}`);
+      assert.strictEqual(passSvn35.hygiene, 'OK');
+      assert.strictEqual(passSvn35.freshness, 'OK');
+
+      fs.writeFileSync(svnOrigin35, withBom35(legacyOriginBase35 + 'function badSvnLeak() { $.get(\'/x\'); }\n'));
+      fs.writeFileSync(svnMini35, withBom35(legacyMiniUpdated35 + 'function badSvnLeak(){$.get(\'/x\');}\n'));
+      fs.utimesSync(svnMini35, svnFreshSec35 + 1, svnFreshSec35 + 1);
+      const failSvn35 = await runAudit35(svnWs35, [svnOrigin35, svnMini35]);
+      assert.strictEqual(failSvn35.verdict, 'FAIL', 'SVN dirty unminified source must FAIL');
+      assert.ok(failSvn35.findings.some(f => f.includes('PatientOrigin.js:jQuery')), `Expected PatientOrigin.js:jQuery in SVN audit, got: ${JSON.stringify(failSvn35.findings)}`);
+      assert.strictEqual(failSvn35.findings.some(f => f.includes('Patient-mini.js')), false, `Patient-mini.js must not be flagged in SVN findings, got: ${JSON.stringify(failSvn35.findings)}`);
+    }
+
+    // (6) Non-VCS / untracked check: 1-line legacy-mini.js with legacy jQuery passes DIFF_LINT while unminified legacyOrigin.js and mini.js fail
+    const nonVcsWs35 = path.join(tmp35, 'non_vcs_ws_35');
+    fs.mkdirSync(nonVcsWs35, { recursive: true });
+    const nonVcsOrigin35 = path.join(nonVcsWs35, 'legacyOrigin.js');
+    const nonVcsMini35 = path.join(nonVcsWs35, 'legacy-mini.js');
+    const plainMiniStem35 = path.join(nonVcsWs35, 'mini.js');
+    fs.writeFileSync(nonVcsOrigin35, 'function cleanOnly() { return 1; }\n', 'utf8');
+    fs.writeFileSync(nonVcsMini35, legacyMiniUpdated35 + '\n', 'utf8');
+    fs.utimesSync(nonVcsMini35, (Date.now() + 2000) / 1000, (Date.now() + 2000) / 1000);
+    const nonVcsPass35 = await runAudit35(nonVcsWs35, [nonVcsOrigin35, nonVcsMini35]);
+    assert.strictEqual(nonVcsPass35.verdict, 'PASS', `Non-VCS clean source + 1-line legacy-mini.js must PASS, got: ${JSON.stringify(nonVcsPass35)}`);
+    assert.strictEqual(nonVcsPass35.diff_lint, 'OK');
+
+    fs.writeFileSync(nonVcsOrigin35, 'function badUnminified() { $(\'#z\').hide(); }\n', 'utf8');
+    fs.writeFileSync(plainMiniStem35, 'function plainMiniFile() { $(\'#m\').hide(); }\n', 'utf8');
+    fs.utimesSync(nonVcsMini35, (Date.now() + 4000) / 1000, (Date.now() + 4000) / 1000);
+    const nonVcsFail35 = await runAudit35(nonVcsWs35, [nonVcsOrigin35, nonVcsMini35, plainMiniStem35]);
+    assert.strictEqual(nonVcsFail35.verdict, 'FAIL', 'Unminified legacyOrigin.js and plain mini.js with jQuery must FAIL');
+    assert.ok(nonVcsFail35.findings.some(f => f.includes('legacyOrigin.js:jQuery')), `Expected legacyOrigin.js:jQuery, got: ${JSON.stringify(nonVcsFail35.findings)}`);
+    assert.ok(nonVcsFail35.findings.some(f => f.includes('mini.js:jQuery')), `Expected mini.js:jQuery, got: ${JSON.stringify(nonVcsFail35.findings)}`);
+    assert.strictEqual(nonVcsFail35.findings.some(f => f.includes('legacy-mini.js')), false, `legacy-mini.js must not be flagged, got: ${JSON.stringify(nonVcsFail35.findings)}`);
+
+    const gate35Elapsed = Date.now() - gate35Start;
+    results.push({ name: gate35Name, status: 'PASSED', elapsed: gate35Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${gate35Name}... PASSED [OK] (${gate35Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const gate35Elapsed = Date.now() - gate35Start;
+    results.push({ name: gate35Name, status: 'FAILED', elapsed: gate35Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${gate35Name}... FAILED [ERR] (${gate35Elapsed}ms): ${err.message}`);
+  } finally {
+    try { fs.rmSync(tmp35, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+  }
+
+  // Gate 36: Cross-OS Personal Path-Leak Scanner & Local JS/Python Import/Export Contract Drift Audit
+  total++;
+  const gate36Name = '1.36 Cross-OS Personal Path-Leak Scanner & Local JS/Python Import/Export Contract Drift Audit';
+  const gate36Start = Date.now();
+  const tmp36 = fs.mkdtempSync(path.join(os.tmpdir(), 'wbg-gate36-'));
+  const prevGovRoot36 = process.env.TEST_GOV_ROOT;
+  try {
+    const gov36 = path.join(tmp36, 'gov');
+    fs.mkdirSync(gov36, { recursive: true });
+    process.env.TEST_GOV_ROOT = gov36;
+
+    const srv36 = require(SERVER_PATH);
+    const xplanMod36 = require(path.join(__dirname, 'wg_xplan_audit.js'));
+    assert.strictEqual(typeof srv36.scanPersonalPathLeaks, 'function', 'server.js must export scanPersonalPathLeaks');
+    assert.strictEqual(typeof srv36.auditLocalModuleContracts, 'function', 'server.js must export auditLocalModuleContracts');
+
+    const standaloneEngine36 = xplanMod36.createXplanAuditEngine();
+    assert.strictEqual(typeof standaloneEngine36.scanPersonalPathLeaks, 'function', 'createXplanAuditEngine must export scanPersonalPathLeaks');
+    assert.strictEqual(typeof standaloneEngine36.auditLocalModuleContracts, 'function', 'createXplanAuditEngine must export auditLocalModuleContracts');
+
+    const runAudit36 = (wsDir, targetFiles) => new Promise((resolve) => {
+      srv36.runXplanAudit({ workspace_path: wsDir, files: targetFiles, format: 'json' }, (res) => {
+        resolve(JSON.parse(res.content[0].text));
+      });
+    });
+    const runPreCommit36 = (wsDir, targetFiles, extraArgs = {}) => new Promise((resolve) => {
+      srv36.runPreCommitGate({ project_path: wsDir, files: targetFiles, diff_only: false, ...extraArgs }, resolve);
+    });
+
+    // (1) Cross-OS Personal Path-Leak Scanner: positive hits & false-positive suppression
+    const winHits36 = srv36.scanPersonalPathLeaks('const p = "C:\\\\Users\\\\jdoe\\\\repo";\n', 'src/app.js');
+    assert.strictEqual(winHits36.length, 1, `Expected 1 Windows path leak hit, got: ${JSON.stringify(winHits36)}`);
+    assert.strictEqual(winHits36[0].label, 'WIN_USER_PATH');
+    assert.strictEqual(winHits36[0].line, 1);
+
+    const winFwdHits36 = srv36.scanPersonalPathLeaks('const p = "C:/Users/jdoe/repo";\n', 'src/app.js');
+    assert.strictEqual(winFwdHits36.length, 1, `Expected 1 forward-slash Windows hit (no duplicate MACOS_USER_PATH), got: ${JSON.stringify(winFwdHits36)}`);
+    assert.strictEqual(winFwdHits36[0].label, 'WIN_USER_PATH');
+    const winUriHits36 = srv36.scanPersonalPathLeaks('const p = "file:///C:/Users/jdoe/repo";\n', 'src/app.js');
+    assert.strictEqual(winUriHits36.length, 1, `Expected 1 file:/// Windows hit (no duplicate MACOS_USER_PATH), got: ${JSON.stringify(winUriHits36)}`);
+    assert.strictEqual(winUriHits36[0].label, 'WIN_USER_PATH');
+    assert.deepStrictEqual(srv36.scanPersonalPathLeaks('const p = "D:/home/jdoe/proj";\n', 'src/app.js'), [], 'Windows D:/home/... path must yield 0 Linux path-leak hits');
+
+    const wslHits36 = srv36.scanPersonalPathLeaks('const p = "/mnt/c/Users/jdoe/app";\n', 'src/app.js');
+    assert.strictEqual(wslHits36.length, 1, `Expected 1 WSL path leak hit, got: ${JSON.stringify(wslHits36)}`);
+    assert.strictEqual(wslHits36[0].label, 'WSL_USER_PATH');
+
+    const macHits36 = srv36.scanPersonalPathLeaks('const p = "/Users/jdoe/work";\n', 'src/app.js');
+    assert.strictEqual(macHits36.length, 1, `Expected 1 macOS path leak hit, got: ${JSON.stringify(macHits36)}`);
+    assert.strictEqual(macHits36[0].label, 'MACOS_USER_PATH');
+
+    const linHits36 = srv36.scanPersonalPathLeaks('const p = "/home/jdoe/proj";\n', 'src/app.js');
+    assert.strictEqual(linHits36.length, 1, `Expected 1 Linux path leak hit, got: ${JSON.stringify(linHits36)}`);
+    assert.strictEqual(linHits36[0].label, 'LINUX_USER_PATH');
+
+    const fpSample36 = [
+      '// C:\\Users\\jdoe\\repo',
+      '/* /home/jdoe/proj */',
+      'const rx = /\\/Users\\/jdoe\\/work/;',
+      'const ph1 = "/home/alice/x";',
+      'const ph2 = "C:\\\\Users\\\\runner\\\\y";',
+      'const ph3 = "/Users/example/z";',
+      'const html = \'<a href="/home/dashboard">Dash</a>\';',
+      'const nav = { route: \'/home/about\' };',
+      'const u1 = "https://example.com/home/jdoe/proj";',
+      'const u2 = "http://docs.example.org/Users/jdoe/work";',
+      ''
+    ].join('\n');
+    assert.deepStrictEqual(srv36.scanPersonalPathLeaks(fpSample36, 'src/routes.js'), [], 'Placeholder usernames, web routes, URLs, comments, and regex literals must be suppressed');
+    assert.deepStrictEqual(standaloneEngine36.scanPersonalPathLeaks(fpSample36, 'src/routes.js'), [], 'Standalone createXplanAuditEngine must suppress regex literals and false positives');
+    assert.deepStrictEqual(srv36.scanPersonalPathLeaks('const p = "/home/jdoe/proj";', 'test_paths.js'), [], 'test_* files must be skipped');
+    assert.deepStrictEqual(srv36.scanPersonalPathLeaks('const p = "/home/jdoe/proj";', 'package-lock.json'), [], 'Lockfiles must be skipped');
+    assert.deepStrictEqual(srv36.scanPersonalPathLeaks('const p = "/home/jdoe/proj";', 'bundle.min.js'), [], 'Minified bundles must be skipped');
+
+    const leakWs36 = path.join(tmp36, 'leak_ws');
+    fs.mkdirSync(leakWs36, { recursive: true });
+    const cleanRoutes36 = path.join(leakWs36, 'routes.js');
+    const testIgnored36 = path.join(leakWs36, 'test_leak_fixture.js');
+    const wslLeakFile36 = path.join(leakWs36, 'wsl_cfg.js');
+    const macLeakFile36 = path.join(leakWs36, 'mac_cfg.js');
+    const linLeakFile36 = path.join(leakWs36, 'lin_cfg.js');
+    const winLeakFile36 = path.join(leakWs36, 'win_cfg.js');
+    fs.writeFileSync(cleanRoutes36, fpSample36, 'utf8');
+    fs.writeFileSync(testIgnored36, 'const testPath = "/home/jdoe/proj";\n', 'utf8');
+    fs.writeFileSync(wslLeakFile36, 'const a = 1;\nconst wsl = "/mnt/c/Users/jdoe/app";\n', 'utf8');
+    fs.writeFileSync(macLeakFile36, 'const mac = "/Users/jdoe/work";\n', 'utf8');
+    fs.writeFileSync(linLeakFile36, 'const lin = "/home/jdoe/proj";\n', 'utf8');
+    fs.writeFileSync(winLeakFile36, 'const win = "C:\\\\Users\\\\jdoe\\\\repo";\n', 'utf8');
+
+    const cleanLeakAudit36 = await runAudit36(leakWs36, [cleanRoutes36, testIgnored36]);
+    assert.strictEqual(cleanLeakAudit36.verdict, 'PASS', `False-positive suppression vectors must PASS runXplanAudit: ${JSON.stringify(cleanLeakAudit36)}`);
+    assert.strictEqual(cleanLeakAudit36.diff_lint, 'OK');
+
+    const cleanGate36 = await runPreCommit36(leakWs36, [cleanRoutes36, testIgnored36]);
+    assert.strictEqual(cleanGate36.isError, false, `False-positive suppression vectors must PASS runPreCommitGate: ${cleanGate36.content[0].text}`);
+
+    const dirtyLeakAudit36 = await runAudit36(leakWs36, [wslLeakFile36, macLeakFile36, linLeakFile36, winLeakFile36]);
+    assert.strictEqual(dirtyLeakAudit36.verdict, 'FAIL', 'Cross-OS path leaks must FAIL runXplanAudit');
+    assert.ok(dirtyLeakAudit36.diff_lint.startsWith('DIFF_LINT_FAIL('), `Expected DIFF_LINT_FAIL, got: ${JSON.stringify(dirtyLeakAudit36)}`);
+    assert.ok(dirtyLeakAudit36.findings.some(f => f.includes('wsl_cfg.js:PERSONAL_PATH_LEAK(L2)')), `Expected wsl_cfg.js:PERSONAL_PATH_LEAK(L2), got: ${JSON.stringify(dirtyLeakAudit36.findings)}`);
+    assert.ok(dirtyLeakAudit36.findings.some(f => f.includes('mac_cfg.js:PERSONAL_PATH_LEAK(L1)')), `Expected mac_cfg.js:PERSONAL_PATH_LEAK(L1), got: ${JSON.stringify(dirtyLeakAudit36.findings)}`);
+    assert.ok(dirtyLeakAudit36.findings.some(f => f.includes('lin_cfg.js:PERSONAL_PATH_LEAK(L1)')), `Expected lin_cfg.js:PERSONAL_PATH_LEAK(L1), got: ${JSON.stringify(dirtyLeakAudit36.findings)}`);
+    assert.ok(dirtyLeakAudit36.findings.some(f => f.includes('win_cfg.js:PERSONAL_PATH_LEAK(L1)')), `Expected win_cfg.js:PERSONAL_PATH_LEAK(L1), got: ${JSON.stringify(dirtyLeakAudit36.findings)}`);
+
+    const wslGate36 = await runPreCommit36(leakWs36, [wslLeakFile36]);
+    assert.strictEqual(wslGate36.isError, true, 'WSL path leak must block runPreCommitGate');
+    assert.ok(wslGate36.content[0].text.includes('wsl_cfg.js: Cross-OS Personal Path Leak (L2)'), `Expected WSL leak line pinpoint, got: ${wslGate36.content[0].text}`);
+
+    const macLinGate36 = await runPreCommit36(leakWs36, [macLeakFile36, linLeakFile36]);
+    assert.strictEqual(macLinGate36.isError, true, 'macOS/Linux path leaks must block runPreCommitGate');
+    assert.ok(macLinGate36.content[0].text.includes('mac_cfg.js: Cross-OS Personal Path Leak (L1)'), `Expected macOS leak in pre-commit report, got: ${macLinGate36.content[0].text}`);
+    assert.ok(macLinGate36.content[0].text.includes('lin_cfg.js: Cross-OS Personal Path Leak (L1)'), `Expected Linux leak in pre-commit report, got: ${macLinGate36.content[0].text}`);
+
+    const commitWinGate36 = await runPreCommit36(leakWs36, [cleanRoutes36], { commit_message: 'fix C:\\Users\\dev-jdoe\\repo' });
+    assert.strictEqual(commitWinGate36.isError, true, 'Hyphenated placeholder-prefix Windows commit_message path leak must block runPreCommitGate');
+    assert.ok(commitWinGate36.content[0].text.includes('Local Absolute Windows User Path'), `Expected Local Absolute Windows User Path label, got: ${commitWinGate36.content[0].text}`);
+
+    const commitMacGate36 = await runPreCommit36(leakWs36, [cleanRoutes36], { commit_message: 'fix /Users/jdoe/work' });
+    assert.strictEqual(commitMacGate36.isError, true, 'POSIX commit_message path leak must block runPreCommitGate');
+    assert.ok(commitMacGate36.content[0].text.includes('Cross-OS Personal Path Leak'), `Expected Cross-OS Personal Path Leak label, got: ${commitMacGate36.content[0].text}`);
+
+    const pyCommentFile36 = path.join(leakWs36, 'comment_ok.py');
+    const mdHeadingLeak36 = path.join(leakWs36, 'heading_leak.md');
+    fs.writeFileSync(pyCommentFile36, '# Example: C:\\Users\\jdoe\\repo\nx = 1\n', 'utf8');
+    fs.writeFileSync(mdHeadingLeak36, '# C:\\Users\\jdoe\\repo\n', 'utf8');
+
+    const pyCommentGate36 = await runPreCommit36(leakWs36, [pyCommentFile36]);
+    assert.strictEqual(pyCommentGate36.isError, false, `Python comment Windows path must PASS runPreCommitGate: ${pyCommentGate36.content[0].text}`);
+
+    const mdHeadingGate36 = await runPreCommit36(leakWs36, [mdHeadingLeak36]);
+    assert.strictEqual(mdHeadingGate36.isError, true, 'Markdown heading Windows path leak must block runPreCommitGate');
+    assert.ok(mdHeadingGate36.content[0].text.includes('heading_leak.md: Local Absolute Windows User Path (L1)'), `Expected Markdown heading leak in pre-commit report, got: ${mdHeadingGate36.content[0].text}`);
+
+    // (2) JS/CJS/ESM Contract Drift across auditLocalModuleContracts, runXplanAudit, and runPreCommitGate
+    const jsWs36 = path.join(tmp36, 'js_ws');
+    fs.mkdirSync(jsWs36, { recursive: true });
+    const cjsHelper36 = path.join(jsWs36, 'cjs_helper.js');
+    const cjsConsumerOk36 = path.join(jsWs36, 'cjs_consumer_ok.js');
+    const esmHelper36 = path.join(jsWs36, 'esm_helper.mjs');
+    const esmConsumerOk36 = path.join(jsWs36, 'esm_consumer_ok.mjs');
+    const dynFactory36 = path.join(jsWs36, 'dyn_factory.js');
+    const dynConsumer36 = path.join(jsWs36, 'dyn_consumer.js');
+    const badTargetJs36 = path.join(jsWs36, 'bad_target.js');
+    const badCjsExport36 = path.join(jsWs36, 'bad_cjs.js');
+    const badEsmExport36 = path.join(jsWs36, 'bad_esm.mjs');
+
+    fs.writeFileSync(cjsHelper36, 'function helperOk() { return 1; }\nmodule.exports = { helperOk };\n', 'utf8');
+    fs.writeFileSync(cjsConsumerOk36, 'const { helperOk } = require(\'./cjs_helper\');\nmodule.exports = { out: helperOk() };\n', 'utf8');
+    fs.writeFileSync(esmHelper36, 'export function esmOk() { return 2; }\nexport const ESM_CONST = 3;\n', 'utf8');
+    fs.writeFileSync(esmConsumerOk36, 'import { esmOk, ESM_CONST } from \'./esm_helper.mjs\';\nexport const sum = esmOk() + ESM_CONST;\n', 'utf8');
+    fs.writeFileSync(dynFactory36, 'function createFactory() { return { dynamicProp: 9 }; }\nmodule.exports = createFactory();\n', 'utf8');
+    fs.writeFileSync(dynConsumer36, 'const { dynamicProp } = require(\'./dyn_factory\');\nmodule.exports = { dynamicProp };\n', 'utf8');
+    fs.writeFileSync(badTargetJs36, 'const { x } = require(\'./missing_module\');\nmodule.exports = { x };\n', 'utf8');
+    fs.writeFileSync(badCjsExport36, 'const { missingCjsFn } = require(\'./cjs_helper\');\nmodule.exports = { missingCjsFn };\n', 'utf8');
+    fs.writeFileSync(badEsmExport36, 'import { missingEsmFn } from \'./esm_helper.mjs\';\nexport const val = missingEsmFn();\n', 'utf8');
+
+    const okContracts36 = srv36.auditLocalModuleContracts(
+      [cjsHelper36, cjsConsumerOk36, esmHelper36, esmConsumerOk36, dynFactory36, dynConsumer36],
+      jsWs36
+    );
+    assert.deepStrictEqual(okContracts36, [], `Valid CJS/ESM + dynamic factory must produce zero drift findings: ${JSON.stringify(okContracts36)}`);
+
+    const okJsAudit36 = await runAudit36(jsWs36, [cjsHelper36, cjsConsumerOk36, esmHelper36, esmConsumerOk36, dynFactory36, dynConsumer36]);
+    assert.strictEqual(okJsAudit36.verdict, 'PASS', `Valid JS contracts must PASS runXplanAudit: ${JSON.stringify(okJsAudit36)}`);
+    assert.strictEqual(okJsAudit36.diff_lint, 'OK');
+
+    const okJsGate36 = await runPreCommit36(jsWs36, [cjsHelper36, cjsConsumerOk36, esmHelper36, esmConsumerOk36, dynFactory36, dynConsumer36]);
+    assert.strictEqual(okJsGate36.isError, false, `Valid JS contracts must PASS runPreCommitGate: ${okJsGate36.content[0].text}`);
+
+    const badContracts36 = srv36.auditLocalModuleContracts([badTargetJs36, badCjsExport36, badEsmExport36], jsWs36);
+    assert.strictEqual(badContracts36.length, 3, `Expected 3 JS contract drift findings, got: ${JSON.stringify(badContracts36)}`);
+    assert.ok(badContracts36.some(c => c.file === 'bad_target.js' && c.reason === 'MISSING_TARGET' && c.target === './missing_module'));
+    assert.ok(badContracts36.some(c => c.file === 'bad_cjs.js' && c.reason === 'MISSING_EXPORT' && c.symbol === 'missingCjsFn'));
+    assert.ok(badContracts36.some(c => c.file === 'bad_esm.mjs' && c.reason === 'MISSING_EXPORT' && c.symbol === 'missingEsmFn'));
+
+    const badJsAudit36 = await runAudit36(jsWs36, [cjsHelper36, esmHelper36, badTargetJs36, badCjsExport36, badEsmExport36]);
+    assert.strictEqual(badJsAudit36.verdict, 'FAIL', 'Broken JS contracts must FAIL runXplanAudit');
+    assert.ok(badJsAudit36.findings.some(f => f.includes('bad_target.js:CONTRACT_DRIFT(MISSING_TARGET:./missing_module)')), `Expected MISSING_TARGET finding, got: ${JSON.stringify(badJsAudit36.findings)}`);
+    assert.ok(badJsAudit36.findings.some(f => f.includes('bad_cjs.js:CONTRACT_DRIFT(MISSING_EXPORT:missingCjsFn@./cjs_helper)')), `Expected CJS MISSING_EXPORT finding, got: ${JSON.stringify(badJsAudit36.findings)}`);
+    assert.ok(badJsAudit36.findings.some(f => f.includes('bad_esm.mjs:CONTRACT_DRIFT(MISSING_EXPORT:missingEsmFn@./esm_helper.mjs)')), `Expected ESM MISSING_EXPORT finding, got: ${JSON.stringify(badJsAudit36.findings)}`);
+
+    const badJsGate36 = await runPreCommit36(jsWs36, [cjsHelper36, esmHelper36, badTargetJs36, badCjsExport36, badEsmExport36]);
+    assert.strictEqual(badJsGate36.isError, true, 'Broken JS contracts must block runPreCommitGate');
+    assert.ok(badJsGate36.content[0].text.includes('Contract drift detected in bad_target.js: MISSING_TARGET (./missing_module)'), `Expected MISSING_TARGET in pre-commit output, got: ${badJsGate36.content[0].text}`);
+    assert.ok(badJsGate36.content[0].text.includes('Contract drift detected in bad_cjs.js: MISSING_EXPORT (missingCjsFn @ ./cjs_helper)'), `Expected CJS MISSING_EXPORT in pre-commit output, got: ${badJsGate36.content[0].text}`);
+    assert.ok(badJsGate36.content[0].text.includes('Contract drift detected in bad_esm.mjs: MISSING_EXPORT (missingEsmFn @ ./esm_helper.mjs)'), `Expected ESM MISSING_EXPORT in pre-commit output, got: ${badJsGate36.content[0].text}`);
+
+    const authMod36 = path.join(jsWs36, 'auth.js');
+    const authConsumer36 = path.join(jsWs36, 'auth_consumer.js');
+    const cjsDefImporter36 = path.join(jsWs36, 'cjs_def_import.mjs');
+    const arrExports36 = path.join(jsWs36, 'arr_exports.mjs');
+    const arrConsumerOk36 = path.join(jsWs36, 'arr_consumer_ok.mjs');
+    const missingNsReexp36 = path.join(jsWs36, 'missing_ns_reexport.mjs');
+    const tryFallback36 = path.join(jsWs36, 'try_fallback.js');
+    const genHelper36 = path.join(jsWs36, 'gen_helper.js');
+    const genConsumer36 = path.join(jsWs36, 'gen_consumer.js');
+
+    fs.writeFileSync(authMod36, 'function requireAuth() { return true; }\nmodule.exports = { requireAuth };\n', 'utf8');
+    fs.writeFileSync(authConsumer36, 'const { requireAuth = "x", missingFn } = require(\'./auth\');\nmodule.exports = { requireAuth, missingFn };\n', 'utf8');
+    fs.writeFileSync(cjsDefImporter36, 'import { default as mod } from \'./cjs_helper.js\';\nexport const v = mod.helperOk();\n', 'utf8');
+    fs.writeFileSync(arrExports36, 'export const [arrA, arrB] = [1, 2];\n', 'utf8');
+    fs.writeFileSync(arrConsumerOk36, 'import { arrA, arrB } from \'./arr_exports.mjs\';\nexport const arrSum = arrA + arrB;\n', 'utf8');
+    fs.writeFileSync(missingNsReexp36, 'export * as ns from \'./missing_ns.mjs\';\n', 'utf8');
+    fs.writeFileSync(tryFallback36, 'let modRef;\ntry { modRef = require(\'./cjs_helper\'); } catch (_) { modRef = require(\'./missing_fallback\'); }\nmodule.exports = { modRef };\n', 'utf8');
+    fs.writeFileSync(genHelper36, 'module.exports = { *genOk() { yield 1; } };\n', 'utf8');
+    fs.writeFileSync(genConsumer36, 'const { genOk } = require(\'./gen_helper\');\nmodule.exports = { genOk };\n', 'utf8');
+
+    const authDrift36 = srv36.auditLocalModuleContracts([authConsumer36], jsWs36);
+    assert.strictEqual(authDrift36.length, 1, `Expected 1 MISSING_EXPORT for missingFn in destructured requireAuth binding, got: ${JSON.stringify(authDrift36)}`);
+    assert.strictEqual(authDrift36[0].symbol, 'missingFn');
+    assert.strictEqual(authDrift36[0].reason, 'MISSING_EXPORT');
+
+    assert.deepStrictEqual(
+      srv36.auditLocalModuleContracts([cjsDefImporter36, arrConsumerOk36, tryFallback36, genConsumer36], jsWs36),
+      [],
+      'CJS default named import, array-destructured ESM exports, try/catch fallback require, and CJS generator shorthand must produce zero drift findings'
+    );
+
+    const nsDrift36 = srv36.auditLocalModuleContracts([missingNsReexp36], jsWs36);
+    assert.strictEqual(nsDrift36.length, 1, `Expected 1 MISSING_TARGET for export * as ns from missing module, got: ${JSON.stringify(nsDrift36)}`);
+    assert.strictEqual(nsDrift36[0].reason, 'MISSING_TARGET');
+    assert.strictEqual(nsDrift36[0].target, './missing_ns.mjs');
+
+    const esmGenMod36 = path.join(jsWs36, 'esm_gens.mjs');
+    const esmGenConsumer36 = path.join(jsWs36, 'esm_gens_consumer.mjs');
+    const objDestructMod36 = path.join(jsWs36, 'obj_destruct.mjs');
+    const objNestedMod36 = path.join(jsWs36, 'obj_nested.mjs');
+    const objDestructConsumer36 = path.join(jsWs36, 'obj_destruct_consumer.mjs');
+    const tsTypesMod36 = path.join(jsWs36, 'types.ts');
+    const tsConsumerOk36 = path.join(jsWs36, 'ts_consumer_ok.ts');
+    const tsConsumerBadTarget36 = path.join(jsWs36, 'ts_consumer_bad.ts');
+    const inlineBlockReq36 = path.join(jsWs36, 'inline_block_req.js');
+
+    fs.writeFileSync(esmGenMod36, 'export function *genA() { yield 1; }\nexport function*genB() { yield 2; }\nexport async function *genC() { yield 3; }\n', 'utf8');
+    fs.writeFileSync(esmGenConsumer36, 'import { genA, genB, genC } from \'./esm_gens.mjs\';\nexport const gens = [genA, genB, genC];\n', 'utf8');
+    fs.writeFileSync(objDestructMod36, 'const src = { a: 1, b: 2 };\nexport const { a, ...rest } = src;\n', 'utf8');
+    fs.writeFileSync(objNestedMod36, 'const src = { nested: { c: 3 } };\nexport const { nested: { c } } = src;\n', 'utf8');
+    fs.writeFileSync(objDestructConsumer36, 'import { a, rest } from \'./obj_destruct.mjs\';\nimport { c } from \'./obj_nested.mjs\';\nexport const out = { a, rest, c };\n', 'utf8');
+    fs.writeFileSync(tsTypesMod36, 'export interface User { id: string; }\nexport type UserId = string;\n', 'utf8');
+    fs.writeFileSync(tsConsumerOk36, 'import { User, UserId } from \'./types\';\nexport const id: UserId = \'u1\';\nexport const u: User = { id };\n', 'utf8');
+    fs.writeFileSync(tsConsumerBadTarget36, 'import { X } from \'./missing_ts\';\nexport const bad = X;\n', 'utf8');
+    fs.writeFileSync(inlineBlockReq36, 'function load() { const { missingFn } = require(\'./cjs_helper\'); return missingFn; }\nmodule.exports = { load };\n', 'utf8');
+
+    assert.deepStrictEqual(
+      srv36.auditLocalModuleContracts([esmGenConsumer36, objDestructConsumer36, tsConsumerOk36], jsWs36),
+      [],
+      'ESM generator variants, object rest/nested destructuring, and TS interface/type targets must produce zero drift findings'
+    );
+
+    const tsBadTargetDrift36 = srv36.auditLocalModuleContracts([tsConsumerBadTarget36], jsWs36);
+    assert.strictEqual(tsBadTargetDrift36.length, 1, `Expected 1 MISSING_TARGET for TS missing module, got: ${JSON.stringify(tsBadTargetDrift36)}`);
+    assert.strictEqual(tsBadTargetDrift36[0].reason, 'MISSING_TARGET');
+    assert.strictEqual(tsBadTargetDrift36[0].target, './missing_ts');
+
+    const inlineBlockDrift36 = srv36.auditLocalModuleContracts([inlineBlockReq36], jsWs36);
+    assert.strictEqual(inlineBlockDrift36.length, 1, `Expected 1 MISSING_EXPORT for single-line block-scoped require(), got: ${JSON.stringify(inlineBlockDrift36)}`);
+    assert.strictEqual(inlineBlockDrift36[0].reason, 'MISSING_EXPORT');
+    assert.strictEqual(inlineBlockDrift36[0].symbol, 'missingFn');
+
+    // (3) Python relative import drift via runXplanAudit
+    const pyWs36 = path.join(tmp36, 'py_ws');
+    const pyPkg36 = path.join(pyWs36, 'pkg');
+    const pyNsPkg36 = path.join(pyPkg36, 'ns_pkg');
+    fs.mkdirSync(pyNsPkg36, { recursive: true });
+    const pyInit36 = path.join(pyPkg36, '__init__.py');
+    const pyHelper36 = path.join(pyPkg36, 'helper.py');
+    const pyDyn36 = path.join(pyPkg36, 'dyn_mod.py');
+    const pyGlobalsDyn36 = path.join(pyPkg36, 'globals_dyn.py');
+    const pyNsPresent36 = path.join(pyNsPkg36, 'present.py');
+    const pyConsumerOk36 = path.join(pyPkg36, 'consumer_ok.py');
+    const pyBadTarget36 = path.join(pyPkg36, 'bad_target.py');
+    const pyBadSym36 = path.join(pyPkg36, 'bad_sym.py');
+    const pyBadNs36 = path.join(pyPkg36, 'bad_ns.py');
+
+    fs.writeFileSync(pyInit36, '', 'utf8');
+    fs.writeFileSync(pyHelper36, 'def py_ok():\n    return 1\n', 'utf8');
+    fs.writeFileSync(pyDyn36, 'def __getattr__(name):\n    return name\n', 'utf8');
+    fs.writeFileSync(pyGlobalsDyn36, 'globals().update({"dyn_fn": lambda: 1})\n', 'utf8');
+    fs.writeFileSync(pyNsPresent36, 'NS_VAL = 42\n', 'utf8');
+    fs.writeFileSync(
+      pyConsumerOk36,
+      'from .helper import py_ok\nfrom .dyn_mod import dynamic_attr\nfrom .globals_dyn import dyn_fn\nfrom .ns_pkg import present\ntry:\n    from .opt_absent import opt_x\nexcept ImportError:\n    opt_x = None\ntry:\n    from . import opt_submod\nexcept ImportError:\n    opt_submod = None\ntry:\n    from .helper import opt_sym\nexcept ImportError:\n    opt_sym = None\n\nOUT = (py_ok(), dynamic_attr, dyn_fn(), present.NS_VAL, opt_x, opt_submod, opt_sym)\n',
+      'utf8'
+    );
+    fs.writeFileSync(pyBadTarget36, 'from .no_such_mod import fn\n\nRES = fn()\n', 'utf8');
+    fs.writeFileSync(pyBadSym36, 'from .helper import missing_py_sym\n\nRES = missing_py_sym()\n', 'utf8');
+    fs.writeFileSync(pyBadNs36, 'from .ns_pkg import absent\n\nRES = absent\n', 'utf8');
+
+    const okPyAudit36 = await runAudit36(pyWs36, [pyInit36, pyHelper36, pyDyn36, pyGlobalsDyn36, pyNsPresent36, pyConsumerOk36]);
+    assert.strictEqual(okPyAudit36.verdict, 'PASS', `Valid Python relative imports + globals().update + PEP 420 + ImportError guard must PASS: ${JSON.stringify(okPyAudit36)}`);
+    assert.strictEqual(okPyAudit36.diff_lint, 'OK');
+
+    const badPyAudit36 = await runAudit36(pyWs36, [pyInit36, pyHelper36, pyBadTarget36, pyBadSym36, pyBadNs36]);
+    assert.strictEqual(badPyAudit36.verdict, 'FAIL', 'Broken Python relative imports must FAIL runXplanAudit');
+    assert.ok(badPyAudit36.findings.some(f => f.includes('pkg/bad_target.py:CONTRACT_DRIFT(MISSING_TARGET:.no_such_mod)')), `Expected Python MISSING_TARGET finding, got: ${JSON.stringify(badPyAudit36.findings)}`);
+    assert.ok(badPyAudit36.findings.some(f => f.includes('pkg/bad_sym.py:CONTRACT_DRIFT(MISSING_EXPORT:missing_py_sym@.helper)')), `Expected Python MISSING_EXPORT finding, got: ${JSON.stringify(badPyAudit36.findings)}`);
+    assert.ok(badPyAudit36.findings.some(f => f.includes('pkg/bad_ns.py:CONTRACT_DRIFT(MISSING_TARGET:.ns_pkg.absent)')), `Expected Python PEP 420 MISSING_TARGET finding, got: ${JSON.stringify(badPyAudit36.findings)}`);
+
+    const gate36Elapsed = Date.now() - gate36Start;
+    results.push({ name: gate36Name, status: 'PASSED', elapsed: gate36Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${gate36Name}... PASSED [OK] (${gate36Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const gate36Elapsed = Date.now() - gate36Start;
+    results.push({ name: gate36Name, status: 'FAILED', elapsed: gate36Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${gate36Name}... FAILED [ERR] (${gate36Elapsed}ms): ${err.message}`);
+  } finally {
+    if (prevGovRoot36 === undefined) delete process.env.TEST_GOV_ROOT;
+    else process.env.TEST_GOV_ROOT = prevGovRoot36;
+    try { fs.rmSync(tmp36, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+  }
+
+  // Gate 37: Wave 2 XPLAN [DIFF_CALLER_MAP] & Turn-1 Prompt Telemetry Audit
+  total++;
+  const gate37Name = '1.37 Wave 2 XPLAN [DIFF_CALLER_MAP] & Turn-1 Prompt Telemetry Audit';
+  const gate37Start = Date.now();
+  const tmp37 = fs.mkdtempSync(path.join(os.tmpdir(), 'wbg-gate37-'));
+  const prevGovRoot37 = process.env.TEST_GOV_ROOT;
+  try {
+    const gov37 = path.join(tmp37, 'gov');
+    fs.mkdirSync(gov37, { recursive: true });
+    process.env.TEST_GOV_ROOT = gov37;
+
+    const srv37 = require(SERVER_PATH);
+    const xplanMod37 = require(path.join(__dirname, 'wg_xplan_audit.js'));
+    const engine37 = xplanMod37.createXplanAuditEngine();
+    assert.strictEqual(typeof engine37.buildDiffCallerMap, 'function', 'createXplanAuditEngine must export buildDiffCallerMap');
+
+    // (a) runXplanAudit emits [DIFF_CALLER_MAP: ...] in ANIR and diff_caller_map in JSON
+    const src37 = path.join(tmp37, 'src');
+    const scratch37 = path.join(tmp37, 'scratch');
+    fs.mkdirSync(src37, { recursive: true });
+    fs.mkdirSync(scratch37, { recursive: true });
+    fs.writeFileSync(path.join(src37, 'mod.js'), 'function computeWaveTwoScore(x) {\n  return x * 2;\n}\nmodule.exports = { computeWaveTwoScore };\n', 'utf8');
+    fs.writeFileSync(path.join(src37, 'caller.js'), "const { computeWaveTwoScore } = require('./mod');\nconsole.log(computeWaveTwoScore(7));\n", 'utf8');
+    fs.writeFileSync(path.join(scratch37, 'ignored.js'), 'computeWaveTwoScore(999);\n', 'utf8');
+
+    const anirRes37 = await new Promise((resolve) => {
+      srv37.runXplanAudit({ workspace_path: tmp37, files: ['src/mod.js'], format: 'anir' }, resolve);
+    });
+    const anirTxt37 = anirRes37.content[0].text;
+    assert.ok(anirTxt37.includes('[DIFF_CALLER_MAP:'), `ANIR output must contain [DIFF_CALLER_MAP:, got: ${anirTxt37}`);
+    assert.ok(anirTxt37.includes('computeWaveTwoScore->src/caller.js:L'), `ANIR caller map must map computeWaveTwoScore to src/caller.js, got: ${anirTxt37}`);
+    assert.ok(!anirTxt37.includes('scratch/ignored.js'), `Caller map must exclude scratch/, got: ${anirTxt37}`);
+    assert.ok(!anirTxt37.includes('src/mod.js:L1'), `Caller map must exclude self-definition, got: ${anirTxt37}`);
+
+    const jsonRes37 = await new Promise((resolve) => {
+      srv37.runXplanAudit({ workspace_path: tmp37, files: ['src/mod.js'], format: 'json' }, resolve);
+    });
+    const jsonObj37 = JSON.parse(jsonRes37.content[0].text);
+    assert.ok(Array.isArray(jsonObj37.diff_caller_map) && jsonObj37.diff_caller_map.length >= 1, `JSON must include diff_caller_map, got: ${JSON.stringify(jsonObj37)}`);
+    const entry37 = jsonObj37.diff_caller_map.find(e => e.symbol === 'computeWaveTwoScore');
+    assert.ok(entry37 && entry37.callers.some(c => c.startsWith('src/caller.js:L')), `JSON diff_caller_map must include src/caller.js caller, got: ${JSON.stringify(jsonObj37.diff_caller_map)}`);
+
+    // (b) include_caller_map: false omits [DIFF_CALLER_MAP]
+    const omitRes37 = await new Promise((resolve) => {
+      srv37.runXplanAudit({ workspace_path: tmp37, files: ['src/mod.js'], format: 'anir', include_caller_map: false }, resolve);
+    });
+    assert.ok(!omitRes37.content[0].text.includes('[DIFF_CALLER_MAP:'), `include_caller_map:false must omit [DIFF_CALLER_MAP:, got: ${omitRes37.content[0].text}`);
+
+    // (c) workbench_prompt_telemetry audit_turn1: true emits Turn-1 Fixed Prompt-Budget Breakdown while default is unchanged
+    const sampleMd37 = path.join(tmp37, 'AGENTS.md');
+    fs.writeFileSync(sampleMd37, '# Test Instructions\n- Keep clean.\n', 'utf8');
+    const defaultTel37 = await new Promise((resolve) => {
+      srv37.runTelemetry({ file_path: sampleMd37 }, resolve);
+    });
+    assert.ok(defaultTel37.content[0].text.includes('Instruction Prompt Budget Telemetry'), 'Default telemetry header expected');
+    assert.ok(!defaultTel37.content[0].text.includes('Turn-1 Fixed Prompt-Budget Breakdown'), 'Default telemetry must omit Turn-1 breakdown');
+
+    const turn1Tel37 = await new Promise((resolve) => {
+      srv37.runTelemetry({ file_path: sampleMd37, audit_turn1: true }, resolve);
+    });
+    assert.ok(turn1Tel37.content[0].text.includes('Turn-1 Fixed Prompt-Budget Breakdown'), `audit_turn1:true must emit Turn-1 breakdown, got: ${turn1Tel37.content[0].text}`);
+    assert.ok(turn1Tel37.content[0].text.includes('Eager MCP Schemas') && turn1Tel37.content[0].text.includes('SKILL.md Descriptions'), `Turn-1 breakdown must include schema and skill rows, got: ${turn1Tel37.content[0].text}`);
+    assert.ok(!turn1Tel37.content[0].text.includes('mcp-dir:'), `Top Heavy Entries must exclude lazy mcp-dir entries, got: ${turn1Tel37.content[0].text}`);
+    assert.ok(turn1Tel37.content[0].text.includes('Cached Lazy MCP Schemas (On-Demand, excluded from Turn-1 Total)'), `Turn-1 breakdown must note cached lazy MCP schemas separately, got: ${turn1Tel37.content[0].text}`);
+
+    // (d) Wave 2 Remediation Pass 1 & 2: inner closure exclusion (incl. 2-space indent & flush) + local-def collision skip + language-family scoping in buildDiffCallerMap
+    fs.writeFileSync(path.join(src37, 'mod2.js'), 'function outerApi37(x) {\n  const localHelper37 = () => x + 1;\n  const flush = () => localHelper37();\n  return flush();\n}\nmodule.exports = { outerApi37 };\n', 'utf8');
+    fs.writeFileSync(path.join(src37, 'other2.js'), 'function runOther37(y) {\n  const localHelper37 = () => y * 2;\n  return localHelper37();\n}\nfunction callFlush() { flush(); }\nmodule.exports = { runOther37, callFlush };\n', 'utf8');
+    const innerMap37 = engine37.buildDiffCallerMap(
+      ['src/mod2.js'],
+      { 'src/mod2.js': ['  const localHelper37 = () => x + 1;', '  const flush = () => localHelper37();', 'function outerApi37(x) {'] },
+      tmp37
+    );
+    assert.ok(!innerMap37.some(e => e.symbol === 'localHelper37'), `2-space indented inner const arrow must be excluded from [DIFF_CALLER_MAP], got: ${JSON.stringify(innerMap37)}`);
+    assert.ok(!innerMap37.some(e => e.symbol === 'flush'), `2-space indented const flush closure must be excluded from [DIFF_CALLER_MAP], got: ${JSON.stringify(innerMap37)}`);
+
+    fs.writeFileSync(path.join(src37, 'mod3.js'), 'const sharedWaveTwo37 = () => 1;\nmodule.exports = { sharedWaveTwo37 };\n', 'utf8');
+    fs.writeFileSync(path.join(src37, 'other3.js'), 'const sharedWaveTwo37 = () => 2;\nconsole.log(sharedWaveTwo37());\n', 'utf8');
+    fs.writeFileSync(path.join(src37, 'realcaller3.js'), "const { sharedWaveTwo37 } = require('./mod3');\nconsole.log(sharedWaveTwo37());\n", 'utf8');
+    fs.writeFileSync(path.join(src37, 'py_caller.py'), 'def run_py():\n    return sharedWaveTwo37()\n', 'utf8');
+    const collideMap37 = engine37.buildDiffCallerMap(
+      ['src/mod3.js'],
+      { 'src/mod3.js': ['const sharedWaveTwo37 = () => 1;'] },
+      tmp37
+    );
+    const sharedEntry37 = collideMap37.find(e => e.symbol === 'sharedWaveTwo37');
+    assert.ok(sharedEntry37, `Top-level const arrow must still be extracted, got: ${JSON.stringify(collideMap37)}`);
+    assert.ok(!sharedEntry37.callers.some(c => c.includes('other3.js')), `File defining its own local symbol must be skipped, got: ${JSON.stringify(sharedEntry37)}`);
+    assert.ok(!sharedEntry37.callers.some(c => c.includes('py_caller.py')), `JS symbol must not match Python caller file, got: ${JSON.stringify(sharedEntry37)}`);
+    assert.ok(sharedEntry37.callers.some(c => c.includes('realcaller3.js')), `Genuine external caller must be reported, got: ${JSON.stringify(sharedEntry37)}`);
+
+    // (d2) Wave 2 Remediation Pass 2: workbench_prompt_telemetry schema declares workspace_path
+    const telTool37 = Array.isArray(srv37.TOOLS) ? srv37.TOOLS.find(t => t && t.name === 'workbench_prompt_telemetry') : null;
+    assert.ok(
+      telTool37 && telTool37.inputSchema && telTool37.inputSchema.properties && telTool37.inputSchema.properties.workspace_path,
+      'workbench_prompt_telemetry inputSchema.properties must declare workspace_path'
+    );
+
+    // (e) scanPersonalPathLeaks skips scratch/ and .gemini/{config,antigravity}/ while flagging repo files
+    const leakSample37 = 'const p = "C:\\\\Users\\\\tomdev_test\\\\secret.txt";\n';
+    assert.strictEqual(engine37.scanPersonalPathLeaks(leakSample37, 'scratch/verify-foo.mjs').length, 0, 'scratch/ script must be skipped');
+    assert.strictEqual(engine37.scanPersonalPathLeaks(leakSample37, 'sub/scratch/tmp.js').length, 0, 'nested */scratch/ script must be skipped');
+    assert.strictEqual(engine37.scanPersonalPathLeaks(leakSample37, 'C:/Users/demo/.gemini/config/config.json').length, 0, '.gemini/config/ must be skipped');
+    assert.strictEqual(engine37.scanPersonalPathLeaks(leakSample37, 'C:/Users/demo/.gemini/antigravity/brain/abc/plan.md').length, 0, '.gemini/antigravity/ must be skipped');
+    assert.ok(engine37.scanPersonalPathLeaks(leakSample37, 'src/repo_file.js').length >= 1, 'Normal repo file must still catch personal path leaks');
+
+    // (f) Isolated HOME/USERPROFILE check: lazy/disabled mcp dirs excluded from Eager MCP Schemas & Top Heavy Entries; workspace_path AGENTS.md resolved
+    const fakeHome37 = path.join(tmp37, 'fakehome');
+    const fakeLazyDir37 = path.join(fakeHome37, '.gemini', 'antigravity', 'mcp', 'lazy-srv');
+    const fakeDisDir37 = path.join(fakeHome37, '.gemini', 'antigravity', 'mcp', '_disabled_old');
+    const altWs37 = path.join(tmp37, 'altws');
+    fs.mkdirSync(fakeLazyDir37, { recursive: true });
+    fs.mkdirSync(fakeDisDir37, { recursive: true });
+    fs.mkdirSync(altWs37, { recursive: true });
+    fs.writeFileSync(path.join(fakeHome37, '.gemini', 'GEMINI.md'), '# G\n', 'utf8');
+    fs.writeFileSync(path.join(fakeLazyDir37, 'tool.json'), 'x'.repeat(1234), 'utf8');
+    fs.writeFileSync(path.join(fakeDisDir37, 'huge.json'), 'y'.repeat(50000), 'utf8');
+    const altAgentsContent37 = '# Alt Workspace\n' + 'z'.repeat(160) + '\n';
+    fs.writeFileSync(path.join(altWs37, 'AGENTS.md'), altAgentsContent37, 'utf8');
+    const probeScript37 = path.join(tmp37, 'probe_turn1.js');
+    fs.writeFileSync(probeScript37, [
+      `const srv = require(${JSON.stringify(SERVER_PATH)});`,
+      `srv.runTelemetry({ workspace_path: ${JSON.stringify(altWs37)}, file_path: ${JSON.stringify(path.join(fakeHome37, '.gemini', 'GEMINI.md'))}, audit_turn1: true }, (res) => {`,
+      '  process.stdout.write(res.content[0].text);',
+      '});',
+      ''
+    ].join('\n'), 'utf8');
+    const { execFileSync: execFileSync37 } = require('child_process');
+    const isolatedOut37 = execFileSync37(process.execPath, [probeScript37], {
+      encoding: 'utf8',
+      env: Object.assign({}, process.env, { USERPROFILE: fakeHome37, HOME: fakeHome37 })
+    });
+    const expectedAltBytes37 = Buffer.byteLength(altAgentsContent37, 'utf8');
+    assert.ok(isolatedOut37.includes(`| AGENTS.md | ${expectedAltBytes37.toLocaleString()} |`), `AGENTS.md row must use workspace_path AGENTS.md (${expectedAltBytes37} B), got: ${isolatedOut37}`);
+    assert.ok(!isolatedOut37.includes('mcp-dir:'), `Isolated Top Heavy Entries must exclude mcp-dir, got: ${isolatedOut37}`);
+    assert.ok(isolatedOut37.includes('1,234 B') && isolatedOut37.includes('1 active server dir'), `Lazy note must report 1,234 B across 1 active dir (skipping _disabled_old), got: ${isolatedOut37}`);
+    assert.ok(!isolatedOut37.includes('50,000') && !isolatedOut37.includes('51,234'), `Disabled MCP dir must be skipped completely, got: ${isolatedOut37}`);
+    const eagerRowMatch37 = isolatedOut37.match(/\| Eager MCP Schemas \| ([0-9,]+) \|/);
+    assert.ok(eagerRowMatch37, `Eager MCP Schemas row expected, got: ${isolatedOut37}`);
+    const eagerBytesNum37 = Number(eagerRowMatch37[1].replace(/,/g, ''));
+    assert.ok(eagerBytesNum37 < 20000, `Eager MCP Schemas must exclude lazy/disabled disk JSONs, got ${eagerBytesNum37} B`);
+
+    // (g) Active sibling server in mcp_config.json with pg_server_tools.js: include alwaysLoad tool bytes and exclude lazy tool
+    const fakeSibDir37 = path.join(tmp37, 'mock-sibling-pg');
+    fs.mkdirSync(fakeSibDir37, { recursive: true });
+    const mockEagerTool37 = {
+      name: 'mock_eager_alpha',
+      _meta: { 'antigravity/alwaysLoad': true },
+      description: 'Mock eager sibling tool ' + 'e'.repeat(120),
+      inputSchema: { type: 'object', properties: { q: { type: 'string' } } }
+    };
+    const mockLazyTool37 = {
+      name: 'mock_lazy_beta',
+      description: 'Mock lazy sibling tool ' + 'l'.repeat(400),
+      inputSchema: { type: 'object', properties: { x: { type: 'string' } } }
+    };
+    fs.writeFileSync(path.join(fakeSibDir37, 'server.js'), '// mock entry\n', 'utf8');
+    fs.writeFileSync(
+      path.join(fakeSibDir37, 'pg_server_tools.js'),
+      `module.exports = { TOOLS: ${JSON.stringify([mockEagerTool37, mockLazyTool37])} };\n`,
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(fakeHome37, '.gemini', 'antigravity', 'mcp_config.json'),
+      JSON.stringify({
+        mcpServers: {
+          'mock-sibling-pg': { command: 'node', args: [path.join(fakeSibDir37, 'server.js')] }
+        }
+      }),
+      'utf8'
+    );
+    const sibOut37 = execFileSync37(process.execPath, [probeScript37], {
+      encoding: 'utf8',
+      env: Object.assign({}, process.env, { USERPROFILE: fakeHome37, HOME: fakeHome37 })
+    });
+    const sibEagerMatch37 = sibOut37.match(/\| Eager MCP Schemas \| ([0-9,]+) \|/);
+    assert.ok(sibEagerMatch37, `Sibling Eager MCP Schemas row expected, got: ${sibOut37}`);
+    const sibEagerBytes37 = Number(sibEagerMatch37[1].replace(/,/g, ''));
+    const expectedSibEagerDelta37 = Buffer.byteLength(JSON.stringify(mockEagerTool37), 'utf8');
+    assert.strictEqual(
+      sibEagerBytes37,
+      eagerBytesNum37 + expectedSibEagerDelta37,
+      `Eager MCP Schemas must add exact mock_eager_alpha bytes (${expectedSibEagerDelta37}), excluding mock_lazy_beta`
+    );
+    assert.ok(!sibOut37.includes('schema:mock_lazy_beta'), `Lazy sibling tool must not appear in Top Heavy Entries, got: ${sibOut37}`);
+
+    // (g2) planning-guard --profile=session counts only SESSION_PROFILE_TOOLS (1 eager) vs 4 eager in default mode
+    const mockPg4Eager37 = [1, 2, 3, 4].map((i) => ({
+      name: `pg_eager_${i}`,
+      _meta: { 'antigravity/alwaysLoad': true },
+      description: `Eager ${i}`,
+      inputSchema: { type: 'object', properties: {} }
+    }));
+    const mockPgSess1Eager37 = [{
+      name: 'pg_sess_health',
+      _meta: { 'antigravity/alwaysLoad': true },
+      description: 'Health only',
+      inputSchema: { type: 'object', properties: {} }
+    }, {
+      name: 'pg_sess_lazy',
+      description: 'Lazy session tool',
+      inputSchema: { type: 'object', properties: {} }
+    }];
+    const fakeProfDir37 = path.join(tmp37, 'mock-pg-profile');
+    fs.mkdirSync(fakeProfDir37, { recursive: true });
+    fs.writeFileSync(path.join(fakeProfDir37, 'server.js'), '// mock entry\n', 'utf8');
+    fs.writeFileSync(
+      path.join(fakeProfDir37, 'pg_server_tools.js'),
+      `module.exports = { TOOLS: ${JSON.stringify(mockPg4Eager37)}, SESSION_PROFILE_TOOLS: ${JSON.stringify(mockPgSess1Eager37)} };\n`,
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(fakeHome37, '.gemini', 'antigravity', 'mcp_config.json'),
+      JSON.stringify({ mcpServers: { 'planning-guard': { command: 'node', args: [path.join(fakeProfDir37, 'server.js')] } } }),
+      'utf8'
+    );
+    const fullProfOut37 = execFileSync37(process.execPath, [probeScript37], {
+      encoding: 'utf8',
+      env: Object.assign({}, process.env, { USERPROFILE: fakeHome37, HOME: fakeHome37 })
+    });
+    const fullProfBytes37 = Number(fullProfOut37.match(/\| Eager MCP Schemas \| ([0-9,]+) \|/)[1].replace(/,/g, ''));
+    const expectedFullDelta37 = mockPg4Eager37.reduce((s, t) => s + Buffer.byteLength(JSON.stringify(t), 'utf8'), 0);
+    assert.strictEqual(fullProfBytes37, eagerBytesNum37 + expectedFullDelta37, 'Default 3-server fleet must count all 4 eager tools');
+    fs.writeFileSync(
+      path.join(fakeHome37, '.gemini', 'antigravity', 'mcp_config.json'),
+      JSON.stringify({ mcpServers: { 'planning-guard': { command: 'node', args: [path.join(fakeProfDir37, 'server.js'), '--profile=session'] } } }),
+      'utf8'
+    );
+    const sessProfOut37 = execFileSync37(process.execPath, [probeScript37], {
+      encoding: 'utf8',
+      env: Object.assign({}, process.env, { USERPROFILE: fakeHome37, HOME: fakeHome37 })
+    });
+    const sessProfBytes37 = Number(sessProfOut37.match(/\| Eager MCP Schemas \| ([0-9,]+) \|/)[1].replace(/,/g, ''));
+    const expectedSessDelta37 = Buffer.byteLength(JSON.stringify(mockPgSess1Eager37[0]), 'utf8');
+    assert.strictEqual(sessProfBytes37, eagerBytesNum37 + expectedSessDelta37, '--profile=session must count only 1 eager tool from SESSION_PROFILE_TOOLS');
+
+    // (h) Active static sibling server.js (no pg_server_tools.js) with regex literals before const TOOLS
+    const fakeStaticDir37 = path.join(tmp37, 'mock-static-sibling');
+    fs.mkdirSync(fakeStaticDir37, { recursive: true });
+    const mockStaticEager37 = {
+      name: 'mock_static_eager',
+      _meta: { 'antigravity/alwaysLoad': true },
+      description: 'Mock static eager tool ' + 's'.repeat(90),
+      inputSchema: { type: 'object', properties: { p: { type: 'string' } } }
+    };
+    const mockStaticLazy37 = {
+      name: 'mock_static_lazy',
+      description: 'Mock static lazy tool ' + 'z'.repeat(240),
+      inputSchema: { type: 'object', properties: { q: { type: 'string' } } }
+    };
+    fs.writeFileSync(
+      path.join(fakeStaticDir37, 'server.js'),
+      [
+        'const RX_QUOTE_BRACE = /["\'{}\\\\]/;',
+        'const RX_STR_ESCAPE = /\'|"/g;',
+        'void RX_QUOTE_BRACE; void RX_STR_ESCAPE;',
+        `const TOOLS = ${JSON.stringify([mockStaticEager37, mockStaticLazy37])};`,
+        'module.exports = { TOOLS };',
+        ''
+      ].join('\n'),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(fakeHome37, '.gemini', 'antigravity', 'mcp_config.json'),
+      JSON.stringify({
+        mcpServers: {
+          'mock-sibling-pg': { command: 'node', args: [path.join(fakeSibDir37, 'server.js')] },
+          'mock-static-sibling': { command: 'node', args: [path.join(fakeStaticDir37, 'server.js')] }
+        }
+      }),
+      'utf8'
+    );
+    const staticOut37 = execFileSync37(process.execPath, [probeScript37], {
+      encoding: 'utf8',
+      env: Object.assign({}, process.env, { USERPROFILE: fakeHome37, HOME: fakeHome37 })
+    });
+    const staticEagerMatch37 = staticOut37.match(/\| Eager MCP Schemas \| ([0-9,]+) \|/);
+    assert.ok(staticEagerMatch37, `Static sibling Eager MCP Schemas row expected, got: ${staticOut37}`);
+    const staticEagerBytes37 = Number(staticEagerMatch37[1].replace(/,/g, ''));
+    const expectedStaticDelta37 = Buffer.byteLength(JSON.stringify(mockStaticEager37), 'utf8');
+    assert.strictEqual(
+      staticEagerBytes37,
+      sibEagerBytes37 + expectedStaticDelta37,
+      `Eager MCP Schemas must add exact mock_static_eager bytes (${expectedStaticDelta37}) despite preceding regex literals`
+    );
+    assert.ok(!staticOut37.includes('schema:mock_static_lazy'), `Lazy static sibling tool must not appear in Top Heavy Entries, got: ${staticOut37}`);
+
+    const gate37Elapsed = Date.now() - gate37Start;
+    results.push({ name: gate37Name, status: 'PASSED', elapsed: gate37Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${gate37Name}... PASSED [OK] (${gate37Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const gate37Elapsed = Date.now() - gate37Start;
+    results.push({ name: gate37Name, status: 'FAILED', elapsed: gate37Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${gate37Name}... FAILED [ERR] (${gate37Elapsed}ms): ${err.message}`);
+  } finally {
+    if (prevGovRoot37 === undefined) delete process.env.TEST_GOV_ROOT;
+    else process.env.TEST_GOV_ROOT = prevGovRoot37;
+    try { fs.rmSync(tmp37, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+  }
+
+  // Gate 38: Auto all_waves & Signed HMAC XPLAN Receipt Emitter
+  total++;
+  const gate38Name = '1.38 Auto all_waves & Signed HMAC XPLAN Receipt Emitter';
+  const gate38Start = Date.now();
+  const tmp38 = fs.mkdtempSync(path.join(os.tmpdir(), 'wbg-gate38-'));
+  const prevGovRoot38 = process.env.TEST_GOV_ROOT;
+  const prevPgHome38 = process.env.PLANNING_GUARD_HOME_DIR;
+  const prevPgDb38 = process.env.PLANNING_GUARD_PLANS_DB;
+  const prevUserProf38 = process.env.USERPROFILE;
+  const prevHome38 = process.env.HOME;
+  let db38 = null;
+  try {
+    const gov38 = path.join(tmp38, 'gov');
+    const pgHome38 = path.join(tmp38, 'pg-home');
+    const fakeHome38 = path.join(tmp38, 'home');
+    const ws38 = path.join(tmp38, 'ws38');
+    fs.mkdirSync(gov38, { recursive: true });
+    fs.mkdirSync(pgHome38, { recursive: true });
+    fs.mkdirSync(fakeHome38, { recursive: true });
+    fs.mkdirSync(path.join(ws38, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(ws38, 'src', 'wave1.js'), 'function waveOneFn() { return 1; }\nmodule.exports = { waveOneFn };\n', 'utf8');
+    fs.writeFileSync(path.join(ws38, 'src', 'wave2.js'), 'function waveTwoFn() { return 2; }\nmodule.exports = { waveTwoFn };\n', 'utf8');
+
+    process.env.TEST_GOV_ROOT = gov38;
+    process.env.PLANNING_GUARD_HOME_DIR = pgHome38;
+    process.env.USERPROFILE = fakeHome38;
+    process.env.HOME = fakeHome38;
+
+    const { DatabaseSync: DatabaseSync38 } = require('node:sqlite');
+    const plansContract38 = require(path.join(__dirname, 'plans_db_contract.js'));
+    const receiptHmac38 = require(path.join(__dirname, 'receipt_hmac.js'));
+    const wsHash38 = plansContract38.computeWorkspaceHash(ws38);
+    const dbPath38 = path.join(pgHome38, 'plans.db');
+    process.env.PLANNING_GUARD_PLANS_DB = dbPath38;
+
+    db38 = new DatabaseSync38(dbPath38);
+    db38.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE programs (program_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL UNIQUE, workspace_root TEXT NOT NULL, feature TEXT NOT NULL, plan_path TEXT, active_wave INTEGER DEFAULT 1, updated_at TEXT);
+      CREATE TABLE waves (wave_id TEXT PRIMARY KEY, program_id TEXT NOT NULL, wave_num INTEGER NOT NULL, label TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE', updated_at TEXT);
+      CREATE TABLE steps (step_id TEXT PRIMARY KEY, wave_id TEXT NOT NULL, program_id TEXT NOT NULL, step_num INTEGER NOT NULL, title TEXT NOT NULL, verify_cmd TEXT, fast_verify_cmd TEXT, probe_text TEXT, cmds_json TEXT);
+      CREATE TABLE ops (op_id TEXT PRIMARY KEY, step_id TEXT NOT NULL, program_id TEXT NOT NULL, op_code TEXT NOT NULL, verb TEXT NOT NULL, target_file TEXT NOT NULL);
+      CREATE TABLE sprint_manifests (workspace_hash TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, manifest_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE wave_manifests (wave_manifest_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER NOT NULL, xplan_verdict TEXT, archived_at TEXT NOT NULL, manifest_json TEXT NOT NULL);
+    `);
+    db38.prepare('INSERT INTO wave_manifests (wave_manifest_id, workspace_hash, workspace_root, wave_num, xplan_verdict, archived_at, manifest_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(`${wsHash38}:W1`, wsHash38, ws38, 1, 'PASS', '2026-02-01T00:00:00.000Z', JSON.stringify({
+        wave_num: 1,
+        xplan_verdict: 'PASS',
+        archived_at: '2026-02-01T00:00:00.000Z',
+        mutated_files: ['src/wave1.js'],
+        steps: [{ step: 1, summary: 'Wave 1 edit', auto_verify: true }]
+      }));
+    db38.prepare('INSERT INTO sprint_manifests (workspace_hash, workspace_root, manifest_json, updated_at) VALUES (?, ?, ?, ?)')
+      .run(wsHash38, ws38, JSON.stringify({
+        version: '5.4.0',
+        workspace_root: ws38,
+        wave_num: 2,
+        total_steps: 1,
+        mutated_files: ['src/wave2.js'],
+        steps: [{ step: 1, summary: 'Wave 2 edit', auto_verify: true }]
+      }), '2026-02-02T00:00:00.000Z');
+    db38.close();
+    db38 = null;
+
+    const xplanMod38 = require(path.join(__dirname, 'wg_xplan_audit.js'));
+    const engine38 = xplanMod38.createXplanAuditEngine({ USER_HOME: fakeHome38, receiptHmac: receiptHmac38 });
+
+    // (a) Auto-default all_waves=true when archived prior wave manifests exist
+    const autoJsonRes38 = await new Promise((resolve) => {
+      engine38.runXplanAudit({ workspace_path: ws38, plans_db_path: dbPath38, format: 'json' }, resolve);
+    });
+    const autoPayload38 = JSON.parse(autoJsonRes38.content[0].text);
+    assert.strictEqual(autoPayload38.verdict, 'PASS', `Auto all_waves audit must PASS, got: ${JSON.stringify(autoPayload38)}`);
+    assert.ok(autoPayload38.waves_audited >= 1, `Auto all_waves must audit archived prior wave(s), got waves_audited=${autoPayload38.waves_audited}`);
+    assert.ok(autoPayload38.xplan_receipt && typeof autoPayload38.xplan_receipt === 'object', 'JSON output must include xplan_receipt');
+    assert.strictEqual(autoPayload38.xplan_receipt.all_waves, true, 'xplan_receipt.all_waves must auto-default to true when archived prior waves exist');
+    assert.strictEqual(autoPayload38.xplan_receipt.files_override, false, 'xplan_receipt.files_override must be false when manifest parity runs');
+    assert.strictEqual(autoPayload38.xplan_receipt.debris_count, 0, 'xplan_receipt.debris_count must be 0');
+    assert.strictEqual(autoPayload38.xplan_receipt.protocol_version, 'AGY_RECEIPT_V2', 'Receipt protocol_version must be AGY_RECEIPT_V2');
+
+    // (b) Receipt persisted on disk and HMAC verifies; tampered payload rejected
+    const recPath38 = path.join(pgHome38, 'xplan_receipts', `${wsHash38}--default.json`);
+    assert.ok(fs.existsSync(recPath38), `Signed receipt must persist at ${recPath38}`);
+    const persisted38 = JSON.parse(fs.readFileSync(recPath38, 'utf8'));
+    const wsKey38 = `${wsHash38}--default`;
+    assert.strictEqual(receiptHmac38.verifyReceiptSignature(wsKey38, persisted38, { homeDir: fakeHome38 }), true, 'Persisted xplan receipt HMAC must verify');
+    assert.strictEqual(receiptHmac38.verifyReceiptSignature(wsKey38, { ...persisted38, status: 'FAIL' }, { homeDir: fakeHome38 }), false, 'Tampered status must fail HMAC');
+    assert.strictEqual(receiptHmac38.verifyReceiptSignature(wsKey38, { ...persisted38, timestamp: '1999-01-01T00:00:00.000Z' }, { homeDir: fakeHome38 }), false, 'Tampered timestamp must fail HMAC');
+    assert.strictEqual(receiptHmac38.verifyReceiptSignature(wsKey38, { ...persisted38, overrides_used: ['files_override'] }, { homeDir: fakeHome38 }), false, 'Tampered overrides_used must fail HMAC');
+
+    // Explicit all_waves: false must be respected in response while preserving an existing all_waves:true receipt on identical working_tree_hash
+    const falseAnirRes38 = await new Promise((resolve) => {
+      engine38.runXplanAudit({ workspace_path: ws38, plans_db_path: dbPath38, all_waves: false, format: 'anir' }, resolve);
+    });
+    const falseAnirTxt38 = falseAnirRes38.content[0].text;
+    assert.ok(falseAnirTxt38.includes('[XPLAN_RECEIPT:') && falseAnirTxt38.includes('all_waves=false'), `Explicit all_waves:false must be respected, got: ${falseAnirTxt38}`);
+    const persistedPreserved38 = JSON.parse(fs.readFileSync(recPath38, 'utf8'));
+    assert.strictEqual(persistedPreserved38.all_waves, true, 'Existing all_waves:true receipt on same working_tree_hash must be preserved');
+    // Without a prior all_waves:true receipt for this hash, explicit all_waves:false must be recorded
+    fs.unlinkSync(recPath38);
+    await new Promise((resolve) => {
+      engine38.runXplanAudit({ workspace_path: ws38, plans_db_path: dbPath38, all_waves: false, format: 'anir' }, resolve);
+    });
+    const persistedFalse38 = JSON.parse(fs.readFileSync(recPath38, 'utf8'));
+    assert.strictEqual(persistedFalse38.all_waves, false, 'Explicit all_waves:false must be recorded when no prior all_waves:true receipt exists');
+
+    // (c) Manual args.files override records files_override=true and overrides_used=['files_override']
+    const ovJsonRes38 = await new Promise((resolve) => {
+      engine38.runXplanAudit({ workspace_path: ws38, plans_db_path: dbPath38, files: ['src/wave2.js'], format: 'json' }, resolve);
+    });
+    const ovPayload38 = JSON.parse(ovJsonRes38.content[0].text);
+    assert.strictEqual(ovPayload38.xplan_receipt.files_override, true, 'Manual files override must set files_override=true in receipt');
+    assert.deepStrictEqual(ovPayload38.xplan_receipt.overrides_used, ['files_override'], 'overrides_used must include files_override');
+    assert.strictEqual(receiptHmac38.verifyReceiptSignature(wsKey38, ovPayload38.xplan_receipt, { homeDir: fakeHome38 }), true, 'Override receipt HMAC must still verify honestly');
+
+    // (c2) Verify server.js wiring emits signed xplan_receipt via injected receiptHmac
+    const srv38 = require(SERVER_PATH);
+    const srvRes38 = await new Promise((resolve) => {
+      srv38.runXplanAudit({ workspace_path: ws38, plans_db_path: dbPath38, format: 'json' }, resolve);
+    });
+    const srvPayload38 = JSON.parse(srvRes38.content[0].text);
+    assert.ok(srvPayload38.xplan_receipt && /^[0-9a-f]{64}$/.test(srvPayload38.xplan_receipt.receipt_sig), 'server.js runXplanAudit must emit 64-hex signed xplan_receipt');
+
+    const gate38Elapsed = Date.now() - gate38Start;
+    results.push({ name: gate38Name, status: 'PASSED', elapsed: gate38Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${gate38Name}... PASSED [OK] (${gate38Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const gate38Elapsed = Date.now() - gate38Start;
+    results.push({ name: gate38Name, status: 'FAILED', elapsed: gate38Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${gate38Name}... FAILED [ERR] (${gate38Elapsed}ms): ${err.message}`);
+  } finally {
+    if (db38) {
+      try { db38.close(); } catch (cErr) { void cErr; }
+    }
+    if (prevGovRoot38 === undefined) delete process.env.TEST_GOV_ROOT;
+    else process.env.TEST_GOV_ROOT = prevGovRoot38;
+    if (prevPgHome38 === undefined) delete process.env.PLANNING_GUARD_HOME_DIR;
+    else process.env.PLANNING_GUARD_HOME_DIR = prevPgHome38;
+    if (prevPgDb38 === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+    else process.env.PLANNING_GUARD_PLANS_DB = prevPgDb38;
+    if (prevUserProf38 === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevUserProf38;
+    if (prevHome38 === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome38;
+    try { fs.rmSync(tmp38, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+  }
+
+  // Gate 39: XPLAN Dirty-File Scope Visibility (DIRTY=<n> & dirty_files)
+  total++;
+  const gate39Name = '1.39 XPLAN Dirty-File Scope Visibility (DIRTY=<n> & dirty_files)';
+  const gate39Start = Date.now();
+  const tmp39 = fs.mkdtempSync(path.join(os.tmpdir(), 'wg-g39-'));
+  const prevGovRoot39 = process.env.TEST_GOV_ROOT;
+  const prevPgHome39 = process.env.PLANNING_GUARD_HOME_DIR;
+  const prevPgDb39 = process.env.PLANNING_GUARD_PLANS_DB;
+  const prevUserProf39 = process.env.USERPROFILE;
+  const prevHome39 = process.env.HOME;
+  let db39 = null;
+  try {
+    const ws39 = path.join(tmp39, 'ws');
+    const pgHome39 = path.join(tmp39, 'pg_home');
+    const fakeHome39 = path.join(tmp39, 'home');
+    const gov39 = path.join(tmp39, 'gov');
+    fs.mkdirSync(path.join(ws39, 'src'), { recursive: true });
+    fs.mkdirSync(pgHome39, { recursive: true });
+    fs.mkdirSync(fakeHome39, { recursive: true });
+    fs.mkdirSync(gov39, { recursive: true });
+
+    const wave1Path39 = path.join(ws39, 'src', 'wave1.js');
+    const wave2Path39 = path.join(ws39, 'src', 'wave2.js');
+    fs.writeFileSync(wave1Path39, 'function waveOne() { return 1; }\nmodule.exports = { waveOne };\n', 'utf8');
+    fs.writeFileSync(wave2Path39, 'function waveTwo() { return 2; }\nmodule.exports = { waveTwo };\n', 'utf8');
+
+    const gOpts39 = { cwd: ws39, stdio: 'ignore', windowsHide: true };
+    cp.execFileSync('git', ['init'], gOpts39);
+    cp.execFileSync('git', ['config', 'user.email', 'verify-harness-local'], gOpts39);
+    cp.execFileSync('git', ['config', 'user.name', 'Test'], gOpts39);
+    cp.execFileSync('git', ['add', 'src/wave1.js', 'src/wave2.js'], gOpts39);
+    cp.execFileSync('git', ['commit', '-m', 'init'], gOpts39);
+    // Modify only src/wave2.js so FILES=2 (wave1 + wave2) while DIRTY=1 (wave2 only)
+    fs.writeFileSync(wave2Path39, 'function waveTwo() { return 22; }\nmodule.exports = { waveTwo };\n', 'utf8');
+
+    process.env.TEST_GOV_ROOT = gov39;
+    process.env.PLANNING_GUARD_HOME_DIR = pgHome39;
+    process.env.USERPROFILE = fakeHome39;
+    process.env.HOME = fakeHome39;
+
+    const { DatabaseSync: DatabaseSync39 } = require('node:sqlite');
+    const plansContract39 = require(path.join(__dirname, 'plans_db_contract.js'));
+    const receiptHmac39 = require(path.join(__dirname, 'receipt_hmac.js'));
+    const wsHash39 = plansContract39.computeWorkspaceHash(ws39);
+    const dbPath39 = path.join(pgHome39, 'plans.db');
+    process.env.PLANNING_GUARD_PLANS_DB = dbPath39;
+
+    db39 = new DatabaseSync39(dbPath39);
+    db39.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE programs (program_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL UNIQUE, workspace_root TEXT NOT NULL, feature TEXT NOT NULL, plan_path TEXT, active_wave INTEGER DEFAULT 1, updated_at TEXT);
+      CREATE TABLE waves (wave_id TEXT PRIMARY KEY, program_id TEXT NOT NULL, wave_num INTEGER NOT NULL, label TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE', updated_at TEXT);
+      CREATE TABLE steps (step_id TEXT PRIMARY KEY, wave_id TEXT NOT NULL, program_id TEXT NOT NULL, step_num INTEGER NOT NULL, title TEXT NOT NULL, verify_cmd TEXT, fast_verify_cmd TEXT, probe_text TEXT, cmds_json TEXT);
+      CREATE TABLE ops (op_id TEXT PRIMARY KEY, step_id TEXT NOT NULL, program_id TEXT NOT NULL, op_code TEXT NOT NULL, verb TEXT NOT NULL, target_file TEXT NOT NULL);
+      CREATE TABLE sprint_manifests (workspace_hash TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, manifest_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE wave_manifests (wave_manifest_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER NOT NULL, xplan_verdict TEXT, archived_at TEXT NOT NULL, manifest_json TEXT NOT NULL);
+    `);
+    db39.prepare('INSERT INTO wave_manifests (wave_manifest_id, workspace_hash, workspace_root, wave_num, xplan_verdict, archived_at, manifest_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(`${wsHash39}:W1`, wsHash39, ws39, 1, 'PASS', '2026-02-01T00:00:00.000Z', JSON.stringify({
+        wave_num: 1,
+        xplan_verdict: 'PASS',
+        archived_at: '2026-02-01T00:00:00.000Z',
+        mutated_files: ['src/wave1.js'],
+        steps: [{ step: 1, summary: 'Wave 1 edit', auto_verify: true }]
+      }));
+    db39.prepare('INSERT INTO sprint_manifests (workspace_hash, workspace_root, manifest_json, updated_at) VALUES (?, ?, ?, ?)')
+      .run(wsHash39, ws39, JSON.stringify({
+        version: '5.4.0',
+        workspace_root: ws39,
+        wave_num: 2,
+        total_steps: 1,
+        mutated_files: ['src/wave2.js'],
+        steps: [{ step: 1, summary: 'Wave 2 edit', auto_verify: true }]
+      }), '2026-02-02T00:00:00.000Z');
+    db39.close();
+    db39 = null;
+
+    const xplanMod39 = require(path.join(__dirname, 'wg_xplan_audit.js'));
+    const engine39 = xplanMod39.createXplanAuditEngine({
+      USER_HOME: fakeHome39,
+      receiptHmac: receiptHmac39,
+      findVcsRoot: () => ({ vcsType: 'git', vcsRoot: ws39 })
+    });
+
+    const jsonRes39 = await new Promise((resolve) => {
+      engine39.runXplanAudit({ workspace_path: ws39, plans_db_path: dbPath39, format: 'json' }, resolve);
+    });
+    const payload39 = JSON.parse(jsonRes39.content[0].text);
+    assert.strictEqual(payload39.dirty_files, 1, `Expected dirty_files === 1 in JSON, got ${payload39.dirty_files}`);
+    assert.strictEqual(payload39.files_audited, 2, `Expected files_audited === 2 (wave1 + wave2), got ${payload39.files_audited}`);
+
+    const anirRes39 = await new Promise((resolve) => {
+      engine39.runXplanAudit({ workspace_path: ws39, plans_db_path: dbPath39, format: 'anir' }, resolve);
+    });
+    const anirText39 = anirRes39.content[0].text;
+    assert.ok(anirText39.includes('FILES=2 | DIRTY=1'), `Expected ANIR header to contain 'FILES=2 | DIRTY=1', got: ${anirText39}`);
+
+    // Also confirm real server.js wiring reports dirty_files === 1 and DIRTY=1 end-to-end
+    const srv39 = require(SERVER_PATH);
+    const srvJsonRes39 = await new Promise((resolve) => {
+      srv39.runXplanAudit({ workspace_path: ws39, plans_db_path: dbPath39, format: 'json' }, resolve);
+    });
+    const srvPayload39 = JSON.parse(srvJsonRes39.content[0].text);
+    assert.strictEqual(srvPayload39.dirty_files, 1, `server.js runXplanAudit must report dirty_files === 1, got ${srvPayload39.dirty_files}`);
+
+    const gate39Elapsed = Date.now() - gate39Start;
+    results.push({ name: gate39Name, status: 'PASSED', elapsed: gate39Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${gate39Name}... PASSED [OK] (${gate39Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const gate39Elapsed = Date.now() - gate39Start;
+    results.push({ name: gate39Name, status: 'FAILED', elapsed: gate39Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${gate39Name}... FAILED [ERR] (${gate39Elapsed}ms): ${err.message}`);
+  } finally {
+    if (db39) {
+      try { db39.close(); } catch (cErr) { void cErr; }
+    }
+    if (prevGovRoot39 === undefined) delete process.env.TEST_GOV_ROOT;
+    else process.env.TEST_GOV_ROOT = prevGovRoot39;
+    if (prevPgHome39 === undefined) delete process.env.PLANNING_GUARD_HOME_DIR;
+    else process.env.PLANNING_GUARD_HOME_DIR = prevPgHome39;
+    if (prevPgDb39 === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+    else process.env.PLANNING_GUARD_PLANS_DB = prevPgDb39;
+    if (prevUserProf39 === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevUserProf39;
+    if (prevHome39 === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome39;
+    try { fs.rmSync(tmp39, { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
+  }
+
+  // Gate 40: Scoped Non-Blocking Anti-Bloat Warnings in wg_xplan_audit
+  total++;
+  const gate40Start = Date.now();
+  const gate40Name = 'Gate 40: Scoped Non-Blocking Anti-Bloat Warnings (>400 LOC/file, >80 LOC/fn)';
+  const tmp40 = fs.mkdtempSync(path.join(os.tmpdir(), 'wg_gate40_bloat_'));
+  let db40 = null;
+  try {
+    const ws40 = path.join(tmp40, 'ws');
+    const pgHome40 = path.join(tmp40, 'pg_home');
+    const fakeHome40 = path.join(tmp40, 'fake_home');
+    fs.mkdirSync(path.join(ws40, 'src'), { recursive: true });
+    fs.mkdirSync(pgHome40, { recursive: true });
+    fs.mkdirSync(fakeHome40, { recursive: true });
+
+    const bigBodyLines = [];
+    for (let i = 1; i <= 90; i++) bigBodyLines.push(`  total += ${i};`);
+    const bigPadLines = [];
+    for (let i = 1; i <= 320; i++) bigPadLines.push(`const pad_${i} = ${i};`);
+    const bigContent = [
+      'function oversizedFn() {',
+      '  let total = 0;',
+      ...bigBodyLines,
+      '  return total;',
+      '}',
+      ...bigPadLines,
+      'module.exports = { oversizedFn };'
+    ].join('\n') + '\n';
+
+    const cleanContent = [
+      'function smallFn(a, b) {',
+      '  return a + b;',
+      '}',
+      'module.exports = { smallFn };'
+    ].join('\n') + '\n';
+
+    const excludedJsLines = [];
+    for (let i = 1; i <= 420; i++) excludedJsLines.push(`const ex_${i} = ${i};`);
+    const excludedJs = excludedJsLines.join('\n') + '\nmodule.exports = { ex_1 };\n';
+    const excludedMd = Array.from({ length: 420 }, (_, i) => `Line ${i + 1}`).join('\n') + '\n';
+
+    const exact400Content = Array.from({ length: 400 }, (_, i) => `const line_${i + 1} = ${i + 1};`).join('\n') + '\n';
+    const allmanAndMultiContent = [
+      'function bigAllman(x)',
+      '{',
+      ...Array.from({ length: 85 }, (_, i) => `  x += ${i + 1};`),
+      '  return x;',
+      '}',
+      'function bigMulti(',
+      '  a,',
+      '  b',
+      ') {',
+      ...Array.from({ length: 85 }, (_, i) => `  a += ${i + 1};`),
+      '  return a + b;',
+      '}',
+      'module.exports = { bigAllman, bigMulti };'
+    ].join('\n') + '\n';
+    const csServiceContent = [
+      'public class Service',
+      '{',
+      '  public async Task<string> BigCsMethod(int a)',
+      '  {',
+      ...Array.from({ length: 85 }, (_, i) => `    a += ${i + 1};`),
+      '    return a.ToString();',
+      '  }',
+      '}'
+    ].join('\n') + '\n';
+    const nestedPyContent = [
+      'def outer():',
+      '    def inner():',
+      '        return 1',
+      ...Array.from({ length: 85 }, (_, i) => `    val_${i + 1} = ${i + 1}`),
+      '    return inner()'
+    ].join('\n') + '\n';
+    const hardenedJsContent = [
+      'function bigAllmanDefault(opts = {})',
+      '{',
+      '  let acc = opts ? 1 : 0;',
+      ...Array.from({ length: 85 }, (_, i) => `  acc += ${i + 1};`),
+      '  return acc;',
+      '}',
+      'function bigDestructured(',
+      '  {',
+      '    a,',
+      '    b',
+      '  } = {},',
+      '  c',
+      ')',
+      '{',
+      '  let sum = (a || 0) + (b || 0) + (c || 0);',
+      ...Array.from({ length: 85 }, (_, i) => `  sum += ${i + 1};`),
+      '  return sum;',
+      '}',
+      'function bigTsReturn(a: string): { ok: boolean } {',
+      '  let n = a.length;',
+      ...Array.from({ length: 85 }, (_, i) => `  n += ${i + 1};`),
+      '  return { ok: n > 0 };',
+      '}',
+      'const helper = x =>',
+      '  x + 1',
+      'function realAfterArrow() {',
+      '  let v = 0;',
+      ...Array.from({ length: 85 }, (_, i) => `  v += ${i + 1};`),
+      '  return helper(v);',
+      '}',
+      'abstract class Runner {',
+      '  public abstract run(a: string): void;',
+      '  public shortRun(): number {',
+      '    return 1;',
+      '  }',
+      '}',
+      'export { bigAllmanDefault, bigDestructured, bigTsReturn, realAfterArrow, Runner };'
+    ].join('\n') + '\n';
+    const docstringEdgePyContent = [
+      'def with_col0_docstring():',
+      '    """',
+      'col0 unindented docstring line',
+      '    """',
+      '    # """',
+      '    s = \'"""\'',
+      '    """short inline docstring"""',
+      '    t = """escaped \\"\\"\\" still inside',
+      'col0 text inside escaped triple quote',
+      '    """',
+      ...Array.from({ length: 82 }, (_, i) => `    v_${i + 1} = ${i + 1}`),
+      '    return s, t',
+      'def sibling():',
+      '    return 42'
+    ].join('\n') + '\n';
+
+    fs.writeFileSync(path.join(ws40, 'src', 'big_module.js'), bigContent, 'utf8');
+    fs.writeFileSync(path.join(ws40, 'src', 'clean_module.js'), cleanContent, 'utf8');
+    fs.writeFileSync(path.join(ws40, 'src', 'exact400.js'), exact400Content, 'utf8');
+    fs.writeFileSync(path.join(ws40, 'src', 'allman_and_multi.js'), allmanAndMultiContent, 'utf8');
+    fs.writeFileSync(path.join(ws40, 'src', 'Service.cs'), csServiceContent, 'utf8');
+    fs.writeFileSync(path.join(ws40, 'src', 'nested.py'), nestedPyContent, 'utf8');
+    fs.writeFileSync(path.join(ws40, 'src', 'hardened_js.ts'), hardenedJsContent, 'utf8');
+    fs.writeFileSync(path.join(ws40, 'src', 'docstring_edge.py'), docstringEdgePyContent, 'utf8');
+    fs.writeFileSync(path.join(ws40, 'verify.js'), excludedJs, 'utf8');
+    fs.writeFileSync(path.join(ws40, 'src', 'sample.test.js'), excludedJs, 'utf8');
+    fs.writeFileSync(path.join(ws40, 'README.md'), excludedMd, 'utf8');
+
+    const gOpts40 = { cwd: ws40, stdio: 'ignore', windowsHide: true };
+    cp.execFileSync('git', ['init'], gOpts40);
+    cp.execFileSync('git', ['config', 'user.email', 'verify-harness-local'], gOpts40);
+    cp.execFileSync('git', ['config', 'user.name', 'Test'], gOpts40);
+    cp.execFileSync('git', ['add', '.'], gOpts40);
+    cp.execFileSync('git', ['commit', '-m', 'init'], gOpts40);
+
+    const { DatabaseSync: DatabaseSync40 } = require('node:sqlite');
+    const plansContract40 = require(path.join(__dirname, 'plans_db_contract.js'));
+    const receiptHmac40 = require(path.join(__dirname, 'receipt_hmac.js'));
+    const wsHash40 = plansContract40.computeWorkspaceHash(ws40);
+    const dbPath40 = path.join(pgHome40, 'plans.db');
+
+    db40 = new DatabaseSync40(dbPath40);
+    db40.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE programs (program_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL UNIQUE, workspace_root TEXT NOT NULL, feature TEXT NOT NULL, plan_path TEXT, active_wave INTEGER DEFAULT 1, updated_at TEXT);
+      CREATE TABLE waves (wave_id TEXT PRIMARY KEY, program_id TEXT NOT NULL, wave_num INTEGER NOT NULL, label TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE', updated_at TEXT);
+      CREATE TABLE steps (step_id TEXT PRIMARY KEY, wave_id TEXT NOT NULL, program_id TEXT NOT NULL, step_num INTEGER NOT NULL, title TEXT NOT NULL, verify_cmd TEXT, fast_verify_cmd TEXT, probe_text TEXT, cmds_json TEXT);
+      CREATE TABLE ops (op_id TEXT PRIMARY KEY, step_id TEXT NOT NULL, program_id TEXT NOT NULL, op_code TEXT NOT NULL, verb TEXT NOT NULL, target_file TEXT NOT NULL);
+      CREATE TABLE sprint_manifests (workspace_hash TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, manifest_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE wave_manifests (wave_manifest_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER NOT NULL, xplan_verdict TEXT, archived_at TEXT NOT NULL, manifest_json TEXT NOT NULL);
+    `);
+    const planPath40 = path.join(tmp40, 'plan.md');
+    const setManifest40 = (mutatedFiles) => {
+      const opLines = mutatedFiles.map((mf, idx) => `[OP_1.${idx + 1}: EDIT ${mf} #L1-L2 | ANCHOR: "x" | SPEC: Check.]`);
+      fs.writeFileSync(planPath40, `[STEP_1 | TITLE: Gate 40]\n${opLines.join('\n')}\n`, 'utf8');
+      db40.prepare('INSERT OR REPLACE INTO sprint_manifests (workspace_hash, workspace_root, manifest_json, updated_at) VALUES (?, ?, ?, ?)')
+        .run(wsHash40, ws40, JSON.stringify({
+          version: '5.4.0',
+          workspace_root: ws40,
+          plan_path: planPath40,
+          wave_num: 1,
+          total_steps: 1,
+          mutated_files: mutatedFiles,
+          steps: [{ step: 1, summary: 'Gate 40 check', auto_verify: false }]
+        }), new Date().toISOString());
+    };
+
+    const xplanMod40 = require(path.join(__dirname, 'wg_xplan_audit.js'));
+    const engine40 = xplanMod40.createXplanAuditEngine({
+      USER_HOME: fakeHome40,
+      receiptHmac: receiptHmac40,
+      findVcsRoot: () => ({ vcsType: 'git', vcsRoot: ws40 })
+    });
+
+    // (1) Bloated production file (>400 LOC & >80 LOC fn) warns without blocking PASS (explicit full-file mode on tracked clean fixture)
+    setManifest40(['src/big_module.js']);
+    const bigJsonRes = await new Promise((resolve) => {
+      engine40.runXplanAudit({ workspace_path: ws40, plans_db_path: dbPath40, format: 'json', diff_only_bloat: false }, resolve);
+    });
+    const bigJson = JSON.parse(bigJsonRes.content[0].text);
+    assert.strictEqual(bigJson.verdict, 'PASS', `Expected verdict PASS for bloat warning, got: ${bigJson.verdict}`);
+    assert.strictEqual(bigJson.bloat_warning_count, 1, `Expected bloat_warning_count=1, got: ${JSON.stringify(bigJson)}`);
+    assert.strictEqual(bigJson.bloat_warnings[0].file, 'src/big_module.js');
+    assert.ok(bigJson.bloat_warnings[0].loc > 400, `Expected loc > 400, got ${bigJson.bloat_warnings[0].loc}`);
+    assert.ok(bigJson.bloat_warnings[0].oversized_fns.some(fn => fn.name === 'oversizedFn' && fn.loc > 80), 'Expected oversizedFn > 80 LOC');
+
+    const bigAnirRes = await new Promise((resolve) => {
+      engine40.runXplanAudit({ workspace_path: ws40, plans_db_path: dbPath40, format: 'anir', diff_only_bloat: false }, resolve);
+    });
+    const bigAnir = bigAnirRes.content[0].text;
+    assert.ok(bigAnir.includes('BLOAT_WARN=1') && bigAnir.includes('VERDICT=PASS') && bigAnir.includes('[XPLAN_BLOAT_WARN: src/big_module.js('), `Unexpected bloated ANIR output: ${bigAnir}`);
+
+    // (2) Clean production file (<400 LOC & <80 LOC fn) emits zero warnings
+    setManifest40(['src/clean_module.js']);
+    const cleanJsonRes = await new Promise((resolve) => {
+      engine40.runXplanAudit({ workspace_path: ws40, plans_db_path: dbPath40, format: 'json' }, resolve);
+    });
+    const cleanJson = JSON.parse(cleanJsonRes.content[0].text);
+    assert.strictEqual(cleanJson.verdict, 'PASS', `Expected PASS for clean file, got: ${cleanJson.verdict}`);
+    assert.strictEqual(cleanJson.bloat_warnings, undefined, 'Clean file must not emit bloat_warnings');
+
+    const cleanAnirRes = await new Promise((resolve) => {
+      engine40.runXplanAudit({ workspace_path: ws40, plans_db_path: dbPath40, format: 'anir' }, resolve);
+    });
+    const cleanAnir = cleanAnirRes.content[0].text;
+    assert.ok(!cleanAnir.includes('BLOAT_WARN=') && !cleanAnir.includes('[XPLAN_BLOAT_WARN:'), `Clean file must omit bloat warning lines: ${cleanAnir}`);
+
+    // (3) Excluded files (verify.js, sample.test.js, README.md) are never flagged
+    setManifest40(['verify.js', 'src/sample.test.js', 'README.md']);
+    const exJsonRes = await new Promise((resolve) => {
+      engine40.runXplanAudit({ workspace_path: ws40, plans_db_path: dbPath40, format: 'json' }, resolve);
+    });
+    const exJson = JSON.parse(exJsonRes.content[0].text);
+    assert.strictEqual(exJson.verdict, 'PASS', `Expected PASS for excluded files, got: ${exJson.verdict}`);
+    assert.strictEqual(exJson.bloat_warnings, undefined, 'Excluded test/doc files must never be flagged');
+
+    // (4) Exact 400-line LF file with trailing newline emits zero bloat warnings
+    setManifest40(['src/exact400.js']);
+    const exact400Res = await new Promise((resolve) => {
+      engine40.runXplanAudit({ workspace_path: ws40, plans_db_path: dbPath40, format: 'json' }, resolve);
+    });
+    const exact400Json = JSON.parse(exact400Res.content[0].text);
+    assert.strictEqual(exact400Json.verdict, 'PASS', `Expected PASS for exact400.js, got: ${exact400Json.verdict}`);
+    assert.strictEqual(exact400Json.bloat_warnings, undefined, `Exact 400-line LF file must not emit bloat warnings: ${JSON.stringify(exact400Json.bloat_warnings)}`);
+
+    // (5) Allman-brace JS, multi-line signature JS, and C# typed Allman method are detected >80 LOC
+    setManifest40(['src/allman_and_multi.js', 'src/Service.cs']);
+    const allmanRes = await new Promise((resolve) => {
+      engine40.runXplanAudit({ workspace_path: ws40, plans_db_path: dbPath40, format: 'json', diff_only_bloat: false }, resolve);
+    });
+    const allmanJson = JSON.parse(allmanRes.content[0].text);
+    assert.strictEqual(allmanJson.verdict, 'PASS', `Expected PASS for Allman/C# check, got: ${allmanJson.verdict}`);
+    const jsAllmanEntry = (allmanJson.bloat_warnings || []).find(w => w.file === 'src/allman_and_multi.js');
+    assert.ok(jsAllmanEntry, `Expected bloat warning for src/allman_and_multi.js: ${JSON.stringify(allmanJson.bloat_warnings)}`);
+    assert.ok(jsAllmanEntry.oversized_fns.some(fn => fn.name === 'bigAllman' && fn.loc > 80), `Expected bigAllman >80 LOC: ${JSON.stringify(jsAllmanEntry)}`);
+    assert.ok(jsAllmanEntry.oversized_fns.some(fn => fn.name === 'bigMulti' && fn.loc > 80), `Expected bigMulti >80 LOC: ${JSON.stringify(jsAllmanEntry)}`);
+    const csEntry = (allmanJson.bloat_warnings || []).find(w => w.file === 'src/Service.cs');
+    assert.ok(csEntry, `Expected bloat warning for src/Service.cs: ${JSON.stringify(allmanJson.bloat_warnings)}`);
+    assert.ok(csEntry.oversized_fns.some(fn => fn.name === 'BigCsMethod' && fn.loc > 80), `Expected BigCsMethod >80 LOC: ${JSON.stringify(csEntry)}`);
+
+    // (6) Nested Python def inner() inside >80-LOC def outer() preserves outer detection
+    setManifest40(['src/nested.py']);
+    const pyRes = await new Promise((resolve) => {
+      engine40.runXplanAudit({ workspace_path: ws40, plans_db_path: dbPath40, format: 'json', diff_only_bloat: false }, resolve);
+    });
+    const pyJson = JSON.parse(pyRes.content[0].text);
+    assert.strictEqual(pyJson.verdict, 'PASS', `Expected PASS for nested.py, got: ${pyJson.verdict}`);
+    const pyEntry = (pyJson.bloat_warnings || []).find(w => w.file === 'src/nested.py');
+    assert.ok(pyEntry, `Expected bloat warning for src/nested.py: ${JSON.stringify(pyJson.bloat_warnings)}`);
+    assert.ok(pyEntry.oversized_fns.some(fn => fn.name === 'outer' && fn.loc > 80), `Expected outer >80 LOC: ${JSON.stringify(pyEntry)}`);
+
+    // (7) Hardened JS/TS paren-depth signatures: Allman default {}, multi-line destructured params, TS object return type, arrow before fn, abstract ;
+    setManifest40(['src/hardened_js.ts']);
+    const hardenedRes = await new Promise((resolve) => {
+      engine40.runXplanAudit({ workspace_path: ws40, plans_db_path: dbPath40, format: 'json', diff_only_bloat: false }, resolve);
+    });
+    const hardenedJson = JSON.parse(hardenedRes.content[0].text);
+    assert.strictEqual(hardenedJson.verdict, 'PASS', `Expected PASS for hardened_js.ts, got: ${hardenedJson.verdict}`);
+    const hardenedEntry = (hardenedJson.bloat_warnings || []).find(w => w.file === 'src/hardened_js.ts');
+    assert.ok(hardenedEntry, `Expected bloat warning for src/hardened_js.ts: ${JSON.stringify(hardenedJson.bloat_warnings)}`);
+    for (const expectedFn of ['bigAllmanDefault', 'bigDestructured', 'bigTsReturn', 'realAfterArrow']) {
+      assert.ok(hardenedEntry.oversized_fns.some(fn => fn.name === expectedFn && fn.loc > 80), `Expected ${expectedFn} >80 LOC: ${JSON.stringify(hardenedEntry)}`);
+    }
+    for (const unexpectedFn of ['helper', 'run', 'shortRun']) {
+      assert.ok(!hardenedEntry.oversized_fns.some(fn => fn.name === unexpectedFn), `Did not expect ${unexpectedFn} to be flagged: ${JSON.stringify(hardenedEntry)}`);
+    }
+
+    // (8) Hardened Python non-code masker: col-0 multiline docstring, # """, '"""', inline docstring, escaped quotes
+    setManifest40(['src/docstring_edge.py']);
+    const docPyRes = await new Promise((resolve) => {
+      engine40.runXplanAudit({ workspace_path: ws40, plans_db_path: dbPath40, format: 'json', diff_only_bloat: false }, resolve);
+    });
+    const docPyJson = JSON.parse(docPyRes.content[0].text);
+    assert.strictEqual(docPyJson.verdict, 'PASS', `Expected PASS for docstring_edge.py, got: ${docPyJson.verdict}`);
+    const docPyEntry = (docPyJson.bloat_warnings || []).find(w => w.file === 'src/docstring_edge.py');
+    assert.ok(docPyEntry, `Expected bloat warning for src/docstring_edge.py: ${JSON.stringify(docPyJson.bloat_warnings)}`);
+    assert.ok(docPyEntry.oversized_fns.some(fn => fn.name === 'with_col0_docstring' && fn.loc > 80), `Expected with_col0_docstring >80 LOC: ${JSON.stringify(docPyEntry)}`);
+    assert.ok(!docPyEntry.oversized_fns.some(fn => fn.name === 'sibling'), `Did not expect sibling to be flagged: ${JSON.stringify(docPyEntry)}`);
+
+    // (9) Default diff_only_bloat filtering: clean/0-added tracked suppressed, non-overlapping line suppressed, overlapping line warns
+    setManifest40(['src/big_module.js']);
+    const cleanSuppressedRes = await new Promise((resolve) => {
+      engine40.runXplanAudit({ workspace_path: ws40, plans_db_path: dbPath40, format: 'json' }, resolve);
+    });
+    const cleanSuppressedJson = JSON.parse(cleanSuppressedRes.content[0].text);
+    assert.strictEqual(cleanSuppressedJson.bloat_warnings, undefined, `Expected clean tracked big_module.js suppressed by default: ${JSON.stringify(cleanSuppressedJson)}`);
+    assert.ok(cleanSuppressedJson.bloat_suppressed_legacy_count >= 1, `Expected bloat_suppressed_legacy_count>=1: ${JSON.stringify(cleanSuppressedJson)}`);
+    assert.strictEqual(cleanSuppressedJson.diff_only_bloat, true, `Expected diff_only_bloat=true: ${JSON.stringify(cleanSuppressedJson)}`);
+
+    const bigModPath = path.join(ws40, 'src', 'big_module.js');
+    const bigModLines = bigContent.split(/\r?\n/);
+    const oversizedStart = bigModLines.findIndex(l => l.includes('function oversizedFn')) + 1;
+    assert.ok(oversizedStart > 0, 'Expected oversizedFn in big_module.js');
+    const insideLine = oversizedStart + 5;
+    const outsideLine = bigModLines.length;
+    fs.writeFileSync(bigModPath, bigContent + '\n// touched\n', 'utf8');
+
+    let mockAddedLines = [];
+    const makeDiffEngine40 = () => xplanMod40.createXplanAuditEngine({
+      USER_HOME: fakeHome40,
+      receiptHmac: receiptHmac40,
+      findVcsRoot: () => ({ vcsType: 'git', vcsRoot: ws40 }),
+      extractAddedDiffLinesForFile: () => ({ isTrackedModified: true, addedText: '// touched', addedLineNumbers: mockAddedLines })
+    });
+
+    // (9a) 0 added lines on tracked modified legacy file -> suppressed; diff_only_bloat:false -> warns
+    mockAddedLines = [];
+    const zeroAddedRes = await new Promise((resolve) => {
+      makeDiffEngine40().runXplanAudit({ workspace_path: ws40, plans_db_path: dbPath40, format: 'json' }, resolve);
+    });
+    const zeroAddedJson = JSON.parse(zeroAddedRes.content[0].text);
+    assert.strictEqual(zeroAddedJson.bloat_warnings, undefined, `Expected 0-added big_module.js suppressed: ${JSON.stringify(zeroAddedJson)}`);
+    assert.ok(zeroAddedJson.bloat_suppressed_legacy_count >= 1, `Expected bloat_suppressed_legacy_count>=1 for 0-added: ${JSON.stringify(zeroAddedJson)}`);
+
+    const explicitFullRes = await new Promise((resolve) => {
+      makeDiffEngine40().runXplanAudit({ workspace_path: ws40, plans_db_path: dbPath40, format: 'json', diff_only_bloat: false }, resolve);
+    });
+    const explicitFullJson = JSON.parse(explicitFullRes.content[0].text);
+    assert.strictEqual(explicitFullJson.bloat_warning_count, 1, `Expected diff_only_bloat:false to warn: ${JSON.stringify(explicitFullJson)}`);
+
+    // (9b) Added line outside oversizedFn (and already >400 LOC before diff) -> suppressed
+    mockAddedLines = [outsideLine];
+    const outsideRes = await new Promise((resolve) => {
+      makeDiffEngine40().runXplanAudit({ workspace_path: ws40, plans_db_path: dbPath40, format: 'json' }, resolve);
+    });
+    const outsideJson = JSON.parse(outsideRes.content[0].text);
+    assert.strictEqual(outsideJson.bloat_warnings, undefined, `Expected non-overlapping edit suppressed: ${JSON.stringify(outsideJson)}`);
+    assert.ok(outsideJson.bloat_suppressed_legacy_count >= 1, `Expected suppressed count>=1 for non-overlapping edit: ${JSON.stringify(outsideJson)}`);
+
+    // (9c) Added line inside oversizedFn -> warns with oversizedFn
+    mockAddedLines = [insideLine];
+    const insideRes = await new Promise((resolve) => {
+      makeDiffEngine40().runXplanAudit({ workspace_path: ws40, plans_db_path: dbPath40, format: 'json' }, resolve);
+    });
+    const insideJson = JSON.parse(insideRes.content[0].text);
+    assert.strictEqual(insideJson.bloat_warning_count, 1, `Expected overlapping edit inside oversizedFn to warn: ${JSON.stringify(insideJson)}`);
+    assert.ok(insideJson.bloat_warnings[0].oversized_fns.some(fn => fn.name === 'oversizedFn'), `Expected oversizedFn warning: ${JSON.stringify(insideJson.bloat_warnings)}`);
+
+    // (9d) Clean small tracked src/clean_module.js must not inflate bloat_suppressed_legacy_count
+    setManifest40(['src/clean_module.js']);
+    const cleanSmallRes = await new Promise((resolve) => {
+      engine40.runXplanAudit({ workspace_path: ws40, plans_db_path: dbPath40, format: 'json' }, resolve);
+    });
+    const cleanSmallJson = JSON.parse(cleanSmallRes.content[0].text);
+    assert.strictEqual(cleanSmallJson.bloat_warnings, undefined, `Expected clean_module.js no warnings: ${JSON.stringify(cleanSmallJson)}`);
+    assert.strictEqual(cleanSmallJson.bloat_suppressed_legacy_count, undefined, `Expected clean_module.js suppressed count undefined: ${JSON.stringify(cleanSmallJson)}`);
+
+    // (9e) Legacy >400L file with equal-LOC replacement (20 added, 20 deleted) outside oversizedFn must not trigger crossedFileLimit
+    setManifest40(['src/big_module.js']);
+    const eqAdded = Array.from({ length: 20 }, (_, i) => bigModLines.length - 20 + i);
+    const eqEngine40 = xplanMod40.createXplanAuditEngine({
+      USER_HOME: fakeHome40,
+      receiptHmac: receiptHmac40,
+      findVcsRoot: () => ({ vcsType: 'git', vcsRoot: ws40 }),
+      extractAddedDiffLinesForFile: () => ({ isTrackedModified: true, addedText: '// eq\n'.repeat(20), addedLineNumbers: eqAdded, deletedLineCount: 20 })
+    });
+    const eqRes = await new Promise((resolve) => {
+      eqEngine40.runXplanAudit({ workspace_path: ws40, plans_db_path: dbPath40, format: 'json' }, resolve);
+    });
+    const eqJson = JSON.parse(eqRes.content[0].text);
+    assert.strictEqual(eqJson.bloat_warnings, undefined, `Expected equal-LOC legacy replacement suppressed: ${JSON.stringify(eqJson)}`);
+    assert.ok(eqJson.bloat_suppressed_legacy_count >= 1, `Expected suppressed count>=1 for equal-LOC legacy replacement: ${JSON.stringify(eqJson)}`);
+
+    // (9f) Standalone src/test_sample_suite.js >400L is excluded by isProductionCodeForBloatAudit
+    fs.writeFileSync(path.join(ws40, 'src', 'test_sample_suite.js'), excludedJs, 'utf8');
+    setManifest40(['src/test_sample_suite.js']);
+    const testSuiteRes = await new Promise((resolve) => {
+      engine40.runXplanAudit({ workspace_path: ws40, plans_db_path: dbPath40, format: 'json', diff_only_bloat: false }, resolve);
+    });
+    const testSuiteJson = JSON.parse(testSuiteRes.content[0].text);
+    assert.strictEqual(testSuiteJson.bloat_warnings, undefined, `Expected test_sample_suite.js excluded from bloat audit: ${JSON.stringify(testSuiteJson)}`);
+
+    // (9g) all_waves:false audit on identical working_tree_hash preserves existing all_waves:true receipt on disk
+    setManifest40(['src/clean_module.js']);
+    const recRoot40 = process.env.PLANNING_GUARD_HOME_DIR
+      ? path.resolve(process.env.PLANNING_GUARD_HOME_DIR)
+      : path.join(fakeHome40, '.gemini', 'antigravity', 'planning-guard');
+    const recPath40 = path.join(recRoot40, 'xplan_receipts', `${wsHash40}--default.json`);
+    await new Promise((resolve) => {
+      engine40.runXplanAudit({ workspace_path: ws40, plans_db_path: dbPath40, all_waves: true, format: 'json' }, resolve);
+    });
+    assert.strictEqual(JSON.parse(fs.readFileSync(recPath40, 'utf8')).all_waves, true, 'Expected initial all_waves:true receipt persisted');
+    await new Promise((resolve) => {
+      engine40.runXplanAudit({ workspace_path: ws40, plans_db_path: dbPath40, all_waves: false, format: 'json' }, resolve);
+    });
+    assert.strictEqual(JSON.parse(fs.readFileSync(recPath40, 'utf8')).all_waves, true, 'Expected all_waves:true receipt preserved after all_waves:false on same hash');
+
+    // (9h) ANIR format emits [UNVERSIONED_PLANNED: ...] when a planned deliverable is unversioned
+    const plannedNewPath40 = path.join(ws40, 'src', 'planned_new.js');
+    fs.writeFileSync(plannedNewPath40, 'function planned() { return 1; }\nmodule.exports = { planned };\n', 'utf8');
+    setManifest40(['src/planned_new.js']);
+    const unvPlanRes40 = await new Promise((resolve) => {
+      engine40.runXplanAudit({ workspace_path: ws40, plans_db_path: dbPath40, all_waves: false, format: 'anir' }, resolve);
+    });
+    const unvPlanTxt40 = unvPlanRes40.content[0].text;
+    assert.ok(unvPlanTxt40.includes('[UNVERSIONED_PLANNED: src/planned_new.js]'), `Expected [UNVERSIONED_PLANNED: src/planned_new.js] in ANIR output, got: ${unvPlanTxt40}`);
+    fs.unlinkSync(plannedNewPath40);
+
+    const gate40Elapsed = Date.now() - gate40Start;
+    results.push({ name: gate40Name, status: 'PASSED', elapsed: gate40Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${gate40Name}... PASSED [OK] (${gate40Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const gate40Elapsed = Date.now() - gate40Start;
+    results.push({ name: gate40Name, status: 'FAILED', elapsed: gate40Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${gate40Name}... FAILED [ERR] (${gate40Elapsed}ms): ${err.message}`);
+  } finally {
+    if (db40) { try { db40.close(); } catch (cErr40) { void cErr40; } }
+    try { fs.rmSync(tmp40, { recursive: true, force: true }); } catch (cleanupErr40) { void cleanupErr40; }
+  }
+
+  // Gate 41: Friction Remediation Wave B (UNREGISTERED_NEW_MODULE, UNVERSIONED_PLANNED_DELIVERABLE, DIFF_HUNK_DIGEST, <4KB cap, inspect_changes summary_only)
+  total++;
+  const gate41Start = Date.now();
+  const gate41Name = '1.41 Wave B: Module Registry Gate, DIFF_HUNK_DIGEST, <4KB ANIR Cap & inspect_changes summary_only';
+  const tmp41 = fs.mkdtempSync(path.join(os.tmpdir(), 'wg_gate41_'));
+  let db41 = null;
+  try {
+    const ws41 = path.join(tmp41, 'ws');
+    const fakeHome41 = path.join(tmp41, 'home');
+    const pgHome41 = path.join(fakeHome41, '.gemini', 'antigravity', 'planning-guard');
+    fs.mkdirSync(path.join(ws41, 'pkg'), { recursive: true });
+    fs.mkdirSync(path.join(ws41, 'src'), { recursive: true });
+    fs.mkdirSync(pgHome41, { recursive: true });
+
+    fs.writeFileSync(path.join(ws41, 'pkg', 'server.js'), 'function boot() { return 1; }\nmodule.exports = { boot };\n', 'utf8');
+    fs.writeFileSync(path.join(ws41, 'pkg', 'checksums.json'), JSON.stringify({ files: { 'server.js': 'aaa' } }, null, 2) + '\n', 'utf8');
+    fs.writeFileSync(path.join(ws41, 'pkg', 'install.js'), "const DEPLOY_FILES = ['server.js'];\nmodule.exports = { DEPLOY_FILES };\n", 'utf8');
+    fs.writeFileSync(path.join(ws41, 'pkg', 'verify.js'), "const RUNTIME_FILES = ['server.js'];\nconsole.log(RUNTIME_FILES.length);\n", 'utf8');
+    fs.writeFileSync(path.join(ws41, 'src', 'base.js'), 'function baseFn() { return 1; }\nmodule.exports = { baseFn };\n', 'utf8');
+
+    const gOpts41 = { cwd: ws41, stdio: 'ignore', windowsHide: true };
+    cp.execFileSync('git', ['init'], gOpts41);
+    cp.execFileSync('git', ['config', 'user.email', 'verify-harness-local'], gOpts41);
+    cp.execFileSync('git', ['config', 'user.name', 'Test'], gOpts41);
+    cp.execFileSync('git', ['add', '.'], gOpts41);
+    cp.execFileSync('git', ['commit', '-m', 'init'], gOpts41);
+
+    const { DatabaseSync: DatabaseSync41 } = require('node:sqlite');
+    const plansContract41 = require(path.join(__dirname, 'plans_db_contract.js'));
+    const receiptHmac41 = require(path.join(__dirname, 'receipt_hmac.js'));
+    const wsHash41 = plansContract41.computeWorkspaceHash(ws41);
+    const dbPath41 = path.join(pgHome41, 'plans.db');
+    db41 = new DatabaseSync41(dbPath41);
+    db41.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE programs (program_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL UNIQUE, workspace_root TEXT NOT NULL, feature TEXT NOT NULL, plan_path TEXT, active_wave INTEGER DEFAULT 1, updated_at TEXT);
+      CREATE TABLE waves (wave_id TEXT PRIMARY KEY, program_id TEXT NOT NULL, wave_num INTEGER NOT NULL, label TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE', updated_at TEXT);
+      CREATE TABLE steps (step_id TEXT PRIMARY KEY, wave_id TEXT NOT NULL, program_id TEXT NOT NULL, step_num INTEGER NOT NULL, title TEXT NOT NULL, verify_cmd TEXT, fast_verify_cmd TEXT, probe_text TEXT, cmds_json TEXT);
+      CREATE TABLE ops (op_id TEXT PRIMARY KEY, step_id TEXT NOT NULL, program_id TEXT NOT NULL, op_code TEXT NOT NULL, verb TEXT NOT NULL, target_file TEXT NOT NULL);
+      CREATE TABLE sprint_manifests (workspace_hash TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, manifest_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE wave_manifests (wave_manifest_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, wave_num INTEGER NOT NULL, xplan_verdict TEXT, archived_at TEXT NOT NULL, manifest_json TEXT NOT NULL);
+    `);
+
+    const planPath41 = path.join(tmp41, 'plan41.md');
+    const setManifest41 = (mutatedFiles) => {
+      const opLines = mutatedFiles.map((mf, idx) => `[OP_1.${idx + 1}: WRITE ${mf} #L1-L2 | ANCHOR: "new" | SPEC: Add.]`);
+      fs.writeFileSync(planPath41, `[STEP_1 | TITLE: Gate 41]\n${opLines.join('\n')}\n`, 'utf8');
+      db41.prepare('INSERT OR REPLACE INTO sprint_manifests (workspace_hash, workspace_root, manifest_json, updated_at) VALUES (?, ?, ?, ?)')
+        .run(wsHash41, ws41, JSON.stringify({
+          version: '5.4.0',
+          workspace_root: ws41,
+          plan_path: planPath41,
+          wave_num: 1,
+          total_steps: 1,
+          mutated_files: mutatedFiles,
+          steps: [{ step: 1, summary: 'Gate 41 check', auto_verify: false }]
+        }), new Date().toISOString());
+    };
+
+    const xplanMod41 = require(path.join(__dirname, 'wg_xplan_audit.js'));
+    const engine41 = xplanMod41.createXplanAuditEngine({
+      USER_HOME: fakeHome41,
+      receiptHmac: receiptHmac41,
+      findVcsRoot: () => ({ vcsType: 'git', vcsRoot: ws41 })
+    });
+
+    // (1a) Unregistered new runtime module fails P1 across all 3 registries with debris_count === 0
+    fs.writeFileSync(path.join(ws41, 'pkg', 'new_mod.js'), 'function newMod() { return 2; }\nmodule.exports = { newMod };\n', 'utf8');
+    setManifest41(['pkg/new_mod.js']);
+    const unregRes = await new Promise((resolve) => {
+      engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, format: 'json' }, resolve);
+    });
+    const unregJson = JSON.parse(unregRes.content[0].text);
+    assert.strictEqual(unregJson.verdict, 'FAIL', `Unregistered new module must FAIL: ${JSON.stringify(unregJson)}`);
+    assert.strictEqual(unregJson.module_registry, 'UNREGISTERED_NEW_MODULE(1)');
+    assert.strictEqual(unregJson.xplan_receipt.debris_count, 0, 'Planned new module must keep debris_count === 0');
+    assert.strictEqual(unregJson.xplan_receipt.failed_count, unregJson.xplan_receipt.debris_count, 'failed_count must equal debris_count');
+    assert.ok(unregJson.findings.some(f => f.includes('UNREGISTERED_NEW_MODULE(P1):')));
+    const missingRegs = unregJson.unregistered_new_modules[0].missing_from;
+    assert.ok(missingRegs.includes('checksums.json') && missingRegs.includes('install.js:DEPLOY_FILES') && missingRegs.includes('verify.js:RUNTIME_FILES'), `Expected all 3 registries missing, got: ${JSON.stringify(missingRegs)}`);
+
+    // (1b) Register in all 3 registries -> PASS
+    fs.writeFileSync(path.join(ws41, 'pkg', 'checksums.json'), JSON.stringify({ files: { 'server.js': 'aaa', 'new_mod.js': 'bbb' } }, null, 2) + '\n', 'utf8');
+    fs.writeFileSync(path.join(ws41, 'pkg', 'install.js'), "const DEPLOY_FILES = ['server.js', 'new_mod.js'];\nmodule.exports = { DEPLOY_FILES };\n", 'utf8');
+    fs.writeFileSync(path.join(ws41, 'pkg', 'verify.js'), "const RUNTIME_FILES = ['server.js', 'new_mod.js'];\nconsole.log(RUNTIME_FILES.length);\n", 'utf8');
+    setManifest41(['pkg/new_mod.js', 'pkg/checksums.json', 'pkg/install.js', 'pkg/verify.js']);
+    const regPassRes = await new Promise((resolve) => {
+      engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, format: 'json' }, resolve);
+    });
+    const regPassJson = JSON.parse(regPassRes.content[0].text);
+    assert.strictEqual(regPassJson.verdict, 'PASS', `Registered new module must PASS: ${JSON.stringify(regPassJson)}`);
+    assert.strictEqual(regPassJson.module_registry, 'OK');
+    assert.strictEqual(regPassJson.unversioned_planned_deliverables, 1);
+
+    // (1b2) Manifest-registered unversioned module in a sprint-touched dir outside sprint targets passes as UNVERSIONED_REGISTERED_MODULE=1
+    setManifest41(['pkg/checksums.json', 'pkg/install.js', 'pkg/verify.js']);
+    const regOutRes = await new Promise((resolve) => {
+      engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, format: 'json' }, resolve);
+    });
+    const regOutJson = JSON.parse(regOutRes.content[0].text);
+    assert.strictEqual(regOutJson.verdict, 'PASS', `Manifest-registered unversioned module outside sprint targets must PASS: ${JSON.stringify(regOutJson)}`);
+    assert.strictEqual(regOutJson.unversioned, 'OK');
+    assert.strictEqual(regOutJson.unversioned_registered_modules, 1);
+    assert.ok(regOutJson.unversioned_registered_paths.includes('pkg/new_mod.js'));
+    assert.strictEqual(regOutJson.xplan_receipt.debris_count, 0);
+    const regOutAnir = await new Promise((resolve) => {
+      engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, format: 'anir' }, resolve);
+    });
+    assert.ok(regOutAnir.content[0].text.includes('UNVERSIONED_REGISTERED_MODULE=1'), `Expected UNVERSIONED_REGISTERED_MODULE=1 in ANIR: ${regOutAnir.content[0].text}`);
+
+    fs.writeFileSync(path.join(ws41, 'pkg', 'unreg_other.js'), 'module.exports = { u: 1 };\n', 'utf8');
+    const unregOtherRes = await new Promise((resolve) => {
+      engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, format: 'json' }, resolve);
+    });
+    const unregOtherJson = JSON.parse(unregOtherRes.content[0].text);
+    assert.strictEqual(unregOtherJson.verdict, 'FAIL');
+    assert.ok(unregOtherJson.unversioned.includes('UNVERSIONED_NESTED'), `Unregistered module must still fail UNVERSIONED_NESTED: ${unregOtherJson.unversioned}`);
+    fs.unlinkSync(path.join(ws41, 'pkg', 'unreg_other.js'));
+
+    fs.writeFileSync(path.join(ws41, 'pkg', 'evil_reg.bak'), 'backup\n', 'utf8');
+    const bakRegRes = await new Promise((resolve) => {
+      engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, format: 'json' }, resolve);
+    });
+    const bakRegJson = JSON.parse(bakRegRes.content[0].text);
+    assert.strictEqual(bakRegJson.verdict, 'FAIL');
+    assert.ok(bakRegJson.unversioned.includes('UNVERSIONED_NESTED'), `Backup debris must still fail UNVERSIONED_NESTED: ${bakRegJson.unversioned}`);
+    fs.unlinkSync(path.join(ws41, 'pkg', 'evil_reg.bak'));
+
+    // (1b3) Companion hook listed in BOTH checksums.json and install.js companionFiles, plus declared shared/*.js contract source
+    const prevChecksums41 = fs.readFileSync(path.join(ws41, 'pkg', 'checksums.json'), 'utf8');
+    const prevInstall41 = fs.readFileSync(path.join(ws41, 'pkg', 'install.js'), 'utf8');
+    fs.writeFileSync(path.join(ws41, 'pkg', 'companion_hook.js'), 'module.exports = { hook: 1 };\n', 'utf8');
+    fs.writeFileSync(path.join(ws41, 'pkg', 'checksums.json'), JSON.stringify({ files: { 'server.js': 'aaa', 'new_mod.js': 'bbb', 'companion_hook.js': 'ccc' } }, null, 2) + '\n', 'utf8');
+    fs.writeFileSync(path.join(ws41, 'pkg', 'install.js'), "const DEPLOY_FILES = ['server.js', 'new_mod.js'];\nconst companionFiles = ['companion_hook.js'];\nmodule.exports = { DEPLOY_FILES, companionFiles };\n", 'utf8');
+    const sharedDir41 = path.join(ws41, 'shared');
+    const scriptsDir41 = path.join(ws41, 'scripts');
+    fs.mkdirSync(sharedDir41, { recursive: true });
+    fs.mkdirSync(scriptsDir41, { recursive: true });
+    fs.writeFileSync(path.join(sharedDir41, 'contract_a.js'), 'module.exports = { c: 1 };\n', 'utf8');
+    fs.writeFileSync(path.join(sharedDir41, 'tracked_dummy.js'), 'module.exports = { d: 1 };\n', 'utf8');
+    fs.writeFileSync(path.join(scriptsDir41, 'sync_shared_contracts.js'), "const SHARED_CONTRACT_MANIFEST = Object.freeze([\n  // comment with unmatched ] bracket\n  /* block comment with [ ] brackets */\n  Object.freeze({ id: 'contract_a', note: 'literal ] bracket', source: 'shared/contract_a.js', targets: Object.freeze([]) })\n]);\nmodule.exports = { SHARED_CONTRACT_MANIFEST };\n", 'utf8');
+    setManifest41(['pkg/checksums.json', 'pkg/install.js', 'pkg/verify.js', 'shared/tracked_dummy.js']);
+    const compPassRes = await new Promise((resolve) => {
+      engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, format: 'json' }, resolve);
+    });
+    const compPassJson = JSON.parse(compPassRes.content[0].text);
+    assert.strictEqual(compPassJson.verdict, 'PASS', `Companion hook and declared shared contract must PASS: ${JSON.stringify(compPassJson)}`);
+    assert.ok(compPassJson.unversioned_registered_paths.includes('pkg/companion_hook.js'), `Expected pkg/companion_hook.js registered: ${JSON.stringify(compPassJson.unversioned_registered_paths)}`);
+    assert.ok(compPassJson.unversioned_registered_paths.includes('shared/contract_a.js'), `Expected shared/contract_a.js registered (even with comment/literal brackets): ${JSON.stringify(compPassJson.unversioned_registered_paths)}`);
+
+    setManifest41(['pkg/checksums.json', 'pkg/install.js', 'pkg/verify.js', 'pkg/companion_hook.js', 'shared/tracked_dummy.js']);
+    const compDirectPassRes = await new Promise((resolve) => {
+      engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, format: 'json' }, resolve);
+    });
+    const compDirectPassJson = JSON.parse(compDirectPassRes.content[0].text);
+    assert.strictEqual(compDirectPassJson.verdict, 'PASS', `Planned companion hook in checksums.json + companionFiles must PASS MODULE_REGISTRY: ${JSON.stringify(compDirectPassJson)}`);
+    assert.strictEqual(compDirectPassJson.module_registry, 'OK', `Expected module_registry OK for planned companion hook: ${JSON.stringify(compDirectPassJson)}`);
+
+    fs.writeFileSync(path.join(ws41, 'pkg', 'install.js'), "const DEPLOY_FILES = ['server.js', 'new_mod.js'];\nconst companionFiles = [];\nmodule.exports = { DEPLOY_FILES, companionFiles };\n", 'utf8');
+    const compMissingFailRes = await new Promise((resolve) => {
+      engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, format: 'json' }, resolve);
+    });
+    const compMissingFailJson = JSON.parse(compMissingFailRes.content[0].text);
+    assert.strictEqual(compMissingFailJson.verdict, 'FAIL', `Companion hook removed from companionFiles must FAIL: ${JSON.stringify(compMissingFailJson)}`);
+    assert.ok(String(compMissingFailJson.module_registry || '').includes('UNREGISTERED_NEW_MODULE'), `Expected UNREGISTERED_NEW_MODULE when removed from companionFiles: ${JSON.stringify(compMissingFailJson)}`);
+    fs.writeFileSync(path.join(ws41, 'pkg', 'install.js'), "const DEPLOY_FILES = ['server.js', 'new_mod.js'];\nconst companionFiles = ['companion_hook.js'];\nmodule.exports = { DEPLOY_FILES, companionFiles };\n", 'utf8');
+    setManifest41(['pkg/checksums.json', 'pkg/install.js', 'pkg/verify.js', 'shared/tracked_dummy.js']);
+
+    fs.writeFileSync(path.join(sharedDir41, 'stray_unreg.js'), 'module.exports = { stray: 1 };\n', 'utf8');
+    const sharedStrayRes = await new Promise((resolve) => {
+      engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, format: 'json' }, resolve);
+    });
+    const sharedStrayJson = JSON.parse(sharedStrayRes.content[0].text);
+    assert.strictEqual(sharedStrayJson.verdict, 'FAIL');
+    assert.ok(sharedStrayJson.unversioned.includes('UNVERSIONED_NESTED'), `Unregistered stray JS in shared/ must still fail UNVERSIONED_NESTED: ${sharedStrayJson.unversioned}`);
+    fs.unlinkSync(path.join(sharedDir41, 'stray_unreg.js'));
+    fs.rmSync(sharedDir41, { recursive: true, force: true });
+    fs.rmSync(scriptsDir41, { recursive: true, force: true });
+    fs.unlinkSync(path.join(ws41, 'pkg', 'companion_hook.js'));
+    fs.writeFileSync(path.join(ws41, 'pkg', 'checksums.json'), prevChecksums41, 'utf8');
+    fs.writeFileSync(path.join(ws41, 'pkg', 'install.js'), prevInstall41, 'utf8');
+
+    // (1c) Planned unversioned file outside registry packages passes as UNVERSIONED_PLANNED_DELIVERABLE
+    const outsidePath = path.join(ws41, 'src', 'planned_outside.js');
+    fs.writeFileSync(outsidePath, 'function outsideA() { return 1; }\nmodule.exports = { outsideA };\n', 'utf8');
+    setManifest41(['src/planned_outside.js']);
+    const outsideRes1 = await new Promise((resolve) => {
+      engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, format: 'json' }, resolve);
+    });
+    const outsideJson1 = JSON.parse(outsideRes1.content[0].text);
+    assert.strictEqual(outsideJson1.verdict, 'PASS', `Outside planned file must PASS: ${JSON.stringify(outsideJson1)}`);
+    assert.strictEqual(outsideJson1.unversioned, 'OK');
+    assert.strictEqual(outsideJson1.unversioned_planned_deliverables, 1);
+    assert.ok(outsideJson1.unversioned_planned_paths.includes('src/planned_outside.js'));
+    assert.strictEqual(outsideJson1.xplan_receipt.debris_count, 0);
+
+    // (2) Deterministic 16-hex DIFF_HUNK_DIGEST & HMAC receipt binding
+    const outsideRes2 = await new Promise((resolve) => {
+      engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, format: 'json' }, resolve);
+    });
+    const outsideJson2 = JSON.parse(outsideRes2.content[0].text);
+    assert.ok(/^[0-9a-f]{16}$/i.test(outsideJson1.diff_hunk_digest), `Expected 16-hex diff_hunk_digest, got: ${outsideJson1.diff_hunk_digest}`);
+    assert.strictEqual(outsideJson1.diff_hunk_digest, outsideJson2.diff_hunk_digest, 'diff_hunk_digest must be deterministic across identical runs');
+    assert.strictEqual(outsideJson1.xplan_receipt.diff_hunk_digest, outsideJson1.diff_hunk_digest);
+    assert.ok(outsideJson1.xplan_receipt.command.includes(`|hunk=${outsideJson1.diff_hunk_digest}`), 'Receipt command must bind |hunk=');
+    assert.strictEqual(receiptHmac41.verifyReceiptSignature(`${wsHash41}--default`, outsideJson1.xplan_receipt, { homeDir: fakeHome41 }), true, 'Receipt HMAC must verify with hunk digest');
+    const outsideAnir = await new Promise((resolve) => {
+      engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, format: 'anir' }, resolve);
+    });
+    const outsideAnirTxt = outsideAnir.content[0].text;
+    assert.ok(outsideAnirTxt.includes(`UNVERSIONED_PLANNED_DELIVERABLE=1`), `Expected UNVERSIONED_PLANNED_DELIVERABLE=1 in ANIR: ${outsideAnirTxt}`);
+    assert.ok(outsideAnirTxt.includes(`[DIFF_HUNK_DIGEST: ${outsideJson1.diff_hunk_digest}`), `Expected DIFF_HUNK_DIGEST in ANIR: ${outsideAnirTxt}`);
+    assert.ok(outsideAnirTxt.includes(`hunk=${outsideJson1.diff_hunk_digest}`), `Expected hunk= inside XPLAN_RECEIPT: ${outsideAnirTxt}`);
+
+    fs.writeFileSync(outsidePath, 'function outsideA() { return 999; }\nmodule.exports = { outsideA };\n', 'utf8');
+    const outsideRes3 = await new Promise((resolve) => {
+      engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, format: 'json' }, resolve);
+    });
+    const outsideJson3 = JSON.parse(outsideRes3.content[0].text);
+    assert.notStrictEqual(outsideJson3.diff_hunk_digest, outsideJson1.diff_hunk_digest, 'diff_hunk_digest must change when file content changes');
+
+    // (1d) Stray unversioned file and planned .bak still fail UNVERSIONED_NESTED
+    fs.writeFileSync(path.join(ws41, 'src', 'stray.js'), 'const x = 1;\n', 'utf8');
+    const strayRes = await new Promise((resolve) => {
+      engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, format: 'json' }, resolve);
+    });
+    const strayJson = JSON.parse(strayRes.content[0].text);
+    assert.strictEqual(strayJson.verdict, 'FAIL');
+    assert.ok(strayJson.unversioned.includes('UNVERSIONED_NESTED'), `Expected UNVERSIONED_NESTED for stray file, got: ${strayJson.unversioned}`);
+    fs.unlinkSync(path.join(ws41, 'src', 'stray.js'));
+
+    fs.writeFileSync(path.join(ws41, 'src', 'evil.bak'), 'backup\n', 'utf8');
+    setManifest41(['src/planned_outside.js', 'src/evil.bak']);
+    const bakRes = await new Promise((resolve) => {
+      engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, format: 'json' }, resolve);
+    });
+    const bakJson = JSON.parse(bakRes.content[0].text);
+    assert.strictEqual(bakJson.verdict, 'FAIL');
+    assert.ok(bakJson.unversioned.includes('UNVERSIONED_NESTED'), `Planned .bak must still fail UNVERSIONED_NESTED, got: ${bakJson.unversioned}`);
+    fs.unlinkSync(path.join(ws41, 'src', 'evil.bak'));
+
+    // (1e) Sibling *.test.js inside package tests/ dir passes UNVERSIONED while stray non-test JS still fails
+    const pkgTestsDir = path.join(ws41, 'pkg', 'tests');
+    fs.mkdirSync(pkgTestsDir, { recursive: true });
+    fs.writeFileSync(path.join(pkgTestsDir, 'tier1_sib.test.js'), 'const t1 = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(pkgTestsDir, 'tier2_cur.test.js'), 'const t2 = 2;\n', 'utf8');
+    setManifest41(['pkg/tests/tier2_cur.test.js']);
+    const sibTestRes = await new Promise((resolve) => {
+      engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, format: 'json' }, resolve);
+    });
+    const sibTestJson = JSON.parse(sibTestRes.content[0].text);
+    assert.strictEqual(sibTestJson.verdict, 'PASS', `Sibling tests/*.test.js must pass xplan audit, got: ${JSON.stringify(sibTestJson.findings)}`);
+    assert.strictEqual(sibTestJson.unversioned, 'OK');
+    fs.writeFileSync(path.join(pkgTestsDir, 'stray_helper.js'), 'const stray = 1;\n', 'utf8');
+    const strayTestRes = await new Promise((resolve) => {
+      engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, format: 'json' }, resolve);
+    });
+    const strayTestJson = JSON.parse(strayTestRes.content[0].text);
+    assert.strictEqual(strayTestJson.verdict, 'FAIL');
+    assert.ok(strayTestJson.unversioned.includes('UNVERSIONED_NESTED') && strayTestJson.unversioned.includes('stray_helper.js'), `Stray non-test JS in tests/ must fail UNVERSIONED_NESTED, got: ${strayTestJson.unversioned}`);
+    fs.unlinkSync(path.join(pkgTestsDir, 'stray_helper.js'));
+    const pkgFixturesDir = path.join(pkgTestsDir, 'fixtures');
+    fs.mkdirSync(pkgFixturesDir, { recursive: true });
+    fs.writeFileSync(path.join(pkgFixturesDir, 'sib_fixture.json'), '{"ok":true}\n', 'utf8');
+    fs.writeFileSync(path.join(pkgFixturesDir, 'cur_fixture.json'), '{"cur":true}\n', 'utf8');
+    setManifest41(['pkg/tests/fixtures/cur_fixture.json']);
+    const fxPassRes = await new Promise((resolve) => {
+      engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, format: 'json' }, resolve);
+    });
+    const fxPassJson = JSON.parse(fxPassRes.content[0].text);
+    assert.strictEqual(fxPassJson.verdict, 'PASS', `Sibling pkg/tests/fixtures/*.json must pass xplan audit, got: ${JSON.stringify(fxPassJson.findings)}`);
+    fs.writeFileSync(path.join(pkgFixturesDir, 'evil.bak'), 'backup\n', 'utf8');
+    const fxBakRes = await new Promise((resolve) => {
+      engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, format: 'json' }, resolve);
+    });
+    const fxBakJson = JSON.parse(fxBakRes.content[0].text);
+    assert.strictEqual(fxBakJson.verdict, 'FAIL');
+    assert.ok(fxBakJson.unversioned.includes('UNVERSIONED_NESTED') && fxBakJson.unversioned.includes('evil.bak'), `Backup debris inside tests/fixtures/ must still fail UNVERSIONED_NESTED, got: ${fxBakJson.unversioned}`);
+    fs.rmSync(pkgTestsDir, { recursive: true, force: true });
+
+    // (3) Inline ANIR output strictly <4096 bytes under large synthetic findings/summary while JSON remains valid and untruncated
+    const manyFiles41 = [];
+    for (let i = 0; i < 32; i++) {
+      const fName = `src/very_long_synthetic_module_name_for_cap_test_${String(i).padStart(2, '0')}.js`;
+      manyFiles41.push(fName);
+      const longSyms = Array.from({ length: 6 }, (_, s) => `function symWithVeryLongName_${i}_${s}() { return ${s}; }`).join('\n');
+      fs.writeFileSync(path.join(ws41, fName), longSyms + '\n' + Array.from({ length: 405 }, () => '// pad').join('\n') + '\n', 'utf8');
+    }
+    setManifest41(manyFiles41);
+    const capAnirRes = await new Promise((resolve) => {
+      engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, include_summary: true, format: 'anir' }, resolve);
+    });
+    const capAnirTxt = capAnirRes.content[0].text;
+    assert.ok(Buffer.byteLength(capAnirTxt, 'utf8') < 4096, `Expected ANIR output <4096 bytes, got ${Buffer.byteLength(capAnirTxt, 'utf8')}`);
+    assert.ok(capAnirTxt.includes('[XPLAN_AUDIT'), 'Capped ANIR must preserve [XPLAN_AUDIT header');
+    assert.ok(capAnirTxt.includes('[DIFF_HUNK_DIGEST:'), 'Capped ANIR must preserve [DIFF_HUNK_DIGEST');
+    assert.ok(capAnirTxt.includes('[XPLAN_RECEIPT:'), 'Capped ANIR must preserve [XPLAN_RECEIPT');
+    assert.ok(capAnirTxt.includes('[OUTPUT_TRUNCATED:'), 'Capped ANIR must emit [OUTPUT_TRUNCATED notice');
+
+    const capJsonRes = await new Promise((resolve) => {
+      engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, include_summary: true, format: 'json' }, resolve);
+    });
+    const capJsonTxt = capJsonRes.content[0].text;
+    assert.ok(Buffer.byteLength(capJsonTxt, 'utf8') > 4096, `Expected untruncated JSON >4096 bytes, got ${Buffer.byteLength(capJsonTxt, 'utf8')}`);
+    const capJsonParsed = JSON.parse(capJsonTxt);
+    assert.strictEqual(capJsonParsed.files_audited, 32);
+
+    const smallCapRes = await new Promise((resolve) => {
+      engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, include_summary: true, max_output_bytes: 1024, format: 'anir' }, resolve);
+    });
+    assert.ok(Buffer.byteLength(smallCapRes.content[0].text, 'utf8') < 1024, `Expected ANIR output <1024 bytes`);
+
+    // (3a) Pass 1 regression: truncated ANIR output under large FINDINGS retains [XPLAN_FINDINGS:, never emits '...}]', and reports dropped=FINDINGS(truncated)
+    const strayFiles41 = [];
+    for (let i = 0; i < 25; i++) {
+      const sName = `src/stray_unversioned_finding_module_for_truncation_test_${String(i).padStart(2, '0')}.js`;
+      strayFiles41.push(sName);
+      fs.writeFileSync(path.join(ws41, sName), 'module.exports = 1;\n', 'utf8');
+    }
+    try {
+      const findCapRes = await new Promise((resolve) => {
+        engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, include_summary: true, max_output_bytes: 1024, format: 'anir' }, resolve);
+      });
+      const findCapTxt = findCapRes.content[0].text;
+      assert.ok(Buffer.byteLength(findCapTxt, 'utf8') < 1024, `Expected large-findings ANIR <1024B, got ${Buffer.byteLength(findCapTxt, 'utf8')}`);
+      assert.ok(findCapTxt.includes('[XPLAN_FINDINGS:'), `Truncated ANIR must retain non-empty [XPLAN_FINDINGS: block, got: ${findCapTxt}`);
+      assert.ok(!findCapTxt.includes('...}]'), `Truncated ANIR must never emit malformed '...}]', got: ${findCapTxt}`);
+      assert.ok(findCapTxt.includes('dropped=FINDINGS(truncated)'), `Expected dropped=FINDINGS(truncated) in notice, got: ${findCapTxt}`);
+
+      // (3b) Pass 1 regression: max_output_bytes null, '', and 0 fall back to 4096B (not 512B)
+      for (const badCap of [null, '', 0]) {
+        const fbRes = await new Promise((resolve) => {
+          engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, include_summary: true, max_output_bytes: badCap, format: 'anir' }, resolve);
+        });
+        const fbTxt = fbRes.content[0].text;
+        const fbBytes = Buffer.byteLength(fbTxt, 'utf8');
+        assert.ok(fbBytes > 512 && fbBytes < 4096, `Expected max_output_bytes=${JSON.stringify(badCap)} to fall back to 4096B (got ${fbBytes}B)`);
+        assert.ok(fbTxt.includes('cap=4096B'), `Expected cap=4096B for max_output_bytes=${JSON.stringify(badCap)}, got: ${fbTxt}`);
+      }
+    } finally {
+      for (const sName of strayFiles41) {
+        try { fs.unlinkSync(path.join(ws41, sName)); } catch (e) { void e; }
+      }
+    }
+
+    // (3c) Pass 1 regression: relative sprintFiles trigger UNREGISTERED_NEW_MODULE(P1) when process.cwd() !== wsRoot
+    const relUnregPath41 = path.join(ws41, 'pkg', 'rel_unreg_cwd.js');
+    fs.writeFileSync(relUnregPath41, 'function relFn() { return 5; }\nmodule.exports = { relFn };\n', 'utf8');
+    const prevCwd41 = process.cwd();
+    try {
+      process.chdir(tmp41);
+      const cwdRes = await new Promise((resolve) => {
+        engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, files: ['pkg/rel_unreg_cwd.js'], format: 'json' }, resolve);
+      });
+      const cwdJson = JSON.parse(cwdRes.content[0].text);
+      assert.strictEqual(cwdJson.verdict, 'FAIL', `Relative sprintFiles from different cwd must FAIL: ${JSON.stringify(cwdJson)}`);
+      assert.strictEqual(cwdJson.module_registry, 'UNREGISTERED_NEW_MODULE(1)', `Expected UNREGISTERED_NEW_MODULE(1) from different cwd, got: ${cwdJson.module_registry}`);
+    } finally {
+      process.chdir(prevCwd41);
+      try { fs.unlinkSync(relUnregPath41); } catch (e) { void e; }
+    }
+
+    // (3d) Pass 1 regression: diff_hunk_digest changes deterministically on non-VCS edits, pure deletions, and files inside untracked parent dirs
+    const nonVcsWs41 = path.join(tmp41, 'non_vcs_ws');
+    fs.mkdirSync(path.join(nonVcsWs41, 'src'), { recursive: true });
+    const nonVcsFile41 = path.join(nonVcsWs41, 'src', 'a.js');
+    fs.writeFileSync(nonVcsFile41, 'const v = 1;\n', 'utf8');
+    const nonVcsEngine41 = xplanMod41.createXplanAuditEngine({
+      USER_HOME: fakeHome41,
+      receiptHmac: receiptHmac41,
+      findVcsRoot: () => null
+    });
+    const nv1 = JSON.parse((await new Promise(r => nonVcsEngine41.runXplanAudit({ workspace_path: nonVcsWs41, plans_db_path: dbPath41, files: ['src/a.js'], format: 'json' }, r))).content[0].text);
+    fs.writeFileSync(nonVcsFile41, 'const v = 2;\n', 'utf8');
+    const nv2 = JSON.parse((await new Promise(r => nonVcsEngine41.runXplanAudit({ workspace_path: nonVcsWs41, plans_db_path: dbPath41, files: ['src/a.js'], format: 'json' }, r))).content[0].text);
+    assert.notStrictEqual(nv2.diff_hunk_digest, nv1.diff_hunk_digest, 'diff_hunk_digest must change on non-VCS file edits');
+
+    const basePath41 = path.join(ws41, 'src', 'base.js');
+    const origBase41 = fs.readFileSync(basePath41, 'utf8');
+    try {
+      const del1 = JSON.parse((await new Promise(r => engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, files: ['src/base.js'], format: 'json' }, r))).content[0].text);
+      fs.writeFileSync(basePath41, 'function baseFn() { return 1; }\n', 'utf8');
+      const del2 = JSON.parse((await new Promise(r => engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, files: ['src/base.js'], format: 'json' }, r))).content[0].text);
+      assert.notStrictEqual(del2.diff_hunk_digest, del1.diff_hunk_digest, 'diff_hunk_digest must change on pure deletion in tracked file');
+    } finally {
+      fs.writeFileSync(basePath41, origBase41, 'utf8');
+    }
+
+    const untrackedDir41 = path.join(ws41, 'src', 'untracked_parent_41');
+    fs.mkdirSync(untrackedDir41, { recursive: true });
+    const nestedFile41 = path.join(untrackedDir41, 'nested.js');
+    try {
+      fs.writeFileSync(nestedFile41, 'const n = 1;\nconst m = 2;\n', 'utf8');
+      const np1 = await new Promise(r => engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, files: ['src/untracked_parent_41/nested.js'], format: 'json' }, r));
+      const np1Json = JSON.parse(np1.content[0].text);
+      fs.writeFileSync(nestedFile41, 'const n = 9;\nconst m = 2;\n', 'utf8');
+      const np2 = await new Promise(r => engine41.runXplanAudit({ workspace_path: ws41, plans_db_path: dbPath41, files: ['src/untracked_parent_41/nested.js'], format: 'json' }, r));
+      const np2Json = JSON.parse(np2.content[0].text);
+      assert.notStrictEqual(np2Json.diff_hunk_digest, np1Json.diff_hunk_digest, 'diff_hunk_digest must change for file inside untracked parent directory');
+    } finally {
+      try { fs.rmSync(untrackedDir41, { recursive: true, force: true }); } catch (e) { void e; }
+    }
+
+    // (4) workbench_inspect_changes(summary_only:true) across json/anir/markdown and workbench_search facade
+    const srv41 = require(path.join(__dirname, 'server.js'));
+    const synthDiff41 = [
+      'Index: src/base.js',
+      '===================================================================',
+      '--- src/base.js\t(revision 1)',
+      '+++ src/base.js\t(working copy)',
+      '@@ -1,2 +1,3 @@',
+      '-function baseFn() { return 1; }',
+      '+function baseFn() { return 42; }',
+      '+function extraFn() { return 7; }',
+      ' module.exports = { baseFn };'
+    ].join('\n') + '\n';
+    let sumJsonOut, sumAnirOut, sumMdOut, facadeOut;
+    srv41.handleToolCall('workbench_inspect_changes', { target_path: ws41, raw_diff_override: synthDiff41, summary_only: true, format: 'json' }, r => { sumJsonOut = r; });
+    srv41.handleToolCall('workbench_inspect_changes', { target_path: ws41, raw_diff_override: synthDiff41, summary_only: true, format: 'anir' }, r => { sumAnirOut = r; });
+    srv41.handleToolCall('workbench_inspect_changes', { target_path: ws41, raw_diff_override: synthDiff41, summary_only: true, format: 'markdown' }, r => { sumMdOut = r; });
+    srv41.handleToolCall('workbench_search', { action: 'inspect_changes', target_path: ws41, raw_diff_override: synthDiff41, summary_only: true, format: 'anir' }, r => { facadeOut = r; });
+
+    const sumJsonObj = JSON.parse(sumJsonOut.content[0].text);
+    assert.strictEqual(sumJsonObj.summaryOnly, true);
+    assert.strictEqual(sumJsonObj.totalAddedLines, 2);
+    assert.strictEqual(sumJsonObj.totalRemovedLines, 1);
+    assert.strictEqual(sumJsonObj.fileSummaries[0].modifiedSymbolsCount, 1);
+    assert.strictEqual(sumJsonObj.fileSummaries[0].modifiedSymbols, undefined, 'summary_only JSON must omit modifiedSymbols array');
+    assert.strictEqual(sumJsonObj.fileSummaries[0].modifiedLines, undefined, 'summary_only JSON must omit modifiedLines coordinates');
+
+    assert.ok(sumAnirOut.content[0].text.startsWith('[CHANGES_SUMMARY: 1_FILES | +2/-1 | SYMBOLS: 1 |'));
+    assert.ok(!sumAnirOut.content[0].text.includes('[MOD:'), 'summary_only ANIR must omit [MOD: lines');
+    assert.ok(sumMdOut.content[0].text.includes('+2/-1') && sumMdOut.content[0].text.includes('1 modified symbols'));
+    assert.ok(facadeOut.content[0].text.startsWith('[CHANGES_SUMMARY: 1_FILES | +2/-1 | SYMBOLS: 1 |'), 'workbench_search facade must forward summary_only');
+
+    const gate41Elapsed = Date.now() - gate41Start;
+    results.push({ name: gate41Name, status: 'PASSED', elapsed: gate41Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${gate41Name}... PASSED [OK] (${gate41Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const gate41Elapsed = Date.now() - gate41Start;
+    results.push({ name: gate41Name, status: 'FAILED', elapsed: gate41Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${gate41Name}... FAILED [ERR] (${gate41Elapsed}ms): ${err.message}`);
+  } finally {
+    if (db41) { try { db41.close(); } catch (cErr41) { void cErr41; } }
+    try { fs.rmSync(tmp41, { recursive: true, force: true }); } catch (cleanupErr41) { void cleanupErr41; }
+  }
+
+  // Gate 42: Fast skip-unchanged SHA-256 copy across workbench-guard, session-guard & bundle installers
+  total++;
+  const gate42Start = Date.now();
+  const gate42Name = 'Installer SHA-256 Skip-Unchanged Copy (WG, SG & Bundle)';
+  const tmp42 = fs.mkdtempSync(path.join(os.tmpdir(), 'wg_gate42_'));
+  try {
+    const wgInstall42 = require(path.join(__dirname, 'install.js'));
+    const sgInstall42 = require(path.resolve(__dirname, '..', 'session-guard', 'install.js'));
+    const bundleInstall42 = require(path.resolve(__dirname, '..', '..', 'bundle', 'install.js'));
+
+    // (a) workbench-guard writeFileIfChanged
+    const wgDest42 = path.join(tmp42, 'wg_file.js');
+    assert.strictEqual(wgInstall42.writeFileIfChanged(wgDest42, 'const wg = 1;\n'), true, 'WG first write must return true');
+    const wgMtime1 = fs.statSync(wgDest42).mtimeMs;
+    await new Promise(r => setTimeout(r, 25));
+    assert.strictEqual(wgInstall42.writeFileIfChanged(wgDest42, 'const wg = 1;\n'), false, 'WG identical write must return false');
+    assert.strictEqual(fs.statSync(wgDest42).mtimeMs, wgMtime1, 'WG unchanged write must preserve mtimeMs');
+    assert.strictEqual(wgInstall42.writeFileIfChanged(wgDest42, 'const wg = 2;\n'), true, 'WG mutated write must return true');
+    assert.strictEqual(fs.readFileSync(wgDest42, 'utf8'), 'const wg = 2;\n', 'WG mutated write must update file body');
+
+    // (b) session-guard writeFileIfChanged
+    const sgDest42 = path.join(tmp42, 'sg_file.js');
+    assert.strictEqual(sgInstall42.writeFileIfChanged(sgDest42, 'const sg = 1;\n'), true, 'SG first write must return true');
+    const sgMtime1 = fs.statSync(sgDest42).mtimeMs;
+    await new Promise(r => setTimeout(r, 25));
+    assert.strictEqual(sgInstall42.writeFileIfChanged(sgDest42, 'const sg = 1;\n'), false, 'SG identical write must return false');
+    assert.strictEqual(fs.statSync(sgDest42).mtimeMs, sgMtime1, 'SG unchanged write must preserve mtimeMs');
+    assert.strictEqual(sgInstall42.writeFileIfChanged(sgDest42, 'const sg = 2;\n'), true, 'SG mutated write must return true');
+    assert.strictEqual(fs.readFileSync(sgDest42, 'utf8'), 'const sg = 2;\n', 'SG mutated write must update file body');
+
+    // (c) bundle copyFileIfChanged
+    const bSrc42 = path.join(tmp42, 'b_src.js');
+    const bDest42 = path.join(tmp42, 'b_dest.js');
+    fs.writeFileSync(bSrc42, 'const b = 1;\n', 'utf8');
+    assert.strictEqual(bundleInstall42.copyFileIfChanged(bSrc42, bDest42), true, 'Bundle first copy must return true');
+    const bMtime1 = fs.statSync(bDest42).mtimeMs;
+    await new Promise(r => setTimeout(r, 25));
+    assert.strictEqual(bundleInstall42.copyFileIfChanged(bSrc42, bDest42), false, 'Bundle identical copy must return false');
+    assert.strictEqual(fs.statSync(bDest42).mtimeMs, bMtime1, 'Bundle unchanged copy must preserve mtimeMs');
+    fs.writeFileSync(bSrc42, 'const b = 2;\n', 'utf8');
+    assert.strictEqual(bundleInstall42.copyFileIfChanged(bSrc42, bDest42), true, 'Bundle mutated copy must return true');
+    assert.strictEqual(fs.readFileSync(bDest42, 'utf8'), 'const b = 2;\n', 'Bundle mutated copy must update file body');
+
+    const gate42Elapsed = Date.now() - gate42Start;
+    results.push({ name: gate42Name, status: 'PASSED', elapsed: gate42Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${gate42Name}... PASSED [OK] (${gate42Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const gate42Elapsed = Date.now() - gate42Start;
+    results.push({ name: gate42Name, status: 'FAILED', elapsed: gate42Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${gate42Name}... FAILED [ERR] (${gate42Elapsed}ms): ${err.message}`);
+  } finally {
+    try { fs.rmSync(tmp42, { recursive: true, force: true }); } catch (cleanupErr42) { void cleanupErr42; }
+  }
+
+  // Gate 43: countTestIndicators node --test spec & TAP summary parsing (zero false-positive fail:0)
+  total++;
+  const gate43Start = Date.now();
+  const gate43Name = '1.43 countTestIndicators node --test Spec and TAP Summary Parsing';
+  try {
+    const srv43 = require(SERVER_PATH);
+    const specPass = srv43.countTestIndicators('\u2714 suite (10ms)\n\u2139 tests 16\n\u2139 suites 1\n\u2139 pass 16\n\u2139 fail 0\n\u2139 cancelled 0\n');
+    assert.deepStrictEqual(specPass, { passedCount: 16, failedCount: 0 }, 'node --test spec pass must report 16 passed, 0 failed');
+    const specFail = srv43.countTestIndicators('\u2139 tests 16\n\u2139 pass 14\n\u2139 fail 2\n');
+    assert.deepStrictEqual(specFail, { passedCount: 14, failedCount: 2 }, 'node --test spec fail must report 14 passed, 2 failed');
+    const tapPass = srv43.countTestIndicators('TAP version 13\n# tests 5\n# pass 5\n# fail 0\n');
+    assert.deepStrictEqual(tapPass, { passedCount: 5, failedCount: 0 }, 'node --test TAP pass must report 5 passed, 0 failed');
+    const tapFail = srv43.countTestIndicators('TAP version 13\n# tests 5\n# pass 3\n# fail 2\n');
+    assert.deepStrictEqual(tapFail, { passedCount: 3, failedCount: 2 }, 'node --test TAP fail must report 3 passed, 2 failed');
+    const multiRun = srv43.countTestIndicators('\u2139 pass 4\n\u2139 fail 0\n\u2139 pass 6\n\u2139 fail 1\n');
+    assert.deepStrictEqual(multiRun, { passedCount: 10, failedCount: 1 }, 'multi-run node --test summaries must sum pass and fail counts');
+    const mixedKvZero = srv43.countTestIndicators('[OK] Option A tests PASSED: 2 suites (0 failures).\n\u2139 pass 16\n\u2139 fail 0\n');
+    assert.deepStrictEqual(mixedKvZero, { passedCount: 2, failedCount: 0 }, 'mixed PASSED:2 + node --test fail 0 must report 0 failed');
+
+    const gate43Elapsed = Date.now() - gate43Start;
+    results.push({ name: gate43Name, status: 'PASSED', elapsed: gate43Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${gate43Name}... PASSED [OK] (${gate43Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const gate43Elapsed = Date.now() - gate43Start;
+    results.push({ name: gate43Name, status: 'FAILED', elapsed: gate43Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${gate43Name}... FAILED [ERR] (${gate43Elapsed}ms): ${err.message}`);
+  }
+
+  // Gate 44: Multi-line Python def signature extraction & workbench_get_symbol_body parity
+  total++;
+  const gate44Start = Date.now();
+  const gate44Name = '1.44 Multi-Line Python def Signature and workbench_get_symbol_body Parity';
+  const tmp44 = fs.mkdtempSync(path.join(os.tmpdir(), 'wg_py_multiline_'));
+  try {
+    const srv44 = require(SERVER_PATH);
+    const pyFile = path.join(tmp44, 'sample_multiline.py');
+    fs.writeFileSync(pyFile, [
+      'def simple_one(a: int) -> int:',
+      '    return a + 1',
+      '',
+      'def audit_ai_stealth_and_peer_tone(',
+      '    draft_text: str,',
+      '    channel: str = "forum",',
+      ') -> tuple:',
+      '    x = 1',
+      '    return ([], 100.0 + x)',
+      '',
+      'class Helper:',
+      '    async def render_anir_envelope(',
+      '        self,',
+      '        payload: dict,',
+      '    ) -> str:',
+      '        return str(payload)',
+      '',
+      'def parse_typed_matrix(',
+      '    rows: list[str],',
+      '    defaults: dict[str, int] = {',
+      '        "a": 1,',
+      '    },',
+      ') -> tuple[',
+      '    list[str],',
+      '    dict[str, int],',
+      ']:',
+      '    counts = {"rows": len(rows) + defaults["a"]}',
+      '    return (rows, counts)',
+      '',
+      'def trailing_sentinel() -> bool:',
+      '    return True',
+      ''
+    ].join('\n'), 'utf8');
+    const resFn = await new Promise(resolve => srv44.runGetSymbolBody({ file_path: pyFile, symbol_name: 'audit_ai_stealth_and_peer_tone' }, resolve));
+    assert.ok(!resFn.isError && resFn.content[0].text.includes('#L4-L9') && resFn.content[0].text.includes('return ([], 100.0 + x)'), `Multi-line Python function must extract cleanly: ${resFn.content[0].text}`);
+    const resMeth = await new Promise(resolve => srv44.runGetSymbolBody({ file_path: pyFile, symbol_name: 'Helper.render_anir_envelope' }, resolve));
+    assert.ok(!resMeth.isError && resMeth.content[0].text.includes('#L12-L16') && resMeth.content[0].text.includes('return str(payload)'), `Multi-line async Python method must extract cleanly: ${resMeth.content[0].text}`);
+    const resTyped = await new Promise(resolve => srv44.runGetSymbolBody({ file_path: pyFile, symbol_name: 'parse_typed_matrix' }, resolve));
+    assert.ok(!resTyped.isError && resTyped.content[0].text.includes('#L18-L28') && resTyped.content[0].text.includes('return (rows, counts)'), `Multi-line PEP-484 bracket/brace return annotation must not truncate body: ${resTyped.content[0].text}`);
+    const resTrail = await new Promise(resolve => srv44.runGetSymbolBody({ file_path: pyFile, symbol_name: 'trailing_sentinel' }, resolve));
+    assert.ok(!resTrail.isError && resTrail.content[0].text.includes('#L30-L31') && resTrail.content[0].text.includes('return True'), `Trailing function after multi-line return annotation must extract cleanly: ${resTrail.content[0].text}`);
+
+    const gate44Elapsed = Date.now() - gate44Start;
+    results.push({ name: gate44Name, status: 'PASSED', elapsed: gate44Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${gate44Name}... PASSED [OK] (${gate44Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const gate44Elapsed = Date.now() - gate44Start;
+    results.push({ name: gate44Name, status: 'FAILED', elapsed: gate44Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${gate44Name}... FAILED [ERR] (${gate44Elapsed}ms): ${err.message}`);
+  } finally {
+    try { fs.rmSync(tmp44, { recursive: true, force: true }); } catch (cleanupErr44) { void cleanupErr44; }
+  }
+
+  // Gate 45: verify.js 90s default timeout & covered unittest washout clearing
+  total++;
+  const gate45Start = Date.now();
+  const gate45Name = 'Gate 45: verify.js 90s default timeout & covered unittest clearing';
+  try {
+    const srv45 = require('./server.js');
+    assert.strictEqual(srv45.resolveDefaultTestTimeoutMs({}, 'node verify.js'), 90000, 'verify.js must default to 90000ms');
+    assert.strictEqual(srv45.resolveDefaultTestTimeoutMs({}, 'node test_unit.js'), 30000, 'regular command must default to 30000ms');
+    assert.strictEqual(srv45.resolveDefaultTestTimeoutMs({ timeout_seconds: 45 }, 'node verify.js'), 45000, 'explicit timeout_seconds must override default');
+    const uf45 = {
+      'python -m unittest -v tests.sample_pkg.test_a.BadClass.test_x': { failed_at: 'now', exit_code: 1, failed_count: 1 },
+      'python -m unittest discover -s tests/suite_a': { failed_at: 'now', exit_code: 1, failed_count: 1 },
+      'python -m unittest tests.other_suite': { failed_at: 'now', exit_code: 1, failed_count: 1 },
+      'compiler_gate:node': { failed_at: 'now', exit_code: 1, failed_count: 1 }
+    };
+    srv45.clearCoveredUnittestFailures(uf45, 'python -m unittest -k test_other tests.sample_pkg.test_a');
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(uf45, 'python -m unittest -v tests.sample_pkg.test_a.BadClass.test_x'), true, 'Filtered -k pass must NOT clear unfiltered failure');
+    srv45.clearCoveredUnittestFailures(uf45, 'python -m unittest -ktest_other tests.sample_pkg.test_a');
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(uf45, 'python -m unittest -v tests.sample_pkg.test_a.BadClass.test_x'), true, 'Attached -ktest_other pass must NOT clear unfiltered failure');
+    srv45.clearCoveredUnittestFailures(uf45, 'python -m unittest -vk test_other tests.sample_pkg.test_a');
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(uf45, 'python -m unittest -v tests.sample_pkg.test_a.BadClass.test_x'), true, 'Combined -vk pass must NOT clear unfiltered failure');
+    srv45.clearCoveredUnittestFailures(uf45, 'python -m unittest discover -s tests/suite_b');
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(uf45, 'python -m unittest discover -s tests/suite_a'), true, 'discover -s suite_b must NOT clear discover -s suite_a');
+    srv45.clearCoveredUnittestFailures(uf45, 'python -m unittest tests.sample_pkg.test_a; echo ok');
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(uf45, 'python -m unittest -v tests.sample_pkg.test_a.BadClass.test_x'), true, 'Shell-chained command must NOT clear failure');
+    srv45.clearCoveredUnittestFailures(uf45, 'python -m unittest tests.sample_pkg.test_a');
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(uf45, 'python -m unittest -v tests.sample_pkg.test_a.BadClass.test_x'), false, 'Covered child unittest selector must clear');
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(uf45, 'python -m unittest tests.other_suite'), true, 'Unrelated unittest suite must remain unresolved');
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(uf45, 'compiler_gate:node'), true, 'compiler_gate failure must remain unresolved');
+    const gate45Elapsed = Date.now() - gate45Start;
+    results.push({ name: gate45Name, status: 'PASSED', elapsed: gate45Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${gate45Name}... PASSED [OK] (${gate45Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const gate45Elapsed = Date.now() - gate45Start;
+    results.push({ name: gate45Name, status: 'FAILED', elapsed: gate45Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${gate45Name}... FAILED [ERR] (${gate45Elapsed}ms): ${err.message}`);
   }
 
   console.log('\n================================================================================');

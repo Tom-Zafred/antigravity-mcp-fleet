@@ -18,6 +18,11 @@
  * Standard: British English (en-GB)
  */
 
+const nodeModule = require('node:module');
+if (typeof nodeModule.enableCompileCache === 'function') {
+  try { nodeModule.enableCompileCache(); } catch (cacheErr) { void cacheErr; }
+}
+
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -62,6 +67,24 @@ function captureGovBootSnapshot(baseDir = __dirname, moduleFiles = GOV_RUNTIME_F
     map.set(dirKey, snap);
   }
   return map.get(dirKey);
+}
+
+function resetGovBootSnapshot(baseDir = __dirname, moduleFiles = GOV_RUNTIME_FILES) {
+  const dirKey = `${path.resolve(baseDir)}|${moduleFiles.join(',')}`;
+  const map = getGovBootSnapshotsMap();
+  const snap = new Map();
+  for (const rel of moduleFiles) {
+    const abs = path.join(baseDir, rel);
+    try {
+      const st = fs.statSync(abs);
+      const sha256 = crypto.createHash('sha256').update(fs.readFileSync(abs)).digest('hex');
+      snap.set(rel, { abs, mtimeMs: st.mtimeMs, size: st.size, sha256 });
+    } catch (_) {
+      snap.set(rel, { abs, mtimeMs: -1, size: -1, sha256: null });
+    }
+  }
+  map.set(dirKey, snap);
+  return snap;
 }
 
 function checkMcpProcessStaleness(opts = {}) {
@@ -1134,6 +1157,7 @@ if (require.main === module) {
   let lastLoadedGovMtimeMs = getMaxGovRuntimeMtimeMs();
   let clientKnownToolsHash = computeToolsHash(getToolsForProfile(ACTIVE_PROFILE));
   let lastLoadedToolsHash = clientKnownToolsHash;
+  let reloadNoticePending = false;
   global.__GOVERNANCE_GUARD_SCHEMA_DRIFT__ = false;
 
   const rl = readline.createInterface({
@@ -1176,6 +1200,7 @@ if (require.main === module) {
             lastLoadedToolsHash = nextToolsHash;
             if (nextToolsHash !== clientKnownToolsHash) {
               global.__GOVERNANCE_GUARD_SCHEMA_DRIFT__ = true;
+              reloadNoticePending = false;
               try {
                 send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
               } catch (notifyErr) {
@@ -1183,9 +1208,16 @@ if (require.main === module) {
               }
             } else {
               global.__GOVERNANCE_GUARD_SCHEMA_DRIFT__ = false;
+              reloadNoticePending = true;
             }
+          } else if (nextToolsHash === clientKnownToolsHash) {
+            global.__GOVERNANCE_GUARD_SCHEMA_DRIFT__ = false;
+            reloadNoticePending = true;
           }
         }
+      } else if (reloadNoticePending && global.__GOVERNANCE_GUARD_SCHEMA_DRIFT__ !== true) {
+        resetGovBootSnapshot(__dirname, GOV_RUNTIME_FILES);
+        reloadNoticePending = false;
       }
     } catch (reloadErr) {
       void reloadErr;
@@ -1231,6 +1263,8 @@ if (require.main === module) {
         lastLoadedToolsHash = clientKnownToolsHash;
         global.__GOVERNANCE_GUARD_BOOT_TOOLS_HASH__ = clientKnownToolsHash;
         global.__GOVERNANCE_GUARD_SCHEMA_DRIFT__ = false;
+        resetGovBootSnapshot(__dirname, GOV_RUNTIME_FILES);
+        reloadNoticePending = false;
         return send({
           jsonrpc: '2.0',
           id: req.id,

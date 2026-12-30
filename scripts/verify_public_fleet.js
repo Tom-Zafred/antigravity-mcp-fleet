@@ -49,12 +49,15 @@ const SERVER_SPECS = [
     name: 'session-guard',
     serverRel: 'mcps/session-guard/server.js',
     expectedTools: 7,
+    legacy: true,
     docRels: ['mcps/session-guard/README.md', 'rfcs/Antigravity_RFC_Session_Lifecycle_and_Context_Watchdog.md']
   },
   {
     name: 'planning-guard',
     serverRel: 'mcps/planning-guard/server.js',
-    expectedTools: 13,
+    expectedTools: 9,
+    sessionExpectedTools: 3,
+    sessionMaxEagerBytes: 650,
     docRels: ['mcps/planning-guard/README.md', 'rfcs/Antigravity_RFC_Two_Stage_Planning_and_Alignment.md']
   },
   {
@@ -77,6 +80,7 @@ const STANDALONE_PACKAGES = [
       'uninstall.js': 'uninstall.js',
       'server.js': 'server.js',
       'context_telemetry.js': 'context_telemetry.js',
+      'code_hygiene.js': 'code_hygiene.js',
       'receipt_hmac.js': 'receipt_hmac.js',
       'plans_db_contract.js': 'plans_db_contract.js',
       'policy_predicates.js': 'policy_predicates.js',
@@ -121,22 +125,16 @@ const STANDALONE_PACKAGES = [
       'Antigravity_RFC_Two_Stage_Planning_and_Alignment.md': path.join(ROOT_DIR, 'rfcs', 'Antigravity_RFC_Two_Stage_Planning_and_Alignment.md'),
       'install.js': 'install.js',
       'uninstall.js': 'uninstall.js',
-      'receipt_hmac.js': 'receipt_hmac.js',
-      'plans_db_contract.js': 'plans_db_contract.js',
-      'policy_predicates.js': 'policy_predicates.js',
-      'pg_db_archives.js': 'pg_db_archives.js',
+      'planning_guard_stage1_hook.js': 'planning_guard_stage1_hook.js',
       'pg_db.js': 'pg_db.js',
-      'pg_state.js': 'pg_state.js',
-      'pg_telemetry.js': 'pg_telemetry.js',
-      'pg_defects.js': 'pg_defects.js',
-      'pg_verifier.js': 'pg_verifier.js',
-      'pg_kpi.js': 'pg_kpi.js',
-      'pg_compiler.js': 'pg_compiler.js',
-      'pg_handler_cplan.js': 'pg_handler_cplan.js',
-      'pg_handler_step.js': 'pg_handler_step.js',
-      'pg_handlers.js': 'pg_handlers.js',
-      'server.js': 'server.js',
+      ...Object.fromEntries(require(path.join(ROOT_DIR, 'mcps', 'planning-guard', 'server.js')).RUNTIME_MODULE_FILES.filter((f) => f !== 'pg_db.js').map((f) => [f, f])),
       'verify.js': 'verify.js',
+      'test_session_v8.js': 'test_session_v8.js',
+      'test_session_w2.js': 'test_session_w2.js',
+      'test_session_w2_cockpit.js': 'test_session_w2_cockpit.js',
+      'test_session_w3.js': 'test_session_w3.js',
+      'test_wave2_quality_gates.js': 'test_wave2_quality_gates.js',
+      'cockpit.html': 'cockpit.html',
       'instructions.md': 'instructions.md',
       'package.json': 'package.json',
       'README.md': 'README.md',
@@ -228,7 +226,7 @@ function queryToolsViaStdio(serverPath, extraArgs = []) {
 }
 
 function docMentionsToolCount(docText, count) {
-  const rx = new RegExp(`(?:\`?\\b${count}\\b\`?[\\s-]+(?:tools?|deterministic[,\\s\\w-]+MCP tools|registered tools)|${count}-Tool)`, 'i');
+  const rx = new RegExp(`(?:\`?\\b${count}\\b\`?[\\s-]+(?:(?:CQRS[\\s-]+)?tools?|deterministic[,\\s\\w-]+MCP tools|registered tools)|${count}-Tool)`, 'i');
   return rx.test(docText);
 }
 
@@ -281,6 +279,7 @@ function gate1LiveToolCountsVsDocs() {
   let totalTools = 0;
   let coreCount = 0;
   const facadeCounts = [];
+  const sessionCounts = [];
   let schemaToolsChecked = 0;
   for (const spec of SERVER_SPECS) {
     const serverFull = path.join(ROOT_DIR, spec.serverRel);
@@ -294,7 +293,9 @@ function gate1LiveToolCountsVsDocs() {
       assertGeminiSchemaCompliance(tool.inputSchema, `${spec.name}.${tool.name}.inputSchema`);
       schemaToolsChecked++;
     }
-    totalTools += tools.length;
+    if (!spec.legacy) {
+      totalTools += tools.length;
+    }
 
     if (typeof spec.coreExpectedTools === 'number') {
       const coreTools = queryToolsViaStdio(serverFull, ['--profile=core']);
@@ -307,6 +308,30 @@ function gate1LiveToolCountsVsDocs() {
         assertGeminiSchemaCompliance(tool.inputSchema, `${spec.name}(core).${tool.name}.inputSchema`);
       }
       coreCount = coreTools.length;
+    }
+
+    if (typeof spec.sessionExpectedTools === 'number') {
+      const sessionTools = queryToolsViaStdio(serverFull, ['--profile=session']);
+      assert.strictEqual(
+        sessionTools.length,
+        spec.sessionExpectedTools,
+        `${spec.name} --profile=session returned ${sessionTools.length}, expected ${spec.sessionExpectedTools}`
+      );
+      for (const tool of sessionTools) {
+        assertGeminiSchemaCompliance(tool.inputSchema, `${spec.name}(session).${tool.name}.inputSchema`);
+      }
+      const eagerSessionTools = sessionTools.filter((t) => t && t._meta && t._meta['antigravity/alwaysLoad'] === true);
+      assert.strictEqual(
+        eagerSessionTools.length,
+        1,
+        `${spec.name} --profile=session must have 1 eager tool, got ${eagerSessionTools.length}`
+      );
+      const eagerBytes = Buffer.byteLength(JSON.stringify(eagerSessionTools[0]), 'utf8');
+      assert.ok(
+        eagerBytes <= spec.sessionMaxEagerBytes,
+        `${spec.name} --profile=session eager tool exceeded ${spec.sessionMaxEagerBytes}B: ${eagerBytes}B`
+      );
+      sessionCounts.push(`${spec.name}=${sessionTools.length}(1 eager ${eagerBytes}B)`);
     }
 
     if (typeof spec.facadeExpectedTools === 'number') {
@@ -324,27 +349,38 @@ function gate1LiveToolCountsVsDocs() {
 
     for (const docRel of spec.docRels) {
       const text = fs.readFileSync(path.join(ROOT_DIR, docRel), 'utf8');
-      assert.ok(
-        docMentionsToolCount(text, spec.expectedTools),
-        `${docRel} must accurately document ${spec.expectedTools} tools for ${spec.name}`
-      );
+      if (spec.legacy) {
+        assert.ok(
+          /superseded/i.test(text),
+          `${docRel} must mark legacy ${spec.name} as Superseded`
+        );
+      } else {
+        assert.ok(
+          docMentionsToolCount(text, spec.expectedTools),
+          `${docRel} must accurately document ${spec.expectedTools} tools for ${spec.name}`
+        );
+      }
     }
   }
-  assert.strictEqual(totalTools, 69, `Expected 69 total fleet tools (27+7+13+22), got ${totalTools}`);
+  assert.strictEqual(totalTools, 58, `Expected 58 active fleet tools (27+9+22), got ${totalTools}`);
   for (const fleetRel of ['bundle/README.md', 'rfcs/Antigravity_Universal_Fleet_Suite.md']) {
     const fleetText = fs.readFileSync(path.join(ROOT_DIR, fleetRel), 'utf8');
     assert.ok(
-      fleetText.includes('`69`') || /\b69\s+(?:registered|total)\s+tools\b/i.test(fleetText),
-      `${fleetRel} must accurately state 69 total tools`
+      fleetText.includes('`58`') || /\b58\s+(?:active\s+)?(?:registered|total)?\s*tools\b/i.test(fleetText),
+      `${fleetRel} must accurately state 58 active tools`
     );
-    for (const spec of SERVER_SPECS) {
+    assert.ok(
+      /superseded/i.test(fleetText),
+      `${fleetRel} must mark legacy session-guard as Superseded`
+    );
+    for (const spec of SERVER_SPECS.filter((s) => !s.legacy)) {
       assert.ok(
         docMentionsToolCount(fleetText, spec.expectedTools) || fleetText.includes(`\`${spec.expectedTools}\``),
         `${fleetRel} missing accurate count ${spec.expectedTools} for ${spec.name}`
       );
     }
   }
-  return `69 live stdio tools (27/7/13/22), workbench-guard --profile=core (${coreCount} tools), --profile=facade (${facadeCounts.join(', ')}), and ${schemaToolsChecked}/69 Gemini-API array-items schemas verified`;
+  return `58 active live stdio tools (27/9/22 + legacy session-guard 7 Superseded), workbench-guard --profile=core (${coreCount} tools), --profile=session (${sessionCounts.join(', ')}), --profile=facade (${facadeCounts.join(', ')}), and ${schemaToolsChecked}/65 Gemini-API array-items schemas verified`;
 }
 
 function gate2ZeroEvalCalls() {
@@ -479,9 +515,16 @@ function gate7StandaloneChecksumsAndTamperRejection() {
 
 function gate8PlanningGuardExact112Exports() {
   const pgServer = require(path.join(ROOT_DIR, 'mcps/planning-guard/server.js'));
-  const exportCount = Object.keys(pgServer).length;
-  assert.strictEqual(exportCount, 112, `Expected exact 112 exports in mcps/planning-guard/server.js, got ${exportCount}`);
-  return 'Exact 112 exports verified in mcps/planning-guard/server.js';
+  const expected = [...pgServer.PUBLIC_API_EXPORTS].sort();
+  const actual = Object.keys(pgServer).sort();
+  assert.deepStrictEqual(
+    actual,
+    expected,
+    `Expected PUBLIC_API_EXPORTS [${expected.join(', ')}] in mcps/planning-guard/server.js, got [${actual.join(', ')}]`
+  );
+  assert.strictEqual(pgServer.TOOLS.length, 9, `Expected 9 TOOLS in mcps/planning-guard/server.js, got ${pgServer.TOOLS.length}`);
+  assert.strictEqual(typeof pgServer.handleToolCall, 'function', 'handleToolCall must be a function');
+  return `Exact PUBLIC_API_EXPORTS (${expected.length} symbols) and 9 TOOLS verified in mcps/planning-guard/server.js`;
 }
 const gate8PlanningGuardExact103Exports = gate8PlanningGuardExact112Exports;
 
@@ -731,6 +774,108 @@ function gate11PosixRelativeCaseParity() {
   return `POSIX path.relative() case parity verified across ${scannedFiles} file(s)${ciNote}`;
 }
 
+function assertPublicReadmeMitAndNode225() {
+  const readmeRels = getOptionalRootReadmePaths();
+  assert.ok(readmeRels.length > 0, 'Expected at least one public fleet README (public_repo/README.md or root README.md)');
+  for (const rel of readmeRels) {
+    const text = fs.readFileSync(path.join(ROOT_DIR, rel), 'utf8');
+    assert.ok(/\*\*Licence\*\*:\s*MIT License\b/i.test(text), `${rel} must declare MIT License`);
+    assert.ok(!/Apache License 2\.0/i.test(text), `${rel} must not contain stale Apache License 2.0 reference`);
+    assert.ok(/Node\.js\s*>=\s*22\.5\b/i.test(text), `${rel} must declare Node.js >= 22.5 runtime requirement`);
+  }
+  return readmeRels;
+}
+
+function assertBundleChecksumsParity() {
+  const { FLEET_MANIFEST } = require(path.join(ROOT_DIR, 'bundle', 'install.js'));
+  const activeGuards = ['workbench-guard', 'planning-guard', 'governance-guard'];
+  const nonBundleGistFiles = new Set(['verify_all.js']);
+  for (const guardName of activeGuards) {
+    const checksumPath = path.join(ROOT_DIR, 'mcps', guardName, 'checksums.json');
+    assert.ok(fs.existsSync(checksumPath), `Missing checksums.json for ${guardName}`);
+    const checksums = JSON.parse(fs.readFileSync(checksumPath, 'utf8'));
+    const expectedFiles = Object.keys(checksums.files || {}).filter(
+      (f) => !/^Antigravity_RFC_.*\.md$/i.test(f) && !nonBundleGistFiles.has(f)
+    );
+    const manifestEntry = FLEET_MANIFEST && FLEET_MANIFEST[guardName];
+    assert.ok(manifestEntry && Array.isArray(manifestEntry.files), `bundle/install.js missing FLEET_MANIFEST entry for ${guardName}`);
+    const bundleFiles = new Set(manifestEntry.files.map((item) => (typeof item === 'string' ? item : item.remote)));
+    const expectedSet = new Set(expectedFiles);
+    const missingInBundle = expectedFiles.filter((f) => !bundleFiles.has(f));
+    const extraInBundle = Array.from(bundleFiles).filter((f) => !expectedSet.has(f));
+    assert.strictEqual(missingInBundle.length, 0, `bundle/install.js missing ${guardName} checksums.json file(s): ${missingInBundle.join(', ')}`);
+    assert.strictEqual(extraInBundle.length, 0, `bundle/install.js has unchecksummed ${guardName} file(s): ${extraInBundle.join(', ')}`);
+  }
+  assert.ok(FLEET_MANIFEST['planning-guard'].files.includes('cockpit.html'), 'bundle/install.js planning-guard manifest must include cockpit.html');
+}
+
+function assertZeroVcsExecSync(publicGuardDirs) {
+  const execSyncRoots = [...publicGuardDirs, path.join(ROOT_DIR, 'bundle')];
+  const execSyncHits = [];
+  const execSyncVcsRx = /\bexecSync\s*\([^)\n]*\b(?:git|svn)\b/i;
+  let scannedExecFiles = 0;
+  for (const root of execSyncRoots) {
+    for (const filePath of walkJsFiles(root)) {
+      scannedExecFiles++;
+      if (execSyncVcsRx.test(fs.readFileSync(filePath, 'utf8'))) {
+        execSyncHits.push(path.relative(ROOT_DIR, filePath).replace(/\\/g, '/'));
+      }
+    }
+  }
+  assert.strictEqual(execSyncHits.length, 0, `Found forbidden execSync git/svn shell invocation(s): ${execSyncHits.join(', ')}`);
+  return scannedExecFiles;
+}
+
+function assertZeroUsernameLeaksAndSecurityPolicy(publicGuardDirs, readmeRels) {
+  const placeholderUsers = new Set([
+    'your', 'user', 'username', 'alice', 'bob', 'jdoe', 'dev-jdoe', 'demo',
+    'dev', 'tomdev_test', 'example', 'test', 'runner', 'ci', 'x', 'admin',
+    'operator', 'owner', 'name', 'placeholder', 'vscode', 'codespace', 'node', 'github'
+  ]);
+  const userPathRx = /(?:[A-Za-z]:\\+Users\\+|[A-Za-z]:\/Users\/|\/Users\/)([A-Za-z0-9._-]{3,})(?:\\|\/)/gi;
+  const userLeakHits = [];
+  const scanFiles = [...publicGuardDirs, path.join(ROOT_DIR, 'bundle')].flatMap((dir) => walkJsFiles(dir));
+  for (const rel of [...PUBLIC_DOCS_10, ...readmeRels, 'scripts/verify_public_fleet.js', 'scripts/verify_all.js', 'tests/adversarial_verification_fixture.mjs']) {
+    const full = path.join(ROOT_DIR, rel);
+    if (fs.existsSync(full)) scanFiles.push(full);
+  }
+  const seen = new Set();
+  for (const full of scanFiles) {
+    const normFull = path.resolve(full);
+    if (seen.has(normFull)) continue;
+    seen.add(normFull);
+    const text = fs.readFileSync(normFull, 'utf8');
+    userPathRx.lastIndex = 0;
+    let m;
+    while ((m = userPathRx.exec(text)) !== null) {
+      const candidate = String(m[1] || '').toLowerCase();
+      if (!placeholderUsers.has(candidate)) {
+        userLeakHits.push(`${path.relative(ROOT_DIR, normFull).replace(/\\/g, '/')} (${candidate})`);
+        break;
+      }
+    }
+  }
+  assert.strictEqual(userLeakHits.length, 0, `Found leaked workstation username path(s) in public fleet: ${userLeakHits.join(', ')}`);
+
+  const secCandidates = ['public_repo/SECURITY.md', 'SECURITY.md'].filter((rel) => fs.existsSync(path.join(ROOT_DIR, rel)));
+  assert.ok(secCandidates.length > 0, 'Expected SECURITY.md (public_repo/SECURITY.md or root SECURITY.md)');
+  for (const rel of secCandidates) {
+    const secText = fs.readFileSync(path.join(ROOT_DIR, rel), 'utf8');
+    assert.ok(secText.includes('https://biobanking.co.uk/contact'), `${rel} must route vulnerability reports to https://biobanking.co.uk/contact`);
+    assert.strictEqual(secText.includes('@'), false, `${rel} must contain zero '@' characters (zero-email OPSEC)`);
+    assert.strictEqual(/[^\x00-\x7F]/.test(secText), false, `${rel} must be pure 7-bit ASCII`);
+  }
+}
+
+function gate12RedTeamPublicHygieneParity() {
+  const readmeRels = assertPublicReadmeMitAndNode225();
+  assertBundleChecksumsParity();
+  const publicGuardDirs = STANDALONE_PACKAGES.map((pkg) => pkg.localDir);
+  const scannedExecFiles = assertZeroVcsExecSync(publicGuardDirs);
+  assertZeroUsernameLeaksAndSecurityPolicy(publicGuardDirs, readmeRels);
+  return `MIT/Node>=22.5 (${readmeRels.join(', ')}), 3/3 bundle parity (+cockpit.html), 0 git/svn execSync (${scannedExecFiles} files), 0 username leaks, zero-email SECURITY.md`;
+}
+
 function runPublicFleetVerification() {
   const gates = [
     ['Gate 1 (Live MCP Tool Counts, Core & Facade Profiles)', gate1LiveToolCountsVsDocs],
@@ -740,10 +885,11 @@ function runPublicFleetVerification() {
     ['Gate 5 (Threat Model in All Public Docs)', gate5ThreatModelPresentInAllPublicDocs],
     ['Gate 6 (Fixture Ephemeral CSPRNG Secret Hygiene)', gate6FixtureSecretHygiene],
     ['Gate 7 (4/4 Checksums & 1-Byte Tamper Rejection)', gate7StandaloneChecksumsAndTamperRejection],
-    ['Gate 8 (Exact 112 Planning-Guard Exports)', gate8PlanningGuardExact112Exports],
+    ['Gate 8 (Frozen Planning-Guard PUBLIC_API_EXPORTS)', gate8PlanningGuardExact112Exports],
     ['Gate 9 (3-OS CI Workflow Matrix)', gate9CiWorkflowMatrixCheck],
     ['Gate 10 (Non-TTY CONIN$ Guard Parity)', gate10NonTtyConinGuardParity],
-    ['Gate 11 (POSIX path.relative Case Parity & ci-preflight)', gate11PosixRelativeCaseParity]
+    ['Gate 11 (POSIX path.relative Case Parity & ci-preflight)', gate11PosixRelativeCaseParity],
+    ['Gate 12 (Red-Team Public Hygiene, Licence, Bundle & SECURITY Parity)', gate12RedTeamPublicHygieneParity]
   ];
 
   console.log('================================================================');
@@ -813,5 +959,6 @@ module.exports = {
   gate8PlanningGuardExact103Exports,
   gate9CiWorkflowMatrixCheck,
   gate10NonTtyConinGuardParity,
-  gate11PosixRelativeCaseParity
+  gate11PosixRelativeCaseParity,
+  gate12RedTeamPublicHygieneParity
 };

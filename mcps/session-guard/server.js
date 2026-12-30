@@ -20,6 +20,11 @@
  * SPDX-License-Identifier: MIT
  */
 
+const nodeModule = require("module");
+if (typeof nodeModule.enableCompileCache === "function") {
+  try { nodeModule.enableCompileCache(); } catch (cacheErr) { void cacheErr; }
+}
+
 const { execFile, spawnSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
@@ -38,6 +43,7 @@ const SERVER_VERSION = "2.10.1";
 const PARENT_PID_AT_BOOT = process.ppid;
 const HOST_MEMORY_TTL_MS = 60000;
 const HEAVY_CONTEXT_MIGRATE_BYTES = 160 * 1024;
+const HEAVY_HELIUM_UPSHIFT_BYTES = HEAVY_CONTEXT_MIGRATE_BYTES;
 const HEAVY_HYDROGEN_UPSHIFT_BYTES = HEAVY_CONTEXT_MIGRATE_BYTES;
 
 const SG_STALE_WATCH_FILES = Object.freeze(["server.js", "context_telemetry.js", "plans_db_contract.js", "sg_plans_reader.js"]);
@@ -93,11 +99,16 @@ try { captureSgBootSnapshot(__dirname, SG_STALE_WATCH_FILES); } catch (_) {}
 function getModelEconomicLimits(tierCode, isAdvisory) {
   switch (tierCode) {
     case "N4H":
-      return { warnTurns: 16, ceilTurns: 22, warnKb: 220, ceilKb: 300, warnTokens: 140000, ceilTokens: 180000, upMigrateTokens: 120000, warnEtr: 2, warnOutTokens: null };
+      return { warnTurns: 16, ceilTurns: 22, warnKb: 220, ceilKb: 300, warnTokens: 155000, ceilTokens: 180000, upMigrateTokens: 145000, warnEtr: 2, warnOutTokens: null };
     case "N4X":
       return { warnTurns: 10, ceilTurns: 14, warnKb: 180, ceilKb: 240, warnTokens: 120000, ceilTokens: 160000, upMigrateTokens: 100000, warnEtr: 2, warnOutTokens: 60000 };
+    case "C4H":
+    case "C4M":
+      return { warnTurns: 16, ceilTurns: 22, warnKb: 220, ceilKb: 300, warnTokens: 130000, ceilTokens: 170000, upMigrateTokens: 120000, warnEtr: 2, warnOutTokens: null };
+    case "HE4X":
     case "H4X":
       return { warnTurns: 26, ceilTurns: 36, warnKb: 250, ceilKb: 320, warnTokens: 180000, ceilTokens: 220000, upMigrateTokens: 170000, warnEtr: 3, warnOutTokens: 60000 };
+    case "HE4H":
     case "H4H":
       return { warnTurns: 32, ceilTurns: 44, warnKb: 280, ceilKb: 350, warnTokens: 190000, ceilTokens: 230000, upMigrateTokens: 180000, warnEtr: 3, warnOutTokens: null };
     case "RET":
@@ -108,7 +119,7 @@ function getModelEconomicLimits(tierCode, isAdvisory) {
 }
 
 function getModelPricingRates(tierCode) {
-  if (tierCode === "N4H" || tierCode === "N4X") {
+  if (tierCode === "N4H" || tierCode === "N4X" || tierCode === "C4H" || tierCode === "C4M") {
     return { inputPerM: 3.0, outputPerM: 15.0, cacheReadPerM: 0.15 };
   }
   return { inputPerM: 1.5, outputPerM: 7.5, cacheReadPerM: 0.075 };
@@ -117,17 +128,23 @@ function getModelPricingRates(tierCode) {
 function classifyModelSelectionLabel(rawLabel) {
   if (!rawLabel || typeof rawLabel !== "string") return "UNK";
   const s = rawLabel.trim().toLowerCase();
-  const isXHigh = /(?:^|[\s(-])(?:xhigh|extra[\s-]+high)(?:$|[\s)-])/.test(s);
+  const isXHigh = /(?:^|[\s(-])(?:xhigh|extra(?:[\s-]+high)?)(?:$|[\s)-])/.test(s);
   const isLow = /(?:^|[\s(-])low(?:$|[\s)-])/.test(s);
   const isMed = /(?:^|[\s(-])(?:medium|med)(?:$|[\s)-])/.test(s);
-  if (isLow || isMed || /\b(?:carbon|argon|flash|claude|opus|sonnet|2\.5|gpt-oss|pro|ultra)\b/i.test(s)) {
+  if (isLow) {
+    return "RET";
+  }
+  if (/\bcarbon\b/i.test(s)) {
+    return isMed ? "C4M" : "C4H";
+  }
+  if (isMed || /\b(?:argon|flash|claude|opus|sonnet|2\.5|gpt-oss|pro|ultra|hydrogen)\b/i.test(s)) {
     return "RET";
   }
   if (/\bneon\b/i.test(s)) {
     return isXHigh ? "N4X" : "N4H";
   }
-  if (/\bhydrogen\b/i.test(s)) {
-    return isXHigh ? "H4X" : "H4H";
+  if (/\bhelium\b/i.test(s)) {
+    return isXHigh ? "HE4X" : "HE4H";
   }
   return "UNK";
 }
@@ -319,7 +336,13 @@ function ensureConfigDirsSync() {
 ensureConfigDirsSync();
 
 // Zero-Disk Hot Path: In-Memory Ring Buffer Logging (Flushed only on exception)
-const LOG_FILE = path.join(__dirname, "debug.log");
+function getDebugLogFile() {
+  const override = String(process.env.SESSION_GUARD_CONFIG_DIR || "").trim();
+  if (override) return path.join(getConfigDir(), "debug.log");
+  return path.join(HEALTH_STATUS_DIR, "debug.log");
+}
+
+const LOG_FILE = getDebugLogFile();
 const debugRingBuffer = [];
 const MAX_RING_BUFFER = 100;
 
@@ -334,10 +357,17 @@ function logDebug(msg) {
 function flushDebugLog() {
   try {
     if (debugRingBuffer.length > 0) {
-      fs.appendFileSync(LOG_FILE, debugRingBuffer.join("\n") + "\n", "utf8");
+      const logFile = getDebugLogFile();
+      const logDir = path.dirname(logFile);
+      if (!fs.existsSync(logDir)) {
+        fs.mkdirSync(logDir, { recursive: true });
+      }
+      fs.appendFileSync(logFile, debugRingBuffer.join("\n") + "\n", "utf8");
       debugRingBuffer.length = 0;
     }
-  } catch (e) {}
+  } catch (logErr) {
+    void logErr;
+  }
 }
 
 if (require.main === module && (process.argv.includes("--version") || process.argv.includes("-v"))) {
@@ -504,6 +534,32 @@ function cleanupStaleTmpFilesSync(dirPath, options = {}) {
       } catch (_) {}
     }
   } catch (_) {}
+  return removed;
+}
+
+function pruneStaleHealthStatusFilesSync(dirPath, maxAgeMs = 7 * 86400000) {
+  const removed = [];
+  if (!dirPath || !fs.existsSync(dirPath)) return removed;
+  const effectiveMaxAgeMs = Number.isFinite(maxAgeMs) ? maxAgeMs : 7 * 86400000;
+  const now = Date.now();
+  try {
+    for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      if (!/^health_status_[0-9a-f]+\.json$/i.test(entry.name)) continue;
+      const full = path.join(dirPath, entry.name);
+      try {
+        const st = fs.statSync(full);
+        if ((now - st.mtimeMs) >= effectiveMaxAgeMs) {
+          fs.unlinkSync(full);
+          removed.push(full);
+        }
+      } catch (err) {
+        logDebug(`pruneStaleHealthStatusFilesSync skip ${entry.name}: ${err && err.message ? err.message : err}`);
+      }
+    }
+  } catch (err) {
+    logDebug(`pruneStaleHealthStatusFilesSync skip ${dirPath}: ${err && err.message ? err.message : err}`);
+  }
   return removed;
 }
 
@@ -766,41 +822,41 @@ const TOOLS = [
   {
     name: "session_get_health",
     _meta: { "antigravity/alwaysLoad": true },
-    description: "[ANIR:SG2] Context health, live PLANNER_RESPONSE tokens & compaction radar; pass resume:true for 1-call /resume.",
+    description: "[ANIR:SG2] Context health & radar; resume:true for 1-call /resume.",
     inputSchema: {
       type: "object",
       properties: {
-        conversation_id: { type: "string", description: "Conversation UUID" },
-        desk_mode: { type: "string", enum: ["standard", "advisory"], description: "Fallback turns: standard=50/70, advisory=80/100" },
-        compact: { type: "boolean", description: "true=[HEALTH:...], false=markdown, omitted=[SG2|...]" },
-        format: { type: "string", enum: ["anir", "compact", "markdown"], description: "Output format (default: anir)" },
-        resume: { type: "boolean", description: "Fuse Turn-1 /resume + [PG_GATE] into health call" },
-        workspace_path: { type: "string", description: "Workspace root (for resume:true)" },
-        channel_name: { type: "string", description: "Channel slug (for resume:true)" },
-        lane: { type: "string", description: "Optional planning lane ID (for resume:true disambiguation)" },
-        resuming_conversation_id: { type: "string", description: "Successor UUID (for resume:true)" }
+        conversation_id: { type: "string" },
+        desk_mode: { type: "string", enum: ["standard", "advisory"] },
+        compact: { type: "boolean" },
+        format: { type: "string", enum: ["anir", "compact", "markdown"] },
+        resume: { type: "boolean" },
+        workspace_path: { type: "string" },
+        channel_name: { type: "string" },
+        lane: { type: "string" },
+        resuming_conversation_id: { type: "string" }
       }
     }
   },
   {
     name: "session_export_state",
     _meta: { "antigravity/alwaysLoad": true },
-    description: "[ANIR:MIGRATE] Export session state to workspace/latest.json with VCS check and DAG lineage.",
+    description: "[ANIR:MIGRATE] Export session state to workspace/latest.json.",
     inputSchema: {
       type: "object",
       properties: {
-        conversation_id: { type: "string", description: "Active conversation UUID" },
-        workspace_path: { type: "string", description: "Workspace root path" },
-        module_name: { type: "string", description: "Module or feature name" },
-        ledger_path: { type: "string", description: "Master ledger path" },
-        index_path: { type: "string", description: "docs/INDEX.md path" },
-        completed_milestones: { type: "array", items: { type: "string" }, description: "Completed milestones" },
-        pending_tasks: { type: "array", items: { type: "string" }, description: "Queued successor tasks" },
-        active_constraints: { type: "array", items: { type: "string" }, description: "Negative constraints" },
-        channel_name: { type: "string", description: "Channel slug" },
-        lane: { type: "string", description: "Optional planning lane ID (default: resolved from conversation_lanes or 'default')" },
-        format: { type: "string", enum: ["anir", "json"], description: "Format (default: anir)" },
-        force: { type: "boolean", description: "Bypass VCS conflict gate" }
+        conversation_id: { type: "string" },
+        workspace_path: { type: "string" },
+        module_name: { type: "string" },
+        ledger_path: { type: "string" },
+        index_path: { type: "string" },
+        completed_milestones: { type: "array", items: { type: "string" } },
+        pending_tasks: { type: "array", items: { type: "string" } },
+        active_constraints: { type: "array", items: { type: "string" } },
+        channel_name: { type: "string" },
+        lane: { type: "string" },
+        format: { type: "string", enum: ["anir", "json"] },
+        force: { type: "boolean" }
       },
       required: ["conversation_id", "workspace_path", "module_name", "completed_milestones", "pending_tasks"]
     }
@@ -1824,7 +1880,7 @@ function handleGetHealth(args, callback) {
 
       if (modelSignal && modelSignal.rawLabel) {
         if (modelSignal.source === "USER_SELECTION") {
-          const switchedViaUi = modelInfo.tierCode !== "UNK" && modelInfo.rawLabel !== modelSignal.rawLabel;
+          const switchedViaUi = Boolean(modelInfo.rawLabel && modelInfo.rawLabel !== "Unknown" && modelInfo.rawLabel !== modelSignal.rawLabel);
           modelInfo = { tierCode: modelSignal.tierCode, rawLabel: modelSignal.rawLabel, source: "USER_SELECTION" };
           if (switchedViaUi) {
             prevCacheReadTokens = 0;
@@ -2327,16 +2383,19 @@ function handleGetHealth(args, callback) {
     const livePromptTokens = latestPromptTokens > 0
       ? latestPromptTokens
       : Math.round(postCkptBytes / 4);
+    const isLowTurnUnderWarn = userTurns <= 3 && contextCompressions === 0 && (
+      latestPromptTokens > 0 ? livePromptTokens < econ.warnTokens : activeKb < econ.warnKb
+    );
     const burnBasisBytes = contextCompressions > 0 ? Math.max(postCkptBytes, 4096) : effectiveBytes;
-    const burnBasisTurns = contextCompressions > 0 ? Math.max(deltaTurns, 1) : Math.max(userTurns, 1);
-    const meanBurnBytesPerTurn = Math.max(Math.round(burnBasisBytes / burnBasisTurns), 4096);
-    const burnBytesPerTurn = recentTurnByteDeltas.length >= 2
+    const burnByteDivisorTurns = (contextCompressions > 0 || isLowTurnUnderWarn) ? Math.max(deltaTurns, 4) : Math.max(userTurns, 1);
+    const meanBurnBytesPerTurn = Math.max(Math.round(burnBasisBytes / burnByteDivisorTurns), 4096);
+    const burnBytesPerTurn = recentTurnByteDeltas.length >= 3
       ? Math.max(computeRollingMedian(recentTurnByteDeltas), 4096)
       : meanBurnBytesPerTurn;
     const burnKbPerTurn = Math.max(1, Math.round(burnBytesPerTurn / 1024));
-    const tokDivisorTurns = contextCompressions > 0 ? Math.max(deltaTurns, 4) : Math.max(userTurns, 1);
+    const tokDivisorTurns = (contextCompressions > 0 || isLowTurnUnderWarn) ? Math.max(deltaTurns, 4) : Math.max(userTurns, 1);
     const meanBurnTokensPerTurn = Math.max(Math.round(livePromptTokens / tokDivisorTurns), 4096);
-    const medianBurnTokensPerTurn = recentTurnTokenDeltas.length >= 2
+    const medianBurnTokensPerTurn = recentTurnTokenDeltas.length >= 3
       ? Math.max(computeRollingMedian(recentTurnTokenDeltas), 4096)
       : meanBurnTokensPerTurn;
     const burnTokensPerTurn = medianBurnTokensPerTurn;
@@ -2346,15 +2405,17 @@ function handleGetHealth(args, callback) {
     const turnRem = Math.max(0, tier2Threshold - userTurns);
     const tokRem = Math.max(0, econ.ceilTokens - livePromptTokens);
     const byteRem = Math.max(0, (econ.ceilKb * 1024) - activeBytes);
-    const tokEtr = Math.floor(tokRem / burnTokensPerTurn);
-    const byteEtr = Math.floor(byteRem / burnBytesPerTurn);
+    const rawTokEtr = Math.floor(tokRem / burnTokensPerTurn);
+    const tokEtr = isLowTurnUnderWarn ? Math.max(1, rawTokEtr) : rawTokEtr;
+    const rawByteEtr = Math.floor(byteRem / burnBytesPerTurn);
+    const byteEtr = isLowTurnUnderWarn ? Math.max(1, rawByteEtr) : rawByteEtr;
     const budgetEtr = latestPromptTokens > 0 ? tokEtr : byteEtr;
     const etr = (modelInfo.tierCode === "UNK") ? turnRem : Math.max(0, Math.min(turnRem, budgetEtr));
     const turnPct = Math.round((userTurns / Math.max(tier2Threshold, 1)) * 100);
     const tokPct = (modelInfo.tierCode === "UNK") ? 0 : Math.round((livePromptTokens / Math.max(econ.ceilTokens, 1)) * 100);
     const bytePct = (modelInfo.tierCode === "UNK") ? 0 : Math.round((activeKb / Math.max(econ.ceilKb, 1)) * 100);
     const budgetPct = Math.min(999, Math.max(turnPct, latestPromptTokens > 0 ? tokPct : bytePct));
-    const upMigrate = (modelInfo.tierCode === "N4H" || modelInfo.tierCode === "N4X" || modelInfo.tierCode === "H4X" || modelInfo.tierCode === "H4H") && (
+    const upMigrate = (modelInfo.tierCode === "N4H" || modelInfo.tierCode === "N4X" || modelInfo.tierCode === "C4H" || modelInfo.tierCode === "C4M" || modelInfo.tierCode === "HE4X" || modelInfo.tierCode === "HE4H" || modelInfo.tierCode === "H4X" || modelInfo.tierCode === "H4H") && (
       latestPromptTokens > 0
         ? livePromptTokens >= econ.upMigrateTokens
         : postCkptBytes >= HEAVY_CONTEXT_MIGRATE_BYTES
@@ -2385,7 +2446,7 @@ function handleGetHealth(args, callback) {
       latestPromptTokens > 0 ? livePromptTokens >= econ.ceilTokens : activeKb >= econ.ceilKb
     );
     const isWarnReached = (modelInfo.tierCode !== "UNK") && (
-      (latestPromptTokens > 0 ? livePromptTokens >= econ.warnTokens : activeKb >= econ.warnKb) || etr <= econ.warnEtr
+      (latestPromptTokens > 0 ? livePromptTokens >= econ.warnTokens : activeKb >= econ.warnKb) || (!isLowTurnUnderWarn && etr <= econ.warnEtr)
     );
 
     let status = "HEALTHY";
@@ -2411,8 +2472,8 @@ function handleGetHealth(args, callback) {
       actionRecommendation = "Executing /migrate is recommended to restore complete governance context.";
     } else if (retiredModel) {
       status = "WARNING_TIER_1";
-      alertBanner = `\u26A0\uFE0F RETIRED / WEAK MODEL SELECTED (${modelInfo.rawLabel}): Switch dropdown immediately to Gemini 4 Neon (High) or Gemini 4 Hydrogen (High/XHigh).`;
-      actionRecommendation = "Switch Model Selection dropdown to Gemini 4 Neon (High) or Gemini 4 Hydrogen (High / XHigh) before continuing.";
+      alertBanner = `\u26A0\uFE0F RETIRED / WEAK MODEL SELECTED (${modelInfo.rawLabel}): Switch dropdown immediately to Gemini 4 Neon (High), Gemini Helium (High), or Gemini Helium (Extra).`;
+      actionRecommendation = "Switch Model Selection dropdown to Gemini 4 Neon (High), Gemini Helium (High), or Gemini Helium (Extra) before continuing.";
     } else if (userTurns >= tier1Threshold || isWarnReached) {
       status = "MILESTONE_REACHED";
       const reasons = [];
@@ -2462,13 +2523,13 @@ function handleGetHealth(args, callback) {
     const shouldMigrateCacheReset = Boolean(kvCollapse);
     const apiEofStorm = Boolean(eofStreak >= 2 || (eofErrorCount >= 2 && cleanTurnsSinceEof < 3));
     const neonEofRisk = Boolean(modelInfo.tierCode === "N4H" && livePromptTokens >= 120000 && lastTurnOutputTokens >= 4000);
-    const highVerbosity = Boolean((modelInfo.tierCode === "N4X" || modelInfo.tierCode === "H4X") && econ.warnOutTokens && totalOutputTokens > econ.warnOutTokens);
+    const highVerbosity = Boolean((modelInfo.tierCode === "N4X" || modelInfo.tierCode === "HE4X" || modelInfo.tierCode === "H4X") && econ.warnOutTokens && totalOutputTokens > econ.warnOutTokens);
     if (shouldMigrateCacheReset && status === "HEALTHY") {
       alertBanner = "\u26A0\uFE0F KV-CACHE COLLAPSE DETECTED: Prompt cache dropped. Execute /migrate (ACT:MIGRATE_CACHE_RESET) to reset KV cache cleanly.";
       actionRecommendation = "Execute /migrate (ACT:MIGRATE_CACHE_RESET) to start a fresh chat with warm prompt caching.";
     } else if (apiEofStorm && status === "HEALTHY") {
-      alertBanner = `\u26A0\uFE0F API EOF STORM DETECTED (${eofStreak} streak / ${eofErrorCount} total): Split edits to <=2/turn, switch to Hydrogen, or execute /migrate (ACT:MIGRATE_EOF).`;
-      actionRecommendation = "Execute /migrate (ACT:MIGRATE_EOF), pace edits to <=2/turn, or switch to Hydrogen.";
+      alertBanner = `\u26A0\uFE0F API EOF STORM DETECTED (${eofStreak} streak / ${eofErrorCount} total): Split edits to <=2/turn, switch to Helium, or execute /migrate (ACT:MIGRATE_EOF).`;
+      actionRecommendation = "Execute /migrate (ACT:MIGRATE_EOF), pace edits to <=2/turn, or switch to Helium.";
     } else if (highVerbosity && status === "HEALTHY") {
       alertBanner = `\u26A0\uFE0F VERBOSITY WARNING (V_OUT): ${modelInfo.tierCode} emitted ${totalOutputTokens} output tokens (>60k). Reduce verbosity or /migrate cleanly.`;
       actionRecommendation = "Trim output verbosity or execute /migrate before hitting economic budget ceilings.";
@@ -2682,7 +2743,7 @@ function handleGetHealth(args, callback) {
       `Compaction Risk: ${compactionRisk} (Delta: ${deltaSteps} steps / ${formatBytes(deltaBytes)} since checkpoint)`,
       `Post-Compaction Re-anchoring: ${latestCheckpointStep === null ? "INTACT (Zero compaction events)" : (reanchorRequired ? `\u26A0\uFE0F REQUIRED (Checkpoint at step ${latestCheckpointStep} unacknowledged)` : `\u2705 REANCHORED (Checkpoint at step ${latestCheckpointStep} acknowledged)`)}`,
       ...(reanchorRequired ? [`Re-anchoring Directive: Call 'session_reanchor_constraints' to restore evaporated negative constraints into working memory.`] : []),
-      ...((apiEofStorm || neonEofRisk) ? [`EOF Stream Resilience Advisory: ${apiEofStorm ? `API:EOF_STORM(${eofStreak}/${eofErrorCount}) active (clean turns since EOF: ${cleanTurnsSinceEof})` : `API:EOF_RISK (N4H ${livePromptTokens} prompt tokens, ${lastTurnOutputTokens} last-turn output tokens)`}; pace edits to <=2 edit_file/turn, switch to Hydrogen (High), or /migrate.`] : []),
+      ...((apiEofStorm || neonEofRisk) ? [`EOF Stream Resilience Advisory: ${apiEofStorm ? `API:EOF_STORM(${eofStreak}/${eofErrorCount}) active (clean turns since EOF: ${cleanTurnsSinceEof})` : `API:EOF_RISK (N4H ${livePromptTokens} prompt tokens, ${lastTurnOutputTokens} last-turn output tokens)`}; pace edits to <=2 edit_file/turn, switch to Helium (High), or /migrate.`] : []),
       ...(bomPlugins.length > 0 ? [`Plugin BOM Advisory: UTF-8 BOM detected in ${bomPlugins.map(b => `${b.plugin}/plugin.json`).join(", ")} (run session-guard installer to heal).`] : []),
       ...(staleCheck.stale ? [`STALE_MCP Advisory: Disk drift detected in ${staleCheck.driftedFiles.join(", ")} since server boot; refresh MCP server.`] : []),
       `Truncated Steps: ${truncatedSteps}`,
@@ -2787,6 +2848,7 @@ function detectVcs(wsPath, onComplete) {
         is_dirty: Boolean(modified.length > 0 || unversioned.length > 0 || conflicted.length > 0)
       };
       if (vcsError) res.vcs_error = vcsError;
+      else res.raw_status = String(stdout || "");
       onComplete(res);
     });
   } else if (vcs.system === "git") {
@@ -2827,6 +2889,7 @@ function detectVcs(wsPath, onComplete) {
         is_dirty: Boolean(modified.length > 0 || unversioned.length > 0 || conflicted.length > 0)
       };
       if (vcsError) res.vcs_error = vcsError;
+      else res.raw_status = String(stdout || "");
       onComplete(res);
     });
   } else {
@@ -2911,8 +2974,10 @@ function mapStepModelTierToDropdown(tier) {
   switch (String(tier || "").trim().toUpperCase()) {
     case "NEON_HIGH": return "Gemini 4 Neon (High)";
     case "NEON_XHIGH": return "Gemini 4 Neon (XHigh)";
-    case "HYDROGEN_XHIGH": return "Gemini 4 Hydrogen (XHigh)";
-    case "HYDROGEN_HIGH": return "Gemini 4 Hydrogen (High)";
+    case "HELIUM_XHIGH": return "Gemini Helium (Extra)";
+    case "HELIUM_HIGH": return "Gemini Helium (High)";
+    case "HYDROGEN_XHIGH": return "Gemini Helium (Extra)";
+    case "HYDROGEN_HIGH": return "Gemini Helium (High)";
     default: return "";
   }
 }
@@ -2935,20 +3000,100 @@ function resolveStageAwarePhaseDropdown(pgState) {
   return "Gemini 4 Neon (High)";
 }
 
+function selectActiveWaveWindow(waves, activeWave, maxItems = 8) {
+  if (!Array.isArray(waves) || waves.length === 0) return [];
+  const sorted = [...waves]
+    .filter(w => w && Number.isFinite(Number(w.wave_num)))
+    .sort((a, b) => Number(a.wave_num) - Number(b.wave_num));
+  const limit = Math.max(3, parseInt(maxItems, 10) || 8);
+  if (sorted.length <= limit) return sorted;
+
+  const targetNum = Math.max(1, parseInt(activeWave, 10) || Number(sorted[0].wave_num) || 1);
+  let activeIdx = sorted.findIndex(w => Number(w.wave_num) === targetNum);
+  if (activeIdx < 0) {
+    activeIdx = sorted.findIndex(w => Number(w.wave_num) > targetNum);
+    if (activeIdx < 0) activeIdx = sorted.length - 1;
+  }
+
+  const chosen = new Set([0, sorted.length - 1, activeIdx]);
+  let offset = 1;
+  while (chosen.size < limit && offset < sorted.length) {
+    const left = activeIdx - offset;
+    if (left > 0 && chosen.size < limit) chosen.add(left);
+    const right = activeIdx + offset;
+    if (right < sorted.length - 1 && chosen.size < limit) chosen.add(right);
+    offset++;
+  }
+  return Array.from(chosen)
+    .sort((a, b) => a - b)
+    .map(idx => sorted[idx]);
+}
+
 function formatWaveQueueTag(pgStateOrWp) {
   const wp = (pgStateOrWp && pgStateOrWp.wave_program && typeof pgStateOrWp.wave_program === "object")
     ? pgStateOrWp.wave_program
     : pgStateOrWp;
   if (!wp || !Array.isArray(wp.waves) || wp.waves.length === 0) return "";
-  const items = wp.waves.map(w => {
+  const sorted = [...wp.waves]
+    .filter(w => w && Number.isFinite(Number(w.wave_num)))
+    .sort((a, b) => Number(a.wave_num) - Number(b.wave_num));
+  if (sorted.length === 0) return "";
+  const formatItem = (w, maxLen = 36) => {
     const wNum = Number(w && w.wave_num) || 1;
     const label = String((w && w.label) || `Wave ${wNum}`).replace(/[\[\]|]/g, " ").trim();
-    const shortLabel = label.length > 36 ? `${label.slice(0, 33)}...` : label;
+    const shortLabel = label.length > maxLen ? `${label.slice(0, maxLen - 3)}...` : label;
     const passCount = Number(w && w.remediation_pass_count) || 0;
     const passTag = passCount > 0 ? `,pass=${passCount}` : "";
     return `W${wNum}=${(w && w.status) || "PENDING"}(${shortLabel}${passTag})`;
-  });
-  return `[WAVE_QUEUE: active=W${Number(wp.active_wave) || 1} | ${items.join(" | ")}]`;
+  };
+  const activeWave = Number(wp.active_wave) || 1;
+  const reportedTotal = Number(wp.total_waves) > sorted.length ? Number(wp.total_waves) : sorted.length;
+  if (sorted.length <= 8 && reportedTotal <= 8) {
+    const items = sorted.map(w => formatItem(w, 36));
+    return `[WAVE_QUEUE: active=W${activeWave} | ${items.join(" | ")}]`;
+  }
+  const doneCount = (reportedTotal > sorted.length && Number.isFinite(wp.done_waves))
+    ? Number(wp.done_waves)
+    : sorted.filter(w => {
+      const st = String((w && w.status) || "").toUpperCase();
+      return st === "XPLAN_PASSED" || st === "SKIPPED";
+    }).length;
+  const pendingCount = (reportedTotal > sorted.length && Number.isFinite(wp.pending_waves))
+    ? Number(wp.pending_waves)
+    : sorted.filter(w => String((w && w.status) || "PENDING").toUpperCase() === "PENDING").length;
+  const windowed = selectActiveWaveWindow(sorted, activeWave, 6);
+  const fullIndex = new Map(sorted.map((w, i) => [Number(w.wave_num), i]));
+  const parts = [];
+  for (let i = 0; i < windowed.length; i++) {
+    if (i > 0) {
+      const prevIdx = fullIndex.get(Number(windowed[i - 1].wave_num));
+      const curIdx = fullIndex.get(Number(windowed[i].wave_num));
+      if ((curIdx - prevIdx > 1) || (Number(windowed[i].wave_num) - Number(windowed[i - 1].wave_num) > 1)) {
+        parts.push("...");
+      }
+    }
+    parts.push(formatItem(windowed[i], 28));
+  }
+  return `[WAVE_QUEUE: active=W${activeWave}/${reportedTotal} (done=${doneCount},pending=${pendingCount}) | ${parts.join(" | ")}]`;
+}
+
+function formatProgramRehydrationTag(pgStateOrWp) {
+  const wp = (pgStateOrWp && pgStateOrWp.wave_program && typeof pgStateOrWp.wave_program === "object")
+    ? pgStateOrWp.wave_program
+    : pgStateOrWp;
+  if (!wp || typeof wp !== "object" || !wp.program_md_path) return "";
+  const activeWave = Math.max(1, Number(wp.active_wave) || 1);
+  const waves = Array.isArray(wp.waves) ? wp.waves : [];
+  const totalWaves = Math.max(waves.length, Number(wp.total_waves) || 0, activeWave);
+  const activeRow = waves.find(w => Number(w && w.wave_num) === activeWave) || null;
+  const status = String((activeRow && activeRow.status) || "PENDING").toUpperCase();
+  const slug = String(wp.program_slug || "default-program").replace(/[\[\]|]/g, "").trim() || "default-program";
+  const programMd = String(wp.program_md_path).trim();
+  const waveMd = (activeRow && activeRow.wave_md_path)
+    ? String(activeRow.wave_md_path).trim()
+    : (wp.active_wave_md_path ? String(wp.active_wave_md_path).trim() : "");
+  const wavePart = waveMd ? ` | wave_md=${waveMd}` : "";
+  return `[PROGRAM_REHYDRATE: slug=${slug} | active=W${activeWave}/${totalWaves} | status=${status} | program_md=${programMd}${wavePart}]`;
 }
 
 function detectUnclosedStepWarning(pgState) {
@@ -3032,9 +3177,11 @@ function resolveUnifiedNextDropdown(pendingTasks, options = {}) {
 function evaluateResumeModelCompatibility(activeTier, expectedDropdown) {
   const rawActual = String(activeTier || "UNK").trim();
   const upperActual = rawActual.toUpperCase();
-  const normalizedActual = ["UNK", "RET", "N4H", "N4X", "H4H", "H4X"].includes(upperActual)
-    ? upperActual
-    : classifyModelSelectionLabel(rawActual);
+  const normalizedActual = (upperActual === "H4H" || upperActual === "H4X")
+    ? "RET"
+    : (["UNK", "RET", "N4H", "N4X", "C4H", "C4M", "HE4H", "HE4X"].includes(upperActual)
+      ? upperActual
+      : classifyModelSelectionLabel(rawActual));
   const expected = String(expectedDropdown || "").trim();
   if (!normalizedActual || normalizedActual === "UNK") {
     return { compatible: true, code: "OK", expected, actual: "UNK" };
@@ -3044,10 +3191,14 @@ function evaluateResumeModelCompatibility(activeTier, expectedDropdown) {
   }
   const expectedFamily = /\bneon\b/i.test(expected)
     ? "NEON"
-    : (/\bhydrogen\b/i.test(expected) ? "HYDROGEN" : "");
+    : (/\bcarbon\b/i.test(expected)
+      ? "CARBON"
+      : (/\bhelium\b/i.test(expected) ? "HELIUM" : (/\bhydrogen\b/i.test(expected) ? "HELIUM" : "")));
   const actualFamily = normalizedActual.startsWith("N4")
     ? "NEON"
-    : (normalizedActual.startsWith("H4") ? "HYDROGEN" : "UNK");
+    : (normalizedActual.startsWith("C4")
+      ? "CARBON"
+      : (normalizedActual.startsWith("HE4") ? "HELIUM" : "UNK"));
   if (expectedFamily && actualFamily !== "UNK" && actualFamily !== expectedFamily) {
     return { compatible: false, code: "TURN0_WRONG_MODEL_HALT", expected, actual: normalizedActual };
   }
@@ -3111,21 +3262,34 @@ function resolveExportModelTier(conversationId, wsPath) {
   return "UNK";
 }
 
-function computeSanitisedWorkingTreeHash(wsPath) {
+function computeSanitisedWorkingTreeHash(wsPath, precomputedVcs = null) {
   try {
     if (!wsPath || typeof wsPath !== "string" || !fs.existsSync(wsPath)) return "untracked";
     const vcs = findVcsRoot(wsPath);
     if (!vcs || (vcs.system !== "svn" && vcs.system !== "git")) return "untracked";
     const root = vcs.root;
-    const spawnOpts = { cwd: root, encoding: "utf8", timeout: 15000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 };
-    const statusRes = vcs.system === "svn"
-      ? spawnSync("svn", ["status"], spawnOpts)
-      : spawnSync("git", ["status", "--porcelain"], spawnOpts);
-    const stderrText = String(statusRes.stderr || "");
-    if (statusRes.error || statusRes.status !== 0 || /\b(?:W155007|E155007)\b|is not a working copy|not a git repository/i.test(stderrText)) {
-      return "untracked";
+    let rawStatus = "";
+    const canReusePrecomputed = Boolean(
+      precomputedVcs &&
+      !precomputedVcs.vcs_error &&
+      typeof precomputedVcs.raw_status === "string" &&
+      precomputedVcs.root &&
+      path.resolve(precomputedVcs.root).toLowerCase() === path.resolve(root).toLowerCase() &&
+      (!precomputedVcs.system || precomputedVcs.system === vcs.system)
+    );
+    if (canReusePrecomputed) {
+      rawStatus = precomputedVcs.raw_status;
+    } else {
+      const spawnOpts = { cwd: root, encoding: "utf8", timeout: 15000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 };
+      const statusRes = vcs.system === "svn"
+        ? spawnSync("svn", ["status"], spawnOpts)
+        : spawnSync("git", ["status", "--porcelain"], spawnOpts);
+      const stderrText = String(statusRes.stderr || "");
+      if (statusRes.error || statusRes.status !== 0 || /\b(?:W155007|E155007)\b|is not a working copy|not a git repository/i.test(stderrText)) {
+        return "untracked";
+      }
+      rawStatus = String(statusRes.stdout || "");
     }
-    const rawStatus = String(statusRes.stdout || "");
     const entries = rawStatus
       .split(/\r?\n/)
       .map(l => l.trim())
@@ -3190,6 +3354,7 @@ const {
   buildEmptyPlansAndArchives,
   readCockpitPlansAndArchivesFromSqlite,
   readArchiveSummaryFromSqlite,
+  hydrateResumePlansDbSnapshot,
   loadPlanningGuardWorkspaceState,
   buildSprintReadyTag
 } = createPlansReader({
@@ -3273,7 +3438,7 @@ function compileToAnirTuples(packet) {
     lines.push(`[UNCLOSED_STEP_WARNING: ${String(packet.unclosed_step_warning)}]`);
   }
   if (packet.eof_escape && Number(packet.eof_escape.count || 0) >= 2) {
-    lines.push(`[EOF_ESCAPE: COUNT=${Number(packet.eof_escape.count)} | Prefer Hydrogen (High) or <=2 edit_file/turn on resume]`);
+    lines.push(`[EOF_ESCAPE: COUNT=${Number(packet.eof_escape.count)} | Prefer Helium (High) or <=2 edit_file/turn on resume]`);
   }
   lines.push(`# ---`);
   return lines.join("\n");
@@ -3520,6 +3685,74 @@ function readOpenPlanningDefects(wsPath, opts = {}) {
   return open;
 }
 
+const EXPORT_IDEMPOTENCY_WINDOW_MS = 60000;
+const EXPORT_IDEMPOTENCY_CACHE_MAX = 64;
+const recentExportIdempotencyCache = new Map();
+
+function computeExportPayloadFingerprint(safeArgs, wsHash, resolvedLaneId) {
+  const normArr = (arr, fallback) => Array.isArray(arr) ? arr.map(x => String(x)) : fallback;
+  const payload = {
+    conversation_id: String(safeArgs.conversation_id || "").trim(),
+    wsHash: String(wsHash || ""),
+    lane_id: String(resolvedLaneId || "default"),
+    module_name: String(safeArgs.module_name || "").trim(),
+    completed_milestones: normArr(safeArgs.completed_milestones, []),
+    pending_tasks: normArr(safeArgs.pending_tasks, []),
+    active_constraints: normArr(safeArgs.active_constraints, ["!EM_DASH", "!GIT_COMMANDS", "!PROPRIETARY_TOKENS"]),
+    ledger_path: String(safeArgs.ledger_path || ""),
+    index_path: String(safeArgs.index_path || ""),
+    format: String(safeArgs.format || "anir").toLowerCase()
+  };
+  return crypto.createHash("sha256").update(JSON.stringify(payload), "utf8").digest("hex");
+}
+
+function hasResumeEdgeInLedger(parentConvId, resumingConvId) {
+  try {
+    const ledgerFile = getLineageLedgerFile();
+    if (!fs.existsSync(ledgerFile)) return false;
+    const raw = fs.readFileSync(ledgerFile, "utf8");
+    const lines = raw.split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      let rec;
+      try { rec = JSON.parse(line); } catch (_) { continue; }
+      if (rec && rec.event === "RESUME" &&
+          String(rec.parent_conversation_id || "") === parentConvId &&
+          String(rec.resuming_conversation_id || "") === resumingConvId) {
+        return true;
+      }
+    }
+  } catch (ledgerErr) { void ledgerErr; }
+  return false;
+}
+
+function matchesOnDiskExportPacket(pkt, safeArgs) {
+  if (!pkt || typeof pkt !== "object") return false;
+  if (pkt.status !== "PENDING_RESUMPTION") return false;
+  if (String(pkt.parent_conversation_id || "") !== String(safeArgs.conversation_id || "").trim()) return false;
+  const expectedModule = redactBeforeTruncate(String(safeArgs.module_name || ""), 120);
+  if (String(pkt.module_name || "") !== expectedModule) return false;
+  if (String(pkt.ledger_path || "") !== String(safeArgs.ledger_path || "")) return false;
+  if (String(pkt.index_path || "") !== String(safeArgs.index_path || "")) return false;
+  const normMilestones = (Array.isArray(safeArgs.completed_milestones) ? safeArgs.completed_milestones : [])
+    .map(m => redactBeforeTruncate(String(m), 220));
+  const normPending = (Array.isArray(safeArgs.pending_tasks) ? safeArgs.pending_tasks : [])
+    .map(t => redactBeforeTruncate(String(t), 220));
+  const normConstraints = (Array.isArray(safeArgs.active_constraints) ? safeArgs.active_constraints : ["!EM_DASH", "!GIT_COMMANDS", "!PROPRIETARY_TOKENS"])
+    .map(c => redactBeforeTruncate(String(c), 160));
+  if (JSON.stringify(pkt.completed_milestones || []) !== JSON.stringify(normMilestones)) return false;
+  if (JSON.stringify(pkt.pending_tasks || []) !== JSON.stringify(normPending)) return false;
+  if (JSON.stringify(pkt.active_constraints || []) !== JSON.stringify(normConstraints)) return false;
+  return true;
+}
+
+function annotateIdempotentActionCard(baseCard, ageMs) {
+  const ageSec = Math.max(0, Math.floor(ageMs / 1000));
+  const tag = `[IDEMPOTENT_EXPORT: REUSED_EXISTING | AGE=${ageSec}s | WINDOW=60s]`;
+  return baseCard ? `${tag}\n${baseCard}` : tag;
+}
+
 // Tool 2: session_export_state
 function handleExportState(args, callback) {
   const start = Date.now();
@@ -3551,9 +3784,55 @@ function handleExportState(args, callback) {
   }
   const wsPath = safeArgs.workspace_path;
   const format = (safeArgs.format || "anir").toLowerCase();
+  const preWsHash = hashWorkspacePath(wsPath);
+  const preResolvedLaneId = resolveEffectiveLaneId(wsPath, {
+    lane: safeArgs.lane,
+    channel_name: safeArgs.channel_name,
+    conversationId: safeArgs.conversation_id
+  });
+  const preChannelsDir = getChannelsDir();
+  const preWorkspacesDir = getWorkspacesDir();
+  const preLatestStateFile = getLatestStateFile();
+  const preLaneChannelFile = preWsHash
+    ? path.join(preChannelsDir, `${preWsHash}--${preResolvedLaneId}.json`)
+    : null;
+  const preExplicitChannelFile = safeArgs.channel_name
+    ? path.join(preChannelsDir, `${path.basename(String(safeArgs.channel_name))}.json`)
+    : null;
+  const preWsFile = preWsHash ? path.join(preWorkspacesDir, `${preWsHash}.json`) : null;
+  const preTargetFile = preExplicitChannelFile || preLaneChannelFile || preWsFile || preLatestStateFile;
+  const exportFingerprint = computeExportPayloadFingerprint(safeArgs, preWsHash, preResolvedLaneId);
+  const idempCacheKey = `${preWsHash || "global"}::${preResolvedLaneId}::${String(preTargetFile || "")}`;
+
+  if (!safeArgs.force) {
+    const cached = recentExportIdempotencyCache.get(idempCacheKey);
+    const diskCand = readHandoffCandidate(preTargetFile);
+    const diskPkt = diskCand && diskCand.packet ? diskCand.packet : null;
+    if (diskPkt && diskPkt.status === "PENDING_RESUMPTION" &&
+        String(diskPkt.parent_conversation_id || "") === String(safeArgs.conversation_id).trim()) {
+      const diskTsMs = Date.parse(diskPkt.timestamp || 0) || 0;
+      const ageMs = diskTsMs > 0 ? (Date.now() - diskTsMs) : -1;
+      if (ageMs >= 0 && ageMs <= EXPORT_IDEMPOTENCY_WINDOW_MS) {
+        if (cached && cached.fingerprint === exportFingerprint) {
+          return callback({ content: [{ type: "text", text: annotateIdempotentActionCard(cached.actionCard, ageMs) }] });
+        }
+        if (matchesOnDiskExportPacket(diskPkt, safeArgs)) {
+          const nextDropFallback = (diskPkt.model_routing && diskPkt.model_routing.next_dropdown) || "Gemini 4 Neon (High)";
+          const reconstructedCard = [
+            `**NEXT MODEL DROPDOWN: ${nextDropFallback}**`,
+            `SESSION HAND-OFF PACKET EXPORTED (v${SERVER_VERSION} ANIR)`,
+            `Stored: ${preTargetFile} (${preWsHash ? `workspaces/${preWsHash}.json` : "global"})`,
+            `Next Dropdown: ${nextDropFallback} | State: PENDING_RESUMPTION`,
+            `${diskPkt.anir_state || ""}`
+          ].join("\n");
+          return callback({ content: [{ type: "text", text: annotateIdempotentActionCard(reconstructedCard, ageMs) }] });
+        }
+      }
+    }
+  }
 
   detectVcs(wsPath, (vcsResult) => {
-    const wsHash = hashWorkspacePath(wsPath);
+    const wsHash = preWsHash;
     let receiptAttestation = null;
     try {
       const receiptsPath = path.join(USER_HOME, ".gemini", "antigravity", "spine", "execution_receipts.json");
@@ -3623,7 +3902,7 @@ function handleExportState(args, callback) {
       if (doneCount < totalSteps) {
         const nextStep = Math.min(totalSteps, doneCount + 1);
         const phaseModel = resolveUnifiedNextDropdown(pendingTasksList, { pgState });
-        const liveTree = computeSanitisedWorkingTreeHash(wsPath);
+        const liveTree = computeSanitisedWorkingTreeHash(wsPath, vcsResult);
         const effectiveTree = (liveTree && liveTree !== "untracked")
           ? liveTree
           : (pgState.working_tree_hash || (receiptAttestation && receiptAttestation.working_tree_hash) || "untracked");
@@ -3646,12 +3925,32 @@ function handleExportState(args, callback) {
     }
     let waveProgramSummary = null;
     if (pgState && pgState.wave_program && Array.isArray(pgState.wave_program.waves) && pgState.wave_program.waves.length > 0) {
+      const wp = pgState.wave_program;
+      const activeWave = Number(wp.active_wave) || 1;
+      const totalWaves = Math.max(wp.waves.length, Number(wp.total_waves) || 0);
+      const doneWaves = wp.waves.filter(w => {
+        const st = String((w && w.status) || "").toUpperCase();
+        return st === "XPLAN_PASSED" || st === "SKIPPED";
+      }).length;
+      const pendingWaves = wp.waves.filter(w => String((w && w.status) || "PENDING").toUpperCase() === "PENDING").length;
+      const activeObj = wp.waves.find(w => Number(w && w.wave_num) === activeWave) || null;
+      const activeWaveMd = (activeObj && activeObj.wave_md_path)
+        ? String(activeObj.wave_md_path)
+        : (wp.active_wave_md_path ? String(wp.active_wave_md_path) : "");
       waveProgramSummary = {
-        active_wave: Number(pgState.wave_program.active_wave) || 1,
-        waves: pgState.wave_program.waves.slice(0, 8).map(w => ({
+        active_wave: activeWave,
+        total_waves: totalWaves,
+        done_waves: doneWaves,
+        pending_waves: pendingWaves,
+        ...(wp.program_slug ? { program_slug: String(wp.program_slug) } : {}),
+        ...(wp.program_md_path ? { program_md_path: String(wp.program_md_path) } : {}),
+        ...(activeWaveMd ? { active_wave_md_path: activeWaveMd } : {}),
+        waves: selectActiveWaveWindow(wp.waves, activeWave, 8).map(w => ({
           wave_num: Number(w && w.wave_num) || 1,
           status: String((w && w.status) || "PENDING"),
           label: redactBeforeTruncate(String((w && w.label) || `Wave ${(w && w.wave_num) || 1}`), 40),
+          ...(w && w.wave_md_path ? { wave_md_path: String(w.wave_md_path) } : {}),
+          ...(w && w.phase_label ? { phase_label: redactBeforeTruncate(String(w.phase_label), 24) } : {}),
           ...(Number(w && w.remediation_pass_count) > 0 ? { remediation_pass_count: Number(w.remediation_pass_count) } : {})
         }))
       };
@@ -3723,7 +4022,12 @@ function handleExportState(args, callback) {
       ...(waveProgramSummary ? { wave_program: waveProgramSummary } : {}),
       ...(unclosedStepWarning ? { unclosed_step_warning: unclosedStepWarning } : {}),
       ...(exportEofCount >= 2 ? { eof_escape: { count: exportEofCount } } : {}),
-      vcs_status: vcsResult,
+      vcs_status: (() => {
+        if (!vcsResult || typeof vcsResult !== "object") return vcsResult;
+        const cleanVcs = { ...vcsResult };
+        delete cleanVcs.raw_status;
+        return cleanVcs;
+      })(),
       status: "PENDING_RESUMPTION"
     };
 
@@ -3763,7 +4067,7 @@ function handleExportState(args, callback) {
       packet.pending_tasks = (packet.pending_tasks || []).slice(0, 8).map(t => redactBeforeTruncate(String(t), 160));
       packet.active_constraints = (packet.active_constraints || []).slice(0, 10).map(c => redactBeforeTruncate(String(c), 120));
       if (packet.wave_program && Array.isArray(packet.wave_program.waves)) {
-        packet.wave_program.waves = packet.wave_program.waves.slice(0, 6).map(w => ({
+        packet.wave_program.waves = selectActiveWaveWindow(packet.wave_program.waves, packet.wave_program.active_wave, 6).map(w => ({
           ...w,
           label: redactBeforeTruncate(String(w.label || ""), 18)
         }));
@@ -3781,7 +4085,7 @@ function handleExportState(args, callback) {
       packet.completed_milestones = (packet.completed_milestones || []).slice(-3).map(m => redactBeforeTruncate(String(m), 80));
       packet.pending_tasks = (packet.pending_tasks || []).slice(0, 4).map(t => redactBeforeTruncate(String(t), 96));
       if (packet.wave_program && Array.isArray(packet.wave_program.waves)) {
-        packet.wave_program.waves = packet.wave_program.waves.slice(0, 4).map(w => ({
+        packet.wave_program.waves = selectActiveWaveWindow(packet.wave_program.waves, packet.wave_program.active_wave, 4).map(w => ({
           wave_num: w.wave_num,
           status: w.status,
           label: String(w.label || "").slice(0, 10)
@@ -3836,6 +4140,23 @@ function handleExportState(args, callback) {
     ].filter(Boolean)));
 
     try {
+      const predPath = (laneChannelFile && fs.existsSync(laneChannelFile))
+        ? laneChannelFile
+        : ((wsFile && fs.existsSync(wsFile)) ? wsFile : targetFile);
+      const predCand = readHandoffCandidate(predPath);
+      const prevPkt = predCand && predCand.packet ? predCand.packet : null;
+      const rawResumedBy = prevPkt && prevPkt.resumed_in_conversation ? String(prevPkt.resumed_in_conversation).trim() : "";
+      const prevSessionId = prevPkt
+        ? ((prevPkt.status === "CONSUMED" && rawResumedBy && rawResumedBy !== "active-successor-session")
+          ? rawResumedBy
+          : String(prevPkt.parent_conversation_id || "").trim())
+        : "";
+      let implicitParentConvId = null;
+      if (prevSessionId && prevSessionId !== String(safeArgs.conversation_id).trim() &&
+          !hasResumeEdgeInLedger(prevSessionId, String(safeArgs.conversation_id).trim())) {
+        implicitParentConvId = prevSessionId;
+      }
+
       for (const dst of mirrorTargets) {
         atomicWriteFileSync(dst, serialized);
       }
@@ -3848,6 +4169,20 @@ function handleExportState(args, callback) {
         : 1;
       const laneTag = `[LANE: ${resolvedLaneId} | ACTIVE_LANES: ${activeLanesCount}/${MAX_ACTIVE_LANES_PER_WORKSPACE}]`;
 
+      if (implicitParentConvId) {
+        appendLineageRecord({
+          event: "RESUME",
+          implicit: true,
+          timestamp: packet.timestamp,
+          parent_conversation_id: implicitParentConvId,
+          resuming_conversation_id: safeArgs.conversation_id,
+          workspace_path: args.workspace_path,
+          workspace_hash: wsHash,
+          lane_id: resolvedLaneId,
+          module_name: (prevPkt && prevPkt.module_name) || args.module_name
+        });
+      }
+
       appendLineageRecord({
         event: "EXPORT",
         timestamp: packet.timestamp,
@@ -3858,7 +4193,8 @@ function handleExportState(args, callback) {
         module_name: args.module_name,
         milestones_count: (args.completed_milestones || []).length,
         pending_count: (args.pending_tasks || []).length,
-        has_conflicts: vcsResult.has_conflicts
+        has_conflicts: vcsResult.has_conflicts,
+        ...(implicitParentConvId ? { implicit_parent_conversation_id: implicitParentConvId } : {})
       });
 
       // Step 2: Invalidate 5s discoveryCache (BS-09) & passive WAL telemetry observer
@@ -3872,6 +4208,21 @@ function handleExportState(args, callback) {
         : "";
       const sprintLine = packet.sprint_ready ? `\n${buildSprintReadyTag(packet.sprint_ready)}` : "";
       const unclosedLine = unclosedStepWarning ? `\n[UNCLOSED_STEP_WARNING: ${unclosedStepWarning}]` : "";
+      const wfPhaseExport = pgState && pgState.workflow_phase ? String(pgState.workflow_phase).toUpperCase() : "";
+      const baseResumeCmd = packet.sprint_ready
+        ? "/resume sprint"
+        : (wfPhaseExport === "AWAITING_XPLAN" ? "/resume xplan" : "/resume");
+      const resumeCmd = (resolvedLaneId && resolvedLaneId !== "default")
+        ? `${baseResumeCmd} (lane: ${resolvedLaneId})`
+        : baseResumeCmd;
+      const resumePromptBlock = `RESUME_PROMPT:\n\`\`\`text\n${resumeCmd}\n\`\`\``;
+      const migratePolicyLine = "MIGRATE_POLICY: Stay on active warm model for /migrate; switch dropdown ONLY in new chat for /resume";
+      const snapForReceipt = args.conversation_id ? latestHealthSnapshotByConv.get(args.conversation_id) : null;
+      const econForReceipt = snapForReceipt && snapForReceipt.snapshot && snapForReceipt.snapshot.economic ? snapForReceipt.snapshot.economic : null;
+      const efficiencyReceiptLine = econForReceipt
+        ? `EFFICIENCY_RECEIPT: tier=${econForReceipt.modelTier || activeTier} | tok=${econForReceipt.livePromptTokens || 0}/${econForReceipt.ceilTokens || 0} (${econForReceipt.budgetPct || 0}%) | cache=${econForReceipt.cacheHitRatePct || 0}% | est=$${Number(econForReceipt.estCostUsd || 0).toFixed(2)}`
+        : "";
+      const coPilotCardLine = `[CO-PILOT NEXT STEP]: New chat -> Select '${nextDropdown}' -> run \`${resumeCmd}\``;
 
       let actionCard;
       if (format === "json") {
@@ -3887,14 +4238,18 @@ function handleExportState(args, callback) {
           `Module: ${args.module_name}`,
           `Pending Tasks Queued: ${packet.pending_tasks.length}`,
           `Recommended Next Dropdown: ${nextDropdown} (Exported from: ${activeTier})`,
+          migratePolicyLine,
+          ...(efficiencyReceiptLine ? [efficiencyReceiptLine] : []),
           `VCS Under Test: ${vcsResult.system} (${vcsResult.files_under_test.length} modified, ${vcsResult.unversioned_files.length} unversioned, ${vcsResult.conflicted_files.length} conflicted)${conflictWarning}${sprintLine}${unclosedLine}`,
           `State: PENDING_RESUMPTION`,
           ``,
           `--- NEXT STEPS FOR DEVELOPER ---`,
           `1. Open a fresh Antigravity conversation tab.`,
           `2. Select '${nextDropdown}' in Model Selection.`,
-          `3. Command: /resume (or activate session-guard).`,
+          `3. Command: ${resumeCmd} (or activate session-guard).`,
           `4. Turn 1 will rehydrate instantly with zero token waste!`,
+          coPilotCardLine,
+          resumePromptBlock,
           `================================================================================`
         ].join("\n");
       } else {
@@ -3904,10 +4259,24 @@ function handleExportState(args, callback) {
           `Stored: ${targetFile} (${Buffer.byteLength(serialized)}B | ${elapsed}ms | ${wsHash ? `workspaces/${wsHash}.json` : "global"})`,
           `${laneTag}`,
           `Next Dropdown: ${nextDropdown} | State: PENDING_RESUMPTION${conflictWarning}`,
+          migratePolicyLine,
+          ...(efficiencyReceiptLine ? [efficiencyReceiptLine] : []),
           `${packet.anir_state}`,
-          `Next: New tab -> Select '${nextDropdown}' -> /resume`
+          coPilotCardLine,
+          `Next: New tab -> Select '${nextDropdown}' -> ${resumeCmd}`,
+          resumePromptBlock
         ].join("\n");
       }
+
+      if (recentExportIdempotencyCache.size >= EXPORT_IDEMPOTENCY_CACHE_MAX && !recentExportIdempotencyCache.has(idempCacheKey)) {
+        const oldestKey = recentExportIdempotencyCache.keys().next().value;
+        if (oldestKey !== undefined) recentExportIdempotencyCache.delete(oldestKey);
+      }
+      recentExportIdempotencyCache.set(idempCacheKey, {
+        fingerprint: exportFingerprint,
+        tsMs: Date.parse(packet.timestamp || 0) || Date.now(),
+        actionCard
+      });
 
       callback({ content: [{ type: "text", text: actionCard }] });
     } catch (err) {
@@ -3939,6 +4308,7 @@ function handleResumeState(args, callback) {
   const safeArgs = (args && typeof args === "object") ? args : {};
   const explicitLane = (safeArgs.lane && String(safeArgs.lane).trim()) ? String(safeArgs.lane).trim() : "";
   const explicitChannel = (safeArgs.channel_name && String(safeArgs.channel_name).trim()) ? String(safeArgs.channel_name).trim() : "";
+  let prefetchedHandoff = null;
 
   if (!explicitLane && !explicitChannel && safeArgs.workspace_path) {
     const pendingHandoffs = listPendingWorkspaceHandoffs(safeArgs.workspace_path);
@@ -3953,11 +4323,14 @@ function handleResumeState(args, callback) {
       callback({ content: [{ type: "text", text: disambigLines }] });
       return;
     }
+    if (pendingHandoffs.length === 1) {
+      prefetchedHandoff = pendingHandoffs[0];
+    }
   }
 
-  const targetFile = resolveResumeCandidateFile(safeArgs);
+  const targetFile = prefetchedHandoff ? prefetchedHandoff.path : resolveResumeCandidateFile(safeArgs);
 
-  if (!fs.existsSync(targetFile)) {
+  if (!prefetchedHandoff && !fs.existsSync(targetFile)) {
     callback({
       content: [{ type: "text", text: `No unconsumed session hand-off packet found at: ${targetFile}` }],
       isError: true
@@ -3966,8 +4339,9 @@ function handleResumeState(args, callback) {
   }
 
   try {
-    const raw = fs.readFileSync(targetFile, "utf8");
-    const packet = JSON.parse(raw);
+    const packet = (prefetchedHandoff && prefetchedHandoff.packet && typeof prefetchedHandoff.packet === "object")
+      ? prefetchedHandoff.packet
+      : JSON.parse(fs.readFileSync(targetFile, "utf8"));
 
     const isAlreadyConsumed = packet.status === "CONSUMED";
     const resumedSessionId = safeArgs.resuming_conversation_id || "active-successor-session";
@@ -3990,16 +4364,23 @@ function handleResumeState(args, callback) {
       const syncCandidates = [getLatestStateFile()];
       if (pktWsHash) syncCandidates.push(path.join(workspacesDir, `${pktWsHash}.json`));
       if (fs.existsSync(channelsDir)) {
+        const wsPrefixLower = pktWsHash ? `${pktWsHash.toLowerCase()}--` : "";
         try {
           for (const f of fs.readdirSync(channelsDir)) {
-            if (f.endsWith(".json")) syncCandidates.push(path.join(channelsDir, f));
+            if (!f.endsWith(".json")) continue;
+            const fLower = f.toLowerCase();
+            if (wsPrefixLower && /^[0-9a-f]{16}--/.test(fLower) && !fLower.startsWith(wsPrefixLower)) continue;
+            syncCandidates.push(path.join(channelsDir, f));
           }
-        } catch (_) {}
+        } catch (err) { void err; }
       }
+      const parentIdStr = packet.parent_conversation_id ? String(packet.parent_conversation_id) : "";
       for (const peerFile of syncCandidates) {
         if (!peerFile || peerFile === targetFile || !fs.existsSync(peerFile)) continue;
         try {
-          const peerPkt = JSON.parse(fs.readFileSync(peerFile, "utf8"));
+          const peerRaw = fs.readFileSync(peerFile, "utf8");
+          if (parentIdStr && !peerRaw.includes(parentIdStr)) continue;
+          const peerPkt = JSON.parse(peerRaw);
           const peerLaneId = derivePacketLaneId(peerFile, peerPkt, pktWsHash);
           if (
             peerPkt &&
@@ -4009,7 +4390,7 @@ function handleResumeState(args, callback) {
           ) {
             atomicWriteFileSync(peerFile, updated);
           }
-        } catch (_) {}
+        } catch (err) { void err; }
       }
       cockpitRevisionCache.clear();
 
@@ -4026,28 +4407,40 @@ function handleResumeState(args, callback) {
     }
 
     const laneBindStatus = { busyDeferred: false };
-    if (evalWsPath && resumedSessionId && resumedSessionId !== "active-successor-session") {
-      bindConversationLaneInPlansDb(resumedSessionId, evalWsPath, pktLaneId, { statusOut: laneBindStatus });
-    }
-
-    const elapsed = Date.now() - start;
     const format = (safeArgs.format || "anir").toLowerCase();
     const pendingTasks = Array.isArray(packet.pending_tasks) ? packet.pending_tasks : (Array.isArray(packet.pending_roadmap) ? packet.pending_roadmap : []);
     const completedMilestones = Array.isArray(packet.completed_milestones) ? packet.completed_milestones : [];
-    const pgState = evalWsPath
-      ? loadPlanningGuardWorkspaceState(evalWsPath, {
-          preferHud: Boolean(packet && packet.sprint_ready),
+    const resumeDbSnap = evalWsPath
+      ? hydrateResumePlansDbSnapshot(evalWsPath, {
           laneId: pktLaneId,
-          conversationId: resumedSessionId
+          conversationId: resumedSessionId,
+          statusOut: laneBindStatus
         })
-      : null;
+      : { pgState: null, archiveSummary: null, laneBound: false, openCount: 0 };
+    const pgState = resumeDbSnap.pgState;
+    const archiveSummary = resumeDbSnap.archiveSummary;
     const nextDropdown = resolveUnifiedNextDropdown(pendingTasks, { pgState, packet });
     const roadmapLines = pendingTasks.map((t, idx) => `  ${idx + 1}. [ ] ${t}`).join("\n");
     const milestoneLines = completedMilestones.map((m, idx) => `  \u2022 ${m}`).join("\n");
     const rawAnirBlock = packet.anir_state || compileToAnirTuples(packet);
+    const isAnirFormat = format !== "json";
     const strippedAnirLines = rawAnirBlock
       .split(/\r?\n/)
-      .filter(line => !/^\[(WAVE_QUEUE|UNCLOSED_STEP_WARNING|SPRINT_READY|MODEL_ROUTING):/.test(line.trim()));
+      .filter(line => {
+        const trimmed = line.trim();
+        if (/^\[(WAVE_QUEUE|PROGRAM_REHYDRATE|UNCLOSED_STEP_WARNING|SPRINT_READY|MODEL_ROUTING):/.test(trimmed)) {
+          return false;
+        }
+        if (isAnirFormat && roadmapLines && /^\[PENDING_QUEUE:/.test(trimmed)) {
+          return false;
+        }
+        return true;
+      })
+      .map(line => (
+        isAnirFormat
+          ? line.replace(/(\[RECEIPT_STATE:[^\]]*\|sig:)([0-9a-fA-F]{16})[0-9a-fA-F]+(\])/g, "$1$2$3")
+          : line
+      ));
     const routingActiveTier = String(
       (args.active_tier && String(args.active_tier).toUpperCase() !== "UNK" ? args.active_tier : null) ||
       (packet.model_routing && packet.model_routing.active_tier) ||
@@ -4082,19 +4475,29 @@ function handleResumeState(args, callback) {
     }
     const liveWorkflowPhase = (pgState && pgState.workflow_phase) ? String(pgState.workflow_phase).toUpperCase() : "";
     const isSprintClosedByLivePhase = liveWorkflowPhase === "AWAITING_XPLAN" || liveWorkflowPhase === "XPLAN_PASSED";
-    const rawSprint = packet.sprint_ready || (pgState && pgState.stage === "STAGE_2_EXECUTION" && pgState.plan ? {
+    const sprintTotalSteps = pgState && pgState.plan && Array.isArray(pgState.plan.steps)
+      ? pgState.plan.steps.length
+      : (pgState && Number.isFinite(Number(pgState.total_steps)) ? Math.max(0, Number(pgState.total_steps)) : 0);
+    const sprintDoneSteps = pgState && Array.isArray(pgState.completed_steps)
+      ? pgState.completed_steps.filter(s => s && s.status !== "FAILED").length
+      : (pgState && Number.isFinite(Number(pgState.completed_steps_count)) ? Math.max(0, Number(pgState.completed_steps_count)) : 0);
+    const sprintNextStep = (pgState && Number(pgState.next_step) > 0 && sprintTotalSteps > 0 && Number(pgState.next_step) <= sprintTotalSteps)
+      ? Number(pgState.next_step)
+      : Math.min(sprintTotalSteps, sprintDoneSteps + 1);
+    const rawSprint = packet.sprint_ready || (pgState && pgState.stage === "STAGE_2_EXECUTION" && (pgState.plan || sprintTotalSteps > 0) ? {
       active_feature: pgState.active_feature || packet.module_name || "",
       stage: pgState.stage,
-      next_step: Math.min((pgState.plan.steps || []).length, ((pgState.completed_steps || []).filter(s => s && s.status !== "FAILED").length) + 1),
-      total_steps: (pgState.plan.steps || []).length,
+      next_step: sprintNextStep,
+      total_steps: sprintTotalSteps,
       recommended_dropdown: nextDropdown,
-      plan_path: pgState.plan.plan_path || "",
+      plan_path: (pgState.plan && pgState.plan.plan_path) || (pgState.wave_program && pgState.wave_program.active_wave_md_path) || "",
       working_tree_hash: pgState.working_tree_hash || "untracked",
-      plan_nonce: pgState.plan_nonce || null
+      plan_nonce: pgState.plan_nonce || null,
+      lane_id: pgState.lane_id || pktLaneId || "default"
     } : null);
     const activeSprint = isSprintClosedByLivePhase
       ? null
-      : (rawSprint ? { ...rawSprint, recommended_dropdown: nextDropdown } : null);
+      : (rawSprint ? { ...rawSprint, lane_id: rawSprint.lane_id || pktLaneId || "default", recommended_dropdown: nextDropdown } : null);
 
     if (activeSprint) {
       const tag = buildSprintReadyTag(activeSprint);
@@ -4120,13 +4523,16 @@ function handleResumeState(args, callback) {
     if (liveWaveTag) {
       sprintNotice += `\n${liveWaveTag}`;
     }
+    const liveProgramTag = formatProgramRehydrationTag(pgState) || formatProgramRehydrationTag(packet.wave_program);
+    if (liveProgramTag) {
+      sprintNotice += `\n${liveProgramTag}`;
+    }
     const liveUnclosed = pgState
       ? detectUnclosedStepWarning(pgState)
       : (typeof packet.unclosed_step_warning === "string" ? packet.unclosed_step_warning : "");
     if (liveUnclosed) {
       sprintNotice += `\n[UNCLOSED_STEP_WARNING: ${liveUnclosed}]`;
     }
-    const archiveSummary = evalWsPath ? readArchiveSummaryFromSqlite(evalWsPath) : null;
     if (archiveSummary && archiveSummary.totalCount > 0) {
       const collPart = archiveSummary.collections.length > 0
         ? ` (${archiveSummary.collections.slice(0, 4).join(",")})`
@@ -4137,6 +4543,7 @@ function handleResumeState(args, callback) {
       sprintNotice += `\n[ARCHIVE_HINT: TOTAL=${archiveSummary.totalCount} | PINNED=${archiveSummary.pinnedCount}${collPart} | ROLLING=${archiveSummary.rollingCount}${expPart}]`;
     }
 
+    const elapsed = Date.now() - start;
     let resumeCard;
     if (format === "json") {
       resumeCard = [
@@ -4162,7 +4569,7 @@ function handleResumeState(args, callback) {
         `TURN 1 CONTEXT REHYDRATION: ANIR HIGH-DENSITY (v${SERVER_VERSION})`,
         `**REQUIRED MODEL: ${nextDropdown}**`,
         `Parent: [${packet.parent_conversation_id}](${packet.deep_link}) | Workspace: ${packet.workspace_path}`,
-        `Status: ${isAlreadyConsumed ? `CONSUMED (Already hydrated at ${packet.consumed_at})` : "CONSUMED (State locked)"} | Model: ${nextDropdown} | Latency: ${elapsed}ms${conflictNotice}${sprintNotice}`,
+        `Status: ${isAlreadyConsumed ? `CONSUMED (Already hydrated at ${packet.consumed_at})` : "CONSUMED (State locked)"} | Latency: ${elapsed}ms${conflictNotice}${sprintNotice}`,
         `${anirBlock}`,
         `IMMEDIATE SPRINT ROADMAP:`,
         roadmapLines || "  (No pending tasks queued)"
@@ -4217,7 +4624,8 @@ function handleInspectLineage(args, callback) {
         if (rec.event === "EXPORT") {
           output += `${prefix}EXPORT [${rec.timestamp}] Session: ${convId}... (Module: ${rec.module_name || "GENERAL"}, Tasks: ${rec.pending_count ?? 0})\n`;
         } else if (rec.event === "RESUME") {
-          output += `${prefix}RESUME [${rec.timestamp}] ${parentId}... \u2500\u2500> ${resumeId}... (Module: ${rec.module_name || "GENERAL"})\n`;
+          const implicitTag = rec.implicit === true ? " [IMPLICIT]" : "";
+          output += `${prefix}RESUME [${rec.timestamp}] ${parentId}... \u2500\u2500> ${resumeId}... (Module: ${rec.module_name || "GENERAL"})${implicitTag}\n`;
         }
       });
     } else {
@@ -4934,6 +5342,7 @@ if (require.main === module) {
     process.exit(0);
   }
   cleanupStaleTmpFilesSync(HEALTH_STATUS_DIR);
+  pruneStaleHealthStatusFilesSync(HEALTH_STATUS_DIR);
   cleanupStaleTmpFilesSync(getConfigDir());
   let activeModule = {
     SERVER_VERSION,
@@ -5168,6 +5577,7 @@ module.exports = {
   SERVER_VERSION,
   PARENT_PID_AT_BOOT,
   HEAVY_CONTEXT_MIGRATE_BYTES,
+  HEAVY_HELIUM_UPSHIFT_BYTES,
   HEAVY_HYDROGEN_UPSHIFT_BYTES,
   COCKPIT_RESOURCE_URI,
   COCKPIT_MIME_TYPE,
@@ -5218,10 +5628,15 @@ module.exports = {
   captureLsExitTailSync,
   findTranscriptPath,
   getConfigDir,
+  getDebugLogFile,
+  flushDebugLog,
   atomicWriteFileSync,
   cleanupStaleTmpFilesSync,
+  pruneStaleHealthStatusFilesSync,
   buildPgGateTag,
+  selectActiveWaveWindow,
   formatWaveQueueTag,
+  formatProgramRehydrationTag,
   detectUnclosedStepWarning,
   MAX_ACTIVE_LANES_PER_WORKSPACE,
   STALE_LANE_IDLE_MS,
@@ -5235,6 +5650,7 @@ module.exports = {
   getPlansDbStatSignature,
   readCockpitPlansAndArchivesFromSqlite,
   readArchiveSummaryFromSqlite,
+  hydrateResumePlansDbSnapshot,
   loadPlanningGuardWorkspaceState,
   readOpenPlanningDefects,
   checkMcpProcessStaleness,

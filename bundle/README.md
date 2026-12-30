@@ -1,7 +1,7 @@
 # Antigravity Universal Fleet Suite (/agyfleet)
 
 **Document Identifier**: `RFC-AGY-2026-UNIVERSAL-FLEET-SUITE`  
-**Version**: `2.5.0`  
+**Version**: `3.0.0`  
 **Author**: Tom Zafred  
 **Originating Research Sponsor**: Biomed Systems Limited (UK)  
 **Status**: Implemented & Operational  
@@ -18,10 +18,10 @@ This component is part of the **Google Antigravity Enterprise Architecture Fleet
 
 | Component | Focus / Architecture | Version | Standalone Gist | Turnkey 1-Line Remote Bootstrap |
 | :--- | :--- | :---: | :---: | :--- |
-| **Universal Fleet Suite** | Full Fleet Orchestrator (`/agyfleet`) | `v2.5.0` | [`e8529ed3`](https://gist.github.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d/raw/install.js \| node` |
+| **Universal Fleet Suite** | Full Fleet Orchestrator (`/agyfleet`) | `v3.0.0` | [`e8529ed3`](https://gist.github.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d/raw/install.js \| node` |
 | **RFC-001: workbench-guard** | Fast Toolchain, Diff-Scoped Gate & Multi-Wave XPLAN Audit | `v1.12.0` | [`770b1de8`](https://gist.github.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/770b1de81b74670f778be1375a3322a7/raw/install.js \| node` |
-| **RFC-002: session-guard** | Live Token Context Watchdog, SEP-1865 Cockpit Plans & Archives, Wave Handoff & SQLite WAL Bridge | `v2.10.1` | [`fd61ce85`](https://gist.github.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6/raw/install.js \| node` |
-| **RFC-003: planning-guard** | Flat 8-File SQLite `plans.db` v5 (`file_hash_cache`), ANIR-ISA v5.0 Plan VM, Named Archives, Invariants, UI Baselines & 13 Tools | `v5.4.0` | [`8b9baeb3`](https://gist.github.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e/raw/install.js \| node` |
+| **RFC-002: session-guard** | *Superseded by RFC-003 v7.0.0* (retained in-place as legacy package): Context Watchdog, Wave Handoff & SQLite WAL Bridge | `v2.10.1` | [`fd61ce85`](https://gist.github.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/fd61ce85b081e43de5c3d36fb976e5c6/raw/install.js \| node` |
+| **RFC-003: planning-guard** | Flat 185-File Acyclic DAG, SQLite `plans.db` v8 (`file_hash_cache`, `session_handoffs`), ANIR-ISA v5.0 Plan VM, Stage-1 `PreToolUse` Hook, SEP-1865 Cockpit, `--profile=session` & 9 CQRS Tools (+14 compat aliases) | `v7.0.1` | [`8b9baeb3`](https://gist.github.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/8b9baeb32cb2451c2c4d115a4e49ae8e/raw/install.js \| node` |
 | **RFC-004: governance-guard** | 3-Tier Enterprise ANIR Rule Engine | `v1.8.0` | [`7be8e3ef`](https://gist.github.com/Tom-Zafred/7be8e3efcf9b76d27945eaa3dc44ae49) | `curl -fsSL https://gist.githubusercontent.com/Tom-Zafred/7be8e3efcf9b76d27945eaa3dc44ae49/raw/install.js \| node` |
 
 ---
@@ -30,16 +30,16 @@ This component is part of the **Google Antigravity Enterprise Architecture Fleet
 
 ## 1. Overview & Architecture
 
-The **Antigravity Universal Fleet Suite (`/agyfleet`)** is an enterprise-grade meta-installer, lifecycle manager, and defensive shield bundling all four standalone Model Context Protocol (MCP) servers (`69` registered tools in total):
+The **Antigravity Universal Fleet Suite (`/agyfleet`)** is an enterprise-grade meta-installer, lifecycle manager, and defensive shield provisioning the **3-guard active Model Context Protocol (MCP) fleet** (`58` active registered tools in total = `27 + 9 + 22`), while retaining legacy `session-guard` (`RFC-002` `v2.10.1`, Superseded) strictly for safe teardown and migration compatibility:
 
 ```text
 ================================================================================
-                    THE 4-GUARD ANTIGRAVITY DEFENSIVE FLEET                     
+                 THE 3-GUARD ACTIVE ANTIGRAVITY DEFENSIVE FLEET
 ================================================================================
   1. workbench-guard   (v1.12.0) [RFC-001] -> 27 Tools | Codebase Studio, Diff-Scoped Gate, BOM/CRLF Minimiser, 256-bit HMAC Receipts & Multi-Wave XPLAN Audit
-  2. session-guard     (v2.10.1) [RFC-002] ->  7 Tools | Live Token & EST:$ Watchdog, SEP-1865 Cockpit Plans & Archives, SQLite WAL Bridge & Lean ANIR Cards
-  3. planning-guard    (v5.4.0)  [RFC-003] -> 13 Tools | Flat 8-File SQLite v5 (SQLite-Only Default, Trigger Tamper Sentry, Archives, Invariants, 112 Exports) & Auto-VACUUM
-  4. governance-guard  (v1.8.0)  [RFC-004] -> 22 Tools | Pure-Google Neon/Hydrogen ANIR Rule Engine & Clean Stdio-EOF IPC Shutdown
+  2. planning-guard    (v7.0.1)  [RFC-003] ->  9 Tools | Flat 185-File Acyclic DAG, SQLite plans.db v8, V1-V4 Session Lifecycle, SEP-1865 Cockpit, --profile=session (+14 compat aliases, 5 frozen PUBLIC_API_EXPORTS) & Auto-VACUUM
+  3. governance-guard  (v1.8.0)  [RFC-004] -> 22 Tools | Pure-Google Neon/Hydrogen ANIR Rule Engine & Clean Stdio-EOF IPC Shutdown
+  [Legacy / Superseded] session-guard (v2.10.1) [RFC-002] -> Consolidated into planning-guard v7.0.0 (retained in-place for legacy teardown & migration)
 ```
 
 Every guard operates as a **deterministic control plane wrapping a probabilistic LLM** and remains **100% standalone, self-contained, and decoupled**. The suite provides unified 1-line installation, smart differential updates, 5-point health diagnostics, and symmetrical 1-line teardown without external npm packages or administrator privileges.
@@ -92,15 +92,14 @@ When run interactively, the installer presents four curated profiles:
 ```text
 Select your Antigravity Fleet Profile:
 
-  [1] Enterprise Platform (Recommended)  - All 4 Guards (RFC-001 -> RFC-004)
-      • Full governance, planning gate, session watchdog & accelerated search.
-  
-  [2] Minimalist Token Shield            - 2 Guards (RFC-002 + RFC-003)
-      • Zero bloat: Context Watchdog + Two-Stage Planning Gate only.
-      • Cuts token waste and eliminates runaway hallucination loops.
+  [1] Enterprise Platform (Recommended)  - All 3 Guards (RFC-001, RFC-003, RFC-004)
+      - Full governance, planning & unified session gates, and search accelerator.
 
-  [3] Performance Workbench              - 3 Guards (RFC-001 + RFC-002 + RFC-003)
-      • High-speed search caching, compiler gates, session watchdog & planning.
+  [2] Minimalist Token Shield            - 1 Guard (RFC-003 unified w/ RFC-002)
+      - Unified Context Watchdog + Two-Stage Gate only. Stops runaway loop billing.
+
+  [3] Performance Workbench              - 2 Guards (RFC-001 + RFC-003 unified)
+      - Sub-ms search, compiler gates, context watchdog & planning.
 
   [4] Custom Multi-Selection             - Manually toggle individual guards.
 ```
@@ -211,7 +210,7 @@ The software in this Gist is provided **100% free and open-source under the MIT 
 | **"The Pink Elephant in the Token Window"** | Why Transformer self-attention and context compaction degrade negative `"DO NOT"` system-prompt rules, with deterministic out-of-band MCP guardrails and ANIR compilation (`governance-guard` & `session-guard`). | [DEV.to #4948418](https://dev.to/tomzafred/the-pink-elephant-in-the-token-window-why-transformer-self-attention-hates-your-do-not-rules-569a) |
 | **"All 42 Tests Passed" - And the Feature Didn't Work** | Eliminating vacuous 0-assertion test passes, inline eval spoofing, and synthetic agent verification theatre via cryptographic execution receipts (`workbench-guard` & `planning-guard`). | [Discuss AI Forum #195955](https://discuss.ai.google.dev/t/all-42-tests-passed-and-the-feature-didnt-work-how-i-stopped-my-coding-agent-from-faking-test-results/195955?u=dllhell) |
 | **Desktop IDE Performance, WAL I/O & Memory Limits** | Mitigating 30 GiB/day SQLite WAL write amplification, LSP memory bloat, and silent context window compaction drift in long-running agentic sessions (`session-guard` & `governance-guard`). | [Discuss AI Forum #192071](https://discuss.ai.google.dev/t/desktop-app-performance-and-memory-limits/192071/2?u=dllhell) |
-| **Universal Fleet Suite (`/agyfleet`)** | Zero-dependency Node.js (`stdio` JSON-RPC 2.0) 1-line orchestrator for all 4 MCP governance & verification servers. | [Gist `e8529ed3`](https://gist.github.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d) |
+| **Universal Fleet Suite (`/agyfleet`)** | Zero-dependency Node.js (`stdio` JSON-RPC 2.0) 1-line orchestrator for the 3 active MCP governance & verification servers (plus legacy RFC-002 teardown). | [Gist `e8529ed3`](https://gist.github.com/Tom-Zafred/e8529ed33c82a4831912de120042cf9d) |
 
 <details>
 <summary><b>🤖 Technical Capability & Problem-Solution Reference Index</b></summary>

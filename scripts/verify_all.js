@@ -171,6 +171,21 @@ runPhase1Check('1.5 Compaction Guardrails & Post-Compaction Re-anchoring Suite (
   assert.strictEqual(res.status, 0, `Compaction guardrail tests failed:\n${res.stdout}\n${res.stderr}`);
 });
 
+runPhase1Check('1.6 Unified v8 Session & 3-Guard Fleet Bundle Suites (5 scripts)', () => {
+  const scripts = [
+    path.join(ROOT_DIR, 'mcps', 'planning-guard', 'test_session_v8.js'),
+    path.join(ROOT_DIR, 'mcps', 'planning-guard', 'test_session_w2.js'),
+    path.join(ROOT_DIR, 'mcps', 'planning-guard', 'test_session_w2_cockpit.js'),
+    path.join(ROOT_DIR, 'mcps', 'planning-guard', 'test_session_w3.js'),
+    path.join(ROOT_DIR, 'mcps', 'planning-guard', 'test_wave2_quality_gates.js'),
+    path.join(ROOT_DIR, 'tests', 'test_agyfleet_suite.js')
+  ];
+  for (const scriptPath of scripts) {
+    const res = cp.spawnSync(process.execPath, [scriptPath], { encoding: 'utf8', cwd: ROOT_DIR, timeout: 60000 });
+    assert.strictEqual(res.status, 0, `${path.basename(scriptPath)} failed:\n${res.stdout}\n${res.stderr}`);
+  }
+});
+
 // =============================================================================
 // PHASE 2: MICROSCOPIC ADVERSARIAL STRESS & "HAIR IN THE EGG" AUDIT
 // =============================================================================
@@ -348,7 +363,7 @@ runPhase2Check('2.14 Dual-Instruction File Drift Across Registered Fleet (Zero D
 });
 
 runPhase2Check('2.15 Repository-to-Host Runtime MCP Deployment Parity (100% Match)', () => {
-  ['governance-guard', 'workbench-guard', 'planning-guard', 'session-guard'].forEach(mcp => {
+  ['governance-guard', 'workbench-guard', 'planning-guard'].forEach(mcp => {
     const localDir = path.join(ROOT_DIR, 'mcps', mcp);
     const deployedDir = path.join(USER_HOME, '.gemini', 'mcp-servers', mcp);
     const jsFiles = fs.readdirSync(localDir).filter(f => f.endsWith('.js'));

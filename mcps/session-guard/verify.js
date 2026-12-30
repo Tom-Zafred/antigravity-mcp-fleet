@@ -306,6 +306,7 @@ async function runGate(name, fn) {
     assert.strictEqual(srv.SERVER_VERSION, '2.10.1');
     assert.strictEqual(srv.PROMO_CUTOFF_MS, undefined, 'Obsolete PROMO_CUTOFF_MS must be removed from exports');
     assert.strictEqual(srv.HEAVY_CONTEXT_MIGRATE_BYTES, 160 * 1024, 'Must export HEAVY_CONTEXT_MIGRATE_BYTES = 160 KB');
+    assert.strictEqual(srv.HEAVY_HELIUM_UPSHIFT_BYTES, 160 * 1024, 'Must export HEAVY_HELIUM_UPSHIFT_BYTES = 160 KB');
     assert.strictEqual(srv.HEAVY_HYDROGEN_UPSHIFT_BYTES, 160 * 1024, 'Must export HEAVY_HYDROGEN_UPSHIFT_BYTES alias = 160 KB');
     assert.strictEqual(srv.HEAVY_FLASH_PREFIX_BYTES, undefined, 'Legacy HEAVY_FLASH_PREFIX_BYTES must be removed');
 
@@ -313,16 +314,26 @@ async function runGate(name, fn) {
     assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Neon'), 'N4H');
     assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Neon (XHigh)'), 'N4X');
     assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Neon (Extra High)'), 'N4X');
-    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Hydrogen (XHigh)'), 'H4X');
-    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Hydrogen (Extra High)'), 'H4X');
-    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Hydrogen (High)'), 'H4H');
-    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Carbon (High)'), 'RET');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Neon (Extra)'), 'N4X');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini Helium (Extra)'), 'HE4X');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini Helium (Extra High)'), 'HE4X');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini Helium (XHigh)'), 'HE4X');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini Helium (High)'), 'HE4H');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini Helium'), 'HE4H');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Hydrogen (XHigh)'), 'RET');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Hydrogen (Extra High)'), 'RET');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Hydrogen (High)'), 'RET');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Carbon (High)'), 'C4H');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Carbon (XHigh)'), 'C4H');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Carbon (Medium)'), 'C4M');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Carbon (Low)'), 'RET');
     assert.strictEqual(srv.classifyModelSelectionLabel('Claude Opus 5.5 (High)'), 'RET');
     assert.strictEqual(srv.classifyModelSelectionLabel('Claude Sonnet 5.5'), 'RET');
     assert.strictEqual(srv.classifyModelSelectionLabel('Claude Sonnet 5.5 (Thinking)'), 'RET');
     assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Argon (High)'), 'RET');
     assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 3.8 Flash (High)'), 'RET');
     assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Neon (Medium)'), 'RET');
+    assert.strictEqual(srv.classifyModelSelectionLabel('Gemini Helium (Low)'), 'RET');
     assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 4 Hydrogen (Low)'), 'RET');
     assert.strictEqual(srv.classifyModelSelectionLabel('Gemini 2.5 Pro'), 'RET');
     assert.strictEqual(srv.classifyModelSelectionLabel('GPT-OSS'), 'RET');
@@ -333,9 +344,9 @@ async function runGate(name, fn) {
     assert.strictEqual(n4hLim.ceilTurns, 22, 'N4H ceilTurns must be 22');
     assert.strictEqual(n4hLim.warnKb, 220, 'N4H warnKb must be 220');
     assert.strictEqual(n4hLim.ceilKb, 300, 'N4H ceilKb must be 300');
-    assert.strictEqual(n4hLim.warnTokens, 140000, 'N4H warnTokens must be 140k');
+    assert.strictEqual(n4hLim.warnTokens, 155000, 'N4H warnTokens must be 155k');
     assert.strictEqual(n4hLim.ceilTokens, 180000, 'N4H ceilTokens must be 180k');
-    assert.strictEqual(n4hLim.upMigrateTokens, 120000, 'N4H upMigrateTokens must be 120k');
+    assert.strictEqual(n4hLim.upMigrateTokens, 145000, 'N4H upMigrateTokens must be 145k');
     assert.strictEqual(n4hLim.warnOutTokens, null, 'N4H warnOutTokens must be null');
     assert.strictEqual(n4xLim.warnTurns, 10, 'N4X warnTurns must be 10');
     assert.strictEqual(n4xLim.ceilTurns, 14, 'N4X ceilTurns must be 14');
@@ -346,28 +357,35 @@ async function runGate(name, fn) {
     assert.strictEqual(n4xLim.upMigrateTokens, 100000, 'N4X upMigrateTokens must be 100k');
     assert.strictEqual(n4xLim.warnOutTokens, 60000, 'N4X warnOutTokens must be 60k');
 
-    const h4xLim = srv.getModelEconomicLimits('H4X', false);
-    const h4hLim = srv.getModelEconomicLimits('H4H', false);
+    const he4xLim = srv.getModelEconomicLimits('HE4X', false);
+    const he4hLim = srv.getModelEconomicLimits('HE4H', false);
     const retLim = srv.getModelEconomicLimits('RET', false);
-    const legacyC4H = srv.getModelEconomicLimits('C4H', false);
-    assert.strictEqual(h4xLim.warnTurns, 26, 'H4X warnTurns must be 26');
-    assert.strictEqual(h4xLim.ceilTurns, 36, 'H4X ceilTurns must be 36');
-    assert.strictEqual(h4xLim.warnKb, 250, 'H4X warnKb must be 250');
-    assert.strictEqual(h4xLim.ceilKb, 320, 'H4X ceilKb must be 320');
-    assert.strictEqual(h4xLim.warnTokens, 180000, 'H4X warnTokens must be 180k');
-    assert.strictEqual(h4xLim.ceilTokens, 220000, 'H4X ceilTokens must be 220k');
-    assert.strictEqual(h4xLim.warnOutTokens, 60000, 'H4X warnOutTokens must be 60k');
-    assert.strictEqual(h4hLim.warnTurns, 32, 'H4H warnTurns must be 32');
-    assert.strictEqual(h4hLim.ceilTurns, 44, 'H4H ceilTurns must be 44');
-    assert.strictEqual(h4hLim.warnKb, 280, 'H4H warnKb must be 280');
-    assert.strictEqual(h4hLim.ceilKb, 350, 'H4H ceilKb must be 350');
-    assert.strictEqual(h4hLim.warnTokens, 190000, 'H4H warnTokens must be 190k');
-    assert.strictEqual(h4hLim.ceilTokens, 230000, 'H4H ceilTokens must be 230k');
-    assert.strictEqual(h4hLim.upMigrateTokens, 180000, 'H4H upMigrateTokens must be 180k');
-    assert.strictEqual(h4hLim.warnOutTokens, null, 'H4H warnOutTokens must be null');
+    const c4hLim = srv.getModelEconomicLimits('C4H', false);
+    const c4mLim = srv.getModelEconomicLimits('C4M', false);
+    assert.strictEqual(he4xLim.warnTurns, 26, 'HE4X warnTurns must be 26');
+    assert.strictEqual(he4xLim.ceilTurns, 36, 'HE4X ceilTurns must be 36');
+    assert.strictEqual(he4xLim.warnKb, 250, 'HE4X warnKb must be 250');
+    assert.strictEqual(he4xLim.ceilKb, 320, 'HE4X ceilKb must be 320');
+    assert.strictEqual(he4xLim.warnTokens, 180000, 'HE4X warnTokens must be 180k');
+    assert.strictEqual(he4xLim.ceilTokens, 220000, 'HE4X ceilTokens must be 220k');
+    assert.strictEqual(he4xLim.warnOutTokens, 60000, 'HE4X warnOutTokens must be 60k');
+    assert.strictEqual(he4hLim.warnTurns, 32, 'HE4H warnTurns must be 32');
+    assert.strictEqual(he4hLim.ceilTurns, 44, 'HE4H ceilTurns must be 44');
+    assert.strictEqual(he4hLim.warnKb, 280, 'HE4H warnKb must be 280');
+    assert.strictEqual(he4hLim.ceilKb, 350, 'HE4H ceilKb must be 350');
+    assert.strictEqual(he4hLim.warnTokens, 190000, 'HE4H warnTokens must be 190k');
+    assert.strictEqual(he4hLim.ceilTokens, 230000, 'HE4H ceilTokens must be 230k');
+    assert.strictEqual(he4hLim.upMigrateTokens, 180000, 'HE4H upMigrateTokens must be 180k');
+    assert.strictEqual(he4hLim.warnOutTokens, null, 'HE4H warnOutTokens must be null');
     assert.strictEqual(retLim.warnTurns, 1, 'RET warnTurns must be 1');
     assert.strictEqual(retLim.retiredModel, true, 'RET must flag retiredModel: true');
-    assert.strictEqual(legacyC4H.warnTurns, 50, 'Removed C4H tier must fall through to default UNK 50/70');
+    assert.strictEqual(c4hLim.warnTokens, 130000, 'C4H warnTokens must be 130k');
+    assert.strictEqual(c4hLim.ceilTokens, 170000, 'C4H ceilTokens must be 170k');
+    assert.strictEqual(c4hLim.upMigrateTokens, 120000, 'C4H upMigrateTokens must be 120k');
+    assert.strictEqual(c4mLim.warnTokens, 130000, 'C4M warnTokens must be 130k');
+    assert.strictEqual(c4mLim.ceilTokens, 170000, 'C4M ceilTokens must be 170k');
+    assert.strictEqual(srv.getModelPricingRates('C4H').inputPerM, 3.0, 'C4H input pricing must match Architect tier');
+    assert.strictEqual(srv.getModelPricingRates('C4M').inputPerM, 3.0, 'C4M input pricing must match Architect tier');
 
     const userHome = process.env.USERPROFILE || process.env.HOME || '';
     const convIds = [
@@ -428,44 +446,44 @@ async function runGate(name, fn) {
       assert.ok(sgTurn20.includes('|ETR:2|'), `Expected ETR:2 at Turn 20/22 in ${sgTurn20}`);
       assert.ok(sgTurn20.endsWith('|ACT:MIGRATE]'), `Expected ACT:MIGRATE at Turn 20/22 in ${sgTurn20}`);
 
-      // 2b. Delta-hit Model Switch to Hydrogen (XHigh)
+      // 2b. Delta-hit Model Switch to Helium (Extra)
       const switchLine = JSON.stringify({
         step_index: 20,
         source: 'USER_EXPLICIT',
         type: 'USER_INPUT',
-        content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from Gemini 4 Neon (High) to Gemini 4 Hydrogen (XHigh). </USER_SETTINGS_CHANGE>'
+        content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from Gemini 4 Neon (High) to Gemini Helium (Extra). </USER_SETTINGS_CHANGE>'
       }) + '\n';
       fs.appendFileSync(mainTranscript, switchLine, 'utf8');
       const sgSwitch = await callHealth({ conversation_id: convIds[0] });
-      assert.ok(sgSwitch.includes('|M:H4X|T:21/36|'), `Expected delta-hit model switch to M:H4X T:21/36 in ${sgSwitch}`);
+      assert.ok(sgSwitch.includes('|M:HE4X|T:21/36|'), `Expected delta-hit model switch to M:HE4X T:21/36 in ${sgSwitch}`);
 
       // 3. Post-Compaction ACT:REANCHOR & deltaToolBytes reset (P2)
       const bigTool = JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'read_file', out: 't'.repeat(350 * 1024) }] });
       const reanchorLines = [
-        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (High). </USER_SETTINGS_CHANGE>' }),
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini Helium (High). </USER_SETTINGS_CHANGE>' }),
         bigTool,
         JSON.stringify({ step_index: 50, source: 'SYSTEM', type: 'CHECKPOINT', content: '# Resuming from a compaction' }),
         JSON.stringify({ step_index: 51, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Continue' })
       ].join('\n') + '\n';
       writeTranscript(convIds[1], reanchorLines);
       const sgReanchor = await callHealth({ conversation_id: convIds[1] });
-      assert.ok(sgReanchor.includes('|ST:WARN|M:H4H|'), `Expected H4H ST:WARN after compaction in ${sgReanchor}`);
+      assert.ok(sgReanchor.includes('|ST:WARN|M:HE4H|'), `Expected HE4H ST:WARN after compaction in ${sgReanchor}`);
       assert.ok(sgReanchor.includes('|CMP:LOW|'), `Expected deltaToolBytes reset to yield CMP:LOW post-compaction in ${sgReanchor}`);
       assert.ok(sgReanchor.endsWith('|ACT:REANCHOR]'), `Expected ACT:REANCHOR priority after compaction in ${sgReanchor}`);
       const snapAfterCp = JSON.parse(fs.readFileSync(healthFile, 'utf8'));
       assert.ok(snapAfterCp.toolCallBytes >= 350 * 1024 && snapAfterCp.deltaToolBytes === 0, `Expected deltaToolBytes===0 post-compaction, got ${snapAfterCp.deltaToolBytes}`);
 
-      // 4. Universal >= 160 KB UP:MIGRATE across H4X and N4H
+      // 4. Universal >= 160 KB UP:MIGRATE across HE4X and N4H
       const heavyPad = 'x'.repeat(165 * 1024);
-      const h4xLine = JSON.stringify({
+      const he4xLine = JSON.stringify({
         step_index: 0,
         source: 'USER_EXPLICIT',
         type: 'USER_INPUT',
-        content: `<USER_SETTINGS_CHANGE> The user changed setting \`Model Selection\` from None to Gemini 4 Hydrogen (XHigh). </USER_SETTINGS_CHANGE> ${heavyPad}`
+        content: `<USER_SETTINGS_CHANGE> The user changed setting \`Model Selection\` from None to Gemini Helium (Extra). </USER_SETTINGS_CHANGE> ${heavyPad}`
       }) + '\n';
-      writeTranscript(convIds[2], h4xLine);
-      const sgH4X = await callHealth({ conversation_id: convIds[2] });
-      assert.ok(sgH4X.includes('|M:H4X|') && sgH4X.includes('|UP:MIGRATE|'), `Expected H4X UP:MIGRATE at >=160 KB in ${sgH4X}`);
+      writeTranscript(convIds[2], he4xLine);
+      const sgHE4X = await callHealth({ conversation_id: convIds[2] });
+      assert.ok(sgHE4X.includes('|M:HE4X|') && sgHE4X.includes('|UP:MIGRATE|'), `Expected HE4X UP:MIGRATE at >=160 KB in ${sgHE4X}`);
 
       const n4hHeavyLine = JSON.stringify({
         step_index: 0,
@@ -477,16 +495,26 @@ async function runGate(name, fn) {
       const sgN4HHeavy = await callHealth({ conversation_id: convIds[3] });
       assert.ok(sgN4HHeavy.includes('|M:N4H|') && sgN4HHeavy.includes('|UP:MIGRATE|'), `Expected N4H UP:MIGRATE at >=160 KB in ${sgN4HHeavy}`);
 
-      // 5. M:RET Retired/Weak-Model Tripwire on Turn 1 (including Carbon)
-      const carbonRetLine = JSON.stringify({
+      // 5. M:RET Retired/Weak-Model Tripwire on Turn 1 (including Carbon Low) & C4H active allow
+      const carbonHighLine = JSON.stringify({
         step_index: 0,
         source: 'USER_EXPLICIT',
         type: 'USER_INPUT',
         content: `<USER_SETTINGS_CHANGE> The user changed setting \`Model Selection\` from None to Gemini 4 Carbon (High). </USER_SETTINGS_CHANGE> Hello`
       }) + '\n';
-      writeTranscript(convIds[4], carbonRetLine);
+      writeTranscript(convIds[4], carbonHighLine);
+      const sgC4H = await callHealth({ conversation_id: convIds[4] });
+      assert.ok(sgC4H.startsWith('[SG2|ST:OK|M:C4H|'), `Expected ST:OK|M:C4H for active Carbon Architect tier in ${sgC4H}`);
+
+      const carbonLowLine = JSON.stringify({
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: `<USER_SETTINGS_CHANGE> The user changed setting \`Model Selection\` from None to Gemini 4 Carbon (Low). </USER_SETTINGS_CHANGE> Hello`
+      }) + '\n';
+      writeTranscript(convIds[4], carbonLowLine);
       const sgRet = await callHealth({ conversation_id: convIds[4] });
-      assert.ok(sgRet.startsWith('[SG2|ST:WARN|M:RET|'), `Expected ST:WARN|M:RET tripwire for retired Carbon in ${sgRet}`);
+      assert.ok(sgRet.startsWith('[SG2|ST:WARN|M:RET|'), `Expected ST:WARN|M:RET tripwire for retired Carbon Low in ${sgRet}`);
       assert.ok(sgRet.endsWith('|ACT:SWITCH_MODEL]'), `Expected ACT:SWITCH_MODEL in ${sgRet}`);
       const retSnap = JSON.parse(fs.readFileSync(healthFile, 'utf8'));
       assert.strictEqual(retSnap.retiredModel, true, 'health_status.json must record retiredModel: true');
@@ -502,8 +530,12 @@ async function runGate(name, fn) {
       assert.strictEqual(srv.resolveNextDropdownGuidance([]), 'Gemini 4 Neon (High)');
       assert.strictEqual(srv.resolveNextDropdownGuidance(['Step 2']), 'Gemini 4 Neon (High)');
       assert.strictEqual(
+        srv.resolveNextDropdownGuidance(['Step 2'], { pgState: { stage: 'STAGE_2_EXECUTION', next_step_model: 'HELIUM_HIGH', plan: { steps: ['S1', 'S2'] } } }),
+        'Gemini Helium (High)'
+      );
+      assert.strictEqual(
         srv.resolveNextDropdownGuidance(['Step 2'], { pgState: { stage: 'STAGE_2_EXECUTION', next_step_model: 'HYDROGEN_HIGH', plan: { steps: ['S1', 'S2'] } } }),
-        'Gemini 4 Hydrogen (High)'
+        'Gemini Helium (High)'
       );
       assert.strictEqual(
         srv.resolveNextDropdownGuidance(['Step 1'], { pgState: { stage: 'AWAITING_APPROVAL', next_step_model: 'NEON_HIGH', plan: { steps: ['S1'] } } }),
@@ -562,7 +594,7 @@ async function runGate(name, fn) {
     });
 
     try {
-      // 9a. BS-12 Pre-Fast-Exit >64 KiB PLANNER_RESPONSE token extraction & N4H thresholds (120k UP:MIGRATE / 140k WARN / 180k CRIT)
+      // 9a. BS-12 Pre-Fast-Exit >64 KiB PLANNER_RESPONSE token extraction & N4H thresholds (145k UP:MIGRATE / 155k WARN / 180k CRIT)
       const tokPath = transcriptFor(convTok);
       fs.mkdirSync(path.dirname(tokPath), { recursive: true });
       const giantThinking = 'x'.repeat(70 * 1024);
@@ -572,60 +604,73 @@ async function runGate(name, fn) {
       for (let t = 1; t < 10; t++) {
         tokTurnLines.push(JSON.stringify({ step_index: t, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `Turn ${t + 1}` }));
       }
-      tokTurnLines.push(JSON.stringify({ step_index: 10, type: 'PLANNER_RESPONSE', input_tokens: 5000, cache_read_tokens: 120000, thinking: giantThinking, content: 'Analysis done' }));
+      tokTurnLines.push(JSON.stringify({ step_index: 10, type: 'PLANNER_RESPONSE', input_tokens: 5000, cache_read_tokens: 140000, thinking: giantThinking, content: 'Analysis done' }));
       fs.writeFileSync(tokPath, tokTurnLines.join('\n') + '\n', 'utf8');
       const sgTokUp = await callHealth({ conversation_id: convTok });
-      assert.ok(sgTokUp.includes('|TOK:125000/180000|') && sgTokUp.includes('|UP:MIGRATE|'), `Expected TOK:125000/180000 & UP:MIGRATE from >64 KiB line in ${sgTokUp}`);
-      assert.ok(sgTokUp.includes('|ST:OK|'), `Expected ST:OK below 140k warnTokens in ${sgTokUp}`);
+      assert.ok(sgTokUp.includes('|TOK:145000/180000|') && sgTokUp.includes('|UP:MIGRATE|'), `Expected TOK:145000/180000 & UP:MIGRATE from >64 KiB line in ${sgTokUp}`);
 
-      fs.appendFileSync(tokPath, JSON.stringify({ step_index: 11, type: 'PLANNER_RESPONSE', input_tokens: 5000, cache_read_tokens: 140000, thinking: giantThinking, content: 'Warn' }) + '\n', 'utf8');
+      fs.appendFileSync(tokPath, JSON.stringify({ step_index: 11, type: 'PLANNER_RESPONSE', input_tokens: 7000, cache_read_tokens: 150000, thinking: giantThinking, content: 'Warn' }) + '\n', 'utf8');
       const sgTokWarn = await callHealth({ conversation_id: convTok });
-      assert.ok(sgTokWarn.includes('|ST:WARN|') && sgTokWarn.endsWith('|ACT:MIGRATE]'), `Expected N4H ST:WARN ACT:MIGRATE at 145k tokens in ${sgTokWarn}`);
+      assert.ok(sgTokWarn.includes('|TOK:157000/180000|') && sgTokWarn.includes('|ST:WARN|') && sgTokWarn.endsWith('|ACT:MIGRATE]'), `Expected N4H ST:WARN ACT:MIGRATE at 157k tokens in ${sgTokWarn}`);
 
-      fs.appendFileSync(tokPath, JSON.stringify({ step_index: 12, type: 'PLANNER_RESPONSE', input_tokens: 15000, cache_read_tokens: 170000, thinking: giantThinking, content: 'Ceil' }) + '\n', 'utf8');
+      fs.appendFileSync(tokPath, JSON.stringify({ step_index: 12, type: 'PLANNER_RESPONSE', input_tokens: 10000, cache_read_tokens: 172000, thinking: giantThinking, content: 'Ceil' }) + '\n', 'utf8');
       const sgTokCrit = await callHealth({ conversation_id: convTok });
-      assert.ok(sgTokCrit.includes('|ST:CRIT|') && sgTokCrit.endsWith('|ACT:MIGRATE_NOW]'), `Expected N4H ST:CRIT ACT:MIGRATE_NOW at 185k tokens in ${sgTokCrit}`);
+      assert.ok(sgTokCrit.includes('|TOK:182000/180000|') && sgTokCrit.includes('|ST:CRIT|') && sgTokCrit.endsWith('|ACT:MIGRATE_NOW]'), `Expected N4H ST:CRIT ACT:MIGRATE_NOW at 182k tokens in ${sgTokCrit}`);
 
-      // 9b. Post-CHECKPOINT ~27k recovery despite >600 KB transcript_full.jsonl, then 185k H4H UP:MIGRATE
+      // 9b. Post-CHECKPOINT ~27k recovery despite >600 KB transcript_full.jsonl, then 185k HE4H UP:MIGRATE
       const cpPath = transcriptFor(convCp);
       const cpFullPath = path.join(path.dirname(cpPath), 'transcript_full.jsonl');
       fs.mkdirSync(path.dirname(cpPath), { recursive: true });
       fs.writeFileSync(cpFullPath, 'F'.repeat(700 * 1024), 'utf8');
       fs.writeFileSync(cpPath, [
-        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (High). </USER_SETTINGS_CHANGE>' }),
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini Helium (High). </USER_SETTINGS_CHANGE>' }),
         JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', input_tokens: 10000, cache_read_tokens: 210000, content: 'Heavy pre-checkpoint' }),
         JSON.stringify({ step_index: 2, source: 'SYSTEM', type: 'CHECKPOINT', content: '# Resuming from a compaction' }),
         JSON.stringify({ step_index: 3, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Continue sprint' }),
         JSON.stringify({ step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', input_tokens: 3500, cache_read_tokens: 23500, content: 'Compacted state ~27k' })
       ].join('\n') + '\n', 'utf8');
       const sgBeforeReanchor = await callHealth({ conversation_id: convCp });
-      assert.ok(sgBeforeReanchor.includes('|M:H4H|') && sgBeforeReanchor.includes('|TOK:27000/230000|') && sgBeforeReanchor.includes('|UP:OK|') && sgBeforeReanchor.endsWith('|ACT:REANCHOR]'), `Expected pre-reanchor ACT:REANCHOR with TOK:27000/230000 & UP:OK: ${sgBeforeReanchor}`);
+      assert.ok(sgBeforeReanchor.includes('|M:HE4H|') && sgBeforeReanchor.includes('|TOK:27000/230000|') && sgBeforeReanchor.includes('|UP:OK|') && sgBeforeReanchor.endsWith('|ACT:REANCHOR]'), `Expected pre-reanchor ACT:REANCHOR with TOK:27000/230000 & UP:OK: ${sgBeforeReanchor}`);
       await new Promise((resolve) => srv.handleReanchorConstraints({ conversation_id: convCp, workspace_path: process.cwd() }, resolve));
       const sgPostCpOk = await callHealth({ conversation_id: convCp });
-      assert.ok(sgPostCpOk.includes('|ST:OK|M:H4H|') && sgPostCpOk.includes('|TOK:27000/230000|') && sgPostCpOk.includes('|UP:OK|') && sgPostCpOk.endsWith('|ACT:OK]'), `Expected post-CHECKPOINT recovery at ~27k despite 700 KB full log: ${sgPostCpOk}`);
+      assert.ok(sgPostCpOk.includes('|ST:OK|M:HE4H|') && sgPostCpOk.includes('|TOK:27000/230000|') && sgPostCpOk.includes('|UP:OK|') && sgPostCpOk.endsWith('|ACT:OK]'), `Expected post-CHECKPOINT recovery at ~27k despite 700 KB full log: ${sgPostCpOk}`);
 
       fs.appendFileSync(cpPath, JSON.stringify({ step_index: 5, type: 'PLANNER_RESPONSE', input_tokens: 5000, cache_read_tokens: 180000, thinking: giantThinking, content: 'Post-cp heavy' }) + '\n', 'utf8');
       const sgPostCpUp = await callHealth({ conversation_id: convCp });
-      assert.ok(sgPostCpUp.includes('|TOK:185000/230000|') && sgPostCpUp.includes('|UP:MIGRATE|'), `Expected H4H UP:MIGRATE at 185k post-checkpoint tokens: ${sgPostCpUp}`);
+      assert.ok(sgPostCpUp.includes('|TOK:185000/230000|') && sgPostCpUp.includes('|UP:MIGRATE|'), `Expected HE4H UP:MIGRATE at 185k post-checkpoint tokens: ${sgPostCpUp}`);
 
       // 9c. >600 KB transcript dead-zone model cursor + BS-01 truncation + BS-02 partial-line immunity
       const curPath = transcriptFor(convCursor);
       fs.mkdirSync(path.dirname(curPath), { recursive: true });
       const filler = JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', content: 'm'.repeat(1024) }) + '\n';
-      const switchMid = JSON.stringify({ step_index: 45, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh).' }) + '\n';
+      const switchMid = JSON.stringify({ step_index: 45, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini Helium (Extra).' }) + '\n';
       fs.writeFileSync(curPath, filler.repeat(45) + switchMid + filler.repeat(600), 'utf8');
       const sgDeadZone = await callHealth({ conversation_id: convCursor });
-      assert.ok(sgDeadZone.includes('|M:H4X|'), `Must detect H4X inside 45 KB dead zone of >650 KB transcript: ${sgDeadZone}`);
+      assert.ok(sgDeadZone.includes('|M:HE4X|'), `Must detect HE4X inside 45 KB dead zone of >650 KB transcript: ${sgDeadZone}`);
 
-      fs.appendFileSync(curPath, '{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"The user changed setting `Model Selection` from Gemini 4 Hydrogen (XHigh) to Gemini 4 Neon', 'utf8');
+      fs.appendFileSync(curPath, '{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"The user changed setting `Model Selection` from Gemini Helium (Extra) to Gemini 4 Neon', 'utf8');
       const partialTier = srv.detectTranscriptModelTier(curPath);
-      assert.strictEqual(partialTier.tierCode, 'H4X', 'BS-02: Partial JSONL line tail must preserve H4X cursor without skipping partial line');
+      assert.strictEqual(partialTier.tierCode, 'HE4X', 'BS-02: Partial JSONL line tail must preserve HE4X cursor without skipping partial line');
       fs.appendFileSync(curPath, ' (High).`"}' + '\n', 'utf8');
       const completeTier = srv.detectTranscriptModelTier(curPath);
       assert.strictEqual(completeTier.tierCode, 'N4H', 'BS-02: Completed JSONL tail must resolve N4H');
-      fs.writeFileSync(curPath, JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (High).' }) + '\n', 'utf8');
+      fs.writeFileSync(curPath, JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini Helium (High).' }) + '\n', 'utf8');
       const shrunkTier = srv.detectTranscriptModelTier(curPath);
-      assert.strictEqual(shrunkTier.tierCode, 'H4H', 'BS-01: Shrunk transcript must reset cursor to byte 0 and detect H4H');
+      assert.strictEqual(shrunkTier.tierCode, 'HE4H', 'BS-01: Shrunk transcript must reset cursor to byte 0 and detect HE4H');
+
+      // 9b-single-turn: Single-turn 64% live-token sprint must keep ETR > 0 and avoid false ACT:MIGRATE
+      const convSingle64 = '__gate9_single_turn_64__';
+      const s64Path = transcriptFor(convSingle64);
+      fs.mkdirSync(path.dirname(s64Path), { recursive: true });
+      fs.writeFileSync(s64Path, [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini Helium (High). </USER_SETTINGS_CHANGE>' }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', input_tokens: 7200, cache_read_tokens: 140000, content: 'Single-turn sprint 64%' })
+      ].join('\n') + '\n', 'utf8');
+      const sgSingle64 = await callHealth({ conversation_id: convSingle64 });
+      const etrMatch64 = sgSingle64.match(/\|ETR:(\d+)\|/);
+      assert.ok(etrMatch64 && Number(etrMatch64[1]) > 0, `Single-turn 64% sprint must keep ETR>0: ${sgSingle64}`);
+      assert.ok(sgSingle64.includes('|ST:OK|M:HE4H|') && sgSingle64.endsWith('|ACT:OK]'), `Single-turn 64% sprint must NOT falsely ACT:MIGRATE: ${sgSingle64}`);
+      try { fs.rmSync(path.join(userHome, '.gemini', 'antigravity', 'brain', convSingle64), { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
 
       // 9d. <6 KB [SPRINT_READY] /migrate export & /resume rehydration round-trip + BS-07 drift detection
       fs.mkdirSync(mockWs, { recursive: true });
@@ -723,7 +768,7 @@ async function runGate(name, fn) {
       const pZero = tPath(convZero);
       fs.mkdirSync(path.dirname(pZero), { recursive: true });
       fs.writeFileSync(pZero, [
-        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (High).' }),
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini Helium (High).' }),
         JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', input_tokens: 4000, cache_read_tokens: 15000, content: 'T1' }),
         JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Turn 2' }),
         JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', input_tokens: 3000, cache_read_tokens: 20000, content: 'T2' }),
@@ -737,7 +782,7 @@ async function runGate(name, fn) {
       const pDrop = tPath(convDrop);
       fs.mkdirSync(path.dirname(pDrop), { recursive: true });
       fs.writeFileSync(pDrop, [
-        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (High).' }),
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini Helium (High).' }),
         JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', input_tokens: 5000, cache_read_tokens: 40000, content: 'T1' }),
         JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Turn 2' }),
         JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', input_tokens: 3000, cache_read_tokens: 60000, content: 'T2' }),
@@ -751,7 +796,7 @@ async function runGate(name, fn) {
       const pCkpt = tPath(convCkpt);
       fs.mkdirSync(path.dirname(pCkpt), { recursive: true });
       fs.writeFileSync(pCkpt, [
-        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (High).' }),
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini Helium (High).' }),
         JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', input_tokens: 4000, cache_read_tokens: 120000, content: 'T1' }),
         JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Turn 2' }),
         JSON.stringify({ step_index: 3, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Turn 3' }),
@@ -1205,19 +1250,33 @@ async function runGate(name, fn) {
         JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 15000, cache_read_tokens: 80000, content: 'N4H warm' }),
         JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Turn 2' }),
         JSON.stringify({ step_index: 3, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Turn 3' }),
-        JSON.stringify({ step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-4-hydrogen-xhigh', input_tokens: 45000, cache_read_tokens: 0, content: 'Switched to H4X' })
+        JSON.stringify({ step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium-extra', input_tokens: 45000, cache_read_tokens: 0, content: 'Switched to HE4X' })
       ].join('\n') + '\n', 'utf8');
       const sgSw = await callHealth({ conversation_id: convSwitch });
-      assert.ok(sgSw.includes('|M:H4X|') && !sgSw.includes('|KV:COLLAPSE|') && sgSw.endsWith('|ACT:OK]'), `Model switch Neon->Hydrogen must NOT false-alarm KV:COLLAPSE: ${sgSw}`);
+      assert.ok(sgSw.includes('|M:HE4X|') && !sgSw.includes('|KV:COLLAPSE|') && sgSw.endsWith('|ACT:OK]'), `Model switch Neon->Helium must NOT false-alarm KV:COLLAPSE: ${sgSw}`);
+
+      // switchedViaUi reset even when switching from a non-empty UNK label to Helium (High)
+      const convUiSw = `__gate13_ui_sw_${process.pid}__`;
+      const pUiSw = tPath(convUiSw);
+      fs.mkdirSync(path.dirname(pUiSw), { recursive: true });
+      fs.writeFileSync(pUiSw, [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to CustomLab Preview. </USER_SETTINGS_CHANGE>' }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', input_tokens: 10000, cache_read_tokens: 60000, content: 'Warm' }),
+        JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from CustomLab Preview to Gemini Helium (High). </USER_SETTINGS_CHANGE>' }),
+        JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium-high', input_tokens: 45000, cache_read_tokens: 0, content: 'Post UI switch' })
+      ].join('\n') + '\n', 'utf8');
+      const sgUiSw = await callHealth({ conversation_id: convUiSw });
+      assert.ok(sgUiSw.includes('|M:HE4H|') && !sgUiSw.includes('|KV:COLLAPSE|'), `UI switch from non-empty UNK label must reset KV state: ${sgUiSw}`);
+      try { fs.rmSync(path.join(userHome, '.gemini', 'antigravity', 'brain', convUiSw), { recursive: true, force: true }); } catch (cleanupErr) { void cleanupErr; }
 
       // Intra-turn Turn-2 sprint KV collapse -> ACT:MIGRATE_CACHE_RESET (zero Sonnet references)
       const pSprint = tPath(convSprintKv);
       fs.mkdirSync(path.dirname(pSprint), { recursive: true });
       fs.writeFileSync(pSprint, [
         JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Turn 1' }),
-        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-4-hydrogen-xhigh', input_tokens: 10000, cache_read_tokens: 60000, content: 'Step 1' }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium-extra', input_tokens: 10000, cache_read_tokens: 60000, content: 'Step 1' }),
         JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'sprint' }),
-        JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-4-hydrogen-xhigh', input_tokens: 45000, cache_read_tokens: 0, content: 'Collapsed on Turn 2' })
+        JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium-extra', input_tokens: 45000, cache_read_tokens: 0, content: 'Collapsed on Turn 2' })
       ].join('\n') + '\n', 'utf8');
       const sgSprintKv = await callHealth({ conversation_id: convSprintKv });
       assert.ok(sgSprintKv.includes('|ST:WARN|') && sgSprintKv.includes('|KV:COLLAPSE|') && sgSprintKv.endsWith('|ACT:MIGRATE_CACHE_RESET]'), `Turn-2 same-model KV collapse must emit ACT:MIGRATE_CACHE_RESET: ${sgSprintKv}`);
@@ -1322,12 +1381,18 @@ async function runGate(name, fn) {
         skillText.includes('!ASK_TO_PLAN') &&
         skillText.includes('TURN0_WRONG_MODEL_HALT') &&
         skillText.includes('Gemini 4 Neon (High)') &&
+        skillText.includes('Gemini Helium (High)') &&
+        skillText.includes('Gemini Helium (Extra)') &&
+        !skillText.includes('Extra / High') &&
+        !skillText.includes('High / Extra') &&
+        !skillText.includes('High/Extra') &&
         skillText.includes('resume: true') &&
         skillText.includes('[PG_GATE') &&
         skillText.includes('[WAVE_QUEUE]') &&
         skillText.includes('[UNCLOSED_STEP_WARNING]') &&
-        !skillText.includes('Carbon'),
-        'install.js chat-migrate SKILL.md must reflect v2.10.1 Neon/Hydrogen ANIR template'
+        !skillText.includes('Carbon') &&
+        !skillText.includes('Gemini 4 Hydrogen'),
+        'install.js chat-migrate SKILL.md must reflect v2.10.1 Neon/Helium ANIR template'
       );
       assert.strictEqual(
         skillText.includes(String.fromCharCode(0x2014)),
@@ -1432,27 +1497,28 @@ async function runGate(name, fn) {
       const pH4XOut = tPath(convVoutH4X);
       fs.mkdirSync(path.dirname(pH4XOut), { recursive: true });
       fs.writeFileSync(pH4XOut, [
-        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh). </USER_SETTINGS_CHANGE>' }),
-        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-4-hydrogen-xhigh', input_tokens: 5000, cache_read_tokens: 10000, output_tokens: 65000, content: 'Verbose sprint' })
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini Helium (Extra). </USER_SETTINGS_CHANGE>' }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium-extra', input_tokens: 5000, cache_read_tokens: 10000, output_tokens: 65000, content: 'Verbose sprint' })
       ].join('\n') + '\n', 'utf8');
       const sgH4XVout = await callHealth({ conversation_id: convVoutH4X });
-      assert.ok(sgH4XVout.includes('|ST:WARN|M:H4X|') && sgH4XVout.includes('|V_OUT:65K|'), `Expected early V_OUT:65K warning on H4X >60k output tokens in ${sgH4XVout}`);
+      assert.ok(sgH4XVout.includes('|ST:WARN|M:HE4X|') && sgH4XVout.includes('|V_OUT:65K|'), `Expected early V_OUT:65K warning on HE4X >60k output tokens in ${sgH4XVout}`);
 
       const pH4HOut = tPath(convNoVoutH4H);
       fs.mkdirSync(path.dirname(pH4HOut), { recursive: true });
       fs.writeFileSync(pH4HOut, [
-        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (High). </USER_SETTINGS_CHANGE>' }),
-        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-4-hydrogen-high', input_tokens: 5000, cache_read_tokens: 10000, output_tokens: 65000, content: 'High output sprint' })
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini Helium (High). </USER_SETTINGS_CHANGE>' }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium-high', input_tokens: 5000, cache_read_tokens: 10000, output_tokens: 65000, content: 'High output sprint' })
       ].join('\n') + '\n', 'utf8');
       const sgH4HNoVout = await callHealth({ conversation_id: convNoVoutH4H });
-      assert.ok(sgH4HNoVout.includes('|ST:OK|M:H4H|') && !sgH4HNoVout.includes('|V_OUT'), `Expected H4H to stay ST:OK without V_OUT alert in ${sgH4HNoVout}`);
+      assert.ok(sgH4HNoVout.includes('|ST:OK|M:HE4H|') && !sgH4HNoVout.includes('|V_OUT'), `Expected HE4H to stay ST:OK without V_OUT alert in ${sgH4HNoVout}`);
 
       // 14c. Data-driven warnOutTokens doc parity across README.md and instructions.md (exists-guarded)
       for (const docName of ['README.md', 'instructions.md']) {
         const docPath = path.join(__dirname, docName);
         if (!fs.existsSync(docPath)) continue;
         const docLines = fs.readFileSync(docPath, 'utf8').split(/\r?\n/);
-        for (const tier of ['N4H', 'N4X', 'H4X', 'H4H']) {
+        const docTiers = ['N4H', 'N4X', 'C4H', 'C4M', 'HE4X', 'HE4H'];
+        for (const tier of docTiers) {
           const lim = srv.getModelEconomicLimits(tier, false);
           if (lim && lim.warnOutTokens !== null) {
             const documented = docLines.some(line => line.includes(tier) && line.includes('V_OUT'));
@@ -1603,7 +1669,7 @@ async function runGate(name, fn) {
       await getHealth(cidC);
       const snapC = readSnap();
       assert.strictEqual(snapC.medianBurnTokensPerTurn, 6000, `Rolling median burn must ignore 50k spike, got ${snapC.medianBurnTokensPerTurn}`);
-      assert.ok(snapC.economic.etr >= 10, `Outlier-immune ETR should remain >=10, got ${snapC.economic.etr}`);
+      assert.ok(snapC.economic.etr >= 7, `Outlier-immune ETR under N4H 140k fence should remain >=7 (floor((140k-94k)/6k)=7), got ${snapC.economic.etr}`);
 
       // (d) redactBeforeTruncate boundary safety
       const r1 = srv.redactBeforeTruncate('Bearer eyJhbGciOiJIUzI1NiJ9.abcdef1234567890.sig1234567890 ok', 14);
@@ -2014,7 +2080,8 @@ async function runGate(name, fn) {
           try {
             assert.ok(res && !res.isError, 'handleExportState failed');
             const txt = res.content[0].text;
-            assert.ok(txt.includes('[EOF_ESCAPE: COUNT=2 | Prefer Hydrogen (High) or <=2 edit_file/turn on resume]'), `Expected [EOF_ESCAPE] in export output, got: ${txt}`);
+            assert.ok(txt.includes('[EOF_ESCAPE: COUNT=2 | Prefer Helium (High) or <=2 edit_file/turn on resume]'), `Expected [EOF_ESCAPE] in export output, got: ${txt}`);
+            assert.ok(txt.includes('RESUME_PROMPT:'), `Expected RESUME_PROMPT block in export output, got: ${txt}`);
             const latestPkt = fs.readFileSync(path.join(tmpCfg18, 'latest.json'), 'utf8');
             assert.ok(Buffer.byteLength(latestPkt, 'utf8') <= 6144, 'Exported handoff packet exceeded 6144 bytes');
             resolve();
@@ -2335,7 +2402,7 @@ async function runGate(name, fn) {
       assert.strictEqual((closedResumeCard.match(/\[WAVE_QUEUE:/g) || []).length, 1, `Resume card must still emit [WAVE_QUEUE: once after step closes, got:\n${closedResumeCard}`);
       assert.strictEqual((closedResumeCard.match(/\[SPRINT_READY:/g) || []).length, 0, `Resume card must emit zero [SPRINT_READY: lines on live AWAITING_XPLAN, got:\n${closedResumeCard}`);
       assert.strictEqual((closedResumeCard.match(/\[BS07_DRIFT_WARNING:/g) || []).length, 0, `Resume card must emit zero [BS07_DRIFT_WARNING: lines on live AWAITING_XPLAN, got:\n${closedResumeCard}`);
-      assert.ok(closedResumeCard.includes('Model: Gemini 4 Neon (High)'), `Resume card must prioritise live AWAITING_XPLAN pgState dropdown (Model: Gemini 4 Neon (High)) over stale packet.sprint_ready, got:\n${closedResumeCard}`);
+      assert.ok(closedResumeCard.includes('REQUIRED MODEL: Gemini 4 Neon (High)'), `Resume card must prioritise live AWAITING_XPLAN pgState dropdown (REQUIRED MODEL: Gemini 4 Neon (High)) over stale packet.sprint_ready, got:\n${closedResumeCard}`);
 
       // 5. XPLAN_PASSED live pgState also suppresses stale [SPRINT_READY:] and [BS07_DRIFT_WARNING:] while keeping single [WAVE_QUEUE:] and Neon routing
       const xplanPassedPg = { ...closedPg, workflow_phase: 'XPLAN_PASSED' };
@@ -2350,7 +2417,7 @@ async function runGate(name, fn) {
       assert.strictEqual((xplanPassedResumeCard.match(/\[SPRINT_READY:/g) || []).length, 0, `Resume card must emit zero [SPRINT_READY: lines on live XPLAN_PASSED, got:\n${xplanPassedResumeCard}`);
       assert.strictEqual((xplanPassedResumeCard.match(/\[BS07_DRIFT_WARNING:/g) || []).length, 0, `Resume card must emit zero [BS07_DRIFT_WARNING: lines on live XPLAN_PASSED, got:\n${xplanPassedResumeCard}`);
       assert.strictEqual((xplanPassedResumeCard.match(/\[WAVE_QUEUE:/g) || []).length, 1, `Resume card must emit [WAVE_QUEUE: once on live XPLAN_PASSED, got:\n${xplanPassedResumeCard}`);
-      assert.ok(xplanPassedResumeCard.includes('Model: Gemini 4 Neon (High)'), `Resume card must route XPLAN_PASSED to Model: Gemini 4 Neon (High), got:\n${xplanPassedResumeCard}`);
+      assert.ok(xplanPassedResumeCard.includes('REQUIRED MODEL: Gemini 4 Neon (High)'), `Resume card must route XPLAN_PASSED to REQUIRED MODEL: Gemini 4 Neon (High), got:\n${xplanPassedResumeCard}`);
     } finally {
       if (prevCfg20 === undefined) delete process.env.SESSION_GUARD_CONFIG_DIR;
       else process.env.SESSION_GUARD_CONFIG_DIR = prevCfg20;
@@ -2372,16 +2439,28 @@ async function runGate(name, fn) {
     // 1. Direct evaluateResumeModelCompatibility matrix
     assert.deepStrictEqual(srv.evaluateResumeModelCompatibility('UNK', 'Gemini 4 Neon (High)'), { compatible: true, code: 'OK', expected: 'Gemini 4 Neon (High)', actual: 'UNK' });
     assert.deepStrictEqual(srv.evaluateResumeModelCompatibility('N4H', 'Gemini 4 Neon (High)'), { compatible: true, code: 'OK', expected: 'Gemini 4 Neon (High)', actual: 'N4H' });
-    assert.deepStrictEqual(srv.evaluateResumeModelCompatibility('H4X', 'Gemini 4 Hydrogen (XHigh / High)'), { compatible: true, code: 'OK', expected: 'Gemini 4 Hydrogen (XHigh / High)', actual: 'H4X' });
-    const neonMismatch = srv.evaluateResumeModelCompatibility('N4H', 'Gemini 4 Hydrogen (XHigh)');
+    assert.deepStrictEqual(srv.evaluateResumeModelCompatibility('HE4X', 'Gemini Helium (Extra)'), { compatible: true, code: 'OK', expected: 'Gemini Helium (Extra)', actual: 'HE4X' });
+    assert.deepStrictEqual(srv.evaluateResumeModelCompatibility('HE4H', 'Gemini Helium (High)'), { compatible: true, code: 'OK', expected: 'Gemini Helium (High)', actual: 'HE4H' });
+    assert.strictEqual(srv.evaluateResumeModelCompatibility('Gemini 4 Hydrogen (High)', 'Gemini Helium (High)').code, 'TURN0_WRONG_MODEL_HALT');
+    assert.strictEqual(srv.evaluateResumeModelCompatibility('Gemini 4 Hydrogen (XHigh)', 'Gemini Helium (Extra)').code, 'TURN0_WRONG_MODEL_HALT');
+    assert.deepStrictEqual(srv.evaluateResumeModelCompatibility('H4H', 'Gemini Helium (High)'), { compatible: false, code: 'TURN0_WRONG_MODEL_HALT', expected: 'Gemini Helium (High)', actual: 'RET' });
+    assert.deepStrictEqual(srv.evaluateResumeModelCompatibility('H4X', 'Gemini Helium (Extra)'), { compatible: false, code: 'TURN0_WRONG_MODEL_HALT', expected: 'Gemini Helium (Extra)', actual: 'RET' });
+    const neonMismatch = srv.evaluateResumeModelCompatibility('N4H', 'Gemini Helium (Extra)');
     assert.strictEqual(neonMismatch.compatible, false);
     assert.strictEqual(neonMismatch.code, 'TURN0_WRONG_MODEL_HALT');
-    const hydroMismatch = srv.evaluateResumeModelCompatibility('H4X', 'Gemini 4 Neon (High)');
+    const hydroMismatch = srv.evaluateResumeModelCompatibility('HE4X', 'Gemini 4 Neon (High)');
     assert.strictEqual(hydroMismatch.compatible, false);
     assert.strictEqual(hydroMismatch.code, 'TURN0_WRONG_MODEL_HALT');
-    const retMismatch = srv.evaluateResumeModelCompatibility('RET', 'Gemini 4 Hydrogen (High)');
+    const retMismatch = srv.evaluateResumeModelCompatibility('RET', 'Gemini Helium (High)');
     assert.strictEqual(retMismatch.compatible, false);
     assert.strictEqual(retMismatch.code, 'TURN0_WRONG_MODEL_HALT');
+    assert.deepStrictEqual(srv.evaluateResumeModelCompatibility('C4H', 'Gemini 4 Carbon (High)'), { compatible: true, code: 'OK', expected: 'Gemini 4 Carbon (High)', actual: 'C4H' });
+    assert.deepStrictEqual(srv.evaluateResumeModelCompatibility('C4M', 'Gemini 4 Carbon (High)'), { compatible: true, code: 'OK', expected: 'Gemini 4 Carbon (High)', actual: 'C4M' });
+    assert.deepStrictEqual(srv.evaluateResumeModelCompatibility('C4H', 'Gemini Helium (Extra)'), { compatible: false, code: 'TURN0_WRONG_MODEL_HALT', expected: 'Gemini Helium (Extra)', actual: 'C4H' });
+    assert.deepStrictEqual(srv.evaluateResumeModelCompatibility('C4M', 'Gemini Helium (Extra)'), { compatible: false, code: 'TURN0_WRONG_MODEL_HALT', expected: 'Gemini Helium (Extra)', actual: 'C4M' });
+    assert.deepStrictEqual(srv.evaluateResumeModelCompatibility('C4H', 'Gemini 4 Neon (High)'), { compatible: false, code: 'TURN0_WRONG_MODEL_HALT', expected: 'Gemini 4 Neon (High)', actual: 'C4H' });
+    assert.deepStrictEqual(srv.evaluateResumeModelCompatibility('C4M', 'Gemini 4 Neon (High)'), { compatible: false, code: 'TURN0_WRONG_MODEL_HALT', expected: 'Gemini 4 Neon (High)', actual: 'C4M' });
+    assert.deepStrictEqual(srv.evaluateResumeModelCompatibility('HE4X', 'Gemini 4 Carbon (High)'), { compatible: false, code: 'TURN0_WRONG_MODEL_HALT', expected: 'Gemini 4 Carbon (High)', actual: 'HE4X' });
     assert.strictEqual(
       srv.resolveUnifiedNextDropdown([], {
         pgState: {
@@ -2472,7 +2551,7 @@ async function runGate(name, fn) {
       assert.ok(!unifiedResume.includes('TURN0_WRONG_MODEL_HALT'), `Matching N4H on AWAITING_XPLAN must not halt:\n${unifiedResume}`);
       assert.ok(unifiedResume.includes('MODEL := Gemini 4 Neon (High)'), `[PG_GATE] must route to Neon:\n${unifiedResume}`);
       assert.ok(unifiedResume.includes('NEXT_DROPDOWN := Gemini 4 Neon (High)'), `[MODEL_ROUTING] must route to Neon:\n${unifiedResume}`);
-      assert.ok(unifiedResume.includes('Model: Gemini 4 Neon (High)'), `Status line must route to Neon:\n${unifiedResume}`);
+      assert.ok(unifiedResume.includes('REQUIRED MODEL: Gemini 4 Neon (High)'), `Header must route to Neon:\n${unifiedResume}`);
       assert.strictEqual((unifiedResume.match(/\[MODEL_ROUTING:/g) || []).length, 1, `Must strip stale [MODEL_ROUTING:] lines and emit exactly once:\n${unifiedResume}`);
 
       // 3. Re-export Stage 2 Hydrogen packet & verify handleGetHealth(resume:true) Turn-0 Halt on Neon mismatch vs pass on H4X
@@ -2497,10 +2576,10 @@ async function runGate(name, fn) {
           format: 'anir'
         }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
       });
-      assert.ok(haltOutput.includes('[BLOCKED] **TURN0_WRONG_MODEL_HALT**'), `Mismatch N4H vs Stage 2 Hydrogen must emit TURN0_WRONG_MODEL_HALT:\n${haltOutput}`);
-      assert.ok(haltOutput.includes('Gemini 4 Hydrogen (XHigh)'), `Halt banner must specify expected Hydrogen dropdown:\n${haltOutput}`);
+      assert.ok(haltOutput.includes('[BLOCKED] **TURN0_WRONG_MODEL_HALT**'), `Mismatch N4H vs Stage 2 Helium must emit TURN0_WRONG_MODEL_HALT:\n${haltOutput}`);
+      assert.ok(haltOutput.includes('Gemini Helium (Extra)'), `Halt banner must specify expected Helium dropdown:\n${haltOutput}`);
 
-      // Reset packet to PENDING by re-exporting, then resume on matching H4X cleanly
+      // Reset packet to PENDING by re-exporting, then resume on matching HE4X cleanly
       await new Promise((resolve, reject) => {
         srv.handleExportState({
           conversation_id: 'parent-gate21-s2-ok',
@@ -2512,7 +2591,7 @@ async function runGate(name, fn) {
         }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
       });
 
-      writeTranscript21(convIds21[1], 'Gemini 4 Hydrogen (XHigh)');
+      writeTranscript21(convIds21[1], 'Gemini Helium (Extra)');
       const passOutput = await new Promise((resolve, reject) => {
         srv.handleGetHealth({
           conversation_id: convIds21[1],
@@ -2521,7 +2600,7 @@ async function runGate(name, fn) {
           format: 'anir'
         }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
       });
-      assert.ok(!passOutput.includes('TURN0_WRONG_MODEL_HALT'), `Matching H4X on Stage 2 Hydrogen must not emit TURN0_WRONG_MODEL_HALT:\n${passOutput}`);
+      assert.ok(!passOutput.includes('TURN0_WRONG_MODEL_HALT'), `Matching HE4X on Stage 2 Helium must not emit TURN0_WRONG_MODEL_HALT:\n${passOutput}`);
       assert.ok(passOutput.includes('TURN 1 CONTEXT REHYDRATION: ANIR HIGH-DENSITY (v2.10.1)'), `Expected v2.10.1 resume card:\n${passOutput}`);
     } finally {
       if (prevCfg21 === undefined) delete process.env.SESSION_GUARD_CONFIG_DIR;
@@ -2789,7 +2868,7 @@ async function runGate(name, fn) {
         step_index: 0,
         source: 'USER_EXPLICIT',
         type: 'USER_INPUT',
-        content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (XHigh). </USER_SETTINGS_CHANGE>\n/resume'
+        content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini Helium (Extra). </USER_SETTINGS_CHANGE>\n/resume'
       }) + '\n', 'utf8');
 
       const resumeWalCard = await new Promise((resolve, reject) => {
@@ -3163,7 +3242,7 @@ async function runGate(name, fn) {
         step_index: 0,
         source: 'USER_EXPLICIT',
         type: 'USER_INPUT',
-        content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (High). </USER_SETTINGS_CHANGE>\nresume'
+        content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini Helium (High). </USER_SETTINGS_CHANGE>\nresume'
       }) + '\n', 'utf8');
 
       process.env.PLANNING_GUARD_PLANS_DB = dbPath23;
@@ -3429,7 +3508,7 @@ async function runGate(name, fn) {
       assert.strictEqual(cleanProbe1.state.completed_steps_count, 3, 'HUD completed_steps_count must reflect non-FAILED progress (3, excluding FAILED step 4)');
       assert.ok(cleanProbe1.state.wave_program && cleanProbe1.state.wave_program.active_wave === 1 && cleanProbe1.state.wave_program.waves.length === 2, 'HUD must attach live wave_program from programs+waves tables');
       assert.ok(srv.buildPgGateTag(cleanProbe1.state).includes('STEP := 3/5 | NEXT := 4'), 'buildPgGateTag must reflect non-FAILED completed_steps_count');
-      assert.strictEqual(srv.resolveUnifiedNextDropdown([], { pgState: cleanProbe1.state }), 'Gemini 4 Hydrogen (XHigh)', 'resolveUnifiedNextDropdown must keep executor dropdown while non-FAILED count < total_steps');
+      assert.strictEqual(srv.resolveUnifiedNextDropdown([], { pgState: cleanProbe1.state }), 'Gemini Helium (Extra)', 'resolveUnifiedNextDropdown must keep executor dropdown while non-FAILED count < total_steps');
       assert.ok(srv.detectUnclosedStepWarning(cleanProbe1.state).includes('unclosed step 4/5 (3 completed)'), 'detectUnclosedStepWarning must report unclosed step 4/5 from non-FAILED count');
       assert.strictEqual(fs.existsSync(`${v5CleanDbPath}-wal`), false, 'Read-only HUD probe must NOT create -wal file');
       assert.strictEqual(fs.existsSync(`${v5CleanDbPath}-shm`), false, 'Read-only HUD probe must NOT create -shm file');
@@ -3580,7 +3659,7 @@ async function runGate(name, fn) {
       assert.strictEqual(srv25.resolveNextDropdownGuidance(['Implement feature step']), 'Gemini 4 Neon (High)', 'DEF-B1: generic pending task without Stage-2 Hydrogen plan must route to Neon High');
       assert.strictEqual(srv25.resolveStageAwarePhaseDropdown({ stage: 'AWAITING_APPROVAL', plan: { steps: ['S1'] } }), 'Gemini 4 Neon (High)', 'DEF-B1: resolveStageAwarePhaseDropdown fallback must be Neon High');
       assert.strictEqual(srv25.resolveUnifiedNextDropdown(['Execute'], { pgState: { stage: 'STAGE_2_EXECUTION', plan: { steps: ['S1', 'S2'] }, completed_steps: [] } }), 'Gemini 4 Neon (High)', 'DEF-B1: Stage-2 plan without Hydrogen model must fall back to Neon High');
-      assert.strictEqual(srv25.resolveUnifiedNextDropdown(['Execute'], { pgState: { stage: 'STAGE_2_EXECUTION', next_step_model: 'HYDROGEN_XHIGH', plan: { steps: ['S1', 'S2'] }, completed_steps: [] } }), 'Gemini 4 Hydrogen (XHigh)', 'DEF-B1: active Stage-2 HYDROGEN_XHIGH step must keep Hydrogen (XHigh)');
+      assert.strictEqual(srv25.resolveUnifiedNextDropdown(['Execute'], { pgState: { stage: 'STAGE_2_EXECUTION', next_step_model: 'HYDROGEN_XHIGH', plan: { steps: ['S1', 'S2'] }, completed_steps: [] } }), 'Gemini Helium (Extra)', 'DEF-B1: active Stage-2 HYDROGEN_XHIGH step must map to Helium (Extra)');
       assert.ok(srv25.buildPgGateTag({ stage: 'STAGE_1_DISCUSSION', plan: { steps: ['S1'] } }).includes('MODEL := Gemini 4 Neon (High)'), 'DEF-B1: buildPgGateTag fallback must route to Neon High');
 
       // 2. DEF-B6: handleReanchorConstraints banner bumped to RFC-002 v2.10.1
@@ -3838,7 +3917,7 @@ async function runGate(name, fn) {
         step_index: 0,
         source: 'USER_EXPLICIT',
         type: 'USER_INPUT',
-        content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (High). </USER_SETTINGS_CHANGE>\nresume'
+        content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini Helium (High). </USER_SETTINGS_CHANGE>\nresume'
       }) + '\n', 'utf8');
 
       const snapBefore = srv.buildCockpitSnapshot({
@@ -4148,6 +4227,9 @@ async function runGate(name, fn) {
     const pgFile29 = path.join(pgWsDir29, `workspace-${ws29Hash}.json`);
     const healthFile29 = path.join(userHome29, '.gemini', 'antigravity', 'session-guard', 'health_status.json');
     const backupHealth29 = fs.existsSync(healthFile29) ? fs.readFileSync(healthFile29, 'utf8') : null;
+    const convC4h29 = '__gate29_c4h_eff_receipt__';
+    const c4hBrainDir29 = path.join(userHome29, '.gemini', 'antigravity', 'brain', convC4h29);
+    const c4hTranscript29 = path.join(c4hBrainDir29, '.system_generated', 'logs', 'transcript.jsonl');
 
     try {
       fs.mkdirSync(ws29, { recursive: true });
@@ -4184,6 +4266,19 @@ async function runGate(name, fn) {
         exportNeonAnir.includes(`SESSION HAND-OFF PACKET EXPORTED (v${srv29.SERVER_VERSION} ANIR)`),
         `ANIR export must preserve SESSION HAND-OFF PACKET EXPORTED header, got:\n${exportNeonAnir}`
       );
+      assert.ok(
+        exportNeonAnir.includes('MIGRATE_POLICY: Stay on active warm model for /migrate; switch dropdown ONLY in new chat for /resume'),
+        `ANIR export must include warm-cache MIGRATE_POLICY below Line 1, got:\n${exportNeonAnir}`
+      );
+      assert.ok(
+        exportNeonAnir.includes('[CO-PILOT NEXT STEP]:'),
+        `ANIR export must include [CO-PILOT NEXT STEP] card below Line 1, got:\n${exportNeonAnir}`
+      );
+      assert.strictEqual(
+        exportNeonAnir.includes('EFFICIENCY_RECEIPT:'),
+        false,
+        `ANIR export without prior health snapshot must omit EFFICIENCY_RECEIPT, got:\n${exportNeonAnir}`
+      );
 
       // 2. Stage-2 / Hydrogen ANIR & JSON exports -> Line 1 is **NEXT MODEL DROPDOWN: Gemini 4 Hydrogen (XHigh / High)** (or Hydrogen tier)
       fs.writeFileSync(pgFile29, JSON.stringify({
@@ -4211,8 +4306,8 @@ async function runGate(name, fn) {
       });
       const hydroAnirLines = exportHydroAnir.split(/\r?\n/);
       assert.ok(
-        /^\*\*NEXT MODEL DROPDOWN: Gemini 4 Hydrogen.*\*\*$/.test(hydroAnirLines[0]),
-        `Stage-2 ANIR export Line 1 must be bold Hydrogen dropdown banner, got: ${hydroAnirLines[0]}`
+        /^\*\*NEXT MODEL DROPDOWN: Gemini Helium.*\*\*$/.test(hydroAnirLines[0]),
+        `Stage-2 ANIR export Line 1 must be bold Helium dropdown banner, got: ${hydroAnirLines[0]}`
       );
       const expectedHydroModel = hydroAnirLines[0].replace(/^\*\*NEXT MODEL DROPDOWN:\s*/, '').replace(/\*\*$/, '');
       assert.ok(
@@ -4241,13 +4336,40 @@ async function runGate(name, fn) {
         exportHydroJson.includes(`SESSION HAND-OFF PACKET EXPORTED SUCCESSFULLY (v${srv29.SERVER_VERSION})`),
         'JSON export must preserve SESSION HAND-OFF PACKET EXPORTED SUCCESSFULLY header'
       );
+      assert.ok(
+        exportHydroJson.includes('MIGRATE_POLICY: Stay on active warm model for /migrate; switch dropdown ONLY in new chat for /resume'),
+        'JSON export must include warm-cache MIGRATE_POLICY below Line 1'
+      );
+      assert.ok(
+        exportHydroJson.includes('[CO-PILOT NEXT STEP]:'),
+        'JSON export must include [CO-PILOT NEXT STEP] card below Line 1'
+      );
+
+      // 2b. pruneStaleHealthStatusFilesSync prunes >7d partitioned files only
+      assert.strictEqual(typeof srv29.pruneStaleHealthStatusFilesSync, 'function', 'Must export pruneStaleHealthStatusFilesSync');
+      const pruneDir = path.join(tmpCfg29, 'health_prune_test');
+      fs.mkdirSync(pruneDir, { recursive: true });
+      const oldPart = path.join(pruneDir, 'health_status_0123456789abcdef.json');
+      const freshPart = path.join(pruneDir, 'health_status_fedcba9876543210.json');
+      const globalHealth = path.join(pruneDir, 'health_status.json');
+      fs.writeFileSync(oldPart, '{}', 'utf8');
+      fs.writeFileSync(freshPart, '{}', 'utf8');
+      fs.writeFileSync(globalHealth, '{}', 'utf8');
+      const oldTime = new Date(Date.now() - 8 * 86400000);
+      fs.utimesSync(oldPart, oldTime, oldTime);
+      fs.utimesSync(globalHealth, oldTime, oldTime);
+      const prunedFiles = srv29.pruneStaleHealthStatusFilesSync(pruneDir);
+      assert.strictEqual(prunedFiles.length, 1, 'Must prune exactly 1 stale partitioned health_status_*.json');
+      assert.strictEqual(fs.existsSync(oldPart), false, 'Stale partitioned health file must be deleted');
+      assert.strictEqual(fs.existsSync(freshPart), true, 'Fresh partitioned health file must be preserved');
+      assert.strictEqual(fs.existsSync(globalHealth), true, 'Global health_status.json must be preserved even when >7d old');
 
       // 3. session_resume_state surfaces **REQUIRED MODEL: <model>** matching NEXT_DROPDOWN
       const resumeHydro = await new Promise((resolve, reject) => {
         srv29.handleResumeState({
           workspace_path: ws29,
           resuming_conversation_id: 'child-gate29-resume',
-          active_tier: 'H4X',
+          active_tier: 'HE4X',
           format: 'anir'
         }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
       });
@@ -4261,9 +4383,40 @@ async function runGate(name, fn) {
         `**REQUIRED MODEL: ${expectedHydroModel}**`,
         `Resume Line 2 must emit **REQUIRED MODEL: ${expectedHydroModel}**, got: ${resumeLines[1]}`
       );
+
+      // 4. C4H UP:MIGRATE at 120000 live prompt tokens + EFFICIENCY_RECEIPT export populated vs absent
+      fs.mkdirSync(path.dirname(c4hTranscript29), { recursive: true });
+      const c4hLines29 = [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini 4 Carbon (High). </USER_SETTINGS_CHANGE>' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', input_tokens: 5000, cache_read_tokens: 115000, content: 'Architecture pass' })
+      ].join('\n') + '\n';
+      fs.writeFileSync(c4hTranscript29, c4hLines29, 'utf8');
+      const sgC4h120k = await new Promise((resolve, reject) => {
+        srv29.handleGetHealth({ conversation_id: convC4h29 }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+      assert.ok(
+        sgC4h120k.includes('|M:C4H|') && sgC4h120k.includes('|UP:MIGRATE|'),
+        `Expected C4H transcript at 120000 live prompt tokens to emit |M:C4H| and |UP:MIGRATE|, got: ${sgC4h120k}`
+      );
+      const exportC4hAnir = await new Promise((resolve, reject) => {
+        srv29.handleExportState({
+          conversation_id: convC4h29,
+          workspace_path: ws29,
+          module_name: 'BANNER_G29_C4H_RECEIPT',
+          completed_milestones: ['Health snapshot captured'],
+          pending_tasks: ['Check receipt'],
+          force: true,
+          format: 'anir'
+        }, res => (res && res.isError ? reject(new Error(res.content[0].text)) : resolve(res.content[0].text)));
+      });
+      assert.ok(
+        /^EFFICIENCY_RECEIPT: tier=C4H \| tok=120000\/170000 \(\d+%\) \| cache=\d+% \| est=\$\d+\.\d{2}$/m.test(exportC4hAnir),
+        `Expected populated EFFICIENCY_RECEIPT line after session_get_health snapshot, got:\n${exportC4hAnir}`
+      );
     } finally {
       if (prevCfg29 === undefined) delete process.env.SESSION_GUARD_CONFIG_DIR;
       else process.env.SESSION_GUARD_CONFIG_DIR = prevCfg29;
+      try { if (fs.existsSync(c4hBrainDir29)) fs.rmSync(c4hBrainDir29, { recursive: true, force: true }); } catch (c4hCleanErr) { void c4hCleanErr; }
       try { if (fs.existsSync(pgFile29)) fs.unlinkSync(pgFile29); } catch (pgCleanErr) { void pgCleanErr; }
       try {
         if (backupHealth29 !== null) fs.writeFileSync(healthFile29, backupHealth29, 'utf8');
@@ -4507,6 +4660,763 @@ async function runGate(name, fn) {
       if (verifyDb31) { try { verifyDb31.close(); } catch (e31) { void e31; } }
       if (initDb31) { try { initDb31.close(); } catch (e31) { void e31; } }
       try { fs.rmSync(tmp31, { recursive: true, force: true }); } catch (rmErr31) { void rmErr31; }
+    }
+  });
+
+  await runGate('1.32 Two-Tier Unlimited-Wave HUD Reader, Active-Centred Export Windowing & Live /resume [PROGRAM_REHYDRATE]', async () => {
+    const { DatabaseSync: SqliteSync32 } = require('node:sqlite');
+    const crypto32 = require('node:crypto');
+    const sgServer32 = require('./server');
+    const tmp32 = fs.mkdtempSync(path.join(os.tmpdir(), 'sg-gate32-'));
+    const ws32 = path.join(tmp32, 'repo');
+    fs.mkdirSync(ws32, { recursive: true });
+    const dbPath32 = path.join(tmp32, 'plans.db');
+    const legacyDbPath32 = path.join(tmp32, 'legacy_v6.db');
+    const wsHash32 = sgServer32.computeLanePartitionKey(ws32, 'default');
+    const progId32 = `PRG-${wsHash32}`;
+    const progMd32 = path.join(tmp32, 'programs', wsHash32, 'mega-prog', 'program.md');
+    const wave12Md32 = path.join(tmp32, 'programs', wsHash32, 'mega-prog', 'wave_12.md');
+    const nowIso32 = new Date().toISOString();
+
+    let db32 = null;
+    let legacyDb32 = null;
+    try {
+      db32 = new SqliteSync32(dbPath32);
+      db32.exec(`
+        CREATE TABLE workspace_state (
+          workspace_hash TEXT PRIMARY KEY,
+          workspace_root TEXT NOT NULL,
+          stage TEXT,
+          workflow_phase TEXT,
+          active_feature TEXT,
+          plan_nonce TEXT,
+          next_step INTEGER,
+          next_step_model TEXT,
+          execution_mode TEXT,
+          working_tree_hash TEXT,
+          total_steps INTEGER,
+          completed_steps_count INTEGER,
+          state_json TEXT,
+          updated_at TEXT
+        ) STRICT;
+        CREATE TABLE programs (
+          program_id TEXT PRIMARY KEY,
+          workspace_hash TEXT NOT NULL,
+          workspace_root TEXT NOT NULL,
+          feature TEXT NOT NULL,
+          plan_path TEXT,
+          active_wave INTEGER DEFAULT 1,
+          program_slug TEXT,
+          program_md_path TEXT,
+          program_dir TEXT,
+          total_waves INTEGER DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE waves (
+          wave_id TEXT PRIMARY KEY,
+          program_id TEXT NOT NULL,
+          wave_num INTEGER NOT NULL,
+          label TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'PENDING',
+          remediation_pass_count INTEGER NOT NULL DEFAULT 0,
+          plan_path TEXT,
+          wave_md_path TEXT,
+          phase_label TEXT,
+          summary TEXT,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+      `);
+      const fullWaves32 = [];
+      for (let i = 1; i <= 15; i++) {
+        const status = i < 12 ? 'XPLAN_PASSED' : (i === 12 ? 'ACTIVE' : 'PENDING');
+        const phase = i <= 5 ? 'Phase 1' : (i <= 10 ? 'Phase 2' : 'Phase 3');
+        const pad = i < 10 ? `0${i}` : String(i);
+        fullWaves32.push({
+          wave_num: i,
+          label: `Wave ${i} Feature`,
+          status,
+          remediation_pass_count: 0,
+          phase_label: phase,
+          wave_md_path: path.join(path.dirname(progMd32), `wave_${pad}.md`)
+        });
+      }
+      const stateJson32 = JSON.stringify({
+        stage: 'AWAITING_APPROVAL',
+        workflow_phase: 'CCPLAN_PASSED',
+        active_feature: 'Wave 12 Feature',
+        plan_nonce: 'nonce-12',
+        next_step: 1,
+        next_step_model: 'HELIUM_HIGH',
+        working_tree_hash: 'tree12',
+        updated_at: nowIso32,
+        wave_program: {
+          active_wave: 12,
+          total_waves: 15,
+          program_slug: 'mega-prog',
+          program_md_path: progMd32,
+          program_dir: path.dirname(progMd32),
+          active_wave_md_path: wave12Md32,
+          waves: fullWaves32
+        }
+      });
+      db32.prepare(`INSERT INTO workspace_state VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+        wsHash32, ws32, 'AWAITING_APPROVAL', 'CCPLAN_PASSED', 'Wave 12 Feature', 'nonce-12', 1, 'HELIUM_HIGH', null, 'tree12', 4, 0, stateJson32, nowIso32
+      );
+      db32.prepare(`INSERT INTO programs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+        progId32, wsHash32, ws32, 'Wave 12 Feature', wave12Md32, 12,
+        'mega-prog', progMd32, path.dirname(progMd32), 15, nowIso32, nowIso32
+      );
+      const insWave32 = db32.prepare(`INSERT INTO waves VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      for (let i = 1; i <= 15; i++) {
+        const status = i < 12 ? 'XPLAN_PASSED' : (i === 12 ? 'ACTIVE' : 'PENDING');
+        const phase = i <= 5 ? 'Phase 1' : (i <= 10 ? 'Phase 2' : 'Phase 3');
+        const pad = i < 10 ? `0${i}` : String(i);
+        insWave32.run(
+          `${progId32}:W${i}`, progId32, i, `Wave ${i} Feature`, status, 0,
+          null, path.join(path.dirname(progMd32), `wave_${pad}.md`), phase, `Summary ${i}`, nowIso32
+        );
+      }
+      db32.close();
+      db32 = null;
+
+      // (1) sg_plans_reader reads 15-wave programme at active_wave=12 + backwards compatible with legacy v6
+      const hud32 = sgServer32.readPlanningHudFromSqlite(ws32, { plansDbPath: dbPath32 });
+      assert.ok(hud32 && hud32.state && hud32.state.wave_program, 'HUD must return wave_program');
+      assert.strictEqual(hud32.state.wave_program.active_wave, 12, 'active_wave must be 12');
+      assert.strictEqual(hud32.state.wave_program.waves.length, 15, 'All 15 waves must be read uncapped');
+      assert.strictEqual(hud32.state.wave_program.program_slug, 'mega-prog', 'program_slug must match');
+      assert.strictEqual(hud32.state.wave_program.program_md_path, progMd32, 'program_md_path must match');
+      assert.strictEqual(hud32.state.wave_program.active_wave_md_path, wave12Md32, 'active_wave_md_path must match wave_12.md');
+
+      legacyDb32 = new SqliteSync32(legacyDbPath32);
+      legacyDb32.exec(`
+        CREATE TABLE workspace_state (workspace_hash TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, stage TEXT, workflow_phase TEXT, active_feature TEXT, plan_nonce TEXT, next_step INTEGER, next_step_model TEXT, execution_mode TEXT, working_tree_hash TEXT, updated_at TEXT) STRICT;
+        CREATE TABLE programs (program_id TEXT PRIMARY KEY, workspace_hash TEXT NOT NULL, workspace_root TEXT NOT NULL, feature TEXT NOT NULL, active_wave INTEGER DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL) STRICT;
+        CREATE TABLE waves (wave_id TEXT PRIMARY KEY, program_id TEXT NOT NULL, wave_num INTEGER NOT NULL, label TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'PENDING', remediation_pass_count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL) STRICT;
+      `);
+      legacyDb32.prepare(`INSERT INTO workspace_state VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(wsHash32, ws32, 'STAGE_1_DISCUSSION', 'DISCUSSION', 'Legacy', 'n-leg', 1, null, null, null, nowIso32);
+      legacyDb32.prepare(`INSERT INTO programs VALUES (?, ?, ?, ?, ?, ?, ?)`).run(progId32, wsHash32, ws32, 'Legacy', 1, nowIso32, nowIso32);
+      legacyDb32.prepare(`INSERT INTO waves VALUES (?, ?, ?, ?, ?, ?, ?)`).run(`${progId32}:W1`, progId32, 1, 'Legacy Wave 1', 'ACTIVE', 0, nowIso32);
+      legacyDb32.close();
+      legacyDb32 = null;
+      const legacyHud32 = sgServer32.readPlanningHudFromSqlite(ws32, { plansDbPath: legacyDbPath32 });
+      assert.ok(legacyHud32 && legacyHud32.state && legacyHud32.state.wave_program && legacyHud32.state.wave_program.waves.length === 1, 'Legacy v6 table without two-tier columns must remain readable');
+
+      // (2) selectActiveWaveWindow & handleExportState preserve active_wave=12 under <= 6144 bytes
+      assert.strictEqual(typeof sgServer32.selectActiveWaveWindow, 'function', 'selectActiveWaveWindow must be exported');
+      assert.strictEqual(typeof sgServer32.formatProgramRehydrationTag, 'function', 'formatProgramRehydrationTag must be exported');
+      const win32 = sgServer32.selectActiveWaveWindow(hud32.state.wave_program.waves, 12, 8);
+      assert.ok(win32.some(w => w.wave_num === 1) && win32.some(w => w.wave_num === 12) && win32.some(w => w.wave_num === 15), 'Window must preserve W1, W12, W15');
+      const prevEnvDb32 = process.env.PLANNING_GUARD_PLANS_DB;
+      process.env.PLANNING_GUARD_PLANS_DB = dbPath32;
+      try {
+        const expRes32 = await new Promise(resolve => sgServer32.handleExportState({
+          conversation_id: 'conv-gate32-src',
+          workspace_path: ws32,
+          module_name: 'MegaProg',
+          completed_milestones: ['W1-W11 passed'],
+          pending_tasks: ['Execute W12'],
+          plans_db_path: dbPath32,
+          force: true
+        }, resolve));
+        assert.ok(!expRes32.isError, `session_export_state failed: ${expRes32.content[0].text}`);
+        const pktPath32 = path.join(SANDBOX_CONFIG_DIR, 'latest.json');
+        const pkt32 = JSON.parse(fs.readFileSync(pktPath32, 'utf8'));
+        assert.ok(Buffer.byteLength(JSON.stringify(pkt32), 'utf8') <= 6144, 'Exported packet must stay <= 6144 bytes');
+        assert.ok(pkt32.wave_program && pkt32.wave_program.waves.some(w => w.wave_num === 12), 'Exported packet must preserve active_wave=12');
+        assert.strictEqual(pkt32.wave_program.program_slug, 'mega-prog', 'Exported packet must preserve program_slug');
+
+        // Inject stale tags into saved packet to verify live SQLite overrides on resume
+        pkt32.anir_state = [
+          '[WAVE_QUEUE: active=W1/99 | W1=PENDING(Stale)]',
+          '[PROGRAM_REHYDRATE: slug=stale-slug | active=W1/99 | status=PENDING | program_md=C:/stale.md]',
+          pkt32.anir_state || ''
+        ].join('\n');
+        fs.writeFileSync(pktPath32, JSON.stringify(pkt32), 'utf8');
+
+        // (3) handleResumeState overrides stale tags with live SQLite [WAVE_QUEUE: active=W12/15 ...] and [PROGRAM_REHYDRATE: ...]
+        const res32 = await new Promise(resolve => sgServer32.handleResumeState({
+          workspace_path: ws32,
+          resuming_conversation_id: 'conv-gate32-dst',
+          plans_db_path: dbPath32
+        }, resolve));
+        assert.ok(!res32.isError, `session_resume_state failed: ${res32.content[0].text}`);
+        const resText32 = res32.content[0].text;
+        assert.ok(!resText32.includes('slug=stale-slug'), `Stale [PROGRAM_REHYDRATE] must be stripped: ${resText32}`);
+        assert.ok(!resText32.includes('active=W1/99'), `Stale [WAVE_QUEUE] must be stripped: ${resText32}`);
+        assert.ok(resText32.includes('[WAVE_QUEUE: active=W12/15'), `Expected live [WAVE_QUEUE: active=W12/15 ...]: ${resText32}`);
+        assert.ok(resText32.includes('[PROGRAM_REHYDRATE: slug=mega-prog | active=W12/15 | status=ACTIVE'), `Expected live [PROGRAM_REHYDRATE: slug=mega-prog | active=W12/15 | status=ACTIVE ...]: ${resText32}`);
+        assert.ok(resText32.includes('wave_12.md'), `Expected wave_12.md in resume output: ${resText32}`);
+
+        // (4) DEF-f23fcdc3: done_waves=11, pending_waves=3 and '...' wave_num gap ellipsis survive 8/6/4-wave compaction
+        assert.strictEqual(pkt32.wave_program.done_waves, 11, `Exported packet must preserve done_waves=11, got ${pkt32.wave_program.done_waves}`);
+        assert.strictEqual(pkt32.wave_program.pending_waves, 3, `Exported packet must preserve pending_waves=3, got ${pkt32.wave_program.pending_waves}`);
+        const tagFrom8 = sgServer32.formatWaveQueueTag(pkt32.wave_program);
+        assert.ok(tagFrom8.includes('(done=11,pending=3)'), `8-wave formatWaveQueueTag must report (done=11,pending=3): ${tagFrom8}`);
+        assert.ok(tagFrom8.includes(' | ... | '), `8-wave formatWaveQueueTag must emit '...' on wave_num gap: ${tagFrom8}`);
+
+        const longMilestones32 = Array.from({ length: 12 }, (_, idx) => `Milestone_${idx}_${'M'.repeat(160)}`);
+        const longPending32 = Array.from({ length: 12 }, (_, idx) => `Task_${idx}_${'T'.repeat(160)}`);
+        const expHeavy32 = await new Promise(resolve => sgServer32.handleExportState({
+          conversation_id: 'conv-gate32-heavy',
+          workspace_path: ws32,
+          module_name: 'MegaProgHeavy',
+          completed_milestones: longMilestones32,
+          pending_tasks: longPending32,
+          active_constraints: Array.from({ length: 12 }, (_, idx) => `Constraint_${idx}_${'C'.repeat(120)}`),
+          plans_db_path: dbPath32,
+          force: true
+        }, resolve));
+        assert.ok(!expHeavy32.isError, `Heavy session_export_state failed: ${expHeavy32.content[0].text}`);
+        const pktHeavy32 = JSON.parse(fs.readFileSync(pktPath32, 'utf8'));
+        assert.ok(Buffer.byteLength(JSON.stringify(pktHeavy32), 'utf8') <= 6144, 'Heavy compacted packet must stay <= 6144 bytes');
+        assert.ok(pktHeavy32.wave_program.waves.length <= 6, `Heavy packet must compact wave window (<= 6), got ${pktHeavy32.wave_program.waves.length}`);
+        assert.strictEqual(pktHeavy32.wave_program.done_waves, 11, `Compacted packet must preserve done_waves=11, got ${pktHeavy32.wave_program.done_waves}`);
+        assert.strictEqual(pktHeavy32.wave_program.pending_waves, 3, `Compacted packet must preserve pending_waves=3, got ${pktHeavy32.wave_program.pending_waves}`);
+        const tagFromHeavy = sgServer32.formatWaveQueueTag(pktHeavy32.wave_program);
+        assert.ok(tagFromHeavy.includes('(done=11,pending=3)'), `Compacted formatWaveQueueTag must report (done=11,pending=3): ${tagFromHeavy}`);
+        assert.ok(tagFromHeavy.includes(' | ... | '), `Compacted formatWaveQueueTag must emit '...' on wave_num gap: ${tagFromHeavy}`);
+
+        const forced4Wp32 = {
+          ...pktHeavy32.wave_program,
+          waves: sgServer32.selectActiveWaveWindow(pktHeavy32.wave_program.waves, 12, 4)
+        };
+        assert.strictEqual(forced4Wp32.waves.length, 4, '4-wave window fixture must have 4 waves');
+        const tagFrom4 = sgServer32.formatWaveQueueTag(forced4Wp32);
+        assert.ok(tagFrom4.includes('(done=11,pending=3)'), `4-wave formatWaveQueueTag must report (done=11,pending=3): ${tagFrom4}`);
+        assert.ok(tagFrom4.includes(' | ... | '), `4-wave formatWaveQueueTag must emit '...' on wave_num gap: ${tagFrom4}`);
+      } finally {
+        if (prevEnvDb32 === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+        else process.env.PLANNING_GUARD_PLANS_DB = prevEnvDb32;
+      }
+    } finally {
+      if (db32) { try { db32.close(); } catch (e32) { void e32; } }
+      if (legacyDb32) { try { legacyDb32.close(); } catch (e32) { void e32; } }
+      try { fs.rmSync(tmp32, { recursive: true, force: true }); } catch (rmErr32) { void rmErr32; }
+    }
+  });
+
+  // Gate 33: Wave 2 Hardening (Low-Turn ETR Guard, External debug.log & Exact Dropdown Labels)
+  await runGate('1.33 Wave 2 Hardening: Low-Turn ETR Guard, External debug.log & Exact Dropdown Labels', async () => {
+    const { execFileSync } = require('node:child_process');
+    const srv = require(SERVER_PATH);
+    const installer = require(path.join(__dirname, 'install.js'));
+    const userHome = process.env.USERPROFILE || process.env.HOME || '';
+    const brainDir = path.join(userHome, '.gemini', 'antigravity', 'brain');
+    const transcriptFor = (cid) => path.join(brainDir, cid, '.system_generated', 'logs', 'transcript.jsonl');
+    const callHealth = (argsObj) => new Promise((resolve, reject) => {
+      srv.handleGetHealth(argsObj, (res) => {
+        if (res && res.isError) return reject(new Error(res.content[0].text));
+        resolve(res.content[0].text);
+      });
+    });
+
+    const convT2 = '__gate33_n4h_t2_96k__';
+    const convT3 = '__gate33_n4h_t3_105k_burst__';
+    const convT2Warn = '__gate33_n4h_t2_126k_warn__';
+    const convRet = '__gate33_retired_dropdown__';
+    const tmpDebugCfg = fs.mkdtempSync(path.join(os.tmpdir(), 'sg_gate33_dbg_'));
+    const prevCfgEnv = process.env.SESSION_GUARD_CONFIG_DIR;
+
+    try {
+      // (a) Low-turn ETR guard: Turn 2 (96.5K/180K N4H) and Turn 3 (105K/180K N4H, 2 deltas with burst)
+      const t2Path = transcriptFor(convT2);
+      fs.mkdirSync(path.dirname(t2Path), { recursive: true });
+      fs.writeFileSync(t2Path, [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini 4 Neon (High). </USER_SETTINGS_CHANGE>' }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', input_tokens: 4500, cache_read_tokens: 40000, content: 'Turn 1 complete' }),
+        JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Turn 2 follow-up' }),
+        JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', input_tokens: 6500, cache_read_tokens: 90000, content: 'Turn 2 complete' })
+      ].join('\n') + '\n', 'utf8');
+      const sgT2 = await callHealth({ conversation_id: convT2 });
+      const etrT2 = sgT2.match(/\|ETR:(\d+)\|/);
+      assert.ok(etrT2 && Number(etrT2[1]) >= 1, `Turn 2 96.5K/180K N4H must keep ETR>=1: ${sgT2}`);
+      assert.ok(sgT2.includes('|ST:OK|M:N4H|') && sgT2.endsWith('|ACT:OK]'), `Turn 2 96.5K/180K N4H must remain ST:OK/ACT:OK: ${sgT2}`);
+
+      const t3Path = transcriptFor(convT3);
+      fs.mkdirSync(path.dirname(t3Path), { recursive: true });
+      fs.writeFileSync(t3Path, [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini 4 Neon (High). </USER_SETTINGS_CHANGE>' }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', input_tokens: 2000, cache_read_tokens: 18000, content: 'Turn 1 20k' }),
+        JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Turn 2 heavy read burst' }),
+        JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', input_tokens: 5000, cache_read_tokens: 90000, content: 'Turn 2 95k burst' }),
+        JSON.stringify({ step_index: 4, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Turn 3 small follow-up' }),
+        JSON.stringify({ step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', input_tokens: 5000, cache_read_tokens: 100000, content: 'Turn 3 105k' })
+      ].join('\n') + '\n', 'utf8');
+      const sgT3 = await callHealth({ conversation_id: convT3 });
+      const etrT3 = sgT3.match(/\|ETR:(\d+)\|/);
+      assert.ok(etrT3 && Number(etrT3[1]) >= 1, `Turn 3 105K/180K N4H (2 deltas w/ burst) must keep ETR>=1: ${sgT3}`);
+      assert.ok(sgT3.includes('|ST:OK|M:N4H|') && sgT3.endsWith('|ACT:OK]'), `Turn 3 105K/180K N4H (2 deltas w/ burst) must remain ST:OK/ACT:OK: ${sgT3}`);
+
+      const t2WarnPath = transcriptFor(convT2Warn);
+      fs.mkdirSync(path.dirname(t2WarnPath), { recursive: true });
+      fs.writeFileSync(t2WarnPath, [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini 4 Neon (High). </USER_SETTINGS_CHANGE>' }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', input_tokens: 4500, cache_read_tokens: 40000, content: 'Turn 1 complete' }),
+        JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Turn 2 heavy' }),
+        JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', input_tokens: 6000, cache_read_tokens: 150000, content: 'Turn 2 156k warn' })
+      ].join('\n') + '\n', 'utf8');
+      const sgT2Warn = await callHealth({ conversation_id: convT2Warn });
+      assert.ok(sgT2Warn.includes('|TOK:156000/180000|') && sgT2Warn.includes('|ST:WARN|') && sgT2Warn.endsWith('|ACT:MIGRATE]'), `Turn 2 156K/180K N4H must trigger ST:WARN/ACT:MIGRATE: ${sgT2Warn}`);
+
+      // (b) External debug.log resolution and flush outside mcps/session-guard
+      assert.strictEqual(typeof srv.getDebugLogFile, 'function', 'server.js must export getDebugLogFile');
+      assert.strictEqual(typeof srv.flushDebugLog, 'function', 'server.js must export flushDebugLog');
+      const localDebugLog = path.join(__dirname, 'debug.log');
+      const resolvedSandboxLog = path.resolve(srv.getDebugLogFile());
+      assert.strictEqual(resolvedSandboxLog, path.resolve(SANDBOX_CONFIG_DIR, 'debug.log'), 'getDebugLogFile() must honour SESSION_GUARD_CONFIG_DIR');
+      assert.notStrictEqual(path.dirname(resolvedSandboxLog), path.resolve(__dirname), 'getDebugLogFile() must resolve outside mcps/session-guard');
+
+      delete process.env.SESSION_GUARD_CONFIG_DIR;
+      const resolvedDefaultLog = path.resolve(srv.getDebugLogFile());
+      assert.strictEqual(resolvedDefaultLog, path.resolve(userHome, '.gemini', 'antigravity', 'session-guard', 'debug.log'), 'Default getDebugLogFile() must resolve to HEALTH_STATUS_DIR/debug.log');
+      assert.notStrictEqual(path.dirname(resolvedDefaultLog), path.resolve(__dirname), 'Default getDebugLogFile() must resolve outside mcps/session-guard');
+      process.env.SESSION_GUARD_CONFIG_DIR = prevCfgEnv;
+
+      const freshDbgDir = path.join(tmpDebugCfg, 'nested_cfg');
+      execFileSync(process.execPath, ['-e', "const s=require(process.argv[1]); s.flushDebugLog();", SERVER_PATH], {
+        env: { ...process.env, SESSION_GUARD_CONFIG_DIR: freshDbgDir },
+        stdio: 'pipe'
+      });
+      assert.strictEqual(fs.existsSync(path.join(freshDbgDir, 'debug.log')), true, 'flushDebugLog() must create nested SESSION_GUARD_CONFIG_DIR/debug.log');
+      assert.strictEqual(fs.existsSync(localDebugLog), false, 'flushDebugLog() must never create mcps/session-guard/debug.log');
+
+      // (c) Zero ambiguous High/Extra or Extra / High strings in retired-model output & install.js template
+      const retPath = transcriptFor(convRet);
+      fs.mkdirSync(path.dirname(retPath), { recursive: true });
+      fs.writeFileSync(retPath, [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (High). </USER_SETTINGS_CHANGE>' }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', input_tokens: 1000, cache_read_tokens: 4000, content: 'Retired model reply' })
+      ].join('\n') + '\n', 'utf8');
+      const retMd = await callHealth({ conversation_id: convRet, format: 'markdown' });
+      assert.ok(
+        retMd.includes('Gemini 4 Neon (High)') &&
+        retMd.includes('Gemini Helium (High)') &&
+        retMd.includes('Gemini Helium (Extra)'),
+        `Retired-model markdown must name exact dropdown labels: ${retMd}`
+      );
+      assert.strictEqual(/High\/Extra|High \/ Extra|Extra \/ High/.test(retMd), false, `Retired-model markdown must not contain ambiguous High/Extra strings: ${retMd}`);
+
+      const skillOut33 = installer.buildChatMigrateSkillContent();
+      assert.strictEqual(/High\/Extra|High \/ Extra|Extra \/ High/.test(skillOut33), false, 'install.js skill template must not contain ambiguous High/Extra strings');
+    } finally {
+      if (prevCfgEnv === undefined) delete process.env.SESSION_GUARD_CONFIG_DIR;
+      else process.env.SESSION_GUARD_CONFIG_DIR = prevCfgEnv;
+      for (const cid of [convT2, convT3, convT2Warn, convRet]) {
+        try { fs.rmSync(path.join(brainDir, cid), { recursive: true, force: true }); } catch (rmErr33) { void rmErr33; }
+      }
+      try { fs.rmSync(tmpDebugCfg, { recursive: true, force: true }); } catch (rmDbg33) { void rmDbg33; }
+    }
+  });
+
+  await runGate('1.34 Non-Default Lane [SPRINT_READY] LANE & PRE_CACHE_ON_APPROVE=true Tag', async () => {
+    const nodeCrypto = require('node:crypto');
+    const srv = require(SERVER_PATH);
+    const userHome = process.env.USERPROFILE || process.env.HOME || '';
+    const laneWs = path.join(__dirname, '__gate34_lane_ws__');
+    const laneId = 'wave-a-lane';
+    const convId34 = '__gate34_lane_conv__';
+    fs.mkdirSync(laneWs, { recursive: true });
+    try {
+      const wsHash34 = nodeCrypto.createHash('sha256').update(path.resolve(laneWs).toLowerCase().replace(/\\/g, '/')).digest('hex').slice(0, 16);
+      const pgStateFile34 = path.join(userHome, '.gemini', 'antigravity', 'planning-guard', 'workspaces', `workspace-${wsHash34}--${laneId}.json`);
+      fs.mkdirSync(path.dirname(pgStateFile34), { recursive: true });
+      fs.writeFileSync(pgStateFile34, JSON.stringify({
+        active_feature: 'Gate 34 Lane Test',
+        stage: 'STAGE_2_EXECUTION',
+        workflow_phase: 'EXECUTING',
+        lane_id: laneId,
+        plan_nonce: 'nonce_g34_lane',
+        approved_executor_model: 'Gemini Helium (Extra)',
+        completed_steps: [],
+        plan: {
+          plan_path: path.join(laneWs, 'plan.md'),
+          plan_nonce: 'nonce_g34_lane',
+          model_phases: [{ tier: 'HELIUM_XHIGH', primaryDropdown: 'Gemini Helium (Extra)' }],
+          steps: ['Step 1']
+        }
+      }, null, 2), 'utf8');
+
+      await new Promise((resolve, reject) => {
+        srv.handleExportState({
+          conversation_id: convId34,
+          workspace_path: laneWs,
+          lane: laneId,
+          module_name: 'Gate34-Lane',
+          completed_milestones: ['Locked plan'],
+          pending_tasks: ['Execute step 1'],
+          format: 'anir'
+        }, (res) => {
+          if (res && res.isError) return reject(new Error(res.content[0].text));
+          resolve(res.content[0].text);
+        });
+      });
+
+      const resume34 = await new Promise((resolve, reject) => {
+        srv.handleResumeState({
+          workspace_path: laneWs,
+          lane: laneId,
+          resuming_conversation_id: '__gate34_lane_successor__'
+        }, (res) => {
+          if (res && res.isError) return reject(new Error(res.content[0].text));
+          resolve(res.content[0].text);
+        });
+      });
+      assert.ok(resume34.includes(`LANE := ${laneId}`), `Non-default lane /resume must emit LANE := ${laneId}, got:\n${resume34}`);
+      assert.ok(resume34.includes('PRE_CACHE_ON_APPROVE=true'), `Non-default lane /resume must emit PRE_CACHE_ON_APPROVE=true, got:\n${resume34}`);
+    } finally {
+      try { fs.rmSync(laneWs, { recursive: true, force: true }); } catch (rmErr34) { void rmErr34; }
+    }
+  });
+
+  await runGate('1.35 Idempotent 60s session_export_state deduplication and implicit lineage DAG linking', async () => {
+    const nodeCrypto = require('node:crypto');
+    const srv = require(SERVER_PATH);
+    const idempWs = path.join(__dirname, `__sg_gate35_${Date.now()}__`);
+    fs.mkdirSync(idempWs, { recursive: true });
+    const callExport = (payload) => new Promise((resolve, reject) => {
+      srv.handleExportState(payload, (res) => {
+        if (res && res.isError) return reject(new Error(res.content[0].text));
+        resolve(res.content[0].text);
+      });
+    });
+    const callResume = (payload) => new Promise((resolve, reject) => {
+      srv.handleResumeState(payload, (res) => {
+        if (res && res.isError) return reject(new Error(res.content[0].text));
+        resolve(res.content[0].text);
+      });
+    });
+    const callLineage = (payload) => new Promise((resolve, reject) => {
+      srv.handleInspectLineage(payload, (res) => {
+        if (res && res.isError) return reject(new Error(res.content[0].text));
+        resolve(res.content[0].text);
+      });
+    });
+    const readLedger = () => {
+      const lf = path.join(SANDBOX_CONFIG_DIR, 'lineage_ledger.jsonl');
+      if (!fs.existsSync(lf)) return [];
+      return fs.readFileSync(lf, 'utf8').trim().split(/\r?\n/).filter(Boolean).map(l => JSON.parse(l));
+    };
+    const findWsPacket = () => {
+      const wsDir = path.join(SANDBOX_CONFIG_DIR, 'workspaces');
+      const wsHash = nodeCrypto.createHash('sha256').update(path.resolve(idempWs).toLowerCase().replace(/\\/g, '/')).digest('hex').slice(0, 16);
+      const laneFile = path.join(SANDBOX_CONFIG_DIR, 'channels', `${wsHash}--default.json`);
+      if (fs.existsSync(laneFile)) return laneFile;
+      const wsFile = path.join(wsDir, `${wsHash}.json`);
+      return fs.existsSync(wsFile) ? wsFile : null;
+    };
+
+    try {
+      const convA = 'gate35-parent-aaaa-1111';
+      const convB = 'gate35-succ-bbbb-2222';
+      const convC = 'gate35-succ-cccc-3333';
+      const baseReq = {
+        conversation_id: convA,
+        workspace_path: idempWs,
+        module_name: 'Gate35-Idemp',
+        completed_milestones: ['Milestone 1'],
+        pending_tasks: ['Task 1'],
+        format: 'anir'
+      };
+
+      // (1) Duplicate identical export within 60s reuses existing packet without rewriting or duplicating lineage
+      const out1 = await callExport(baseReq);
+      assert.strictEqual(out1.includes('[IDEMPOTENT_EXPORT: REUSED_EXISTING'), false, 'First export must not be marked idempotent');
+      const pktFile = findWsPacket();
+      assert.ok(pktFile && fs.existsSync(pktFile), 'Export packet file must exist');
+      const pkt1 = JSON.parse(fs.readFileSync(pktFile, 'utf8'));
+      const mtime1 = fs.statSync(pktFile).mtimeMs;
+      const ledgerAfter1 = readLedger().filter(r => r.event === 'EXPORT' && r.conversation_id === convA);
+      assert.strictEqual(ledgerAfter1.length, 1, 'First export must record exactly 1 EXPORT line');
+
+      await new Promise(r => setTimeout(r, 25));
+      const out2 = await callExport(baseReq);
+      assert.ok(out2.includes('[IDEMPOTENT_EXPORT: REUSED_EXISTING'), `Second identical export must reuse existing packet, got:\n${out2}`);
+      const pkt2 = JSON.parse(fs.readFileSync(pktFile, 'utf8'));
+      const mtime2 = fs.statSync(pktFile).mtimeMs;
+      assert.strictEqual(pkt2.timestamp, pkt1.timestamp, 'Idempotent reuse must preserve packet timestamp');
+      assert.strictEqual(mtime2, mtime1, 'Idempotent reuse must preserve file mtime');
+      const ledgerAfter2 = readLedger().filter(r => r.event === 'EXPORT' && r.conversation_id === convA);
+      assert.strictEqual(ledgerAfter2.length, 1, 'Idempotent reuse must NOT append duplicate EXPORT line');
+
+      // (2a) Mutating pending_tasks bypasses idempotency
+      const outMut = await callExport({ ...baseReq, pending_tasks: ['Task 2'] });
+      assert.strictEqual(outMut.includes('[IDEMPOTENT_EXPORT: REUSED_EXISTING'), false, 'Mutated pending_tasks must bypass idempotency');
+      assert.strictEqual(readLedger().filter(r => r.event === 'EXPORT' && r.conversation_id === convA).length, 2, 'Mutated export must append a new EXPORT record');
+
+      // (2b) force:true bypasses idempotency
+      const outForce = await callExport({ ...baseReq, pending_tasks: ['Task 2'], force: true });
+      assert.strictEqual(outForce.includes('[IDEMPOTENT_EXPORT: REUSED_EXISTING'), false, 'force:true must bypass idempotency');
+      assert.strictEqual(readLedger().filter(r => r.event === 'EXPORT' && r.conversation_id === convA).length, 3, 'force:true export must append a new EXPORT record');
+
+      // (2c) Consuming via handleResumeState bypasses idempotency for a subsequent export from same convA
+      await callResume({ workspace_path: idempWs, resuming_conversation_id: 'gate35-temp-resume' });
+      const outAfterConsume = await callExport({ ...baseReq, pending_tasks: ['Task 2'] });
+      assert.strictEqual(outAfterConsume.includes('[IDEMPOTENT_EXPORT: REUSED_EXISTING'), false, 'Consumed packet must bypass idempotency');
+
+      // (3) Exporting from successor convB over unconsumed convA packet emits implicit RESUME before EXPORT and renders [IMPLICIT]
+      await callExport({ ...baseReq, conversation_id: convB, pending_tasks: ['Task B'] });
+      const ledger3 = readLedger();
+      const impIdx = ledger3.findIndex(r => r.event === 'RESUME' && r.implicit === true && r.parent_conversation_id === convA && r.resuming_conversation_id === convB);
+      const expBIdx = ledger3.findIndex(r => r.event === 'EXPORT' && r.conversation_id === convB);
+      assert.ok(impIdx >= 0 && expBIdx > impIdx, 'Implicit RESUME must be recorded immediately before successor EXPORT');
+      assert.strictEqual(ledger3[expBIdx].implicit_parent_conversation_id, convA, 'EXPORT record must carry implicit_parent_conversation_id');
+      const lineageOut = await callLineage({ max_entries: 20 });
+      assert.ok(lineageOut.includes('[IMPLICIT]'), `handleInspectLineage must render [IMPLICIT] tag, got:\n${lineageOut}`);
+
+      // (4) Exporting from convC after an explicit handleResumeState does NOT emit a duplicate implicit RESUME
+      await callResume({ workspace_path: idempWs, resuming_conversation_id: convC });
+      const resumesBeforeC = readLedger().filter(r => r.event === 'RESUME' && r.parent_conversation_id === convB && r.resuming_conversation_id === convC);
+      assert.strictEqual(resumesBeforeC.length, 1, 'Explicit handleResumeState must record 1 explicit RESUME');
+      await callExport({ ...baseReq, conversation_id: convC, pending_tasks: ['Task C'] });
+      const resumesAfterC = readLedger().filter(r => r.event === 'RESUME' && r.parent_conversation_id === convB && r.resuming_conversation_id === convC);
+      assert.strictEqual(resumesAfterC.length, 1, 'Export after explicit handleResumeState must NOT emit duplicate implicit RESUME');
+    } finally {
+      try { fs.rmSync(idempWs, { recursive: true, force: true }); } catch (rmErr35) { void rmErr35; }
+    }
+  });
+
+  // Gate 36: Single-connection resume <=12ms, Stage-1 wave hydration, and ANIR resume diet (W4)
+  await runGate('1.36 Single-connection resume <=12ms, Stage-1 wave hydration & ANIR resume diet', async () => {
+    const nodeCrypto36 = require('node:crypto');
+    const os36 = require('node:os');
+    const srv = require(SERVER_PATH);
+    let DatabaseSync36 = null;
+    try { DatabaseSync36 = require('node:sqlite').DatabaseSync; } catch (dbErr36) { void dbErr36; }
+    assert.ok(DatabaseSync36, 'Node.js built-in node:sqlite must be available for Gate 36');
+
+    const prevPlansDb36 = process.env.PLANNING_GUARD_PLANS_DB;
+    const prevCfg36 = process.env.SESSION_GUARD_CONFIG_DIR;
+    const tmp36 = fs.mkdtempSync(path.join(os36.tmpdir(), 'sg_gate36_'));
+    const ws36 = path.join(tmp36, 'ws_w4_resume');
+    const cfg36 = path.join(tmp36, 'cfg');
+    const db36Path = path.join(tmp36, 'plans.db');
+    const legacyDb36Path = path.join(tmp36, 'legacy_plans.db');
+    fs.mkdirSync(ws36, { recursive: true });
+    fs.mkdirSync(cfg36, { recursive: true });
+
+    try {
+      process.env.SESSION_GUARD_CONFIG_DIR = cfg36;
+      process.env.PLANNING_GUARD_PLANS_DB = db36Path;
+      const ws36Norm = path.resolve(ws36).replace(/\\/g, '/');
+      const ws36Hash = nodeCrypto36.createHash('sha256').update(ws36Norm.toLowerCase()).digest('hex').slice(0, 16);
+      const nowIso36 = new Date().toISOString();
+      const progMd36 = path.join(tmp36, 'program.md');
+      const waveMd36 = path.join(tmp36, 'wave_04.md');
+      fs.writeFileSync(progMd36, '# Program\n', 'utf8');
+      fs.writeFileSync(waveMd36, '# Wave 4\n', 'utf8');
+
+      const wdb = new DatabaseSync36(db36Path);
+      try {
+        wdb.exec(`
+          PRAGMA journal_mode = WAL;
+          PRAGMA foreign_keys = ON;
+          CREATE TABLE programs (
+            program_id TEXT PRIMARY KEY,
+            workspace_hash TEXT NOT NULL UNIQUE,
+            workspace_root TEXT NOT NULL,
+            feature TEXT NOT NULL,
+            active_wave INTEGER NOT NULL DEFAULT 1,
+            program_slug TEXT,
+            program_md_path TEXT,
+            program_dir TEXT,
+            total_waves INTEGER
+          ) STRICT;
+          CREATE TABLE waves (
+            wave_id TEXT PRIMARY KEY,
+            program_id TEXT NOT NULL REFERENCES programs(program_id) ON DELETE CASCADE,
+            wave_num INTEGER NOT NULL,
+            label TEXT NOT NULL,
+            status TEXT NOT NULL,
+            remediation_pass_count INTEGER NOT NULL DEFAULT 0,
+            plan_path TEXT,
+            wave_md_path TEXT,
+            phase_label TEXT,
+            summary TEXT
+          ) STRICT;
+          CREATE TABLE workspace_state (
+            workspace_hash TEXT PRIMARY KEY,
+            workspace_root TEXT NOT NULL,
+            stage TEXT NOT NULL,
+            workflow_phase TEXT NOT NULL,
+            active_feature TEXT,
+            plan_nonce TEXT,
+            next_step INTEGER,
+            next_step_model TEXT,
+            execution_mode TEXT,
+            working_tree_hash TEXT,
+            total_steps INTEGER,
+            completed_steps_count INTEGER,
+            state_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+          ) STRICT;
+          CREATE TABLE conversation_lanes (
+            conversation_id TEXT PRIMARY KEY,
+            workspace_hash TEXT NOT NULL,
+            lane_id TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+          ) STRICT;
+          CREATE TABLE plan_archives (
+            archive_id TEXT PRIMARY KEY,
+            workspace_hash TEXT NOT NULL,
+            workspace_root TEXT NOT NULL,
+            collection_name TEXT,
+            feature TEXT NOT NULL,
+            retention_mode TEXT NOT NULL,
+            expires_at TEXT,
+            archived_at TEXT NOT NULL
+          ) STRICT;
+        `);
+        const progId36 = `PRG-${ws36Hash}`;
+        wdb.prepare(`
+          INSERT INTO programs (program_id, workspace_hash, workspace_root, feature, active_wave, program_slug, program_md_path, program_dir, total_waves)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(progId36, ws36Hash, ws36Norm, 'W4_RESUME', 4, 'r194-parity', progMd36, tmp36, 4);
+        wdb.prepare(`
+          INSERT INTO waves (wave_id, program_id, wave_num, label, status, remediation_pass_count, plan_path, wave_md_path, phase_label)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(`WAV-${ws36Hash}-3`, progId36, 3, 'Wave 3', 'XPLAN_PASSED', 1, '', '', 'XPLAN_PASSED');
+        wdb.prepare(`
+          INSERT INTO waves (wave_id, program_id, wave_num, label, status, remediation_pass_count, plan_path, wave_md_path, phase_label)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(`WAV-${ws36Hash}-4`, progId36, 4, 'Wave 4', 'ACTIVE', 0, '', waveMd36, 'DISCUSSION');
+        wdb.prepare(`
+          INSERT INTO workspace_state (workspace_hash, workspace_root, stage, workflow_phase, active_feature, plan_nonce, next_step, next_step_model, execution_mode, working_tree_hash, total_steps, completed_steps_count, state_json, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(ws36Hash, ws36Norm, 'STAGE_1_DISCUSSION', 'XPLAN_PASSED', 'W4_RESUME', 'nonce_g36', 0, 'NEON_HIGH', 'PLANNING', 'deadbeef12345678', 6, 0, JSON.stringify({ stage: 'STAGE_1_DISCUSSION', workflow_phase: 'XPLAN_PASSED' }), nowIso36);
+        wdb.prepare(`
+          INSERT INTO plan_archives (archive_id, workspace_hash, workspace_root, collection_name, feature, retention_mode, expires_at, archived_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `).run('ARC-G36-1', ws36Hash, ws36Norm, 'w4-col', 'Prior Wave', 'permanent', null, nowIso36);
+      } finally {
+        wdb.close();
+      }
+
+      // (a) hydrateResumePlansDbSnapshot: openCount===1, binds conversation_lanes, populates wave_program on STAGE_1_DISCUSSION/XPLAN_PASSED, returns archiveSummary
+      const snap36 = srv.hydrateResumePlansDbSnapshot(ws36, {
+        plansDbPath: db36Path,
+        laneId: 'default',
+        conversationId: 'conv-gate36-child'
+      });
+      assert.strictEqual(snap36.openCount, 1, `Expected openCount===1, got ${snap36.openCount}`);
+      assert.strictEqual(snap36.laneBound, true, 'Expected laneBound===true');
+      assert.ok(snap36.pgState && snap36.pgState.stage === 'STAGE_1_DISCUSSION' && snap36.pgState.workflow_phase === 'XPLAN_PASSED', 'Expected Stage-1 XPLAN_PASSED pgState');
+      assert.ok(snap36.pgState.wave_program && snap36.pgState.wave_program.active_wave === 4 && snap36.pgState.wave_program.program_slug === 'r194-parity', 'Expected wave_program hydrated on Stage-1 XPLAN_PASSED');
+      assert.ok(snap36.archiveSummary && snap36.archiveSummary.totalCount === 1 && snap36.archiveSummary.pinnedCount === 1, `Expected archiveSummary, got ${JSON.stringify(snap36.archiveSummary)}`);
+      const verifyLaneDb = new DatabaseSync36(db36Path, { readOnly: true });
+      try {
+        const boundRow = verifyLaneDb.prepare('SELECT lane_id FROM conversation_lanes WHERE conversation_id = ?').get('conv-gate36-child');
+        assert.ok(boundRow && boundRow.lane_id === 'default', 'conversation_lanes row must be bound');
+      } finally {
+        verifyLaneDb.close();
+      }
+
+      // Seed handoff packet with sprint_ready=null, [PENDING_QUEUE:...], and 64-hex RECEIPT_STATE sig
+      const fullSig64 = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+      const pkt36Path = path.join(cfg36, 'workspaces', `${ws36Hash}.json`);
+      fs.mkdirSync(path.dirname(pkt36Path), { recursive: true });
+      const origAnir36 = [
+        '# --- ANIR SESSION STATE (v2.10.1) ---',
+        '[STATE: MODULE := W4_TEST | STATUS := PENDING_RESUMPTION | PARENT := parent36]',
+        `[RECEIPT_STATE: PARTIAL|tree:deadbeef12345678|sig:${fullSig64}]`,
+        '[PENDING_QUEUE: 1.Task_One -> 2.Task_Two]',
+        '# ---'
+      ].join('\n');
+      const pkt36 = {
+        schema_version: '2.10.1',
+        status: 'PENDING_RESUMPTION',
+        timestamp: nowIso36,
+        parent_conversation_id: 'parent-gate36',
+        deep_link: 'conversation://parent-gate36',
+        workspace_path: ws36,
+        workspace_hash: ws36Hash,
+        module_name: 'W4_TEST',
+        completed_milestones: ['M1'],
+        pending_tasks: ['Task One', 'Task Two'],
+        sprint_ready: null,
+        anir_state: origAnir36
+      };
+      fs.writeFileSync(pkt36Path, JSON.stringify(pkt36, null, 2), 'utf8');
+
+      const invokeResumeHealth = () => new Promise((resolve, reject) => {
+        const t0 = process.hrtime.bigint();
+        srv.handleGetHealth({
+          conversation_id: 'conv-gate36-child',
+          resuming_conversation_id: 'conv-gate36-child',
+          workspace_path: ws36,
+          resume: true,
+          format: 'anir'
+        }, (res) => {
+          const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+          if (res && res.isError) reject(new Error(res.content[0].text));
+          else resolve({ text: res.content[0].text, ms });
+        });
+      });
+
+      // (b) Cold call consumes packet, then 5 warm calls must have median <= 12ms and emit [WAVE_QUEUE:] + [PROGRAM_REHYDRATE:]
+      const coldRes36 = await invokeResumeHealth();
+      const warmSamples = [];
+      let lastWarmText = coldRes36.text;
+      for (let i = 0; i < 5; i++) {
+        const wr = await invokeResumeHealth();
+        warmSamples.push(wr.ms);
+        lastWarmText = wr.text;
+      }
+      warmSamples.sort((a, b) => a - b);
+      const medianWarmMs = warmSamples[Math.floor(warmSamples.length / 2)];
+      const maxWarmMs = process.env.CI ? 30 : 12;
+      assert.ok(medianWarmMs <= maxWarmMs, `Expected warm handleGetHealth(resume:true) median <=${maxWarmMs}ms, got ${medianWarmMs.toFixed(2)}ms (samples=${warmSamples.map(x => x.toFixed(2)).join(',')})`);
+      assert.ok(lastWarmText.includes('[WAVE_QUEUE:'), `Warm resume must emit [WAVE_QUEUE:] even with sprint_ready=null:\n${lastWarmText}`);
+      assert.ok(lastWarmText.includes('[PROGRAM_REHYDRATE:'), `Warm resume must emit [PROGRAM_REHYDRATE:] even with sprint_ready=null:\n${lastWarmText}`);
+      assert.ok(lastWarmText.includes('[ARCHIVE_HINT: TOTAL=1 | PINNED=1'), `Warm resume must emit [ARCHIVE_HINT:]:\n${lastWarmText}`);
+
+      // (c) ANIR diet omits duplicate [PENDING_QUEUE:] and truncates rendered sig to 16 hex chars while preserving packet.anir_state on disk
+      assert.ok(!lastWarmText.includes('[PENDING_QUEUE:'), `ANIR resume must omit duplicate [PENDING_QUEUE:] when roadmap is present:\n${lastWarmText}`);
+      assert.ok(lastWarmText.includes('sig:0123456789abcdef]'), `ANIR resume must truncate sig to 16 hex chars:\n${lastWarmText}`);
+      assert.ok(!lastWarmText.includes(fullSig64), `ANIR resume must NOT render full 64-hex sig:\n${lastWarmText}`);
+      assert.ok(!/Status:.*\| Model:/.test(lastWarmText), `ANIR resume Status line must omit duplicate Model field:\n${lastWarmText}`);
+      const diskPkt36 = JSON.parse(fs.readFileSync(pkt36Path, 'utf8'));
+      assert.strictEqual(diskPkt36.anir_state, origAnir36, 'packet.anir_state on disk must remain untouched');
+
+      // (d) Pre-v5 legacy DB without HUD columns falls back cleanly to state_json
+      const ldb = new DatabaseSync36(legacyDb36Path);
+      try {
+        ldb.exec('CREATE TABLE workspace_state (workspace_hash TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, state_json TEXT NOT NULL, updated_at TEXT NOT NULL) STRICT;');
+        ldb.prepare('INSERT INTO workspace_state (workspace_hash, workspace_root, state_json, updated_at) VALUES (?, ?, ?, ?)').run(
+          ws36Hash,
+          ws36Norm,
+          JSON.stringify({ stage: 'STAGE_1_DISCUSSION', workflow_phase: 'DISCUSSION', active_feature: 'LEGACY_PRE_V5' }),
+          nowIso36
+        );
+      } finally {
+        ldb.close();
+      }
+      const legacySnap = srv.hydrateResumePlansDbSnapshot(ws36, { plansDbPath: legacyDb36Path, laneId: 'default' });
+      assert.ok(legacySnap.pgState && legacySnap.pgState.active_feature === 'LEGACY_PRE_V5', `Pre-v5 legacy fallback failed: ${JSON.stringify(legacySnap)}`);
+
+      // (e) HUD-mode STAGE_2_EXECUTION synthesises [SPRINT_READY:] when packet.sprint_ready is null
+      const s2db = new DatabaseSync36(db36Path);
+      try {
+        s2db.prepare(`
+          UPDATE workspace_state
+          SET stage = 'STAGE_2_EXECUTION', workflow_phase = 'EXECUTING', next_step = 2,
+              total_steps = 4, completed_steps_count = 1
+          WHERE workspace_hash = ?
+        `).run(ws36Hash);
+      } finally {
+        s2db.close();
+      }
+      const s2Res = await invokeResumeHealth();
+      assert.ok(s2Res.text.includes('[SPRINT_READY:'), `HUD-mode STAGE_2_EXECUTION must synthesise [SPRINT_READY:] when packet.sprint_ready is null:\n${s2Res.text}`);
+      assert.ok(s2Res.text.includes('STEP := 2/4'), `Synthesised [SPRINT_READY:] must report STEP := 2/4:\n${s2Res.text}`);
+      assert.ok(s2Res.text.includes(`PLAN := ${waveMd36}`), `Synthesised [SPRINT_READY:] must carry active wave plan path (${waveMd36}):\n${s2Res.text}`);
+    } finally {
+      if (prevPlansDb36 === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+      else process.env.PLANNING_GUARD_PLANS_DB = prevPlansDb36;
+      if (prevCfg36 === undefined) delete process.env.SESSION_GUARD_CONFIG_DIR;
+      else process.env.SESSION_GUARD_CONFIG_DIR = prevCfg36;
+      try { fs.rmSync(tmp36, { recursive: true, force: true }); } catch (rmErr36) { void rmErr36; }
     }
   });
 

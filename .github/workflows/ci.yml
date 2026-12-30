@@ -33,6 +33,11 @@ jobs:
           - "24"
 
     steps:
+      - name: Disable Git autocrlf conversion on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: git config --global core.autocrlf false
+
       - name: Checkout repository
         uses: actions/checkout@v6
 

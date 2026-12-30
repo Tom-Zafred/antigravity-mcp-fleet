@@ -1,0 +1,881 @@
+'use strict';
+
+/**
+ * planning-guard v7.0.1 - Wave 2 Quality-Raising Gates Regression Suite (test_wave2_quality_gates.js)
+ * Covers: env path expansion, checksums/telegraphic ANIR spec exemption, WAVE_PROGRAM deploy isolation,
+ *         disk plan.md preservation, QUEUED/TODO/PLANNED -> PENDING wave sync, install.js companion scope
+ *         & CMD_CHECKSUMS, and shift-left >400L file / >80L new JS function checks.
+ * Author: Tom Zafred (Biomed Systems Limited)
+ * Pure 7-bit ASCII, LF line endings, no BOM, zero empty catches.
+ */
+
+const assert = require('node:assert');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+function loadLintHelpersWithHome(homeDir) {
+  const keys = ['pg_state_constants.js', 'pg_state_workspace_paths.js', 'pg_state_receipts.js', 'pg_state.js', 'pg_compiler_lint_helpers.js'].map((f) => path.join(__dirname, f));
+  const savedCache = new Map(keys.map((k) => [k, require.cache[k]]));
+  const prevUser = process.env.USERPROFILE;
+  const prevHome = process.env.HOME;
+  try {
+    process.env.USERPROFILE = homeDir;
+    process.env.HOME = homeDir;
+    for (const k of keys) delete require.cache[k];
+    return require(keys[4]);
+  } finally {
+    if (prevUser === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevUser;
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    for (const k of keys) {
+      if (savedCache.get(k)) require.cache[k] = savedCache.get(k);
+      else delete require.cache[k];
+    }
+  }
+}
+
+function checkEnvPathExpansion(tmpWs, tmpHome) {
+  const probeScript = path.join(tmpHome, 'scripts', 'probe.js');
+  fs.mkdirSync(path.dirname(probeScript), { recursive: true });
+  fs.writeFileSync(probeScript, 'module.exports = true;\n', 'utf8');
+  const lintHelpers = loadLintHelpersWithHome(tmpHome);
+  const forms = [
+    '$env:USERPROFILE/scripts/probe.js',
+    '${env:USERPROFILE}/scripts/probe.js',
+    '%USERPROFILE%\\scripts\\probe.js',
+    '$env:HOME/scripts/probe.js',
+    '$HOME/scripts/probe.js'
+  ];
+  for (const form of forms) {
+    const issues = [];
+    lintHelpers.lintNodeScriptTargetsAndCmdSafety(
+      [{ tag: 'CMD_1.1', cmd: `node ${form}`, isAssert: false, isVerify: false, stepNum: 1 }],
+      tmpWs, false, {}, issues, 1
+    );
+    assert.strictEqual(issues.length, 0, `Expected ${form} to resolve and pass, got: ${issues.join('; ')}`);
+  }
+  const missingIssues = [];
+  lintHelpers.lintNodeScriptTargetsAndCmdSafety(
+    [{ tag: 'CMD_1.2', cmd: 'node $env:USERPROFILE/scripts/nope.js', isAssert: false, isVerify: false, stepNum: 1 }],
+    tmpWs, false, {}, missingIssues, 1
+  );
+  assert.ok(missingIssues.some((m) => m.includes('BLOCKED_BY_MISSING_CMD_TARGET')), 'Missing expanded path must stay blocked');
+}
+
+function checkChecksumsAndTelegraphicSpecs() {
+  const lintHelpers = require('./pg_compiler_lint_helpers');
+  const longPad = 'alpha_beta_gamma_'.repeat(18);
+  const baseAnir = (opMetaList) => ({ opMetaList, stepProbes: {} });
+  const cksIssues = [];
+  lintHelpers.lintCompiledPatchSizeAndFormat(baseAnir([{
+    opId: 'OP_1.1', verb: 'EDIT', relFile: 'mcps/planning-guard/checksums.json', stepNum: 1,
+    lineSpan: 260, hasAnchor: false, hasReplace: false, specText: 'Regenerate manifest hashes. ' + 'Long sentence here. '.repeat(18)
+  }]), true, {}, cksIssues, []);
+  assert.strictEqual(cksIssues.length, 0, `checksums.json must be exempt, got: ${cksIssues.join('; ')}`);
+
+  const telIssues = [];
+  lintHelpers.lintCompiledPatchSizeAndFormat(baseAnir([{
+    opId: 'OP_1.2', verb: 'EDIT', relFile: 'src/app.js', stepNum: 1,
+    lineSpan: 20, hasAnchor: true, hasReplace: false,
+    specText: `EXPAND(${longPad}|alt)|UPDATE(foo_${longPad})|KEEP(strict)`
+  }]), true, {}, telIssues, []);
+  assert.strictEqual(telIssues.length, 0, `Pipe-delimited ANIR verb spec must pass, got: ${telIssues.join('; ')}`);
+
+  const proseIssues = [];
+  lintHelpers.lintCompiledPatchSizeAndFormat(baseAnir([{
+    opId: 'OP_1.3', verb: 'EDIT', relFile: 'src/app.js', stepNum: 1,
+    lineSpan: 20, hasAnchor: true, hasReplace: false,
+    specText: `Please refactor this handler carefully across all callers so every edge case behaves nicely ${'with extra prose wording '.repeat(14)}`
+  }]), true, {}, proseIssues, []);
+  assert.ok(proseIssues.some((m) => m.includes('BLOCKED_BY_PROSE_SPEC_VIOLATION')), 'Long prose spec must still be blocked');
+
+  const mixedIssues = [];
+  lintHelpers.lintCompiledPatchSizeAndFormat(baseAnir([{
+    opId: 'OP_1.4', verb: 'EDIT', relFile: 'src/app.js', stepNum: 1,
+    lineSpan: 20, hasAnchor: true, hasReplace: false,
+    specText: `ADD(foo) | This is a very long trailing prose paragraph without verb syntax ${'explaining details '.repeat(20)}`
+  }]), true, {}, mixedIssues, []);
+  assert.ok(mixedIssues.some((m) => m.includes('BLOCKED_BY_PROSE_SPEC_VIOLATION')), 'Mixed prose after pipe must still be blocked');
+}
+
+function checkWaveProgramDeployIsolation(tmpWs) {
+  const { auditBlueprintPreflight } = require('./pg_compiler_preflight');
+  const docFile = path.join(tmpWs, 'docs', 'guide.md');
+  fs.mkdirSync(path.dirname(docFile), { recursive: true });
+  fs.writeFileSync(docFile, '# Guide\n', 'utf8');
+  const docPlanPath = path.join(tmpWs, 'plan_docs.md');
+  const docPlan = [
+    '[ANIR_PLAN | VER: 4.1 | PROFILE: HELIUM_XHIGH]',
+    '[META: FEATURE := Docs Only Wave | WORKSPACE := ' + tmpWs + ']',
+    '[WAVE_PROGRAM: W1=ACTIVE(Docs Only) | W2=PENDING(mcps/planning-guard/server.js)]',
+    '[BLIND_SPOTS: BS_01: Keep docs accurate -> check heading]',
+    '[STEP_1 | MODEL: HELIUM_XHIGH | TITLE: Update guide heading]',
+    '[OP_1.1: EDIT docs/guide.md #L1-L1 | ANCHOR: "# Guide" | SPEC: UPDATE(heading)]'
+  ].join('\n');
+  fs.writeFileSync(docPlanPath, docPlan, 'utf8');
+  const docAudit = auditBlueprintPreflight(['Edit docs/guide.md heading'], docPlanPath, ['docs/guide.md'], tmpWs, { enforce_deployment_gate: true, enforce_preflight_audit: true });
+  assert.strictEqual(docAudit.ok, true, `WAVE_PROGRAM must not trigger deploy gate for docs wave: ${docAudit.errorText || ''}`);
+
+  const mcpFile = path.join(tmpWs, 'mcps', 'planning-guard', 'sample.js');
+  fs.mkdirSync(path.dirname(mcpFile), { recursive: true });
+  fs.writeFileSync(mcpFile, 'const x = 1;\n', 'utf8');
+  const mcpPlanPath = path.join(tmpWs, 'plan_mcp.md');
+  const mcpPlan = [
+    '[ANIR_PLAN | VER: 4.1 | PROFILE: HELIUM_XHIGH]',
+    '[META: FEATURE := MCP Edit Wave | WORKSPACE := ' + tmpWs + ']',
+    '[BLIND_SPOTS: BS_01: Deploy required -> enforce gate]',
+    '[STEP_1 | MODEL: HELIUM_XHIGH | TITLE: Update sample.js]',
+    '[OP_1.1: EDIT mcps/planning-guard/sample.js #L1-L1 | ANCHOR: "const x = 1;" | SPEC: UPDATE(x)]'
+  ].join('\n');
+  fs.writeFileSync(mcpPlanPath, mcpPlan, 'utf8');
+  const mcpAudit = auditBlueprintPreflight(['Edit mcps/planning-guard/sample.js'], mcpPlanPath, ['mcps/planning-guard/sample.js'], tmpWs, { enforce_deployment_gate: true, enforce_preflight_audit: true });
+  assert.strictEqual(mcpAudit.ok, false, 'Current-wave mcps edit without deploy must stay blocked');
+  assert.ok(String(mcpAudit.errorText).includes('BLOCKED_BY_FINAL_STEP_DEPLOYMENT_GATE'), 'Must report BLOCKED_BY_FINAL_STEP_DEPLOYMENT_GATE');
+}
+
+function checkDiskPlanPreservation(tmpWs) {
+  const { preparePlanContentAndCompile } = require('./pg_cplan_compile');
+  const planFile = path.join(tmpWs, 'plan_keep.md');
+  const orig = '[ANIR_PLAN | VER: 4.1]\n[META: FEATURE := Preserve Disk]\n[STEP_1 | TITLE: Keep]\n';
+  fs.writeFileSync(planFile, orig, 'utf8');
+  const entry = { workspaceRoot: tmpWs, laneId: 'default' };
+  const state = {};
+  const metaOnly = preparePlanContentAndCompile(
+    { feature: 'Preserve Disk', plan_path: planFile, steps: [{ step: 1, title: 'Keep' }] },
+    entry, state, { committedFromDraft: false, patchedLockedPlan: false }
+  );
+  assert.strictEqual(metaOnly.hasSqliteNativeBlueprint, false, 'Metadata-only steps on existing disk plan must not compile over disk');
+  assert.strictEqual(fs.readFileSync(planFile, 'utf8'), orig, 'Existing disk plan.md must remain byte-identical');
+
+  const withNestedOps = preparePlanContentAndCompile(
+    { feature: 'Nested Ops', plan_path: planFile, steps: [{ step: 1, title: 'Op', ops: [{ verb: 'EDIT', file: 'a.js', anchor: 'a', spec: 'UPDATE(a)' }] }] },
+    entry, state, { committedFromDraft: false, patchedLockedPlan: false }
+  );
+  assert.strictEqual(withNestedOps.hasSqliteNativeBlueprint, true, 'Nested structured ops must remain SQLite-native');
+  fs.writeFileSync(planFile, orig, 'utf8');
+
+  const missingPlan = preparePlanContentAndCompile(
+    { feature: 'Missing Disk', plan_path: path.join(tmpWs, 'does_not_exist.md'), steps: [{ step: 1, title: 'New' }] },
+    entry, state, { committedFromDraft: false, patchedLockedPlan: false }
+  );
+  assert.strictEqual(missingPlan.hasSqliteNativeBlueprint, true, 'Missing disk plan with step objects must remain SQLite-native');
+}
+
+function checkWaveStatusSyncAndCompanionScope(tmpWs) {
+  const { syncWaveProgramState } = require('./pg_state_wave_sync');
+  const { collectCompanionsForStep } = require('./pg_db_plan_norm');
+  const { checkStepScopeBoundaryFence } = require('./pg_state_scope_fence');
+  const state = {
+    wave_program: {
+      active_wave: 1,
+      waves: [
+        { wave_num: 1, label: 'W1', status: 'ACTIVE' },
+        { wave_num: 2, label: 'W2', status: 'QUEUED' },
+        { wave_num: 3, label: 'W3', status: 'TODO' },
+        { wave_num: 4, label: 'W4', status: 'PLANNED' }
+      ]
+    }
+  };
+  const wp = syncWaveProgramState(state, { waveQueue: 'W5=QUEUED(Later) | W6=PLANNED(Final)', waveNum: 7, status: 'TODO' });
+  const byN = new Map(wp.waves.map((w) => [w.wave_num, w.status]));
+  assert.strictEqual(byN.get(1), 'ACTIVE', 'ACTIVE must stay unchanged');
+  for (const k of [2, 3, 4, 5, 6, 7]) assert.strictEqual(byN.get(k), 'PENDING', `Wave ${k} must normalise to PENDING`);
+
+  assert.strictEqual(collectCompanionsForStep([], []).length, 0, 'Zero PACKAGE_CHECKSUMS without cmd');
+  assert.strictEqual(collectCompanionsForStep([], ['node -c mcps/planning-guard/install.js']).length, 0, 'Syntax check must not emit CMD_CHECKSUMS');
+  const comps = collectCompanionsForStep([], ['node mcps/planning-guard/install.js']);
+  assert.ok(comps.some((c) => c.companionFile === 'mcps/planning-guard/checksums.json' && c.companionKind === 'CMD_CHECKSUMS'), 'install.js must emit CMD_CHECKSUMS');
+
+  const { snapshotWorkspaceCodeStatus } = require('./pg_state_vcs_audit');
+  const relCks = 'mcps/planning-guard/checksums.json';
+  const relOther = 'mcps/other-pkg/checksums.json';
+  const f1 = path.join(tmpWs, relCks);
+  const f2 = path.join(tmpWs, relOther);
+  fs.mkdirSync(path.dirname(f1), { recursive: true });
+  fs.mkdirSync(path.dirname(f2), { recursive: true });
+  fs.writeFileSync(f1, '{"a":1}\n', 'utf8');
+  fs.writeFileSync(f2, '{"b":1}\n', 'utf8');
+  const startSnap = snapshotWorkspaceCodeStatus(tmpWs);
+  fs.writeFileSync(f1, '{"a":2}\n', 'utf8');
+  const okFence = checkStepScopeBoundaryFence(tmpWs, 1, startSnap, [], [], {}, null, ['node mcps/planning-guard/install.js']);
+  assert.strictEqual(okFence.ok, true, `install.js companion checksums.json must pass scope fence, offenders: ${okFence.offenders.join(',')}`);
+  fs.writeFileSync(f2, '{"b":2}\n', 'utf8');
+  const badFence = checkStepScopeBoundaryFence(tmpWs, 1, startSnap, [], [], {}, null, ['node mcps/planning-guard/install.js']);
+  assert.strictEqual(badFence.ok, false, 'Other package checksums.json must remain fenced');
+  assert.ok(badFence.offenders.some((o) => o.toLowerCase().includes('other-pkg/checksums.json')), 'Expected other-pkg offender');
+}
+
+function checkShiftLeftModularity() {
+  const { findShiftLeftModularityViolations } = require('./pg_step_shift_left');
+  const lines = (n) => Array.from({ length: n }, (_, i) => `const v${i} = ${i};`).join('\n') + '\n';
+  const mkFn = (header, bodyN) => `${header}\n${Array.from({ length: bodyN }, (_, i) => `  let x${i} = ${i};`).join('\n')}\n}\n`;
+
+  assert.ok(findShiftLeftModularityViolations('src/new_big.js', lines(405), { isNewFile: true }).some((v) => v.includes('>400L')), 'New >400L JS must fail');
+  assert.ok(findShiftLeftModularityViolations('src/cross.js', lines(405), { baselineText: lines(399), addedLineNumbers: new Set([400]) }).some((v) => v.includes('crossed from 399L')), 'Crossing <=400L to >400L must fail');
+  assert.strictEqual(findShiftLeftModularityViolations('src/legacy.js', lines(452), { baselineText: lines(450), addedLineNumbers: new Set([451, 452]) }).length, 0, 'Legacy >400L file edit must not false-positive');
+  assert.strictEqual(findShiftLeftModularityViolations('src/synth.js', lines(450) + mkFn('function bigSynth() {', 85), {}).length, 0, 'Synthetic call without baseline must not false-positive');
+  assert.strictEqual(findShiftLeftModularityViolations('tests/test_big.js', lines(450) + mkFn('function bigTest() {', 85), { isNewFile: true }).length, 0, 'Test files must be exempt');
+  assert.strictEqual(findShiftLeftModularityViolations('src/app.min.js', lines(450), { isNewFile: true }).length, 0, 'Minified files must be exempt');
+
+  assert.ok(findShiftLeftModularityViolations('src/big_fn.js', mkFn('function bigDecl() {', 85), { isNewFile: true }).some((v) => v.includes('bigDecl') && v.includes('>80L')), 'New >80L function must fail');
+  const arrowSrc = 'const top = 1;\n' + mkFn('const bigArrow = () => {', 85);
+  assert.ok(findShiftLeftModularityViolations('src/arrow.js', arrowSrc, { baselineText: 'const top = 1;\n', addedLineNumbers: new Set([2]) }).some((v) => v.includes('bigArrow')), 'Newly added >80L arrow function must fail');
+  assert.strictEqual(findShiftLeftModularityViolations('src/legacy_fn.js', mkFn('function oldBig() {', 90), { baselineText: mkFn('function oldBig() {', 90), addedLineNumbers: new Set([10]) }).length, 0, 'Editing body of existing >80L function must not false-positive');
+  const commented = '/*\n' + mkFn('function fakeComment() {', 90) + '*/\nconst ok = "function fakeStr() {";\n';
+  assert.strictEqual(findShiftLeftModularityViolations('src/comments.js', commented, { isNewFile: true }).length, 0, 'Comments/strings must be skipped');
+}
+
+function checkXplanWave2RemediationRegressions(tmpWs, tmpHome) {
+  const lintHelpers = loadLintHelpersWithHome(tmpHome);
+  for (const form of ['${HOME}/scripts/probe.js', '%HOME%\\scripts\\probe.js']) {
+    const issues = [];
+    lintHelpers.lintNodeScriptTargetsAndCmdSafety(
+      [{ tag: 'CMD_R1', cmd: `node ${form}`, isAssert: false, isVerify: false, stepNum: 1 }],
+      tmpWs, false, {}, issues, 1
+    );
+    assert.strictEqual(issues.length, 0, `Expected ${form} to resolve and pass, got: ${issues.join('; ')}`);
+  }
+  const missHome = [];
+  lintHelpers.lintNodeScriptTargetsAndCmdSafety(
+    [{ tag: 'CMD_R2', cmd: 'node ${HOME}/scripts/missing.js', isAssert: false, isVerify: false, stepNum: 1 }],
+    tmpWs, false, {}, missHome, 1
+  );
+  assert.ok(missHome.some((m) => m.includes('BLOCKED_BY_MISSING_CMD_TARGET')), 'Missing ${HOME} path must stay blocked');
+
+  const proseBypass = [];
+  lintHelpers.lintCompiledPatchSizeAndFormat({ opMetaList: [{
+    opId: 'OP_R1', verb: 'EDIT', relFile: 'src/a.js', stepNum: 1, lineSpan: 10, hasAnchor: true, hasReplace: false,
+    specText: 'ADD(foo) | UPDATE(bar) trailing prose ' + 'wordy details '.repeat(28) + '(parenthetical note)'
+  }], stepProbes: {} }, true, {}, proseBypass, []);
+  assert.ok(proseBypass.some((m) => m.includes('BLOCKED_BY_PROSE_SPEC_VIOLATION')), 'Trailing prose with parenthetical must be blocked');
+
+  const nestedOk = [];
+  lintHelpers.lintCompiledPatchSizeAndFormat({ opMetaList: [{
+    opId: 'OP_R2', verb: 'EDIT', relFile: 'src/a.js', stepNum: 1, lineSpan: 10, hasAnchor: true, hasReplace: false,
+    specText: `ADD(foo(1)) | UPDATE("a|b(c)") | KEEP(${'z'.repeat(300)})`
+  }], stepProbes: {} }, true, {}, nestedOk, []);
+  assert.strictEqual(nestedOk.length, 0, `Balanced nested ANIR verbs must pass, got: ${nestedOk.join('; ')}`);
+
+  const { preparePlanContentAndCompile } = require('./pg_cplan_compile');
+  const waveFile = path.join(tmpWs, 'wave_02.md');
+  const waveOrig = '[ANIR_PLAN | VER: 4.1]\n[META: FEATURE := Auto Wave]\n[STEP_1 | TITLE: Keep]\n';
+  fs.writeFileSync(waveFile, waveOrig, 'utf8');
+  const wpState = { wave_program: { active_wave: 2, waves: [{ wave_num: 2, label: 'W2', status: 'PENDING', wave_md_path: waveFile }] } };
+  const autoRes = preparePlanContentAndCompile(
+    { feature: 'Auto Wave', wave_num: 2, steps: [{ step: 1, title: 'Keep' }] },
+    { workspaceRoot: tmpWs, laneId: 'default' }, wpState, { committedFromDraft: false, patchedLockedPlan: false }
+  );
+  assert.strictEqual(autoRes.hasSqliteNativeBlueprint, false, 'Auto-wave disk plan with metadata-only steps must not compile over disk');
+  assert.strictEqual(autoRes.planPath, waveFile, 'Auto-wave disk plan path must be preserved');
+  assert.strictEqual(fs.readFileSync(waveFile, 'utf8'), waveOrig, 'Auto-wave wave_02.md must remain byte-identical');
+
+  const cksPath = path.join(__dirname, 'checksums.json');
+  if (fs.existsSync(cksPath)) {
+    const cks = JSON.parse(fs.readFileSync(cksPath, 'utf8'));
+    const entry = (cks.files || cks)['test_wave2_quality_gates.js'];
+    const selfNorm = fs.readFileSync(__filename, 'utf8').replace(/\r\n/g, '\n');
+    const actualSha = crypto.createHash('sha256').update(selfNorm, 'utf8').digest('hex');
+    assert.strictEqual(entry, actualSha, 'checksums.json must contain valid LF SHA-256 for test_wave2_quality_gates.js');
+  }
+  const bundleInstPath = path.resolve(__dirname, '..', '..', 'bundle', 'install.js');
+  if (fs.existsSync(bundleInstPath)) {
+    const bundleSrc = fs.readFileSync(bundleInstPath, 'utf8');
+    assert.ok(bundleSrc.includes("'test_wave2_quality_gates.js'"), 'bundle/install.js must list test_wave2_quality_gates.js');
+  }
+}
+
+function checkV7RemediationRegressions(tmpDb, tmpHome, lockedWs, hookCfg) {
+  const pgDb = require('./pg_db');
+  const { evaluateToolCall } = require('./planning_guard_stage1_hook');
+  const { findShiftLeftModularityViolations } = require('./pg_step_shift_left');
+  const synthWs = 'C:/Users/x/AppData/Local/Temp/waveb_audit_verify_rem/ws';
+  const otherRealWs = process.platform === 'win32' ? 'D:/__pg_v7_other_real_ws__' : '/opt/__pg_v7_other_real_ws__';
+  const db = pgDb.openPlansDb(tmpDb);
+  try {
+    pgDb.saveWorkspaceStateToSqlite(synthWs, { stage: 'STAGE_2_EXECUTION', workflow_phase: 'EXECUTION', plan: null }, { dbPath: tmpDb });
+    const hNoCwdSynth = evaluateToolCall({ toolCall: { name: 'edit_file', args: { Path: hookCfg } } }, { userHome: tmpHome, plansDbPath: tmpDb });
+    assert.ok(hNoCwdSynth.decision === 'deny' && hNoCwdSynth.reason.includes('BLOCKED_BY_STAGE1_HOOK_SELF_PROTECTION'), 'Omitted cwd must deny hooks.json when only synthetic Temp workspace is STAGE_2_EXECUTION');
+    pgDb.saveWorkspaceStateToSqlite(otherRealWs, { stage: 'STAGE_2_EXECUTION', workflow_phase: 'EXECUTION', plan: null }, { dbPath: tmpDb });
+    const hLockedCwd = evaluateToolCall({ cwd: lockedWs, toolCall: { name: 'edit_file', args: { Path: hookCfg } } }, { userHome: tmpHome, plansDbPath: tmpDb });
+    assert.ok(hLockedCwd.decision === 'deny' && hLockedCwd.reason.includes('BLOCKED_BY_STAGE1_HOOK_SELF_PROTECTION'), 'Locked cwd must deny hooks.json even when another real workspace and synthetic Temp workspace are STAGE_2_EXECUTION');
+  } finally {
+    db.prepare('DELETE FROM workspace_state WHERE workspace_hash IN (?, ?)').run(pgDb.computeWorkspaceHash(synthWs), pgDb.computeWorkspaceHash(otherRealWs));
+  }
+  const body84 = '    const z = 1;\n'.repeat(84);
+  const anonRes = findShiftLeftModularityViolations('src/rem.js', `arr.map(\n  function (x) {\n${body84}  }\n);\n`, { isNewFile: true });
+  assert.ok(anonRes.some((v) => v.includes('<anonymous>') && v.includes('>80L')), `Expected indented anonymous fn violation as <anonymous>, got: ${anonRes.join('; ')}`);
+  const asyncAnonRes = findShiftLeftModularityViolations('src/rem.js', `arr.map(\n  async function (x) {\n${body84}  }\n);\n`, { isNewFile: true });
+  assert.ok(asyncAnonRes.some((v) => v.includes('<anonymous>') && v.includes('>80L')), `Expected indented async anonymous fn violation as <anonymous>, got: ${asyncAnonRes.join('; ')}`);
+  const privRes = findShiftLeftModularityViolations('src/rem.js', `class Demo {\n  #privMethod() {\n${body84}  }\n}\n`, { isNewFile: true });
+  assert.ok(privRes.some((v) => v.includes('#privMethod') && v.includes('>80L')), `Expected ES2022 #privMethod >80L violation, got: ${privRes.join('; ')}`);
+}
+
+function checkV7LiveHardeningRegressions(tmpWs, tmpHome) {
+  const { spawnSync } = require('node:child_process');
+  const pgDb = require('./pg_db');
+  const { isSyntheticTestWorkspaceRow } = require('./pg_db_state_maint');
+  const { applyXplanPassVerdict } = require('./pg_handler_status_xplan_pass');
+  const { auditBlueprintPreflight } = require('./pg_compiler_preflight');
+  const { evaluateToolCall } = require('./planning_guard_stage1_hook');
+  const { findShiftLeftModularityViolations } = require('./pg_step_shift_left');
+  const tmpDb = path.join(tmpHome, 'v7_plans.db');
+  const prevDb = process.env.PLANNING_GUARD_PLANS_DB, prevHome = process.env.PLANNING_GUARD_HOME_DIR;
+  let db = null;
+  try {
+    process.env.PLANNING_GUARD_PLANS_DB = tmpDb;
+    process.env.PLANNING_GUARD_HOME_DIR = tmpHome;
+    const base = { 1: { 'a.js': { existed: true, baselineText: 'x' } } };
+    const st = {
+      stage: 'STAGE_2_EXECUTION', workflow_phase: 'EXECUTION', active_feature: 'V7',
+      plan: { steps: ['s1'] }, step_file_baselines: base, cplan_file_baselines: base
+    };
+    pgDb.saveWorkspaceStateToSqlite(tmpWs, st, { dbPath: tmpDb });
+    applyXplanPassVerdict({ mark_xplan_verdict: 'PASS' }, { workspaceRoot: tmpWs, laneId: 'default' }, st, 1, 'conv-v7');
+    assert.strictEqual(st.step_file_baselines, undefined, 'XPLAN PASS must clear state.step_file_baselines');
+    assert.strictEqual(st.cplan_file_baselines, undefined, 'XPLAN PASS must clear state.cplan_file_baselines');
+    pgDb.saveWorkspaceStateToSqlite(tmpWs, st, { dbPath: tmpDb });
+    db = pgDb.openPlansDb(tmpDb);
+    assert.strictEqual(db.prepare('SELECT COUNT(*) AS c FROM step_baselines').get().c, 0, 'XPLAN PASS must leave 0 step_baselines rows');
+
+    const pf = auditBlueprintPreflight(['S1'], null, [], tmpWs, { enforce_preflight_audit: true });
+    assert.strictEqual(pf.ok, false, 'Missing diskPath/planPath must return ok:false without throwing');
+    db.prepare('DELETE FROM workspace_state').run();
+    const lockedWs = process.platform === 'win32' ? 'D:/__pg_v7_locked_ws__' : '/opt/__pg_v7_locked_ws__';
+    pgDb.saveWorkspaceStateToSqlite(lockedWs, { stage: 'STAGE_1_DISCUSSION', workflow_phase: 'DISCUSSION', plan: null }, { dbPath: tmpDb });
+    const hookCfg = path.join(tmpHome, '.gemini', 'config', 'hooks.json');
+    const hAbs = evaluateToolCall({ toolCall: { name: 'edit_file', args: { Path: hookCfg } } }, { userHome: tmpHome, plansDbPath: tmpDb });
+    assert.ok(hAbs.decision === 'deny' && hAbs.reason.includes('BLOCKED_BY_STAGE1_HOOK_SELF_PROTECTION'), 'Hook must deny hooks.json edit while locked');
+    const hRel = evaluateToolCall({ cwd: lockedWs, toolCall: { name: 'edit_file', args: { Path: 'src/app.js' } } }, { userHome: tmpHome, plansDbPath: tmpDb });
+    assert.ok(hRel.decision === 'deny' && hRel.reason.includes('BLOCKED_BY_STAGE1_LOCK'), 'Hook must resolve relative Path against cwd');
+    const hCfgRel = evaluateToolCall({ cwd: path.dirname(hookCfg), toolCall: { name: 'write_file', args: { Path: 'hooks.json' } } }, { userHome: tmpHome, plansDbPath: tmpDb });
+    assert.ok(hCfgRel.decision === 'deny' && hCfgRel.reason.includes('BLOCKED_BY_STAGE1_HOOK_SELF_PROTECTION'), 'Hook must deny relative hooks.json edit');
+    checkV7RemediationRegressions(tmpDb, tmpHome, lockedWs, hookCfg);
+
+    assert.strictEqual(isSyntheticTestWorkspaceRow('C:/Users/x/AppData/Local/Temp/waveb_audit_verify'), true, 'Synthetic waveb_audit_verify must match');
+    assert.strictEqual(isSyntheticTestWorkspaceRow('C:/Users/x/AppData/Local/Temp/pg_gate41_ws'), true, 'Synthetic pg_gate41_ws must match');
+    assert.strictEqual(isSyntheticTestWorkspaceRow('D:/Repo/RealProject'), false, 'Real workspace path must not match synthetic regex');
+
+    const wsHash = pgDb.computeWorkspaceHash(tmpWs);
+    const insTm = db.prepare('INSERT INTO verify_timings (workspace_hash, cmd_hash, cmd_preview, duration_ms, exit_code, recorded_at) VALUES (?, ?, ?, 5, 0, ?)');
+    for (let i = 0; i < 260; i++) insTm.run(wsHash, `c${i}`, 'node -v', `2026-12-01T00:00:${String(i % 60).padStart(2, '0')}Z`);
+    const insH = db.prepare('INSERT INTO session_handoffs (handoff_id, workspace_hash, lane_id, status, packet_json, ts_ms, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+    for (let i = 0; i < 25; i++) insH.run(`hc-${i}`, wsHash, 'default', 'CONSUMED', '{}', 1000 + i, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+    for (let i = 0; i < 2; i++) insH.run(`hp-${i}`, wsHash, 'default', 'PENDING_RESUMPTION', '{}', 2000 + i, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+    pgDb.cleanupCompletedJob(tmpWs, { dbPath: tmpDb, skipArchive: true, skipSyntheticPurge: true });
+    assert.strictEqual(db.prepare('SELECT COUNT(*) AS c FROM verify_timings WHERE workspace_hash = ?').get(wsHash).c, 250, 'verify_timings must cap at 250');
+    assert.strictEqual(db.prepare("SELECT COUNT(*) AS c FROM session_handoffs WHERE workspace_hash = ? AND status = 'CONSUMED'").get(wsHash).c, 20, 'CONSUMED handoffs must cap at 20');
+    assert.strictEqual(db.prepare("SELECT COUNT(*) AS c FROM session_handoffs WHERE workspace_hash = ? AND status = 'PENDING_RESUMPTION'").get(wsHash).c, 2, 'PENDING_RESUMPTION handoffs must be preserved');
+
+    const srv = spawnSync(process.execPath, [path.join(__dirname, 'server.js'), '--profile=session'], {
+      input: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'planning_cplan', arguments: {} } }) + '\n',
+      encoding: 'utf8', env: { ...process.env, PLANNING_GUARD_PLANS_DB: tmpDb, PLANNING_GUARD_HOME_DIR: tmpHome }
+    });
+    const srvResp = JSON.parse(String(srv.stdout || '').trim().split(/\r?\n/).pop() || '{}');
+    assert.ok(srvResp.result && srvResp.result.isError === true && srvResp.result.content[0].text.includes('BLOCKED_BY_SESSION_PROFILE'), 'session profile must block planning_cplan');
+
+    const clsSrc = `class Demo {\n  longMethod(a) {\n${'    const x = 1;\n'.repeat(84)}  }\n}\n`;
+    const clsViol = findShiftLeftModularityViolations('src/demo.js', clsSrc, { isNewFile: true });
+    assert.ok(clsViol.some((v) => v.includes('longMethod') && v.includes('>80L')), `Expected ES6 class method >80L violation, got: ${clsViol.join('; ')}`);
+    const kwSrc = `const a = 1;\n  if (true) {\n${'    const y = 1;\n'.repeat(84)}  }\n`;
+    assert.strictEqual(findShiftLeftModularityViolations('src/ok.js', kwSrc, { isNewFile: true }).length, 0, 'if block must not be flagged as method');
+  } finally {
+    if (prevDb === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+    else process.env.PLANNING_GUARD_PLANS_DB = prevDb;
+    if (prevHome === undefined) delete process.env.PLANNING_GUARD_HOME_DIR;
+    else process.env.PLANNING_GUARD_HOME_DIR = prevHome;
+    if (db) pgDb.closePlansDb(db, { force: true });
+  }
+}
+
+function checkWave2TokenHeadroomRegressions(tmpWs) {
+  const { TOOLS } = require('./pg_server_tools');
+  const { validateStepEntryAndBounds } = require('./pg_step_entry_gates');
+  const { buildCplanResponseText } = require('./pg_cplan_response');
+  const { renderStatusResponse } = require('./pg_handler_status_render');
+  const eager = TOOLS.filter((t) => t._meta && t._meta['antigravity/alwaysLoad']);
+  assert.strictEqual(eager.length, 4, 'Expected exactly 4 eager planning-guard tools');
+  const eagerBytes = Buffer.byteLength(JSON.stringify(eager), 'utf8');
+  assert.ok(eagerBytes <= 3200, `4 eager tools ${eagerBytes}B exceeded 3200B`);
+  const byName = Object.fromEntries(eager.map((t) => [t.name, t]));
+  const cplanBytes = Buffer.byteLength(JSON.stringify(byName.planning_cplan), 'utf8');
+  assert.ok(cplanBytes <= 1050, `planning_cplan ${cplanBytes}B exceeded 1050B`);
+  for (const k of ['mark_ccplan_passed', 'verify_blueprint', 'verify_audit_chain', 'probe_baseline']) {
+    assert.ok(byName.planning_get_status.inputSchema.properties[k], `Missing planning_get_status.${k}`);
+  }
+  for (const k of ['preserve_progress', 'force_takeover']) {
+    assert.ok(byName.planning_cplan.inputSchema.properties[k], `Missing planning_cplan.${k}`);
+  }
+  for (const k of ['skip_delta_check', 'verify_timeout_ms']) {
+    assert.ok(byName.planning_step_complete.inputSchema.properties[k], `Missing planning_step_complete.${k}`);
+  }
+  const entry = { workspaceRoot: tmpWs, laneId: 'default' };
+  const st = {
+    stage: 'STAGE_2_EXECUTION', workflow_phase: 'EXECUTING', active_feature: 'W2', plan_nonce: 'abc123',
+    plan: { steps: ['[STEP_1 | TITLE: T1]'], plan_path: path.join(tmpWs, 'plan.md') },
+    completed_steps: [], executed_steps: 0, allowed_steps: 1, updated_at: '2026-12-27T00:00:00Z'
+  };
+  const ent = validateStepEntryAndBounds({ step: 1, summary: 'Updated module via alias' }, entry, st, {}, {
+    assertKernelTriggersIntact: () => null, findLowestUncompletedStepNum: () => 1
+  });
+  assert.ok(!ent.block && ent.stepNum === 1 && ent.summary === 'Updated module via alias', `step/summary aliases failed: ${JSON.stringify(ent)}`);
+  const cplanOut = buildCplanResponseText({
+    entry, state: { workflow_phase: 'PLAN_LOCKED' }, modelPhases: [], effectiveArgs: {}, structuredStepsInput: [], nextStepIdx: 1,
+    autoVer: null, cplanTelemetry: { rawLabel: 'Gemini 4 Neon (High)' },
+    preflight: { scorecard: 'OK', anir: {} }, steps: ['[STEP_1 | TITLE: T1]'], profile: 'helium_high',
+    effectiveWsDefaults: {}, featureTitle: 'W2', harvestedFiles: [], cplanTPath: '', planPath: st.plan.plan_path,
+    planBytes: 120, effectiveAffectedFiles: ['a.js'], redundantPlanContentPassed: false, effectivePlanVer: '4.1',
+    planNonce: 'abc123', laneInitialTreeHash: 'deadbeef', targetOverlapWarning: '', supersededArchiveBanner: '',
+    autoCcplanBanner: '', sqlitePlanBanner: '', effortUnifiedBanner: '', mixedEffortAdvisory: '',
+    concurrentTakeoverBanner: '', formatLaneSummaryLine: () => ({ line: '[LANE: default]', summary: { activeCount: 1, maxLanes: 12, lanes: [] } })
+  }).content[0].text;
+  assert.ok(!cplanOut.includes('- ALTERNATIVES:') && !cplanOut.includes('- DO_NOT_RUN:'), `cplan must omit verbose footer lines: ${cplanOut}`);
+  const sCtx = { isVerbose: false, statusExtras: '', telemetryAlerts: '', staleBanner: '', staleCheck: { stale: false }, phaseMarked: false, xplanVerdictArg: '', hasSchemaDrift: false };
+  const defText = renderStatusResponse({}, entry, st, sCtx).content[0].text;
+  assert.ok(defText.includes('- **Workflow Phase**:'), 'Default status must render Markdown');
+  const memoBefore = entry.memoizedStatusCompact;
+  const cmpText = renderStatusResponse({ compact: true }, entry, st, sCtx).content[0].text;
+  assert.ok(cmpText.startsWith('[PG_STATUS |'), `status(compact:true) must emit [PG_STATUS |: ${cmpText}`);
+  assert.strictEqual(entry.memoizedStatusCompact, memoBefore, 'compact status must not poison default Markdown memo');
+  const pgState = require('./pg_state');
+  const cid = `00000000-0000-4000-8000-${String(process.pid).padStart(12, '0')}`;
+  const cidDir = path.join(pgState.RESOLVED_BRAIN_DIR, cid);
+  const txDir = path.join(cidDir, '.system_generated', 'logs');
+  fs.mkdirSync(txDir, { recursive: true });
+  try {
+    fs.writeFileSync(path.join(txDir, 'transcript.jsonl'), `${JSON.stringify({ type: 'USER_INPUT', content: 'resume' })}\n${JSON.stringify({ type: 'TOOL_RESULT', content: '[PG_GATE: STAGE := STAGE_2_EXECUTION | NONCE := abc123]' })}\n`, 'utf8');
+    assert.ok(renderStatusResponse({ conversation_id: cid }, entry, st, sCtx).content[0].text.includes('PG_STATUS_DEDUP'), 'Plain Turn-1 status must dedup');
+    assert.ok(renderStatusResponse({ conversation_id: cid, compact: true }, entry, st, sCtx).content[0].text.startsWith('[PG_STATUS |'), 'compact:true must bypass Turn-1 PG_STATUS_DEDUP');
+    assert.ok(renderStatusResponse({ conversation_id: cid, format: 'anir' }, entry, st, sCtx).content[0].text.startsWith('[PG_STATUS |'), 'format:anir must bypass Turn-1 PG_STATUS_DEDUP');
+  } finally {
+    try { fs.rmSync(cidDir, { recursive: true, force: true }); } catch (rmErr) { void rmErr; }
+  }
+  const govInstallPath = path.join(__dirname, '..', 'governance-guard', 'install.js');
+  if (fs.existsSync(govInstallPath)) {
+    const govInstall = fs.readFileSync(govInstallPath, 'utf8');
+    const gm = govInstall.match(/name: gov\r?\ndescription: "([^"]+)"/);
+    assert.ok(gm && gm[1].length <= 160, `gov SKILL.md description missing or >160c: ${gm ? gm[1].length : -1}`);
+  }
+}
+
+function checkWorkflowFrictionOptimisations(tmpWs, tmpHome) {
+  const { validateApproveBatchModelsAndNonce } = require('./pg_handler_approve_gates');
+  const { unifyOrAdviseMixedEffort } = require('./pg_cplan_state_prep');
+  const { autoStageBoundaryHandoff } = require('./pg_handler_session');
+  const { buildV7SkillsMap } = require('./pg_install_v7_migrate');
+  const { lintCompiledPatchSizeAndFormat } = require('./pg_compiler_lint_helpers');
+  const alignFleetPath = path.join(__dirname, '..', '..', 'scripts', 'align_fleet_versions.js');
+  const alignFleet = fs.existsSync(alignFleetPath) ? require(alignFleetPath) : null;
+  const pgDb = require('./pg_db');
+  const heliumHighTel = { modelFamily: 'helium', isHelium: true, isNeon: false, isCarbon: false, isRetiredModel: false, isLowEffort: false, effortTier: 'high', rawLabel: 'Gemini Helium (High)' };
+  const mixedSteps = ['[STEP_1 | MODEL: HELIUM_HIGH | TITLE: First]', '[STEP_2 | MODEL: HELIUM_XHIGH | TITLE: Second]'];
+  const baseCtx = { activeProfile: 'helium_high', plannedSteps: mixedSteps, completedList: [], telemetry: heliumHighTel, approveBloat: { recentEofCount: 0 }, mode: 'BATCH_EXECUTION', allowedSteps: Infinity };
+  const clamped = validateApproveBatchModelsAndNonce({}, {}, '', { ...baseCtx, confirmation: 'sprint' });
+  assert.ok(!clamped.errorResult && clamped.mode === 'BOUNDED_SPRINT' && clamped.allowedSteps === 1, `sprint must auto-clamp: ${JSON.stringify(clamped)}`);
+  assert.ok(String(clamped.clampedSprintBanner || '').includes('[AUTO_CLAMPED_SPRINT: S1 | pause before S2'), `Missing clamp banner: ${clamped.clampedSprintBanner}`);
+  const blocked = validateApproveBatchModelsAndNonce({}, {}, '', { ...baseCtx, confirmation: 'go all' });
+  assert.ok(blocked.errorResult && blocked.errorResult.content[0].text.includes('BLOCKED_BY_STEP_EFFORT_UNDERPROVISION'), 'go all must stay strictly blocked');
+  const neonHighTel = { modelFamily: 'neon', isHelium: false, isNeon: true, isCarbon: false, isRetiredModel: false, isLowEffort: false, effortTier: 'high', rawLabel: 'Gemini 4 Neon (High)' };
+  const crossSteps = ['[STEP_1 | MODEL: NEON_HIGH | TITLE: Design]', '[STEP_2 | MODEL: HELIUM_XHIGH | TITLE: Build]'];
+  const crossBlocked = validateApproveBatchModelsAndNonce({}, {}, '', { ...baseCtx, activeProfile: 'neon_high', plannedSteps: crossSteps, telemetry: neonHighTel, confirmation: 'sprint' });
+  assert.ok(crossBlocked.errorResult && crossBlocked.errorResult.content[0].text.includes('go 1'), 'Cross-family NEON_HIGH->HELIUM_XHIGH sprint must stay blocked recommending go 1');
+  const unified = unifyOrAdviseMixedEffort(mixedSteps, 'helium_high', [{ step: 2, files: ['b.js'] }]);
+  assert.strictEqual(unified.profile, 'helium_xhigh', '<=4-step risk escalation must unify profile to helium_xhigh');
+  assert.ok(unified.steps[0].includes('MODEL: HELIUM_XHIGH') && unified.effortUnifiedBanner.includes('[EFFORT_UNIFIED:'), `Expected S1 upgraded: ${JSON.stringify(unified)}`);
+  const fiveSteps = [1, 2, 3, 4].map((n) => `[STEP_${n} | MODEL: HELIUM_HIGH | TITLE: Step${n}]`).concat(['[STEP_5 | MODEL: HELIUM_XHIGH | TITLE: Step5]']);
+  const kept = unifyOrAdviseMixedEffort(fiveSteps, 'helium_high', [{ step: 5, files: ['e.js'] }]);
+  assert.ok(kept.steps[0].includes('MODEL: HELIUM_HIGH') && kept.mixedEffortAdvisory.includes('MIXED_EFFORT_ADVISORY'), '5-step explicit HELIUM_HIGH pins must stay HELIUM_HIGH with MIXED_EFFORT_ADVISORY');
+  const prevDb = process.env.PLANNING_GUARD_PLANS_DB;
+  const prevHome = process.env.PLANNING_GUARD_HOME_DIR;
+  const isoDb = path.join(tmpHome, 'friction_plans.db');
+  process.env.PLANNING_GUARD_PLANS_DB = isoDb;
+  process.env.PLANNING_GUARD_HOME_DIR = tmpHome;
+  const db = pgDb.openPlansDb(isoDb);
+  try {
+    const entry = { workspaceRoot: tmpWs, laneId: 'default' };
+    const st = { active_feature: 'FRICTION', next_step: 1, next_step_model: 'HELIUM_HIGH', plan: { steps: mixedSteps }, completed_steps: [] };
+    const hSprint = autoStageBoundaryHandoff(entry, st, { boundary: 'CPLAN_LOCKED' }, { dbPath: isoDb, skipVcs: true });
+    assert.ok(hSprint.ok && hSprint.banner.includes('|NO_MIGRATE_NEEDED: open new chat & type "resume sprint"]'), `Bad CPLAN_LOCKED banner: ${hSprint.banner}`);
+    const hXplan = autoStageBoundaryHandoff(entry, st, { boundary: 'GOAL_ACHIEVED' }, { dbPath: isoDb, skipVcs: true });
+    assert.ok(hXplan.ok && hXplan.banner.includes('|NO_MIGRATE_NEEDED: open new chat & type "resume xplan"]'), `Bad GOAL_ACHIEVED banner: ${hXplan.banner}`);
+  } finally {
+    if (prevDb === undefined) delete process.env.PLANNING_GUARD_PLANS_DB;
+    else process.env.PLANNING_GUARD_PLANS_DB = prevDb;
+    if (prevHome === undefined) delete process.env.PLANNING_GUARD_HOME_DIR;
+    else process.env.PLANNING_GUARD_HOME_DIR = prevHome;
+    if (db) pgDb.closePlansDb(db, { force: true });
+  }
+  const skills = buildV7SkillsMap();
+  assert.ok(skills['chat-migrate'].includes('NO_MIGRATE_NEEDED') && skills['chat-migrate'].includes('!READ_SCHEMA_JSON'), 'chat-migrate missing handoff cues');
+  assert.ok(skills['chat-migrate'].includes('call_mcp_tool(planning-guard, planning_session,'), 'chat-migrate missing inline planning_session signature');
+  assert.ok(skills.xplan.includes('call_mcp_tool(workbench-guard, workbench_xplan_audit,'), 'xplan missing inline workbench_xplan_audit signature');
+  const iss380 = [];
+  lintCompiledPatchSizeAndFormat({ opMetaList: [{ opId: 'OP_1.1', stepNum: 1, verb: 'EDIT', relFile: 'src/a.js', lineSpan: 20, hasAnchor: true, hasReplace: false, specText: 'x'.repeat(380) }] }, true, {}, iss380, []);
+  assert.strictEqual(iss380.length, 0, `380-char spec must pass 420 cap: ${iss380.join('; ')}`);
+  const iss450 = [];
+  lintCompiledPatchSizeAndFormat({ opMetaList: [{ opId: 'OP_1.1', stepNum: 1, verb: 'EDIT', relFile: 'src/a.js', lineSpan: 20, hasAnchor: true, hasReplace: false, specText: 'x'.repeat(450) }] }, true, {}, iss450, []);
+  assert.ok(iss450.some((s) => s.includes('BLOCKED_BY_PROSE_SPEC_VIOLATION')), '450-char spec must trigger prose violation');
+  if (alignFleet) {
+    assert.deepStrictEqual(alignFleet.parseCliArgs(['--refresh-checksums', '--only', 'planning-guard,workbench-guard']).only, ['planning-guard', 'workbench-guard']);
+    assert.deepStrictEqual(alignFleet.parseCliArgs(['--refresh-checksums', '--only=planning-guard']).only, ['planning-guard']);
+    assert.throws(() => alignFleet.refreshAllChecksums({ rootDir: tmpWs, only: ['nonexistent-pkg'] }), /No standalone packages matched --only/);
+  }
+}
+
+function checkWave3SprintFrictionRegressions(tmpWs, tmpHome) {
+  const { validateHygieneDirectiveStrict } = require('./pg_verifier_directives');
+  const { auditBlueprintPreflight } = require('./pg_compiler_preflight');
+  const { TOOLS } = require('./pg_server_tools');
+  const { getAdaptiveVerifyTimeoutMs } = require('./pg_db_timings');
+  const { formatOperatorOptionsFooter } = require('./pg_telemetry_footer');
+  const { handleStatusDefectActions } = require('./pg_handler_status_ops');
+  const pgDefects = require('./pg_defects');
+
+  const hAlias = validateHygieneDirectiveStrict('!EM_DASH | !NON_ASCII | !BOM', 1);
+  assert.strictEqual(hAlias.ok, true, `Underscore hygiene aliases must pass: ${JSON.stringify(hAlias.errors)}`);
+  assert.strictEqual(hAlias.parsed.noEmdash, true, '!EM_DASH must set noEmdash=true');
+  assert.strictEqual(hAlias.parsed.noNonAscii, true, '!NON_ASCII must set noNonAscii=true');
+  assert.strictEqual(hAlias.parsed.bom, 0, '!BOM must set bom=0');
+
+  const dupFile = path.join(tmpWs, 'dup_target.js');
+  fs.writeFileSync(dupFile, 'function a() {\n  const x = 1;\n  return x;\n}\nfunction b() {\n  const x = 1;\n  return x;\n}\n', 'utf8');
+  const dupPlan = path.join(tmpWs, 'dup_plan.md');
+  fs.writeFileSync(dupPlan, [
+    '[ANIR_PLAN | VER: 4.1 | PROFILE: HELIUM]',
+    `[META: FEATURE := DupPatchTest | WORKSPACE := ${tmpWs} | DEFER_GIST_SYNC]`,
+    '[BLIND_SPOTS: BS_01: test duplicate target slice rejection]',
+    '[STEP_1 | MODEL: HELIUM_HIGH | TITLE: Test dup slice]',
+    '[OP_1.1: EDIT dup_target.js #L1-L4 | ANCHOR: "const x = 1;"]',
+    'TARGET_START: `  const x = 1;`',
+    'TARGET_END: `  const x = 1;`',
+    '<<<' + 'REPLACE',
+    '  const x = 2;',
+    'REPLACE' + '>>>',
+    '[HYGIENE_1: !EM_DASH | !NON_ASCII | !BOM]',
+    '[VERIFY_1: node --check dup_target.js]',
+    '[COMPLETE_1: auto_verify: true]'
+  ].join('\n'), 'utf8');
+  const pfDup = auditBlueprintPreflight(['[STEP_1 | MODEL: HELIUM_HIGH | TITLE: Test dup slice]'], dupPlan, ['dup_target.js'], tmpWs, { enforce_preflight_audit: true });
+  assert.strictEqual(pfDup.ok, false, 'Preflight must reject non-unique compiled patch slice');
+  assert.ok(String(pfDup.errorText || '').includes('BLOCKED_BY_NON_UNIQUE_TARGET'), `Expected BLOCKED_BY_NON_UNIQUE_TARGET, got: ${pfDup.errorText}`);
+
+  const statusTool = TOOLS.find(t => t.name === 'planning_get_status');
+  assert.ok(statusTool && statusTool.inputSchema.properties.resolve_defects, 'planning_get_status schema must expose resolve_defects');
+  const eagerBytes = Buffer.byteLength(JSON.stringify(TOOLS.filter(t => t._meta && t._meta['antigravity/alwaysLoad'])), 'utf8');
+  assert.ok(eagerBytes <= 5500, `Eager schema must remain <=5500B (got ${eagerBytes})`);
+
+  const isoDb = path.join(tmpHome, 'w3_timings.db');
+  const tUnittest = getAdaptiveVerifyTimeoutMs(tmpWs, 'python -m unittest discover -s tests/sample_suite -p "test_*.py"', { dbPath: isoDb });
+  assert.strictEqual(tUnittest.timeoutMs, 180000, `Full unittest discover default must be 180000ms (got ${tUnittest.timeoutMs})`);
+  const tFast = getAdaptiveVerifyTimeoutMs(tmpWs, 'node --check a.js', { dbPath: isoDb });
+  assert.strictEqual(tFast.timeoutMs, 60000, `Fast single-file verify default must stay 60000ms (got ${tFast.timeoutMs})`);
+
+  const footerTxt = formatOperatorOptionsFooter({
+    stage: 'AWAITING_APPROVAL', workflowPhase: 'CCPLAN_PASSED', ccplanPassed: true, compact: true,
+    workspaceRoot: tmpWs, activeModel: 'Gemini 4 Neon (High)', targetModel: 'Gemini Helium (High)',
+    handoffMigrate: true, effectiveBytes: 170 * 1024
+  });
+  assert.ok(footerTxt.includes('NO /migrate needed') && footerTxt.includes('resume sprint'), `Footer must promote auto-staged resume sprint without /migrate: ${footerTxt}`);
+
+  const prevHome = process.env.PLANNING_GUARD_HOME_DIR;
+  process.env.PLANNING_GUARD_HOME_DIR = tmpHome;
+  try {
+    const { evaluatePreflightCompiledPatches } = require('./pg_compiler_preflight');
+    const overwriteFile = path.join(tmpWs, 'overwrite_target.js');
+    fs.writeFileSync(overwriteFile, 'const oldVal = 1;\n', 'utf8');
+    const owIssues = [];
+    evaluatePreflightCompiledPatches({
+      patches: [
+        { stepNum: 1, opId: 'OP_1.1', verb: 'WRITE', relFile: 'overwrite_target.js', fullPath: overwriteFile, content: 'const freshVal = 2;\n' },
+        { stepNum: 1, opId: 'OP_1.2', verb: 'EDIT', relFile: 'overwrite_target.js', fullPath: overwriteFile, targetSlice: 'const freshVal = 2;', replacement: 'const freshVal = 3;' }
+      ],
+      createdByStep: {}
+    }, tmpWs, new Set(), owIssues);
+    assert.strictEqual(owIssues.length, 0, `WRITE-then-EDIT preflight simulation must validate against staged WRITE content: ${owIssues.join('; ')}`);
+
+    const createdFile = path.join(tmpWs, 'created_target.js');
+    const crIssues = [];
+    evaluatePreflightCompiledPatches({
+      patches: [
+        { stepNum: 1, opId: 'OP_1.1', verb: 'CREATE', relFile: 'created_target.js', fullPath: createdFile, replacement: 'const createdVal = 10;\n' },
+        { stepNum: 1, opId: 'OP_1.2', verb: 'EDIT', relFile: 'created_target.js', fullPath: createdFile, targetSlice: 'const missingVal = 99;', replacement: 'const createdVal = 20;' }
+      ],
+      createdByStep: { 'created_target.js': 1 }
+    }, tmpWs, new Set(), crIssues);
+    assert.ok(crIssues.some(msg => msg.includes('BLOCKED_BY_PATCH_TARGET_MISSING')), `CREATE-then-missing-EDIT must flag BLOCKED_BY_PATCH_TARGET_MISSING: ${crIssues.join('; ')}`);
+
+    const staleTag = '\n[STALE_TEST_BANNER]';
+    const rec = pgDefects.recordDefects(['[P2] fused close test defect', '[P2] fused single defect', '[P2] unfused single defect'], { workspaceRoot: tmpWs, laneId: 'default', source: 'test' });
+    const did = rec.entries[0].id || rec.entries[0].defect_id;
+    const didSingle = rec.entries[1].id || rec.entries[1].defect_id;
+    const didUnfused = rec.entries[2].id || rec.entries[2].defect_id;
+    const fused = handleStatusDefectActions({ resolve_defects: [did], mark_xplan_verdict: 'PASS' }, { workspaceRoot: tmpWs, laneId: 'default' }, staleTag);
+    assert.strictEqual(fused.handled, false, 'Fused resolve_defects + mark_xplan_verdict must fall through to verdict handler');
+    assert.ok(String(fused.defectBanner || '').includes('DEFECTS_RESOLVED_BATCH'), `Expected batch banner, got: ${fused.defectBanner}`);
+    assert.ok(!String(fused.defectBanner || '').includes('[STALE_TEST_BANNER]'), `Fused resolve_defects must suppress duplicate staleBanner: ${fused.defectBanner}`);
+    const fusedSingle = handleStatusDefectActions({ resolve_defect: didSingle, mark_xplan_verdict: 'PASS' }, { workspaceRoot: tmpWs, laneId: 'default' }, staleTag);
+    assert.strictEqual(fusedSingle.handled, false, 'Fused resolve_defect + mark_xplan_verdict must fall through to verdict handler');
+    assert.ok(!String(fusedSingle.defectBanner || '').includes('[STALE_TEST_BANNER]'), `Fused resolve_defect must suppress duplicate staleBanner: ${fusedSingle.defectBanner}`);
+    const unfusedSingle = handleStatusDefectActions({ resolve_defect: didUnfused }, { workspaceRoot: tmpWs, laneId: 'default' }, staleTag);
+    assert.strictEqual(unfusedSingle.handled, true, 'Standalone resolve_defect must still return early');
+    assert.ok(String(unfusedSingle.result.content[0].text || '').includes('[STALE_TEST_BANNER]'), 'Standalone resolve_defect must preserve staleBanner');
+  } finally {
+    if (prevHome === undefined) delete process.env.PLANNING_GUARD_HOME_DIR;
+    else process.env.PLANNING_GUARD_HOME_DIR = prevHome;
+  }
+}
+
+function checkWave4FrictionKillerRegressions(tmpWs, tmpHome) {
+  const { applyCompiledPatches } = require('./pg_compiler_patch_apply');
+  const { lintCompiledPatchSizeAndFormat } = require('./pg_compiler_lint_helpers');
+  const { autoStageBoundaryHandoff } = require('./pg_handler_session');
+  const { validateApproveEntryAndTripwire } = require('./pg_handler_approve_gates');
+  const { buildV7SkillsMap } = require('./pg_install_v7_migrate');
+  const pgDb = require('./pg_db');
+
+  // 1. applyCompiledPatches dryRun catches JS syntax error without modifying disk
+  const synTarget = path.join(tmpWs, 'w4_syn_target.js');
+  fs.writeFileSync(synTarget, 'const x = 1;\nmodule.exports = { x };\n', 'utf8');
+  const badPatch = [{ stepNum: 1, opId: 'OP_1.1', relFile: 'w4_syn_target.js', targetSlice: 'const x = 1;', replacement: 'const x = (;' }];
+  const dryFail = applyCompiledPatches(badPatch, tmpWs, null, { dryRun: true });
+  assert.strictEqual(dryFail.ok, false, 'dryRun must reject JS syntax error');
+  assert.ok(String(dryFail.error || '').includes('BLOCKED_BY_PATCH_SYNTAX_ERROR'), `Expected syntax error, got: ${dryFail.error}`);
+  assert.strictEqual(fs.readFileSync(synTarget, 'utf8'), 'const x = 1;\nmodule.exports = { x };\n', 'dryRun must never mutate disk');
+  const goodPatch = [{ stepNum: 1, opId: 'OP_1.1', relFile: 'w4_syn_target.js', targetSlice: 'const x = 1;', replacement: 'const x = 2;' }];
+  const dryOk = applyCompiledPatches(goodPatch, tmpWs, null, { dryRun: true });
+  assert.strictEqual(dryOk.ok, true, `Valid patch dryRun must pass: ${dryOk.error}`);
+  assert.strictEqual(fs.readFileSync(synTarget, 'utf8'), 'const x = 1;\nmodule.exports = { x };\n', 'Valid dryRun must leave disk untouched');
+
+  // 2. Behavioural [VERIFY_k] grounds test steps while ungrounded test steps still block
+  const gIssues = [];
+  lintCompiledPatchSizeAndFormat({
+    opMetaList: [{ opId: 'OP_1.1', stepNum: 1, verb: 'EDIT', relFile: 'tests/a.test.js', lineSpan: 10, hasAnchor: true, hasReplace: true }],
+    stepProbes: {},
+    stepVerifyCmds: { 1: 'node mcps/planning-guard/test_wave2_quality_gates.js' }
+  }, true, {}, gIssues, []);
+  assert.strictEqual(gIssues.length, 0, `Test step with behavioural VERIFY must pass: ${gIssues.join('; ')}`);
+  const uIssues = [];
+  lintCompiledPatchSizeAndFormat({
+    opMetaList: [{ opId: 'OP_1.1', stepNum: 1, verb: 'EDIT', relFile: 'tests/a.test.js', lineSpan: 10, hasAnchor: true, hasReplace: true }],
+    stepProbes: {},
+    stepVerifyCmds: {}
+  }, true, {}, uIssues, []);
+  assert.ok(uIssues.some((s) => s.includes('BLOCKED_BY_UNGROUNDED_TEST_STEP')), 'Test step without PROBE or test VERIFY must still block');
+
+  // 3. stayWarm banner suppresses conflicting open-new-chat nudge
+  const isoDb = path.join(tmpHome, 'w4_staywarm.db');
+  const db = pgDb.openPlansDb(isoDb);
+  try {
+    const entry = { workspaceRoot: tmpWs, laneId: 'default' };
+    const st = { active_feature: 'W4_STAY', next_step: 1, next_step_model: 'NEON_HIGH', plan: { steps: ['S1'] }, completed_steps: [] };
+    const hWarm = autoStageBoundaryHandoff(entry, st, { boundary: 'CPLAN_LOCKED', stayWarm: true }, { dbPath: isoDb, skipVcs: true });
+    assert.ok(hWarm.ok && hWarm.banner.includes('STAY_WARM') && !hWarm.banner.includes('open new chat'), `Expected STAY_WARM banner, got: ${hWarm.banner}`);
+  } finally {
+    if (db) pgDb.closePlansDb(db, { force: true });
+  }
+
+  // 4. xplan auto-remediate scope gate POS/NEG
+  const remStateOk = {
+    stage: 'AWAITING_APPROVAL', workflow_phase: 'CCPLAN_PASSED', completed_steps: [],
+    wave_program: { active_wave: 1, waves: [{ wave_num: 1, remediation_pass_count: 1 }] },
+    plan: { executor_profile: 'neon_high', xplan_remediation: true, steps: ['S1'] }
+  };
+  const okGate = validateApproveEntryAndTripwire({ developer_confirmation: 'xplan auto-remediate' }, remStateOk);
+  assert.ok(!okGate.errorResult && okGate.confirmation === 'sprint', `Eligible xplan auto-remediate must normalise to sprint: ${JSON.stringify(okGate)}`);
+  const nonRemState = { ...remStateOk, plan: { executor_profile: 'neon_high', xplan_remediation: false, steps: ['S1'] } };
+  const badNonRem = validateApproveEntryAndTripwire({ developer_confirmation: 'xplan auto-remediate' }, nonRemState);
+  assert.ok(badNonRem.errorResult && badNonRem.errorResult.content[0].text.includes('BLOCKED_BY_XPLAN_AUTO_REMEDIATE_SCOPE'), 'Non-remediation plan must block xplan auto-remediate');
+  const pass3State = { ...remStateOk, wave_program: { active_wave: 1, waves: [{ wave_num: 1, remediation_pass_count: 3 }] } };
+  const badPass3 = validateApproveEntryAndTripwire({ developer_confirmation: 'xplan auto-remediate' }, pass3State);
+  assert.ok(badPass3.errorResult && badPass3.errorResult.content[0].text.includes('BLOCKED_BY_XPLAN_AUTO_REMEDIATE_SCOPE'), 'remediation_pass_count>=3 must block xplan auto-remediate');
+
+  // 5. xplan skill template carries smart resume & bounded auto-remediate
+  const skills = buildV7SkillsMap();
+  assert.ok(skills.xplan.includes('xplan auto-remediate') && skills.xplan.includes('SMART_RESUME'), 'xplan skill missing auto-remediate directives');
+}
+
+function checkWave4XplanRemediationFixes(tmpWs) {
+  const { lintCompiledPatchSizeAndFormat } = require('./pg_compiler_lint_helpers');
+  const { validateApproveEntryAndTripwire } = require('./pg_handler_approve_gates');
+  const { runCplanPreflightAndAutoVerify } = require('./pg_cplan_preflight');
+
+  const synOnlyIssues = [];
+  lintCompiledPatchSizeAndFormat({
+    opMetaList: [{ opId: 'OP_1.1', stepNum: 1, verb: 'EDIT', relFile: 'tests/a.test.js', lineSpan: 10, hasAnchor: true, hasReplace: true }],
+    stepProbes: {},
+    stepVerifyCmds: { 1: 'node --check mcps/planning-guard/test_wave2_quality_gates.js' }
+  }, true, {}, synOnlyIssues, []);
+  assert.ok(synOnlyIssues.some((s) => s.includes('BLOCKED_BY_UNGROUNDED_TEST_STEP')), 'node --check must not ground test step');
+
+  const legacyPass3 = {
+    stage: 'AWAITING_APPROVAL', workflow_phase: 'CCPLAN_PASSED', completed_steps: [],
+    wave_program: { active_wave: 1, waves: [{ wave_num: 1, xplan_pass: 3 }] },
+    plan: { executor_profile: 'neon_high', xplan_remediation: true, steps: ['S1'] }
+  };
+  const badLegacy = validateApproveEntryAndTripwire({ developer_confirmation: 'xplan auto-remediate' }, legacyPass3);
+  assert.ok(badLegacy.errorResult && badLegacy.errorResult.content[0].text.includes('BLOCKED_BY_XPLAN_AUTO_REMEDIATE_SCOPE'), 'legacy xplan_pass>=3 must block');
+
+  const synTarget = path.join(tmpWs, 'w4_stale_target.js');
+  fs.writeFileSync(synTarget, 'const z = 1;\nmodule.exports = { z };\n', 'utf8');
+  const staleMd = [
+    '[ANIR_PLAN | VER: 4.1 | PROFILE: NEON_HIGH]',
+    `[META: FEATURE := Stale Completed Steps Check | WORKSPACE := ${tmpWs}]`,
+    '[BLIND_SPOTS: BS_01 := w4_stale_target.js syntax check must run despite prior completed_steps]',
+    '[STEP_1 | MODEL: NEON_HIGH | TITLE: Bad Syntax Patch | FILES: 1]',
+    '[OP_1.1: EDIT w4_stale_target.js #L1-L2 | ANCHOR: "const z = 1;" | SPEC: Replace z]',
+    'TARGET_START: `const z = 1;`',
+    'TARGET_END: `const z = 1;`',
+    '<<<' + 'REPLACE',
+    'const z = (;',
+    'REPLACE' + '>>>',
+    '[VERIFY_1: node --check w4_stale_target.js]',
+    '[COMPLETE_1: auto_verify: true]'
+  ].join('\n');
+  const stalePlanPath = path.join(tmpWs, 'w4_stale_plan.md');
+  fs.writeFileSync(stalePlanPath, staleMd, 'utf8');
+  const pfStale = runCplanPreflightAndAutoVerify({
+    args: { auto_ccplan: true, preserve_progress: false, plan_content: staleMd },
+    entry: { workspaceRoot: tmpWs, laneId: 'default' },
+    state: { completed_steps: [{ step: 1, status: 'COMPLETED' }] },
+    steps: ['S1: Bad Syntax Patch'],
+    planPath: stalePlanPath,
+    diskPlanFile: stalePlanPath,
+    planDiskText: staleMd,
+    hasDirectIrOps: false,
+    normalisedIrOpsInput: [],
+    pendingPlanDiskWrite: null,
+    inMemoryCompiledMd: staleMd,
+    hasSqliteNativeBlueprint: false,
+    effectiveWsDefaults: {},
+    deps: { collectBlueprintTargetFiles: () => ['w4_stale_target.js'] }
+  });
+  assert.strictEqual(pfStale.ok, false, 'New cplan with preserve_progress:false must dryRun Step 1 despite stale completed_steps');
+  assert.ok(pfStale.errorResult && pfStale.errorResult.content[0].text.includes('BLOCKED_BY_PATCH_SYNTAX_ERROR'), `Expected syntax blocker, got: ${pfStale.errorResult && pfStale.errorResult.content[0].text}`);
+}
+
+function checkWave5PolishRegressions(tmpWs) {
+  const { isSmallXplanRemediationEligible } = require('./pg_cplan_patch_validate');
+  const { applyCompiledPatches } = require('./pg_compiler_patch_apply');
+
+  const remState = { workflow_phase: 'XPLAN_REMEDIATE' };
+  const ok3Plus1 = isSmallXplanRemediationEligible(
+    { xplan_remediation: true, affected_files: ['a.py', 'b.py', 'c.py', 'tests/test_a.py'] },
+    remState, ['S1', 'S2'], null, '', tmpWs
+  );
+  assert.strictEqual(ok3Plus1, true, '3 source + 1 test file xplan_remediation must stay eligible for NEON_HIGH');
+
+  const bad4Src = isSmallXplanRemediationEligible(
+    { xplan_remediation: true, affected_files: ['a.py', 'b.py', 'c.py', 'd.py'] },
+    remState, ['S1', 'S2'], null, '', tmpWs
+  );
+  assert.strictEqual(bad4Src, false, '4 non-test source files must still reject unprompted NEON_HIGH');
+
+  const badInspectSubstr = isSmallXplanRemediationEligible(
+    { xplan_remediation: true, affected_files: ['a.py', 'b.py', 'c.py', 'inspect.py'] },
+    remState, ['S1', 'S2'], null, '', tmpWs
+  );
+  assert.strictEqual(badInspectSubstr, false, 'inspect.py must NOT be misclassified as a test file via spec substring');
+
+  const badLatestSubstr = isSmallXplanRemediationEligible(
+    { xplan_remediation: true, affected_files: ['a.py', 'b.py', 'c.py', 'latest.js'] },
+    remState, ['S1', 'S2'], null, '', tmpWs
+  );
+  assert.strictEqual(badLatestSubstr, false, 'latest.js must NOT be misclassified as a test file via test substring');
+
+  const pyTarget = path.join(tmpWs, 'w5_py_target.py');
+  fs.writeFileSync(pyTarget, 'def ok():\n    return 1\n', 'utf8');
+  const badPy = [{ stepNum: 1, opId: 'OP_1.1', relFile: 'w5_py_target.py', targetSlice: 'return 1', replacement: 'return (1 +' }];
+  const pyFail = applyCompiledPatches(badPy, tmpWs, null, { dryRun: true });
+  assert.strictEqual(pyFail.ok, false, 'Python syntax error must block dryRun');
+  assert.ok(String(pyFail.error || '').includes('BLOCKED_BY_PATCH_SYNTAX_ERROR'), `Expected py syntax error, got: ${pyFail.error}`);
+  assert.strictEqual(fs.readFileSync(pyTarget, 'utf8'), 'def ok():\n    return 1\n', 'Python dryRun must never touch disk');
+
+  const goodPy = [{ stepNum: 1, opId: 'OP_1.1', relFile: 'w5_py_target.py', targetSlice: 'return 1', replacement: 'return "\u03b1"' }];
+  const pyOk = applyCompiledPatches(goodPy, tmpWs, null, { dryRun: true });
+  assert.strictEqual(pyOk.ok, true, `Valid UTF-8 Python patch must pass dryRun: ${pyOk.error}`);
+}
+
+function checkAlignFleetApplyScopeFenceAllowance(tmpWs) {
+  const { checkStepScopeBoundaryFence } = require('./pg_state_scope_fence');
+  const { snapshotWorkspaceCodeStatus } = require('./pg_state_vcs_audit');
+
+  const alignWs = path.join(tmpWs, 'align_apply_scope_ws');
+  const managedJs = path.join(alignWs, 'mcps', 'planning-guard', 'pg_state_constants.js');
+  const managedDoc = path.join(alignWs, 'docs', 'INDEX.md');
+  const unmanagedFile = path.join(alignWs, 'tools', 'custom_app', 'cli.js');
+  for (const fp of [managedJs, managedDoc, unmanagedFile]) {
+    fs.mkdirSync(path.dirname(fp), { recursive: true });
+  }
+  fs.writeFileSync(managedJs, "const SERVER_VERSION = '5.4.0';\n", 'utf8');
+  fs.writeFileSync(managedDoc, '# Index v7.0.0\n', 'utf8');
+  fs.writeFileSync(unmanagedFile, 'console.log(1);\n', 'utf8');
+
+  const startSnap = snapshotWorkspaceCodeStatus(alignWs);
+
+  fs.writeFileSync(managedJs, "const SERVER_VERSION = '7.0.1';\n", 'utf8');
+  fs.writeFileSync(managedDoc, '# Index v7.0.1\n', 'utf8');
+
+  const okApply = checkStepScopeBoundaryFence(
+    alignWs, 1, startSnap, [], [], {}, null,
+    ['node scripts/align_fleet_versions.js --apply --set planning-guard=7.0.1 --refresh-checksums']
+  );
+  assert.strictEqual(okApply.ok, true, `align_fleet_versions --apply must allow managed fleet targets, offenders: ${okApply.offenders.join(',')}`);
+
+  const blockedCheckOnly = checkStepScopeBoundaryFence(
+    alignWs, 1, startSnap, [], [], {}, null,
+    ['node scripts/align_fleet_versions.js --check']
+  );
+  assert.strictEqual(blockedCheckOnly.ok, false, 'align_fleet_versions without --apply must keep managed targets fenced');
+  assert.ok(blockedCheckOnly.offenders.some((o) => o.toLowerCase().includes('pg_state_constants.js')), 'Expected pg_state_constants.js offender without --apply');
+
+  const blockedSyntaxOnly = checkStepScopeBoundaryFence(
+    alignWs, 1, startSnap, [], [], {}, null,
+    ['node --check scripts/align_fleet_versions.js --apply']
+  );
+  assert.strictEqual(blockedSyntaxOnly.ok, false, 'Syntax-check command must not activate align_fleet_versions --apply allowance');
+
+  fs.writeFileSync(unmanagedFile, 'console.log(2);\n', 'utf8');
+  const blockedUnmanaged = checkStepScopeBoundaryFence(
+    alignWs, 1, startSnap, [], [], {}, null,
+    ['node scripts/align_fleet_versions.js --apply --set planning-guard=7.0.1']
+  );
+  assert.strictEqual(blockedUnmanaged.ok, false, 'Non-managed files like tools/custom_app/cli.js must stay blocked even with --apply');
+  assert.ok(blockedUnmanaged.offenders.some((o) => o.toLowerCase().includes('tools/custom_app/cli.js')), 'Expected tools/custom_app/cli.js offender');
+  assert.ok(!blockedUnmanaged.offenders.some((o) => o.toLowerCase().includes('pg_state_constants.js')), 'Managed fleet target must remain allowed');
+}
+
+function runWave2QualityGatesChecks() {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pg_w2_gates_'));
+  const tmpWs = path.join(tmpRoot, 'ws');
+  const tmpHome = path.join(tmpRoot, 'home');
+  fs.mkdirSync(tmpWs, { recursive: true });
+  fs.mkdirSync(tmpHome, { recursive: true });
+  try {
+    checkEnvPathExpansion(tmpWs, tmpHome);
+    checkChecksumsAndTelegraphicSpecs();
+    checkWaveProgramDeployIsolation(tmpWs);
+    checkDiskPlanPreservation(tmpWs);
+    checkWaveStatusSyncAndCompanionScope(tmpWs);
+    checkShiftLeftModularity();
+    checkXplanWave2RemediationRegressions(tmpWs, tmpHome);
+    checkV7LiveHardeningRegressions(tmpWs, tmpHome);
+    checkWave2TokenHeadroomRegressions(tmpWs);
+    checkWorkflowFrictionOptimisations(tmpWs, tmpHome);
+    checkWave3SprintFrictionRegressions(tmpWs, tmpHome);
+    checkWave4FrictionKillerRegressions(tmpWs, tmpHome);
+    checkWave4XplanRemediationFixes(tmpWs);
+    checkWave5PolishRegressions(tmpWs);
+    checkAlignFleetApplyScopeFenceAllowance(tmpWs);
+    return { ok: true };
+  } finally {
+    try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch (rmErr) { void rmErr; }
+  }
+}
+
+module.exports = { runWave2QualityGatesChecks };
+if (require.main === module) {
+  runWave2QualityGatesChecks();
+  console.log('[OK] test_wave2_quality_gates PASSED.');
+}

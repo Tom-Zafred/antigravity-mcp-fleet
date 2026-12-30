@@ -11,6 +11,11 @@
  * SPDX-License-Identifier: MIT
  */
 
+const nodeModule = require('module');
+if (typeof nodeModule.enableCompileCache === 'function') {
+  try { nodeModule.enableCompileCache(); } catch (cacheErr) { void cacheErr; }
+}
+
 const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
@@ -488,6 +493,7 @@ function writeExecutionReceipt(workspaceRoot, payload = {}) {
       unresolvedFailures[cmdKey] = { failed_at: new Date().toISOString(), exit_code: exitCode, failed_count: failed };
     } else if (exitCode === 0 && failed === 0) {
       delete unresolvedFailures[cmdKey];
+      clearCoveredUnittestFailures(unresolvedFailures, cmdKey);
     }
     const remainingFailures = Object.keys(unresolvedFailures);
     if (!payload.reset_baseline && remainingFailures.length > 0 && exitCode === 0 && failed === 0) {
@@ -932,7 +938,7 @@ function nativeRecursiveWalk(dirPath, maxFiles = 2000, visitedInodes = new Set()
 
 function nativeFastSearch(query, targetPath, options = {}) {
   const caseSensitive = !!options.case_sensitive;
-  const maxResults = options.max_results || 50;
+  const maxResults = options.max_results || 20;
   const fileGlobRegex = options.file_glob ? globToRegex(options.file_glob) : null;
 
   let queryRegex;
@@ -1084,6 +1090,7 @@ const FACADE_TOOLS = [
         compact: { type: 'boolean', description: 'Compact file-level output.' },
         min_lines: { type: 'integer', description: 'Minimum duplicate block lines.' },
         stat_only: { type: 'boolean', description: 'Summary stats only for inspect_changes.' },
+        summary_only: { type: 'boolean', description: 'Return compact file-level +/- line counts and modified symbol counts for inspect_changes.' },
         include_external: { type: 'boolean', description: 'Include external dependencies.' }
       },
       required: ['action']
@@ -1217,7 +1224,7 @@ const TOOLS = [
         path: { type: 'string', description: 'Target file/dir.' },
         file_glob: { type: 'string', description: 'Glob (e.g. "*.js").' },
         case_sensitive: { type: 'boolean', description: 'Default false.' },
-        max_results: { type: 'integer', description: 'Default 50.' },
+        max_results: { type: 'integer', description: 'Default 20 (max 1000).' },
         compact: { type: 'boolean', description: 'File-level counts.' }
       },
       required: ['query']
@@ -1385,6 +1392,7 @@ const TOOLS = [
         output_path: { type: 'string', description: 'Optional target path for minified file. Defaults to <name>.min.<ext>.' },
         type: { type: 'string', enum: ['auto', 'js', 'css'], description: 'Asset type. Defaults to auto.' },
         preserve_bom: { type: 'boolean', description: 'Preserve UTF-8 BOM from source file on minified output.' },
+        ascii_only: { type: 'boolean', description: 'Escape non-ASCII characters as \\uXXXX in JS output via Terser. Defaults to !preserve_bom.' },
         eol: { type: 'string', enum: ['crlf', 'lf', 'preserve'], description: 'Line ending normalisation for minified output (crlf | lf | preserve).' }
       },
       required: ['source_path']
@@ -1436,7 +1444,9 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        file_path: { type: 'string', description: 'Optional path to prompt instruction file. Defaults to GEMINI.md or workspace AGENTS.md.' }
+        file_path: { type: 'string', description: 'Optional path to prompt instruction file. Defaults to GEMINI.md or workspace AGENTS.md.' },
+        audit_turn1: { type: 'boolean', description: 'When true, appends a compact Turn-1 Fixed Prompt-Budget Breakdown covering GEMINI.md, AGENTS.md, eager MCP JSON schemas, and SKILL.md descriptions.' },
+        workspace_path: { type: 'string', description: 'Optional workspace root directory used to resolve AGENTS.md when audit_turn1 is true.' }
       },
       required: []
     }
@@ -1552,7 +1562,8 @@ const TOOLS = [
       type: 'object',
       properties: {
         target_path: { type: 'string', description: 'Directory or repository root. Defaults to current working directory.' },
-        format: { type: 'string', enum: ['markdown', 'anir', 'json'], description: 'Output format. Defaults to markdown.' }
+        format: { type: 'string', enum: ['markdown', 'anir', 'json'], description: 'Output format. Defaults to markdown.' },
+        summary_only: { type: 'boolean', description: 'Return compact file-level +/- line counts and modified symbol counts without per-symbol details.' }
       },
       required: []
     }
@@ -1654,6 +1665,9 @@ const TOOLS = [
         lane: { type: 'string', description: 'Optional multi-chat lane_id (defaults to default lane; scopes manifest/ops lookups and sibling-lane lease exclusion).' },
         check_hygiene: { type: 'boolean', description: 'Verify BOM/CRLF/em-dash/freshness hygiene (default: true).' },
         include_summary: { type: 'boolean', description: 'Include compact changed-file and symbol diff summary in output (default: false).' },
+        include_caller_map: { type: 'boolean', description: 'Include compact [DIFF_CALLER_MAP] of external callers for modified/added symbols (default: true).' },
+        diff_only_bloat: { type: 'boolean', description: 'Scope bloat warnings to new files, files crossing max_file_loc, and diff-touched functions (default: true).' },
+        max_output_bytes: { type: 'integer', description: 'Maximum UTF-8 byte length for inline ANIR output (default 4096, range 512..65536; never truncates JSON).' },
         format: { type: 'string', enum: ['anir', 'json'], description: 'Output format (default: anir).' }
       },
       required: []
@@ -1668,7 +1682,7 @@ function runRg(args, callback) {
   const query = args.query || args.pattern || '';
   const rawPath = args.path || args.target_path || args.target_dir || args.search_path || args.directory || '.';
   const targetPath = resolveWorkspacePath(rawPath);
-  const max = Math.max(1, Math.min(args.max_results || 50, 1000));
+  const max = Math.max(1, Math.min(args.max_results || 20, 1000));
   const compact = !!args.compact;
 
   if (!targetPath || !fs.existsSync(targetPath)) {
@@ -1728,7 +1742,7 @@ function runRg(args, callback) {
     } else {
       text += '```text\n' + lines.slice(0, max).join('\n') + '\n```';
       if (lines.length >= max) {
-        text += `\n\n> [!NOTE]\n> Results capped at ${max} matches.`;
+        text += `\n\n> [!NOTE]\n> Results capped at ${max} matches. Use compact: true or pass max_results to expand.`;
       }
     }
 
@@ -2513,7 +2527,9 @@ function runWorkspaceDoctor(args, callback) {
       stalledLockStatus = '\u2705 CLEAN: Zero stalled `.old.*.tmp` plugin locks';
     }
 
-    const lsTailPath = path.join(effectiveHome, '.gemini', 'antigravity', 'session-guard', 'last_ls_exit_tail.log');
+    const pgTailPath = path.join(effectiveHome, '.gemini', 'antigravity', 'planning-guard', 'last_ls_exit_tail.log');
+    const legacyTailPath = path.join(effectiveHome, '.gemini', 'antigravity', 'session-guard', 'last_ls_exit_tail.log');
+    const lsTailPath = fs.existsSync(pgTailPath) ? pgTailPath : legacyTailPath;
     if (fs.existsSync(lsTailPath)) {
       try {
         const tailStat = fs.statSync(lsTailPath);
@@ -4055,6 +4071,113 @@ function maskJsNonCodeLiterals(code, options = {}) {
   return maskedChars.join('');
 }
 
+const CSS_MATH_FUNCTIONS = new Set(['calc', 'min', 'max', 'clamp']);
+const CSS_PAREN_SPACE_KEYWORDS = new Set(['and', 'or', 'not', 'only', 'media', 'supports', 'container', 'layer', 'scope', 'document']);
+const CSS_AT_RULE_PRELUDE_KEYWORDS = new Set(['media', 'supports', 'container', 'document']);
+
+function maskCssStringsAndComments(css) {
+  let out = '';
+  let inStr = null;
+  for (let i = 0; i < css.length; i++) {
+    const ch = css[i];
+    const next = i + 1 < css.length ? css[i + 1] : '';
+    if (inStr) {
+      if (ch === '\\' && next) { out += '  '; i++; continue; }
+      if (ch === inStr) inStr = null;
+      out += ' ';
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      const end = css.indexOf('*/', i + 2);
+      if (end === -1) { out += ' '.repeat(css.length - i); break; }
+      out += ' '.repeat(end + 2 - i);
+      i = end + 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inStr = ch;
+      out += ' ';
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function hasMalformedCss(css) {
+  const masked = maskCssStringsAndComments(css);
+  // Malformed logical operators before '(' (e.g. 'and(', 'or(', '@media ... not(')
+  if (/(?:^|[\s),])(?:and|or)\(/i.test(masked)) return true;
+  if (/@(?:media|supports|container)\b[^{;]*(?:^|[\s),])(?:and|or|not)\(/i.test(masked)) return true;
+  // Tight binary '+' or '-' inside calc()/min()/max()/clamp()
+  const mathRe = /\b(?:calc|min|max|clamp)\(/gi;
+  let m;
+  while ((m = mathRe.exec(masked)) !== null) {
+    let depth = 1;
+    let i = m.index + m[0].length;
+    const start = i;
+    while (i < masked.length && depth > 0) {
+      if (masked[i] === '(') depth++;
+      else if (masked[i] === ')') depth--;
+      i++;
+    }
+    if (depth === 0) {
+      const inner = masked.slice(start, i - 1);
+      // Flag tight '+' or '-' between operands (excluding scientific notation like 1e-5,
+      // custom properties like --foo, and hyphenated identifiers like var(--foo-bar)).
+      if (/[)%][+-](?=[0-9a-zA-Z(.-])/i.test(inner)) return true;
+      if (/[0-9a-zA-Z%]\+[0-9a-zA-Z(.-]/i.test(inner)) return true;
+      if (/(?:^|[\s(,])(?:[0-9]*\.)?[0-9]+(?:px|rem|em|vh|vw|vmin|vmax|ch|ex|cm|mm|in|pt|pc|fr|%|deg|rad|turn|s|ms)-[0-9a-zA-Z(.]/i.test(inner)) return true;
+    }
+  }
+  return false;
+}
+
+function safeFallbackMinifyCss(sourceContent) {
+  const len = sourceContent.length;
+  const out = [];
+  let inStr = null;
+  let inBlockComment = false;
+  let pendingSpace = false;
+  for (let i = 0; i < len; i++) {
+    const ch = sourceContent[i];
+    const next = i + 1 < len ? sourceContent[i + 1] : '';
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') { inBlockComment = false; pendingSpace = true; i++; }
+      continue;
+    }
+    if (inStr) {
+      out.push(ch);
+      if (ch === '\\' && next) { out.push(next); i++; }
+      else if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === '/' && next === '*') { inBlockComment = true; i++; continue; }
+    if (ch === '"' || ch === "'") {
+      if (pendingSpace && out.length > 0) { out.push(' '); pendingSpace = false; }
+      inStr = ch;
+      out.push(ch);
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (out.length > 0) pendingSpace = true;
+      continue;
+    }
+    if (ch === '{' || ch === '}' || ch === ';') {
+      pendingSpace = false;
+      out.push(ch);
+      continue;
+    }
+    if (pendingSpace && out.length > 0) {
+      const prev = out[out.length - 1];
+      if (prev !== '{' && prev !== '}' && prev !== ';') out.push(' ');
+      pendingSpace = false;
+    }
+    out.push(ch);
+  }
+  return out.join('').trim();
+}
+
 function nativeMinifySource(sourceContent, ext, preserveNewlines = false) {
   const len = sourceContent.length;
   const out = [];
@@ -4069,6 +4192,10 @@ function nativeMinifySource(sourceContent, ext, preserveNewlines = false) {
   let currentWord = '';
   let lastWord = '';
   const isJs = ext === '.js' || ext === '.mjs' || ext === '.cjs';
+  const isCss = ext === '.css';
+  const cssParenMathStack = [];
+  let cssAtRulePrelude = false;
+  let cssInMath = false;
 
   for (let i = 0; i < len; i++) {
     const ch = sourceContent[i];
@@ -4129,7 +4256,7 @@ function nativeMinifySource(sourceContent, ext, preserveNewlines = false) {
       i++;
       continue;
     }
-    if (ch === '/' && next === '/') {
+    if (!isCss && ch === '/' && next === '/') {
       if (currentWord) { lastWord = currentWord; currentWord = ''; }
       inLineComment = true;
       i++;
@@ -4161,7 +4288,7 @@ function nativeMinifySource(sourceContent, ext, preserveNewlines = false) {
     }
 
     // Check string open
-    if (ch === '"' || ch === "'" || ch === '`') {
+    if (ch === '"' || ch === "'" || (!isCss && ch === '`')) {
       if (currentWord) { lastWord = currentWord; currentWord = ''; }
       if (pendingNewline) {
         out.push('\n');
@@ -4169,7 +4296,7 @@ function nativeMinifySource(sourceContent, ext, preserveNewlines = false) {
         pendingSpace = false;
       } else if (pendingSpace) {
         const lastCode = lastEmittedChar ? lastEmittedChar.charCodeAt(0) : 0;
-        if (lastCode >= 128 || (MINIFIER_CHAR_TABLE[lastCode] & 2) === 0) {
+        if (lastCode >= 128 || (MINIFIER_CHAR_TABLE[lastCode] & 2) === 0 || (isCss && (lastEmittedChar === ')' || lastEmittedChar === ']' || lastEmittedChar === '%'))) {
           out.push(' ');
         }
         pendingSpace = false;
@@ -4183,7 +4310,13 @@ function nativeMinifySource(sourceContent, ext, preserveNewlines = false) {
     // Compress whitespace via 128-byte lookup table
     const isWs = code < 128 ? (MINIFIER_CHAR_TABLE[code] & 1) !== 0 : /\s/.test(ch);
     if (isWs) {
-      if (currentWord) { lastWord = currentWord; currentWord = ''; }
+      if (currentWord) {
+        lastWord = currentWord;
+        if (isCss && CSS_AT_RULE_PRELUDE_KEYWORDS.has(currentWord.toLowerCase()) && (out.length >= currentWord.length + 1 && out[out.length - currentWord.length - 1] === '@')) {
+          cssAtRulePrelude = true;
+        }
+        currentWord = '';
+      }
       if (preserveNewlines && (ch === '\n' || ch === '\r')) {
         if (out.length > 0) pendingNewline = true;
       } else if (out.length > 0) {
@@ -4196,16 +4329,54 @@ function nativeMinifySource(sourceContent, ext, preserveNewlines = false) {
     const isIdent = code < 128 && (MINIFIER_CHAR_TABLE[code] & 4) !== 0;
 
     if (isPunct) {
+      const prevWord = currentWord || lastWord;
+      const prevWordLower = prevWord ? prevWord.toLowerCase() : '';
       if (currentWord) { lastWord = currentWord; currentWord = ''; }
       if (pendingNewline) {
         out.push('\n');
         pendingNewline = false;
         pendingSpace = false;
-      } else if (pendingSpace && ((ch === '+' && lastEmittedChar === '+') || (ch === '-' && lastEmittedChar === '-'))) {
-        out.push(' ');
+      } else if (pendingSpace) {
+        let keepSpace = false;
+        if ((ch === '+' && lastEmittedChar === '+') || (ch === '-' && lastEmittedChar === '-')) {
+          keepSpace = true;
+        } else if (isCss) {
+          if (cssInMath && (ch === '+' || ch === '-')) {
+            keepSpace = true;
+          } else if (ch === '(' && (CSS_PAREN_SPACE_KEYWORDS.has(prevWordLower) || (cssAtRulePrelude && (lastEmittedChar === ':' || lastEmittedChar === ')' || lastEmittedChar === ',')) || (cssInMath && (lastEmittedChar === '+' || lastEmittedChar === '-')))) {
+            keepSpace = true;
+          } else if (cssAtRulePrelude && (ch === '<' || ch === '>' || ch === '=')) {
+            keepSpace = true;
+          } else if (ch === '[' && lastEmittedChar !== '{' && lastEmittedChar !== '}' && lastEmittedChar !== ';' && lastEmittedChar !== ',' && lastEmittedChar !== ':') {
+            keepSpace = true;
+          } else if (lastEmittedChar === ')' && (ch === '+' || ch === '-' || ch === '*' || ch === '[')) {
+            keepSpace = true;
+          }
+        }
+        if (keepSpace) out.push(' ');
         pendingSpace = false;
-      } else {
-        pendingSpace = false;
+      }
+      if (isCss) {
+        if (ch === '(') {
+          if (
+            CSS_AT_RULE_PRELUDE_KEYWORDS.has(prevWordLower) &&
+            prevWord.length > 0 &&
+            out.length >= prevWord.length + 1 &&
+            out[out.length - prevWord.length - 1] === '@'
+          ) {
+            cssAtRulePrelude = true;
+          }
+          const entersMath = cssInMath || CSS_MATH_FUNCTIONS.has(prevWordLower);
+          cssParenMathStack.push(entersMath);
+          cssInMath = entersMath;
+        } else if (ch === ')') {
+          if (cssParenMathStack.length > 0) cssParenMathStack.pop();
+          cssInMath = cssParenMathStack.length > 0 ? cssParenMathStack[cssParenMathStack.length - 1] : false;
+        } else if (ch === '{' || ch === ';') {
+          cssAtRulePrelude = false;
+          cssParenMathStack.length = 0;
+          cssInMath = false;
+        }
       }
       out.push(ch);
       lastEmittedChar = ch;
@@ -4218,7 +4389,17 @@ function nativeMinifySource(sourceContent, ext, preserveNewlines = false) {
       pendingSpace = false;
     } else if (pendingSpace) {
       const lastCode = lastEmittedChar ? lastEmittedChar.charCodeAt(0) : 0;
-      if (lastEmittedChar && (lastCode >= 128 || (MINIFIER_CHAR_TABLE[lastCode] & 2) === 0)) {
+      let keepSpace = Boolean(lastEmittedChar && (lastCode >= 128 || (MINIFIER_CHAR_TABLE[lastCode] & 2) === 0));
+      if (!keepSpace && isCss && lastEmittedChar) {
+        if (cssInMath && (lastEmittedChar === '+' || lastEmittedChar === '-')) {
+          keepSpace = true;
+        } else if (cssAtRulePrelude && (lastEmittedChar === '<' || lastEmittedChar === '>' || lastEmittedChar === '=')) {
+          keepSpace = true;
+        } else if (lastEmittedChar === ')' || lastEmittedChar === ']' || lastEmittedChar === '%') {
+          keepSpace = true;
+        }
+      }
+      if (keepSpace) {
         out.push(' ');
       }
       pendingSpace = false;
@@ -4244,6 +4425,8 @@ function nativeMinifySource(sourceContent, ext, preserveNewlines = false) {
         result = nativeMinifySource(sourceContent, ext, true);
       }
     }
+  } else if (isCss && result.length > 0 && hasMalformedCss(result)) {
+    result = safeFallbackMinifyCss(sourceContent);
   }
   return result;
 }
@@ -4290,9 +4473,15 @@ function runAssetMinimiser(args, callback) {
 
   // Attempt Terser if JS
   const terserExe = resolveBinary(TERSER_CMD, 'terser');
+  const asciiOnly = args.ascii_only === undefined ? !preserveBom : args.ascii_only !== false;
   if (ext === '.js' && fs.existsSync(terserExe)) {
     try {
-      execBinary(terserExe, [sourcePath, '-c', '-m', '-o', outputPath], { timeout: 15000, windowsHide: true }, (err) => {
+      const terserArgs = [sourcePath, '-c', '-m'];
+      if (asciiOnly) {
+        terserArgs.push('--format', 'ascii_only=true');
+      }
+      terserArgs.push('-o', outputPath);
+      execBinary(terserExe, terserArgs, { timeout: 15000, windowsHide: true }, (err) => {
         if (!err && fs.existsSync(outputPath)) {
           if (preserveBom || eolMode) {
             const terserOut = fs.readFileSync(outputPath, 'utf-8');
@@ -4436,6 +4625,7 @@ function parseTrailingJsonOutput(rawOut) {
 function parseUnifiedDiffAddedLines(diffOut) {
   const addedLines = [];
   const addedLineNumbers = [];
+  let deletedLineCount = 0;
   let newLine = 0;
   let inHunk = false;
   for (const l of String(diffOut || '').split(/\r?\n/)) {
@@ -4454,13 +4644,15 @@ function parseUnifiedDiffAddedLines(diffOut) {
       addedLines.push(l.slice(1));
       addedLineNumbers.push(newLine);
       newLine++;
-    } else if (l.startsWith('-') || l.startsWith('\\')) {
-      // Deleted line or "\ No newline at end of file" does not advance newLine
+    } else if (l.startsWith('-')) {
+      deletedLineCount++;
+    } else if (l.startsWith('\\')) {
+      // "\ No newline at end of file" does not advance newLine
     } else if (l.startsWith(' ')) {
       newLine++;
     }
   }
-  return { addedText: addedLines.join('\n'), addedLineNumbers };
+  return { addedText: addedLines.join('\n'), addedLineNumbers, deletedLineCount };
 }
 
 function resolveVcsRelativePath(vcsRoot, filePath) {
@@ -4472,19 +4664,19 @@ function extractAddedDiffLinesForFile(filePath) {
   try {
     const absFile = path.resolve(filePath);
     const vcs = findVcsRoot(path.dirname(absFile));
-    if (!vcs || !vcs.vcsRoot) return { isTrackedModified: false, addedText: '', addedLineNumbers: [] };
+    if (!vcs || !vcs.vcsRoot) return { isTrackedModified: false, addedText: '', addedLineNumbers: [], deletedLineCount: 0 };
     const execOpts = { cwd: vcs.vcsRoot, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 8 * 1024 * 1024, timeout: 15000, windowsHide: true };
     if (vcs.vcsType === 'svn') {
       const st = execFileSync('svn', ['status', absFile], execOpts).toString('utf8');
-      if (!/^M/m.test(st)) return { isTrackedModified: false, addedText: '', addedLineNumbers: [] };
+      if (!/^M/m.test(st)) return { isTrackedModified: false, addedText: '', addedLineNumbers: [], deletedLineCount: 0 };
       const diffOut = execFileSync('svn', ['diff', absFile], execOpts).toString('utf8');
       const parsed = parseUnifiedDiffAddedLines(diffOut);
-      return { isTrackedModified: true, addedText: parsed.addedText, addedLineNumbers: parsed.addedLineNumbers };
+      return { isTrackedModified: true, addedText: parsed.addedText, addedLineNumbers: parsed.addedLineNumbers, deletedLineCount: parsed.deletedLineCount };
     }
     if (vcs.vcsType === 'git') {
       const st = execFileSync('git', ['status', '--porcelain', '--', absFile], execOpts).toString('utf8');
       const isMod = st.split(/\r?\n/).some(l => l.length >= 2 && (l[0] === 'M' || l[1] === 'M') && !l.startsWith('??'));
-      if (!isMod) return { isTrackedModified: false, addedText: '', addedLineNumbers: [] };
+      if (!isMod) return { isTrackedModified: false, addedText: '', addedLineNumbers: [], deletedLineCount: 0 };
       let diffOut = '';
       try {
         diffOut = execFileSync('git', ['diff', 'HEAD', '--', absFile], execOpts).toString('utf8');
@@ -4492,10 +4684,10 @@ function extractAddedDiffLinesForFile(filePath) {
         diffOut = execFileSync('git', ['diff', '--', absFile], execOpts).toString('utf8');
       }
       const parsed = parseUnifiedDiffAddedLines(diffOut);
-      return { isTrackedModified: true, addedText: parsed.addedText, addedLineNumbers: parsed.addedLineNumbers };
+      return { isTrackedModified: true, addedText: parsed.addedText, addedLineNumbers: parsed.addedLineNumbers, deletedLineCount: parsed.deletedLineCount };
     }
   } catch (_) {}
-  return { isTrackedModified: false, addedText: '', addedLineNumbers: [] };
+  return { isTrackedModified: false, addedText: '', addedLineNumbers: [], deletedLineCount: 0 };
 }
 
 // 5.10 workbench_verify_pre_commit_gate
@@ -4538,8 +4730,7 @@ function runPreCommitGate(args, callback) {
     { regex: /AKIA[0-9A-Z]{16}/, name: 'AWS Access Key ID' },
     { regex: new RegExp('-----BEGIN ' + 'PRIVATE KEY-----'), name: 'Private Key' },
     { regex: /[a-zA-Z0-9_.+-]+@(?!antigravity|example)[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+/, name: 'Unsanitised Email Address' },
-    { regex: /(?:^|[\s:("'`>])(\+[1-9]\d{0,2}(?:[\s.-]*\(0\))?[\s.-]?\d{2,4}[\s.-]?\d{3,4}[\s.-]?\d{3,4}|(?:\(0(?:1\d{2,3}|2\d{1,2}|3\d{2}|7\d{3}|8\d{2,3}|9\d{2})\)|0(?:1\d{2,3}|2\d{1,2}|3\d{2}|7\d{3}|8\d{2,3}|9\d{2}))[\s-]+\d{3,4}[\s-]?\d{3,4})(?=$|[\s.,;)"'`<])/, name: 'Unsanitised Telephone Number PII', skipTestFiles: true },
-    { regex: /(?:[C-Z]:[\\\/]+[Uu]sers[\\\/]+(?!<|username|user\b|example\b|public\b)[a-zA-Z0-9_.-]+|[D-Z]:[\\\/]+(?:Backup|Repositories|WORKS)[\\\/]+[a-zA-Z0-9_.-]+)/i, name: 'Local Absolute Windows User Path' }
+    { regex: /(?:^|[\s:("'`>])(\+[1-9]\d{0,2}(?:[\s.-]*\(0\))?[\s.-]?\d{2,4}[\s.-]?\d{3,4}[\s.-]?\d{3,4}|(?:\(0(?:1\d{2,3}|2\d{1,2}|3\d{2}|7\d{3}|8\d{2,3}|9\d{2})\)|0(?:1\d{2,3}|2\d{1,2}|3\d{2}|7\d{3}|8\d{2,3}|9\d{2}))[\s-]+\d{3,4}[\s-]?\d{3,4})(?=$|[\s.,;)"'`<])/, name: 'Unsanitised Telephone Number PII', skipTestFiles: true }
   ];
 
   for (const s of secretPatterns) {
@@ -4547,6 +4738,12 @@ function runPreCommitGate(args, callback) {
       results.secretsPassed = false;
       results.issues.push(`Secret / PII / Local Path Pattern Detected: ${s.name}`);
     }
+  }
+  const combinedPathLeaks = scanPersonalPathLeaks(combinedText, '', { includeAlice: true, skipComments: false });
+  if (combinedPathLeaks.length > 0) {
+    const hasWinPathLeak = combinedPathLeaks.some(h => h.label === 'WIN_USER_PATH' || h.label === 'WIN_DEV_PATH');
+    results.secretsPassed = false;
+    results.issues.push(`Secret / PII / Local Path Pattern Detected: ${hasWinPathLeak ? 'Local Absolute Windows User Path' : 'Cross-OS Personal Path Leak'}`);
   }
 
   // 3. Syntax & Secret checks on staged files
@@ -4584,7 +4781,7 @@ function runPreCommitGate(args, callback) {
       const isGistSpecOrReadme = (baseName === 'README.md' || /^Antigravity_(?:RFC_|Universal_).*\.md$/.test(baseName));
       const scanLines = patternScanCode.split(/\r?\n/);
       for (const s of secretPatterns) {
-        if ((s.name.includes('Local Absolute') || s.name === 'Private Key' || s.skipTestFiles) && (baseName.startsWith('test_') || baseName === 'verify.js')) {
+        if ((s.name === 'Private Key' || s.skipTestFiles) && (baseName.startsWith('test_') || baseName === 'verify.js')) {
           continue;
         }
         const activeRegex = (s.name === 'Unsanitised Email Address' && isGistSpecOrReadme)
@@ -4606,7 +4803,26 @@ function runPreCommitGate(args, callback) {
           results.issues.push(`Secret pattern detected in staged file ${baseName}: ${s.name}`);
         }
       }
+      const pathLeakHits = scanPersonalPathLeaks(patternScanCode, file, { includeAlice: true });
+      if (pathLeakHits.length > 0) {
+        const winHit = pathLeakHits.find(h => h.label === 'WIN_USER_PATH' || h.label === 'WIN_DEV_PATH');
+        const primaryHit = winHit || pathLeakHits[0];
+        const hitLine = (diffOnly && diffInfo.isTrackedModified && Array.isArray(diffInfo.addedLineNumbers) && diffInfo.addedLineNumbers[primaryHit.line - 1])
+          ? diffInfo.addedLineNumbers[primaryHit.line - 1]
+          : primaryHit.line;
+        const leakLabel = winHit ? 'Local Absolute Windows User Path' : 'Cross-OS Personal Path Leak';
+        results.secretsPassed = false;
+        results.issues.push(`Secret pattern detected in staged file ${baseName}: ${leakLabel} (L${hitLine})`);
+      }
     } catch (_) {}
+  }
+
+  const contractDrifts = auditLocalModuleContracts(files, projectPath || resolveWorkspacePath('.'));
+  if (Array.isArray(contractDrifts) && contractDrifts.length > 0) {
+    results.syntaxPassed = false;
+    for (const c of contractDrifts.slice(0, 10)) {
+      results.issues.push(`Contract drift detected in ${c.file}: ${c.reason} (${c.symbol ? c.symbol + ' @ ' : ''}${c.target})`);
+    }
   }
 
   // 4. Governance & RFC-004 Hierarchy Audit
@@ -4847,6 +5063,250 @@ function runPreCommitGate(args, callback) {
   }
 }
 
+function buildTurn1BudgetBreakdown(args) {
+  const estTok = (bytes) => Math.round(bytes / 3.8);
+  const categories = [];
+  const heavyEntries = [];
+  const recordFile = (label, filePath) => {
+    try {
+      if (!filePath || !fs.existsSync(filePath)) return 0;
+      const sz = fs.statSync(filePath).size;
+      heavyEntries.push({ label, bytes: sz });
+      return sz;
+    } catch (statErr) {
+      void statErr;
+      return 0;
+    }
+  };
+
+  // 1. Global GEMINI.md
+  const geminiBytes = recordFile('GEMINI.md', DEFAULT_GEMINI_MD);
+  categories.push({ name: 'GEMINI.md', bytes: geminiBytes });
+
+  // 2. Workspace AGENTS.md
+  let agentsPath = '';
+  const wsArg = (args && typeof args.workspace_path === 'string' && args.workspace_path.trim())
+    ? args.workspace_path.trim()
+    : '';
+  const fpArg = (args && typeof args.file_path === 'string' && args.file_path.trim())
+    ? args.file_path.trim()
+    : '';
+  if (wsArg) {
+    agentsPath = path.join(path.resolve(wsArg), 'AGENTS.md');
+  } else if (fpArg) {
+    const resolvedFp = resolveWorkspacePath(fpArg);
+    const dirCand = path.join(path.dirname(resolvedFp), 'AGENTS.md');
+    if (fs.existsSync(dirCand)) agentsPath = dirCand;
+  }
+  if (!agentsPath) {
+    agentsPath = resolveWorkspacePath('AGENTS.md');
+  }
+  const agentsBytes = recordFile('AGENTS.md', agentsPath);
+  categories.push({ name: 'AGENTS.md', bytes: agentsBytes });
+
+  // 3. Eager MCP JSON schemas (verified alwaysLoad tools across active fleet)
+  const mcpDir = USER_HOME ? path.join(USER_HOME, '.gemini', 'antigravity', 'mcp') : '';
+  let eagerSchemaBytes = 0;
+  const seenEagerTools = new Set();
+  const recordEagerTool = (srvName, toolName, byteSize) => {
+    const key = `${srvName}:${toolName}`;
+    if (!toolName || seenEagerTools.has(key) || !(byteSize > 0)) return;
+    seenEagerTools.add(key);
+    eagerSchemaBytes += byteSize;
+    heavyEntries.push({ label: `schema:${toolName}`, bytes: byteSize });
+  };
+  for (const t of TOOLS) {
+    if (t && t._meta && t._meta['antigravity/alwaysLoad'] === true) {
+      recordEagerTool('workbench-guard', t.name, Buffer.byteLength(JSON.stringify(t), 'utf8'));
+    }
+  }
+  const extractStaticAlwaysLoadTools = (entryScript, srvName) => {
+    const found = [];
+    let src = '';
+    try {
+      src = fs.readFileSync(entryScript, 'utf8');
+    } catch (rdErr) {
+      void rdErr;
+      return found;
+    }
+    const masked = maskJsNonCodeLiterals(src);
+    const frames = [];
+    for (let i = 0; i < masked.length; i++) {
+      const ch = masked[i];
+      if (ch === '{') {
+        frames.push({ start: i, hasAlwaysLoad: false });
+      } else if (ch === '}' && frames.length > 0) {
+        const closed = frames.pop();
+        const objSrc = src.slice(closed.start, i + 1);
+        const isMetaFlag = /['"]antigravity\/alwaysLoad['"]\s*:\s*true\b/.test(objSrc);
+        if (closed.hasAlwaysLoad) {
+          let added = false;
+          try {
+            const vmMod = require('vm');
+            const parsed = vmMod.runInNewContext(`(${objSrc})`, Object.create(null), { timeout: 50 });
+            if (parsed && typeof parsed === 'object' && typeof parsed.name === 'string' && parsed._meta && parsed._meta['antigravity/alwaysLoad'] === true) {
+              found.push({ name: parsed.name, bytes: Buffer.byteLength(JSON.stringify(parsed), 'utf8') });
+              added = true;
+            }
+          } catch (evalErr) {
+            void evalErr;
+          }
+          if (!added) {
+            const nmMatch = objSrc.match(/(?:^|[\s,{])['"]?name['"]?\s*:\s*['"]([a-zA-Z0-9_.:-]+)['"]/);
+            if (nmMatch && mcpDir) {
+              const cachedToolJson = path.join(mcpDir, srvName, `${nmMatch[1]}.json`);
+              try {
+                if (fs.existsSync(cachedToolJson)) {
+                  found.push({ name: nmMatch[1], bytes: fs.statSync(cachedToolJson).size });
+                }
+              } catch (stErr) {
+                void stErr;
+              }
+            }
+          }
+        } else if (isMetaFlag && frames.length > 0 && /(?:^|[\s,{])['"]?_meta['"]?\s*:\s*$/.test(src.slice(Math.max(0, closed.start - 24), closed.start))) {
+          frames[frames.length - 1].hasAlwaysLoad = true;
+        }
+      }
+    }
+    return found;
+  };
+  const mcpConfigPath = USER_HOME ? path.join(USER_HOME, '.gemini', 'antigravity', 'mcp_config.json') : '';
+  if (mcpConfigPath && fs.existsSync(mcpConfigPath)) {
+    try {
+      const mcpCfg = JSON.parse(fs.readFileSync(mcpConfigPath, 'utf8'));
+      const servers = (mcpCfg && mcpCfg.mcpServers && typeof mcpCfg.mcpServers === 'object') ? mcpCfg.mcpServers : {};
+      for (const [srvName, srvCfg] of Object.entries(servers)) {
+        if (!srvCfg || typeof srvCfg !== 'object') continue;
+        if (srvCfg.disabled === true) continue;
+        if (srvName === 'workbench-guard' || srvName.startsWith('_disabled_')) continue;
+        const srvArgs = Array.isArray(srvCfg.args) ? srvCfg.args : [];
+        const jsArg = srvArgs.find((a) => typeof a === 'string' && a.toLowerCase().endsWith('.js'));
+        if (!jsArg) continue;
+        const baseDir = (typeof srvCfg.cwd === 'string' && srvCfg.cwd.trim()) ? srvCfg.cwd.trim() : path.dirname(mcpConfigPath);
+        const entryScript = path.isAbsolute(jsArg) ? jsArg : path.resolve(baseDir, jsArg);
+        const entryDir = path.dirname(entryScript);
+        const pgToolsPath = path.join(entryDir, 'pg_server_tools.js');
+        if (fs.existsSync(pgToolsPath)) {
+          try {
+            const resolvedPg = require.resolve(pgToolsPath);
+            delete require.cache[resolvedPg];
+            const pgMod = require(resolvedPg);
+            const isSessProf = srvArgs.some((a, idx) => {
+              const tok = String(a || '').trim().toLowerCase();
+              return tok === '--profile=session' || (tok === '--profile' && String(srvArgs[idx + 1] || '').trim().toLowerCase() === 'session');
+            }) || Boolean(srvCfg.env && String(srvCfg.env.AGY_PLANNING_PROFILE || '').trim().toLowerCase() === 'session');
+            const pgTools = isSessProf && pgMod && Array.isArray(pgMod.SESSION_PROFILE_TOOLS)
+              ? pgMod.SESSION_PROFILE_TOOLS
+              : (Array.isArray(pgMod) ? pgMod : (pgMod && Array.isArray(pgMod.TOOLS) ? pgMod.TOOLS : []));
+            for (const t of pgTools) {
+              if (t && t._meta && t._meta['antigravity/alwaysLoad'] === true && typeof t.name === 'string') {
+                recordEagerTool(srvName, t.name, Buffer.byteLength(JSON.stringify(t), 'utf8'));
+              }
+            }
+          } catch (pgErr) {
+            void pgErr;
+          }
+          continue;
+        }
+        if (fs.existsSync(entryScript)) {
+          for (const item of extractStaticAlwaysLoadTools(entryScript, srvName)) {
+            recordEagerTool(srvName, item.name, item.bytes);
+          }
+        }
+      }
+    } catch (cfgErr) {
+      void cfgErr;
+    }
+  }
+  categories.push({ name: 'Eager MCP Schemas', bytes: eagerSchemaBytes });
+
+  // Informational cached lazy MCP schemas on disk (on-demand, excluded from Turn-1 Total)
+  let lazySchemaBytes = 0;
+  let lazyServerCount = 0;
+  if (mcpDir && fs.existsSync(mcpDir)) {
+    try {
+      const serverDirs = fs.readdirSync(mcpDir, { withFileTypes: true });
+      for (const sd of serverDirs) {
+        if (!sd.isDirectory()) continue;
+        if (sd.name.startsWith('_disabled_')) continue;
+        const sPath = path.join(mcpDir, sd.name);
+        let files = [];
+        try { files = fs.readdirSync(sPath); } catch (rdErr) { void rdErr; continue; }
+        let srvBytes = 0;
+        for (const fn of files) {
+          if (!fn.endsWith('.json')) continue;
+          if (seenEagerTools.has(`${sd.name}:${fn.slice(0, -5)}`)) continue;
+          try { srvBytes += fs.statSync(path.join(sPath, fn)).size; } catch (stErr) { void stErr; }
+        }
+        if (srvBytes > 0) {
+          lazySchemaBytes += srvBytes;
+          lazyServerCount++;
+        }
+      }
+    } catch (mcpErr) {
+      void mcpErr;
+    }
+  }
+
+  // 4. Custom & plugin SKILL.md descriptions
+  let skillBytes = 0;
+  const skillRoots = [];
+  if (USER_HOME) {
+    skillRoots.push(path.join(USER_HOME, '.gemini', 'config', 'skills'));
+    const pluginsDir = path.join(USER_HOME, '.gemini', 'config', 'plugins');
+    if (fs.existsSync(pluginsDir)) {
+      try {
+        for (const pd of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
+          if (!pd.isDirectory()) continue;
+          const ps = path.join(pluginsDir, pd.name, 'skills');
+          if (fs.existsSync(ps)) skillRoots.push(ps);
+        }
+      } catch (pErr) {
+        void pErr;
+      }
+    }
+  }
+  for (const sRoot of skillRoots) {
+    if (!fs.existsSync(sRoot)) continue;
+    let skillDirs = [];
+    try { skillDirs = fs.readdirSync(sRoot, { withFileTypes: true }); } catch (sdErr) { void sdErr; continue; }
+    for (const sk of skillDirs) {
+      if (!sk.isDirectory()) continue;
+      const mdPath = path.join(sRoot, sk.name, 'SKILL.md');
+      if (!fs.existsSync(mdPath)) continue;
+      try {
+        const raw = fs.readFileSync(mdPath, 'utf8');
+        const fmMatch = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+        const descBytes = fmMatch ? Buffer.byteLength(fmMatch[1], 'utf8') : Math.min(Buffer.byteLength(raw, 'utf8'), 256);
+        skillBytes += descBytes;
+        heavyEntries.push({ label: `skill:${sk.name}`, bytes: descBytes });
+      } catch (skErr) {
+        void skErr;
+      }
+    }
+  }
+  categories.push({ name: 'SKILL.md Descriptions', bytes: skillBytes });
+
+  const totalBytes = categories.reduce((acc, c) => acc + c.bytes, 0);
+  heavyEntries.sort((a, b) => b.bytes - a.bytes);
+  const topHeavy = heavyEntries.slice(0, 5);
+
+  const lines = [
+    '',
+    '### Turn-1 Fixed Prompt-Budget Breakdown',
+    '| Component | Bytes | Est. Tokens |',
+    '| --- | ---: | ---: |',
+    ...categories.map((c) => `| ${c.name} | ${c.bytes.toLocaleString()} | ~${estTok(c.bytes).toLocaleString()} |`),
+    `| **Total** | **${totalBytes.toLocaleString()}** | **~${estTok(totalBytes).toLocaleString()}** |`
+  ];
+  if (topHeavy.length > 0) {
+    lines.push(`- **Top Heavy Entries**: ${topHeavy.map((e) => `\`${e.label}\` (${e.bytes.toLocaleString()} B)`).join(', ')}`);
+  }
+  lines.push(`- **Cached Lazy MCP Schemas (On-Demand, excluded from Turn-1 Total)**: ${lazySchemaBytes.toLocaleString()} B (~${estTok(lazySchemaBytes).toLocaleString()} tokens across ${lazyServerCount} active server dir${lazyServerCount === 1 ? '' : 's'})`);
+  return lines.join('\n');
+}
+
 // 5.11 workbench_prompt_telemetry
 function runTelemetry(args, callback) {
   try {
@@ -4879,7 +5339,7 @@ function runTelemetry(args, callback) {
       if (bytes > 20480) status = '\u26A0\uFE0F APPROACHING CEILING (>20 KB)';
       if (bytes > ceiling) status = '\u{1F6A8} CRITICAL (Exceeds 24 KB ceiling!)';
 
-      const text = [
+      const baseText = [
         `### Instruction Prompt Budget Telemetry`,
         `- **File**: \`${targetPath}\``,
         `- **Active Size**: **${bytes.toLocaleString()} bytes** (~${lines} lines)`,
@@ -4893,6 +5353,9 @@ function runTelemetry(args, callback) {
           ? '> [!TIP]\n> Reclaiming prompt headroom by migrating rules to MCP keeps your instructions safely within optimal attention limits.'
           : '> [!NOTE]\n> Prompt capacity is in optimal performance range.'
       ].join('\n');
+      const text = (args && args.audit_turn1 === true)
+        ? `${baseText}\n${buildTurn1BudgetBreakdown(args)}`
+        : baseText;
 
       callback({ content: [{ type: 'text', text }] });
     } else {
@@ -5452,12 +5915,45 @@ function extractFileSignatures(filePath, maxLines = 0) {
           pyClassStack.pop();
         }
 
-        let m = line.match(/^\s*(?:async\s+)?def\s+([a-zA-Z0-9_]+)\s*\(([^)]*)\)/);
+        let m = line.match(/^\s*(?:async\s+)?def\s+([a-zA-Z0-9_]+)\s*\(/);
         if (m) {
           const startLine = i + 1;
           const indent = currentIndent;
+          let sigEndIdx = i;
+          let parenDepth = 0;
+          let bracketDepth = 0;
+          let braceDepth = 0;
+          let seenOpenParen = false;
+          let seenHeaderColon = false;
+          const maxSigIdx = Math.min(lines.length - 1, i + 40);
+          for (let k = i; k <= maxSigIdx; k++) {
+            const sigLn = lines[k];
+            let inStr = null;
+            for (let ci = 0; ci < sigLn.length; ci++) {
+              const ch = sigLn[ci];
+              if (inStr) {
+                if (ch === '\\') { ci++; continue; }
+                if (ch === inStr) inStr = null;
+                continue;
+              }
+              if (ch === '#') break;
+              if (ch === '\'' || ch === '"') { inStr = ch; continue; }
+              if (ch === '(') { parenDepth++; seenOpenParen = true; }
+              else if (ch === ')') parenDepth--;
+              else if (ch === '[') bracketDepth++;
+              else if (ch === ']') bracketDepth--;
+              else if (ch === '{') braceDepth++;
+              else if (ch === '}') braceDepth--;
+              else if (ch === ':' && seenOpenParen && parenDepth <= 0 && bracketDepth <= 0 && braceDepth <= 0) {
+                seenHeaderColon = true;
+              }
+            }
+            sigEndIdx = k;
+            if (seenHeaderColon && parenDepth <= 0 && bracketDepth <= 0 && braceDepth <= 0) break;
+          }
+          const sigText = lines.slice(i, sigEndIdx + 1).map(l => l.trim()).join(' ').replace(/\s+/g, ' ');
           let endLine = lines.length;
-          for (let j = i + 1; j < lines.length; j++) {
+          for (let j = sigEndIdx + 1; j < lines.length; j++) {
             const l = lines[j];
             if (l.trim().length > 0 && !l.trim().startsWith('#')) {
               const nextIndent = l.search(/\S/);
@@ -5467,11 +5963,14 @@ function extractFileSignatures(filePath, maxLines = 0) {
               }
             }
           }
+          while (endLine > sigEndIdx + 1 && lines[endLine - 1].trim().length === 0) {
+            endLine--;
+          }
           const parentClass = pyClassStack.length > 0 ? pyClassStack[pyClassStack.length - 1] : null;
           const symObj = {
             name: m[1],
             kind: parentClass ? 'method' : 'function',
-            signature: m[0].trim(),
+            signature: sigText,
             startLine,
             endLine,
             lineAnchor: `L${startLine}-L${endLine}`
@@ -5481,6 +5980,7 @@ function extractFileSignatures(filePath, maxLines = 0) {
             symObj.qualifiedName = `${parentClass.name}.${m[1]}`;
           }
           symbols.push(symObj);
+          if (seenHeaderColon) i = sigEndIdx;
           continue;
         }
 
@@ -6558,6 +7058,8 @@ function inspectChanges(targetPath = '.', format = 'markdown', rawDiffOverride =
     }
 
     const modifiedLines = [];
+    let addedLinesCount = 0;
+    let removedLinesCount = 0;
     let inHunk = false;
     let currNewLine = 0;
 
@@ -6575,10 +7077,12 @@ function inspectChanges(targetPath = '.', format = 'markdown', rawDiffOverride =
       }
       if (l.startsWith('+')) {
         modifiedLines.push({ start: currNewLine, end: currNewLine });
+        addedLinesCount++;
         currNewLine++;
       } else if (l.startsWith('-')) {
         const anchorLine = Math.max(1, currNewLine);
         modifiedLines.push({ start: anchorLine, end: anchorLine });
+        removedLinesCount++;
       } else if (l.startsWith(' ')) {
         currNewLine++;
       }
@@ -6602,6 +7106,8 @@ function inspectChanges(targetPath = '.', format = 'markdown', rawDiffOverride =
       absPath,
       modifiedLines,
       modifiedLinesCount: modifiedLines.length,
+      addedLinesCount,
+      removedLinesCount,
       modifiedSymbols
     });
   }
@@ -6612,6 +7118,7 @@ function inspectChanges(targetPath = '.', format = 'markdown', rawDiffOverride =
 function runInspectChanges(args, callback) {
   const targetPath = args.target_path || args.target_dir || args.path || '.';
   const format = args.format || 'anir';
+  const summaryOnly = Boolean(args && (args.summary_only === true || args.stat_only === true));
   const rawDiffOverride = args.raw_diff_override !== undefined ? args.raw_diff_override : null;
   const startTime = Date.now();
 
@@ -6624,6 +7131,59 @@ function runInspectChanges(args, callback) {
     }
     const res = inspectChanges(targetPath, format, rawDiffOverride);
     const elapsed = Date.now() - startTime;
+
+    if (summaryOnly) {
+      const totalAddedLines = res.fileDiffs.reduce((acc, fd) => acc + (fd.addedLinesCount || 0), 0);
+      const totalRemovedLines = res.fileDiffs.reduce((acc, fd) => acc + (fd.removedLinesCount || 0), 0);
+      const totalModifiedSymbols = res.fileDiffs.reduce((acc, fd) => acc + fd.modifiedSymbols.length, 0);
+      if (format === 'json') {
+        return callback({
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              elapsedMs: elapsed,
+              vcsType: res.vcsType,
+              vcsRoot: res.vcsRoot,
+              targetPath: res.targetPath,
+              filesChangedCount: res.filesChangedCount,
+              summaryOnly: true,
+              totalAddedLines,
+              totalRemovedLines,
+              totalModifiedSymbols,
+              fileSummaries: res.fileDiffs.map(fd => ({
+                filePath: fd.filePath,
+                addedLinesCount: fd.addedLinesCount || 0,
+                removedLinesCount: fd.removedLinesCount || 0,
+                modifiedLinesCount: fd.modifiedLinesCount || 0,
+                modifiedSymbolsCount: fd.modifiedSymbols.length
+              }))
+            }, null, 2)
+          }]
+        });
+      }
+      if (format === 'anir') {
+        let anir = `[CHANGES_SUMMARY: ${res.fileDiffs.length}_FILES | +${totalAddedLines}/-${totalRemovedLines} | SYMBOLS: ${totalModifiedSymbols} | VCS: ${res.vcsType.toUpperCase()} | TIME: ${elapsed}ms]`;
+        for (let i = 0; i < res.fileDiffs.length; i++) {
+          const fd = res.fileDiffs[i];
+          const line = `\n[FILE: ${fd.filePath} | +${fd.addedLinesCount || 0}/-${fd.removedLinesCount || 0} | SYMBOLS: ${fd.modifiedSymbols.length}]`;
+          if (Buffer.byteLength(anir + line, 'utf8') >= 4032) {
+            anir += `\n[OUTPUT_TRUNCATED: ${res.fileDiffs.length - i} files omitted]`;
+            break;
+          }
+          anir += line;
+        }
+        return callback({ content: [{ type: 'text', text: anir.trim() }] });
+      }
+      let md = `### Semantic VCS Diff Summary (${res.fileDiffs.length} files, +${totalAddedLines}/-${totalRemovedLines}, ${totalModifiedSymbols} modified symbols in ${elapsed}ms, ${res.vcsType.toUpperCase()})\n\n`;
+      if (res.fileDiffs.length === 0) {
+        md += '*Zero modified files or uncommitted working tree changes detected.*\n';
+        return callback({ content: [{ type: 'text', text: md.trim() }] });
+      }
+      for (const fd of res.fileDiffs) {
+        md += `- \`${fd.filePath}\` (+${fd.addedLinesCount || 0}/-${fd.removedLinesCount || 0}, ${fd.modifiedSymbols.length} modified symbols)\n`;
+      }
+      return callback({ content: [{ type: 'text', text: md.trim() }] });
+    }
 
     if (format === 'json') {
       return callback({ content: [{ type: 'text', text: JSON.stringify({ elapsedMs: elapsed, ...res }, null, 2) }] });
@@ -6945,7 +7505,8 @@ function parseCommandArgs(cmdStr) {
 function countTestIndicators(combined) {
   const sanitised = combined
     .replace(/\b(?:fail|failed|failures|errors)\s*[:=]\s*0\b/gi, '')
-    .replace(/\b0\s+(?:failed|failures|errors|failing)\b/gi, '');
+    .replace(/\b0\s+(?:failed|failures|errors|failing)\b/gi, '')
+    .replace(/^\s*(?:\u2139|#)\s+(?:fail|cancelled)\s+0\b/gim, '');
 
   let explicitPassed = null;
   let explicitFailed = null;
@@ -6954,6 +7515,8 @@ function countTestIndicators(combined) {
   const kvFail = combined.match(/\bFAILED\s*:\s*(\d+)\b/i);
   const jestPass = sanitised.match(/\b(\d+)\s+passed\b/i);
   const jestFail = combined.match(/\b(\d+)\s+failed\b/i);
+  const nodeTestPasses = Array.from(combined.matchAll(/^\s*(?:\u2139|#)\s+pass\s+(\d+)\b/gim), m => parseInt(m[1], 10));
+  const nodeTestFails = Array.from(combined.matchAll(/^\s*(?:\u2139|#)\s+fail\s+(\d+)\b/gim), m => parseInt(m[1], 10));
 
   if (slashSummary) {
     explicitPassed = parseInt(slashSummary[1], 10);
@@ -6965,6 +7528,9 @@ function countTestIndicators(combined) {
   } else if (jestPass) {
     explicitPassed = parseInt(jestPass[1], 10);
     if (jestFail) explicitFailed = parseInt(jestFail[1], 10);
+  } else if (nodeTestPasses.length > 0 || nodeTestFails.length > 0) {
+    explicitPassed = nodeTestPasses.reduce((sum, n) => sum + n, 0);
+    explicitFailed = nodeTestFails.reduce((sum, n) => sum + n, 0);
   } else {
     const pyUnittest = sanitised.match(/Ran\s+(\d+)\s+tests?\s+in\s+[\d.]+s[\s\S]*?\n\s*(OK|FAILED(?:\s*\(([^)]+)\))?)/i);
     if (pyUnittest) {
@@ -7004,11 +7570,54 @@ function countTestIndicators(combined) {
   return { passedCount, failedCount };
 }
 
+function extractUnittestTargets(cmdStr, opts) {
+  const s = String(cmdStr || '').trim();
+  if (/[;&|<>]/.test(s)) return [];
+  const m = s.match(/^python(?:3)?(?:\.exe)?\s+-m\s+unittest\b(.*)$/i);
+  if (!m) return [];
+  const tokens = m[1].trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return [];
+  const rejectFiltered = Boolean(opts && opts.rejectFiltered);
+  const targets = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok === 'discover') return [];
+    const isShortFilter = !tok.startsWith('--') && /^-[a-zA-Z]*[kp]/.test(tok);
+    if (isShortFilter || tok === '--pattern' || tok.startsWith('--pattern=')) {
+      if (rejectFiltered) return [];
+      if (tok === '--pattern' || (!tok.startsWith('--') && /^-[a-zA-Z]*[kp]$/.test(tok))) i++;
+      continue;
+    }
+    if (tok === '-s' || tok === '-t') { i++; continue; }
+    if (tok.startsWith('-')) continue;
+    if (/^[A-Za-z_][A-Za-z0-9_.]*$/.test(tok)) targets.push(tok);
+  }
+  return targets;
+}
+
+function clearCoveredUnittestFailures(unresolvedFailures, passingCmdKey) {
+  const passingTargets = extractUnittestTargets(passingCmdKey, { rejectFiltered: true });
+  if (passingTargets.length === 0) return;
+  for (const failedKey of Object.keys(unresolvedFailures)) {
+    if (failedKey.startsWith('compiler_gate:')) continue;
+    const failedTargets = extractUnittestTargets(failedKey, { rejectFiltered: false });
+    if (failedTargets.length === 0) continue;
+    const allCovered = failedTargets.every((ft) =>
+      passingTargets.some((pt) => ft === pt || ft.startsWith(pt + '.'))
+    );
+    if (allCovered) delete unresolvedFailures[failedKey];
+  }
+}
+
+function resolveDefaultTestTimeoutMs(args, command) {
+  if (args && args.timeout_ms) return args.timeout_ms;
+  if (args && typeof args.timeout_seconds === 'number') return args.timeout_seconds * 1000;
+  return /\bverify\.js\b/i.test(String(command || '')) ? 90000 : 30000;
+}
+
 function runRunTests(args, callback) {
   let command = args.command || '';
   const cwd = resolveWorkspacePath(args.cwd || args.target_dir || '.');
-  const rawTimeout = args.timeout_ms || (typeof args.timeout_seconds === 'number' ? args.timeout_seconds * 1000 : 30000);
-  const timeoutMs = Math.max(1000, Math.min(rawTimeout, 120000));
   const testPattern = args.test_pattern || null;
 
   if (!command && (args.target_dir || testPattern)) {
@@ -7038,6 +7647,8 @@ function runRunTests(args, callback) {
     }
   }
 
+  const rawTimeout = resolveDefaultTestTimeoutMs(args, command);
+  const timeoutMs = Math.max(1000, Math.min(rawTimeout, 120000));
   if (!command) {
     return callback({ isError: true, content: [{ type: 'text', text: 'Parameter `command` (or `target_dir` / `test_pattern` matching a test file) is required.' }] });
   }
@@ -7152,10 +7763,13 @@ const {
   listArchivedFilesFromPlansDb,
   listSiblingLaneLeasedFilesFromPlansDb,
   readPlannedOpsFromPlansDb,
+  scanPersonalPathLeaks,
+  auditLocalModuleContracts,
   runXplanAudit
 } = wgXplanAuditMod
   ? wgXplanAuditMod.createXplanAuditEngine({
       plansDbContract,
+      receiptHmac,
       NodeDatabaseSync,
       USER_HOME,
       getPlansDbPathForReadOnly,
@@ -7181,6 +7795,8 @@ const {
       listArchivedFilesFromPlansDb: () => [],
       listSiblingLaneLeasedFilesFromPlansDb: () => new Map(),
       readPlannedOpsFromPlansDb: () => null,
+      scanPersonalPathLeaks: () => [],
+      auditLocalModuleContracts: () => [],
       runXplanAudit: (_args, cb) => cb({ isError: true, content: [{ type: 'text', text: 'wg_xplan_audit.js module not found' }] })
     };
 
@@ -7655,6 +8271,8 @@ if (typeof module !== 'undefined') {
     runInspectChanges,
     runMapDependencies,
     runRunTests,
+    resolveDefaultTestTimeoutMs,
+    clearCoveredUnittestFailures,
     runEnsureTool,
     runCheckToolUpdates,
     runWorkspaceDoctor,
@@ -7720,6 +8338,8 @@ if (typeof module !== 'undefined') {
     listWaveManifestsFromPlansDb,
     listArchivedFilesFromPlansDb,
     listSiblingLaneLeasedFilesFromPlansDb,
-    readPlannedOpsFromPlansDb
+    readPlannedOpsFromPlansDb,
+    scanPersonalPathLeaks,
+    auditLocalModuleContracts
   };
 }

@@ -3,10 +3,10 @@
  * install.js: Universal Antigravity Fleet Suite Engine & Lifecycle Manager (/agyfleet)
  * 
  * Orchestrates turnkey installation, smart differential updates, autonomous self-healing diagnostics,
- * multi-host IDE registration, and legal liability protection for the Antigravity Defensive Fleet:
+ * multi-host IDE registration, and legal liability protection for the Antigravity Defensive Fleet (3-Guard active fleet + legacy RFC-002 teardown):
  *   - RFC-001 (workbench-guard): Sub-ms Search, Compiler Gate & AST Linter
- *   - RFC-002 (session-guard): Context Health Watchdog & Inactivity Watchdog
- *   - RFC-003 (planning-guard): Deterministic Two-Stage Gate & Anti-Synthetic Tripwires
+ *   - RFC-002 (session-guard): Legacy standalone Context Health Watchdog (merged into RFC-003; retained for clean teardown)
+ *   - RFC-003 (planning-guard): Deterministic Two-Stage Gate, Unified Session Guard & Anti-Synthetic Tripwires
  *   - RFC-004 (governance-guard): Multi-Repo ANIR Engine & Git Pre-Commit Sentinels
  * 
  * Invariants:
@@ -31,7 +31,7 @@ const { execSync, spawn, spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
 
 // --- 1. CONSTANTS & FLEET MANIFEST ---
-const FLEET_VERSION = '2.5.0';
+const FLEET_VERSION = '3.0.0';
 const SUITE_NAME = 'Antigravity Universal Fleet Suite';
 const PRIMARY_COMMAND = '/agyfleet';
 const LOOPBACK_ADDR_RX = /^(?:127\.0\.0\.1|localhost|\[::1\]):(\d{1,5})$/i;
@@ -141,6 +141,8 @@ function refreshMcpServers(options = {}) {
   });
 }
 
+const LEGACY_FLEET_GUARDS = ['session-guard'];
+
 const FLEET_MANIFEST = {
   'workbench-guard': {
     name: 'workbench-guard',
@@ -150,27 +152,73 @@ const FLEET_MANIFEST = {
     description: 'Sub-ms Search Caching, Codebase Studio, Diff-Scoped Pre-Commit Gate, BOM/CRLF Minimiser, Terse Test Receipts, Full-File Markdown Em-Dash/BOM XPLAN Audit & 3-Zoom SQLite Encyclopaedia',
     serverFile: 'server.js',
     toolCount: 27,
-    files: ['context_telemetry.js', 'receipt_hmac.js', 'plans_db_contract.js', 'policy_predicates.js', 'wg_encyclopedia.js', 'wg_xplan_audit.js', 'server.js', 'verify.js', 'package.json', 'install.js', 'uninstall.js', 'instructions.md', 'README.md', 'NOTICE', 'LICENSE']
-  },
-  'session-guard': {
-    name: 'session-guard',
-    rfc: 'RFC-002',
-    version: '2.10.1',
-    gistId: 'fd61ce85b081e43de5c3d36fb976e5c6',
-    description: 'Pure-Google Neon/Hydrogen Live Prompt-Token Watchdog, SEP-1865 Session Cockpit (Plans & Archives WAL Bridge), Read-Only SQLite plans.db WAL State & Defect Reader, Unified NEXT_DROPDOWN & Turn-0 Wrong-Model Halt, Wave Queue & Unclosed-Step Handoff, Anti-Zombie Channel Resurrection Guard, Boot-Hash STALE_MCP Sentinel & Eager /resume',
-    serverFile: 'server.js',
-    toolCount: 7,
-    files: ['context_telemetry.js', 'plans_db_contract.js', 'sg_plans_reader.js', 'cockpit.html', 'server.js', 'verify.js', 'package.json', 'install.js', 'uninstall.js', 'instructions.md', 'README.md', 'NOTICE', 'LICENSE']
+    files: ['context_telemetry.js', 'code_hygiene.js', 'receipt_hmac.js', 'plans_db_contract.js', 'policy_predicates.js', 'wg_encyclopedia.js', 'wg_xplan_audit.js', 'server.js', 'verify.js', 'package.json', 'install.js', 'uninstall.js', 'instructions.md', 'README.md', 'NOTICE', 'LICENSE']
   },
   'planning-guard': {
     name: 'planning-guard',
     rfc: 'RFC-003',
-    version: '5.4.0',
+    version: '7.0.1',
     gistId: '8b9baeb32cb2451c2c4d115a4e49ae8e',
-    description: 'Flat 15-File SQLite plans.db v6 (file_hash_cache, plan_archives, module_invariants, ui_baselines) & ANIR-ISA v5.0 Plan VM, 13 Tools (planning_get_step, planning_archive), Turn-0 Model Halt, Auto-Companion Scope, Deterministic Blueprint Verifier, Zero-Nit P0/P1/P2 Gate, Wave Queue/Ledger, Adaptive 96KB Routing, Shift-Left Engine, Bounded planning_amend_step (<=3/+3), ANIR-Plan v4.1/v4.2/v5.0 & Quick-Fix Fast-Path',
+    description: 'Flat 185-File Acyclic DAG, SQLite plans.db v8 (file_hash_cache, plan_archives, audit_chain, unified session state), 9 CQRS Tools (+3 --profile=session), frozen 5-symbol PUBLIC_API_EXPORTS, ANIR-ISA v5.0 Plan VM, Stage-1 PreToolUse Hook, Turn-0 Model Halt, Auto-Companion Scope, Deterministic Blueprint Verifier, Zero-Nit P0/P1/P2 Gate, Wave Queue/Ledger, Adaptive 96KB Routing, Shift-Left Engine, Bounded planning_amend_step (<=3/+3), ANIR-Plan v4.1/v4.2/v5.0 & Quick-Fix Fast-Path',
     serverFile: 'server.js',
-    toolCount: 13,
-    files: ['receipt_hmac.js', 'plans_db_contract.js', 'policy_predicates.js', 'pg_state.js', 'pg_telemetry.js', 'pg_defects.js', 'pg_verifier.js', 'pg_kpi.js', 'pg_db_archives.js', 'pg_db.js', 'pg_compiler.js', 'pg_handler_cplan.js', 'pg_handler_step.js', 'pg_handlers.js', 'server.js', 'verify.js', 'package.json', 'install.js', 'uninstall.js', 'instructions.md', 'README.md', 'NOTICE', 'LICENSE']
+    toolCount: 9,
+    files: [
+      'receipt_hmac.js', 'plans_db_contract.js', 'policy_predicates.js', 'context_telemetry.js', 'code_hygiene.js',
+      'pg_sg_scanner.js', 'pg_sg_config.js', 'pg_sg_host.js', 'pg_sg_reanchor.js', 'pg_sg_anir.js',
+      'pg_runtime_manifest.js', 'pg_install_v7_migrate.js', 'pg_install_runtime.js',
+      'pg_state_constants.js', 'pg_state_bridges.js', 'pg_state_workspace_paths.js', 'pg_state_workspace_store.js',
+      'pg_state_hash_cache.js', 'pg_state_backups.js', 'pg_state_vcs_audit.js', 'pg_state_companions.js',
+      'pg_state_scope_fence.js', 'pg_state_manifests.js', 'pg_state_receipts.js', 'pg_state_programs.js',
+      'pg_state_wave_sync.js', 'pg_state.js',
+      'pg_telemetry_model.js', 'pg_telemetry_lineage.js', 'pg_telemetry_routing.js', 'pg_telemetry_bloat.js',
+      'pg_telemetry_nonce.js', 'pg_telemetry_intent.js', 'pg_telemetry_guardrails.js', 'pg_telemetry_footer.js',
+      'pg_telemetry.js',
+      'pg_defects.js',
+      'pg_verifier_tokens.js', 'pg_verifier_js_scan.js', 'pg_verifier_js_ast.js', 'pg_verifier_buffers.js',
+      'pg_verifier_directives.js', 'pg_verifier_postcheck.js', 'pg_verifier_plan_parse.js', 'pg_verifier_symbols.js',
+      'pg_verifier_hygiene_span.js', 'pg_verifier_probe_parse.js', 'pg_verifier_probes.js', 'pg_verifier_arity.js',
+      'pg_verifier_bp_directives.js', 'pg_verifier_bp_contracts.js', 'pg_verifier_blueprint.js', 'pg_verifier.js',
+      'pg_kpi_store.js', 'pg_kpi_cli.js', 'pg_kpi.js',
+      'pg_db_core.js', 'pg_db_predicates.js', 'pg_db_triggers.js', 'pg_db_schema.js',
+      'pg_db_migrations_v4.js', 'pg_db_migrations_v5.js', 'pg_db_migrations_v6.js', 'pg_db_migrations_v8.js',
+      'pg_db_conn.js', 'pg_db_session.js', 'pg_db_lanes.js', 'pg_db_lane_conflicts.js',
+      'pg_db_state_maint.js', 'pg_db_state.js', 'pg_db_snapshots.js', 'pg_db_dag.js',
+      'pg_db_rollback.js', 'pg_db_dag_schedule.js', 'pg_db_plan_parse.js', 'pg_db_plan_norm.js',
+      'pg_db_programs.js', 'pg_db_wave_sync.js', 'pg_db_defects_write.js', 'pg_db_defaults.js',
+      'pg_db_plan_sync_ops.js', 'pg_db_plan_sync.js', 'pg_db_plan_view.js', 'pg_db_step_payload.js',
+      'pg_db_ir_ingest.js', 'pg_db_draft_helpers.js', 'pg_db_drafts.js', 'pg_db_receipts.js',
+      'pg_db_archive_codec.js', 'pg_db_archive_plan.js', 'pg_db_metrics.js', 'pg_db_cleanup.js',
+      'pg_db_fts.js', 'pg_db_timings.js', 'pg_db_hash_cache.js', 'pg_db_defects_read.js',
+      'pg_db_manifests.js', 'pg_db_audit_chain.js', 'pg_db_archives_crud.js', 'pg_db_archives_mutate.js',
+      'pg_db_archives_export.js', 'pg_db_archives.js', 'pg_db.js',
+      'pg_sg_health_core.js', 'pg_sg_health.js', 'pg_sg_handoff.js', 'pg_sg_resume.js',
+      'pg_sg_cockpit_plans.js', 'pg_sg_cockpit.js', 'pg_sg_resources.js',
+      'pg_structured_plan_norm.js', 'pg_structured_plan_dryrun.js', 'pg_structured_plan.js',
+      'pg_compiler_tokens.js', 'pg_compiler_anchors.js', 'pg_compiler_delegation.js', 'pg_compiler_preload.js',
+      'pg_compiler_patch_apply.js', 'pg_compiler_directives.js', 'pg_compiler_asserts.js', 'pg_compiler_checks.js',
+      'pg_compiler_fplan.js', 'pg_compiler_ir_helpers.js', 'pg_compiler_ir_emit.js', 'pg_compiler_ir_dryrun_ops.js',
+      'pg_compiler_ir_dryrun.js', 'pg_compiler_plan_steps.js', 'pg_compiler_plan_compile.js', 'pg_compiler_lint_helpers.js',
+      'pg_compiler_linter.js', 'pg_compiler_preflight.js', 'pg_compiler.js',
+      'pg_cplan_norm.js', 'pg_cplan_patch_validate.js', 'pg_cplan_guards.js', 'pg_cplan_locked_patch.js',
+      'pg_cplan_drafts.js', 'pg_cplan_compile.js', 'pg_cplan_preflight.js', 'pg_cplan_state_prep.js',
+      'pg_cplan_wave_state.js', 'pg_cplan_sqlite_sync.js', 'pg_cplan_response.js', 'pg_handler_cplan.js',
+      'pg_step_helpers.js', 'pg_step_output.js', 'pg_step_verify_cmd.js', 'pg_step_catch_py.js',
+      'pg_step_entry_gates.js', 'pg_step_telemetry_gates.js', 'pg_step_scope_gates.js', 'pg_step_shift_left.js',
+      'pg_step_bundles.js', 'pg_step_auto_verify_checks.js', 'pg_step_receipt_lookup.js', 'pg_step_auto_verify_exec.js',
+      'pg_step_receipt_gate.js', 'pg_step_progress.js', 'pg_step_manifest.js', 'pg_step_finalise.js',
+      'pg_handler_step.js',
+      'pg_handler_common.js', 'pg_handler_kpi.js', 'pg_handler_lanes.js', 'pg_handler_status_ops.js',
+      'pg_handler_status_blueprint.js', 'pg_handler_status_xplan_pass.js', 'pg_handler_status_xplan.js',
+      'pg_handler_status_render.js', 'pg_handler_stage1.js', 'pg_handler_approve_fastpath.js',
+      'pg_handler_approve_gates.js', 'pg_handler_approve_commit.js', 'pg_handler_step_fail.js',
+      'pg_handler_rollback.js', 'pg_handler_safe_write.js', 'pg_handler_amend_validate.js',
+      'pg_handler_amend_apply.js', 'pg_handler_archive.js', 'pg_handler_session.js', 'pg_handlers.js',
+      'pg_server_tools.js', 'pg_server_exports.js', 'pg_server_cli.js',
+      'planning_guard_stage1_hook.js', 'server.js', 'cockpit.html',
+      'verify.js', 'test_session_v8.js', 'test_session_w2.js', 'test_session_w2_cockpit.js', 'test_session_w3.js', 'test_wave2_quality_gates.js',
+      'package.json', 'install.js', 'uninstall.js',
+      'instructions.md', 'README.md', 'NOTICE', 'LICENSE'
+    ]
   },
   'governance-guard': {
     name: 'governance-guard',
@@ -194,20 +242,20 @@ const PROFILES = {
   1: {
     id: 'enterprise',
     name: 'Enterprise Platform (Recommended)',
-    description: 'All 4 Guards: Full governance, planning gates, context watchdog & search accelerator.',
-    guards: ['workbench-guard', 'session-guard', 'planning-guard', 'governance-guard']
+    description: 'All 3 Guards: Full governance, planning & unified session gates, and search accelerator.',
+    guards: ['workbench-guard', 'planning-guard', 'governance-guard']
   },
   2: {
     id: 'minimalist',
     name: 'Minimalist Token Shield',
-    description: '2 Guards: session-guard + planning-guard. Zero bloat, stops runaway token spend & loops.',
-    guards: ['session-guard', 'planning-guard']
+    description: '1 Guard: planning-guard (unified RFC-002 + RFC-003). Zero bloat, stops runaway token spend & loops.',
+    guards: ['planning-guard']
   },
   3: {
     id: 'workbench',
     name: 'Performance Workbench',
-    description: '3 Guards: workbench-guard + session-guard + planning-guard. Full development workbench.',
-    guards: ['workbench-guard', 'session-guard', 'planning-guard']
+    description: '2 Guards: workbench-guard + planning-guard (unified RFC-002 + RFC-003). Full development workbench.',
+    guards: ['workbench-guard', 'planning-guard']
   },
   4: {
     id: 'custom',
@@ -361,7 +409,7 @@ function createSafetySnapshot(description = 'pre_operation') {
 
   // Backup existing server files
   if (fs.existsSync(MCP_SERVERS_DIR)) {
-    for (const guardId of Object.keys(FLEET_MANIFEST)) {
+    for (const guardId of [...Object.keys(FLEET_MANIFEST), ...LEGACY_FLEET_GUARDS]) {
       const gDir = path.join(MCP_SERVERS_DIR, guardId);
       if (fs.existsSync(gDir)) {
         const destDir = path.join(snapshotDir, guardId);
@@ -425,7 +473,7 @@ function restoreLatestSnapshot() {
   }
 
   // Restore Server Files
-  for (const guardId of Object.keys(FLEET_MANIFEST)) {
+  for (const guardId of [...Object.keys(FLEET_MANIFEST), ...LEGACY_FLEET_GUARDS]) {
     const sDir = path.join(snapshotDir, guardId);
     if (fs.existsSync(sDir)) {
       const targetDir = path.join(MCP_SERVERS_DIR, guardId);
@@ -447,6 +495,10 @@ function matchesFleetDaemonCommandLine(cmdLine) {
   if (!norm.includes(serversRootNorm)) return false;
   for (const [id, meta] of Object.entries(FLEET_MANIFEST)) {
     const exactTarget = `${serversRootNorm}/${id}/${meta.serverFile}`.toLowerCase();
+    if (norm.includes(exactTarget)) return true;
+  }
+  for (const legacyId of LEGACY_FLEET_GUARDS) {
+    const exactTarget = `${serversRootNorm}/${legacyId}/server.js`.toLowerCase();
     if (norm.includes(exactTarget)) return true;
   }
   return false;
@@ -632,6 +684,17 @@ function sha256File(filePath) {
   return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
 }
 
+function copyFileIfChanged(srcFile, destFile, expectedSha256 = null) {
+  const srcHash = expectedSha256 || sha256File(srcFile);
+  if (fs.existsSync(destFile)) {
+    try {
+      if (sha256File(destFile) === srcHash) return false;
+    } catch (readErr) { void readErr; }
+  }
+  fs.copyFileSync(srcFile, destFile);
+  return true;
+}
+
 function sha256NormalizedTextFile(filePath) {
   const normalized = fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
   return crypto.createHash('sha256').update(normalized, 'utf8').digest('hex');
@@ -730,7 +793,7 @@ async function stageGuardAssets(guardId, isLocalRepo = false, options = {}) {
     }
 
     // Fetch from GitHub Gist via Bounded Parallel Pipeline (Option A Performance Acceleration)
-    const optionalRemoteFiles = new Set(['package.json', 'verify.js', 'instructions.md']);
+    const optionalRemoteFiles = new Set(['package.json', 'verify.js', 'test_session_v8.js', 'test_session_w2.js', 'test_session_w2_cockpit.js', 'test_session_w3.js', 'test_wave2_quality_gates.js', 'instructions.md']);
     const downloadTasks = meta.files.map(item => async () => {
       const remoteName = typeof item === 'string' ? item : item.remote;
       const localName = typeof item === 'string' ? item : item.local;
@@ -800,7 +863,7 @@ function resolveFleetToolProfileArg(argv = process.argv.slice(2)) {
     const arg = String(list[i] || '');
     if (arg === '--profile') {
       if (i + 1 >= list.length || String(list[i + 1]).startsWith('--')) {
-        throw new Error('Missing value for --profile. Expected "full", "core", or "facade".');
+        throw new Error('Missing value for --profile. Expected "full", "core", "facade", or "session".');
       }
       profile = String(list[++i]).trim().toLowerCase();
     } else if (arg.startsWith('--profile=')) {
@@ -808,8 +871,8 @@ function resolveFleetToolProfileArg(argv = process.argv.slice(2)) {
     }
   }
   if (!profile) return null;
-  if (profile !== 'full' && profile !== 'core' && profile !== 'facade') {
-    throw new Error(`Invalid fleet profile "${profile}". Expected "full", "core", or "facade".`);
+  if (profile !== 'full' && profile !== 'core' && profile !== 'facade' && profile !== 'session') {
+    throw new Error(`Invalid fleet profile "${profile}". Expected "full", "core", "facade", or "session".`);
   }
   return profile;
 }
@@ -821,6 +884,9 @@ function getGuardProfileArgs(guardId, requestedProfile) {
   }
   if (guardId === 'governance-guard' && requestedProfile === 'facade') {
     return ['--profile=facade'];
+  }
+  if (guardId === 'planning-guard' && requestedProfile === 'session') {
+    return ['--profile=session'];
   }
   return [];
 }
@@ -849,6 +915,13 @@ function updateIdeConfig(configFilePath, selectedGuards, options = {}) {
       command: 'node',
       args: guardArgs.length > 0 ? [serverJsPath, ...guardArgs] : [serverJsPath]
     };
+  }
+  if (selectedGuards.includes('planning-guard')) {
+    for (const legacyId of LEGACY_FLEET_GUARDS) {
+      if (Object.prototype.hasOwnProperty.call(config.mcpServers, legacyId)) {
+        delete config.mcpServers[legacyId];
+      }
+    }
   }
 
   atomicWriteFileSync(configFilePath, JSON.stringify(config, null, 2));
@@ -1100,13 +1173,14 @@ async function runSuiteDoctor(options = {}) {
     try {
       const raw = fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, '');
       const cfg = JSON.parse(raw);
+      const totalFleetGuards = Object.keys(FLEET_MANIFEST).length;
       const registered = Object.keys((cfg && cfg.mcpServers) || {}).filter(k => FLEET_MANIFEST[k]);
       if (registered.length > 0) {
-        console.log(`  ${GLYPHS.pass} Valid JSON configuration: ${registered.length}/4 Fleet Guards registered (${registered.join(', ')})`);
+        console.log(`  ${GLYPHS.pass} Valid JSON configuration: ${registered.length}/${totalFleetGuards} Fleet Guards registered (${registered.join(', ')})`);
         checks.config = true;
         passedChecks++;
       } else {
-        console.log(`  ${GLYPHS.fail} Valid JSON file, but 0/4 Fleet Guards are registered in mcpServers`);
+        console.log(`  ${GLYPHS.fail} Valid JSON file, but 0/${totalFleetGuards} Fleet Guards are registered in mcpServers`);
       }
     } catch (e) {
       console.log(`  ${GLYPHS.fail} JSON configuration syntax corrupted: ${e.message}`);
@@ -1287,11 +1361,11 @@ async function main() {
 
     if (!isForceYes && !isDryRun && !isUpdate && installedGuards.length === 0) {
       console.log('\nSelect your Antigravity Fleet Profile:\n');
-      console.log('  [1] Enterprise Platform (Recommended)  - All 4 Guards (RFC-001 -> RFC-004)');
-      console.log('      \u2022 Full governance, planning gates, context watchdog & search accelerator.\n');
-      console.log('  [2] Minimalist Token Shield            - 2 Guards (RFC-002 + RFC-003)');
-      console.log('      \u2022 Context Watchdog + Two-Stage Gate only. Stops runaway loop billing.\n');
-      console.log('  [3] Performance Workbench              - 3 Guards (RFC-001 + RFC-002 + RFC-003)');
+      console.log('  [1] Enterprise Platform (Recommended)  - All 3 Guards (RFC-001, RFC-003, RFC-004)');
+      console.log('      \u2022 Full governance, planning & unified session gates, and search accelerator.\n');
+      console.log('  [2] Minimalist Token Shield            - 1 Guard (RFC-003 unified w/ RFC-002)');
+      console.log('      \u2022 Unified Context Watchdog + Two-Stage Gate only. Stops runaway loop billing.\n');
+      console.log('  [3] Performance Workbench              - 2 Guards (RFC-001 + RFC-003 unified)');
       console.log('      \u2022 Sub-ms search, compiler gates, context watchdog & planning.\n');
       console.log('  [4] Custom Multi-Selection             - Manually toggle individual guards.\n');
 
@@ -1376,24 +1450,33 @@ async function main() {
 
       const stagedDigests = stagedDigestsByGuard[guardId] || {};
       const promotionOrder = orderFilesForAtomicPromotion(fs.readdirSync(srcDir), FLEET_MANIFEST[guardId].serverFile);
+      let written = 0;
+      let skipped = 0;
       for (const file of promotionOrder) {
         const srcFile = path.join(srcDir, file);
         const destFile = path.join(destDir, file);
-        fs.copyFileSync(srcFile, destFile);
-        if (stagedDigests[file]) {
-          const promotedHash = sha256File(destFile);
-          if (promotedHash !== stagedDigests[file]) {
-            throw new Error(`CHECKSUM_MISMATCH after promotion for ${guardId}/${file}: expected ${stagedDigests[file]}, got ${promotedHash}`);
+        const didCopy = copyFileIfChanged(srcFile, destFile, stagedDigests[file] || null);
+        if (didCopy) {
+          written++;
+          if (stagedDigests[file]) {
+            const promotedHash = sha256File(destFile);
+            if (promotedHash !== stagedDigests[file]) {
+              throw new Error(`CHECKSUM_MISMATCH after promotion for ${guardId}/${file}: expected ${stagedDigests[file]}, got ${promotedHash}`);
+            }
           }
+        } else {
+          skipped++;
         }
       }
 
       const instPath = path.join(destDir, 'instructions.md');
       if (fs.existsSync(instPath)) {
+        const instHash = sha256File(instPath);
         for (const sDir of schemaDirs) {
-          fs.copyFileSync(instPath, path.join(sDir, 'instructions.md'));
+          copyFileIfChanged(instPath, path.join(sDir, 'instructions.md'), instHash);
         }
       }
+      console.log(`  [OK] Promoted ${guardId} (written=${written}, skipped=${skipped} unchanged)`);
 
       const serverPath = path.join(destDir, FLEET_MANIFEST[guardId].serverFile);
       if (fs.existsSync(serverPath)) {
@@ -1421,6 +1504,21 @@ async function main() {
             }
           }
         } catch (_) {}
+      }
+
+      if (guardId === 'planning-guard') {
+        const deployedHookSrc = path.join(destDir, 'planning_guard_stage1_hook.js');
+        if (fs.existsSync(deployedHookSrc)) {
+          try {
+            const hookMod = require(deployedHookSrc);
+            if (hookMod && typeof hookMod.installStage1Hook === 'function') {
+              const hookRes = hookMod.installStage1Hook(path.join(GEMINI_DIR, 'config'), { userHome: HOME_DIR, sourcePath: deployedHookSrc });
+              console.log(`  ${GLYPHS.pass} Installed Stage-1 host PreToolUse hook (${hookRes.hookPath})`);
+            }
+          } catch (hookErr) {
+            console.warn(`  [WARN] Could not install Stage-1 host hook: ${hookErr.message}`);
+          }
+        }
       }
     }
 
@@ -1533,6 +1631,7 @@ if (require.main === module || module.id === '[stdin]') {
 
 module.exports = {
   FLEET_MANIFEST,
+  LEGACY_FLEET_GUARDS,
   PROFILES,
   renderLegalBanner,
   checkSmartUpdates,
@@ -1541,6 +1640,7 @@ module.exports = {
   createSafetySnapshot,
   restoreLatestSnapshot,
   sha256File,
+  copyFileIfChanged,
   assertAllowedRemoteUrl,
   fetchHttpsText,
   extractServerToolsViaStdio,

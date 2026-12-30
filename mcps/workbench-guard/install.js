@@ -267,6 +267,19 @@ function sha256NormalizedText(text) {
   return crypto.createHash('sha256').update(normalized, 'utf8').digest('hex');
 }
 
+function writeFileIfChanged(destPath, content) {
+  const nextBuf = Buffer.from(String(content), 'utf8');
+  if (fs.existsSync(destPath)) {
+    try {
+      const nextHash = crypto.createHash('sha256').update(nextBuf).digest('hex');
+      const curHash = crypto.createHash('sha256').update(fs.readFileSync(destPath)).digest('hex');
+      if (curHash === nextHash) return false;
+    } catch (readErr) { void readErr; }
+  }
+  fs.writeFileSync(destPath, nextBuf);
+  return true;
+}
+
 function verifyRemoteChecksum(fileName, content, checksumsMap) {
   const files = (checksumsMap && typeof checksumsMap === 'object' && checksumsMap.files && typeof checksumsMap.files === 'object')
     ? checksumsMap.files
@@ -410,24 +423,28 @@ async function main() {
   fs.mkdirSync(toolSchemaDir, { recursive: true });
 
   // 2. Deploy Server & Required L0/L1 Runtime Modules
-  console.log('[2/4] Deploying server.js, context_telemetry.js, receipt_hmac.js, plans_db_contract.js, policy_predicates.js, wg_encyclopedia.js, wg_xplan_audit.js, package.json, uninstall.js, install.js, verify.js, and README.md...');
+  console.log('[2/4] Deploying server.js, context_telemetry.js, code_hygiene.js, receipt_hmac.js, plans_db_contract.js, policy_predicates.js, wg_encyclopedia.js, wg_xplan_audit.js, package.json, uninstall.js, install.js, verify.js, and README.md...');
+  let written = 0;
+  let skipped = 0;
+  const recordWrite = (didWrite) => { if (didWrite) written++; else skipped++; };
   const localCandidates = [__dirname, process.cwd()];
-  const requiredRuntimeModules = ['context_telemetry.js', 'receipt_hmac.js', 'plans_db_contract.js', 'policy_predicates.js', 'wg_encyclopedia.js', 'wg_xplan_audit.js'];
+  const requiredRuntimeModules = ['context_telemetry.js', 'code_hygiene.js', 'receipt_hmac.js', 'plans_db_contract.js', 'policy_predicates.js', 'wg_encyclopedia.js', 'wg_xplan_audit.js'];
   for (const modFile of requiredRuntimeModules) {
     const modContent = await getFileContent(modFile, localCandidates.map(d => path.join(d, modFile)));
-    fs.writeFileSync(path.join(mcpServerDir, modFile), modContent, 'utf8');
+    recordWrite(writeFileIfChanged(path.join(mcpServerDir, modFile), modContent));
   }
   const serverContent = await getFileContent('server.js', localCandidates.map(d => path.join(d, 'server.js')));
-  fs.writeFileSync(path.join(mcpServerDir, 'server.js'), serverContent, 'utf8');
+  recordWrite(writeFileIfChanged(path.join(mcpServerDir, 'server.js'), serverContent));
 
   for (const auxFile of ['package.json', 'uninstall.js', 'install.js', 'verify.js', 'README.md']) {
     try {
       const auxContent = await getFileContent(auxFile, localCandidates.map(d => path.join(d, auxFile)));
-      fs.writeFileSync(path.join(mcpServerDir, auxFile), auxContent, 'utf8');
+      recordWrite(writeFileIfChanged(path.join(mcpServerDir, auxFile), auxContent));
     } catch (err) {
       if (err && /CHECKSUM_MISMATCH/.test(String(err.message))) throw err;
     }
   }
+  console.log(`  [OK] Deployed runtime package (written=${written}, skipped=${skipped} unchanged)`);
 
   function extractServerToolsViaStdio(serverPath, timeoutMs = 4000, serverArgs = []) {
     const initReq = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {} } });
@@ -482,8 +499,8 @@ async function main() {
 
   try {
     const instructionsContent = await getFileContent('instructions.md', localCandidates.map(d => path.join(d, 'instructions.md')));
-    fs.writeFileSync(path.join(toolSchemaDir, 'instructions.md'), instructionsContent, 'utf8');
-    fs.writeFileSync(path.join(mcpServerDir, 'instructions.md'), instructionsContent, 'utf8');
+    writeFileIfChanged(path.join(toolSchemaDir, 'instructions.md'), instructionsContent);
+    writeFileIfChanged(path.join(mcpServerDir, 'instructions.md'), instructionsContent);
     console.log(`  Deployed instructions.md to ~/.gemini/antigravity/mcp/${SERVER_NAME}/`);
   } catch (err) {
     if (err && /CHECKSUM_MISMATCH/.test(String(err.message))) throw err;
@@ -556,6 +573,7 @@ module.exports = {
   refreshMcpServers,
   resolveWorkbenchProfileArg,
   sha256NormalizedText,
+  writeFileIfChanged,
   verifyRemoteChecksum,
   main
 };
