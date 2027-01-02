@@ -35,7 +35,9 @@ const {
   preparePlanContentAndCompile,
   extractPlanStepsAndProfile,
   resolveEffectiveBlastRadiusAndFastLane,
-  checkCplanTargetFileConflicts
+  checkCplanTargetFileConflicts,
+  assertPlanArtifactPathAllowed,
+  resolveProgramsBaseDir
 } = require('./pg_cplan_compile');
 const { runCplanPreflightAndAutoVerify } = require('./pg_cplan_preflight');
 const {
@@ -83,8 +85,26 @@ function handleCplan(args, entry, state, deps) {
   if (draftRes.done) return draftRes.result;
   const { effectiveArgs, committedFromDraft, committedDraftMeta, patchedLockedPlan } = draftRes;
   const compiled = preparePlanContentAndCompile(effectiveArgs, entry, state, { committedFromDraft, patchedLockedPlan });
+  if (compiled.pathBlockedError) {
+    return { isError: true, content: [{ type: 'text', text: `[BLOCKED] **PATH_TRAVERSAL_BLOCKED**: ${compiled.pathBlockedError}` }] };
+  }
+  const progBaseDir = resolveProgramsBaseDir({});
+  const progOpts = progBaseDir ? { extraRoots: [progBaseDir] } : {};
+  if (effectiveArgs.program_md_path !== undefined && effectiveArgs.program_md_path !== null && String(effectiveArgs.program_md_path).trim() !== '') {
+    const pmChk = assertPlanArtifactPathAllowed(String(effectiveArgs.program_md_path), entry.workspaceRoot, progOpts);
+    if (!pmChk.ok) {
+      return { isError: true, content: [{ type: 'text', text: `[BLOCKED] **PATH_TRAVERSAL_BLOCKED**: ${pmChk.error}` }] };
+    }
+  }
   const extracted = extractPlanStepsAndProfile(compiled.planPath, entry, effectiveArgs, compiled);
   const { diskPlanFile, planDiskText } = extracted;
+  const metaProgMdMatch = String(planDiskText || '').match(/\[META:[^\]]*\bPROGRAM_MD\s*:=\s*([^|\]]+)/i);
+  if (metaProgMdMatch && metaProgMdMatch[1] && String(metaProgMdMatch[1]).trim()) {
+    const mpChk = assertPlanArtifactPathAllowed(String(metaProgMdMatch[1]).trim(), entry.workspaceRoot, progOpts);
+    if (!mpChk.ok) {
+      return { isError: true, content: [{ type: 'text', text: `[BLOCKED] **PATH_TRAVERSAL_BLOCKED**: ${mpChk.error}` }] };
+    }
+  }
   const neonGate = validateNeonProfileIntentGate({
     profile: extracted.profile, args: effectiveArgs, state, steps: extracted.steps,
     diskPlanFile, planDiskText, workspaceRoot: entry.workspaceRoot,

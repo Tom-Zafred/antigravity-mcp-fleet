@@ -20,6 +20,7 @@ const pgVerifier = require('./pg_verifier');
 const { auditBlueprintPreflight, evaluateStepHygieneChecks, applyCompiledPatches } = require('./pg_compiler');
 const pgDb = require('./pg_db');
 const { readWsDefaultOpt, normaliseShiftLeftExemptList } = require('./pg_cplan_norm');
+const { runModularCplanPreflightChecks } = require('./pg_cplan_preflight_checks');
 
 function filterAutoVerBlockers(autoVer, preflight, completedStepNums) {
   if (!autoVer || autoVer.ok || !Array.isArray(autoVer.blockers) || autoVer.blockers.length === 0) {
@@ -208,25 +209,34 @@ function stashRejectedSqliteDraft(ctx) {
 
 function formatCplanPreflightRejection(ctx) {
   const { hasSqliteNativeBlueprint, preflight, autoVer, aggregatedDryRunBlockers, cplanMode } = ctx;
+  const dryRunBlockers = Array.isArray(aggregatedDryRunBlockers) ? aggregatedDryRunBlockers : [];
   const formatDetLines = (blockers) => (Array.isArray(autoVer.blockersAnir) && autoVer.blockersAnir.length > 0)
     ? autoVer.blockersAnir.join('\n')
     : blockers.slice(0, 12).map((b, idx) => `[BLOCKER_${idx + 1}: ${String(b || '').replace(/\s+/g, ' ').trim().slice(0, 220)}]`).join('\n');
-  if (!hasSqliteNativeBlueprint && !preflight.ok) {
-    const diskBlockers = (autoVer && !autoVer.ok && Array.isArray(autoVer.blockers)) ? autoVer.blockers : [];
-    let combined = preflight.errorText;
-    if (diskBlockers.length > 0) {
-      combined += `\n\n**BLOCKED_BY_DETERMINISTIC_VERIFIER** (${diskBlockers.length} blocker(s)):\n${formatDetLines(diskBlockers)}`;
-    }
-    return { isError: true, content: [{ type: 'text', text: combined }] };
-  }
-  const autoVerBlockers = (hasSqliteNativeBlueprint && autoVer && !autoVer.ok && Array.isArray(autoVer.blockers)) ? autoVer.blockers : [];
-  if (hasSqliteNativeBlueprint && (aggregatedDryRunBlockers.length > 0 || !preflight.ok)) {
+  if (!hasSqliteNativeBlueprint && (!preflight.ok || dryRunBlockers.length > 0)) {
     const sections = [];
-    if (aggregatedDryRunBlockers.length > 0) {
-      const errLines = aggregatedDryRunBlockers.slice(0, 12)
+    if (dryRunBlockers.length > 0) {
+      const errLines = dryRunBlockers.slice(0, 12)
         .map(b => (typeof b === 'string') ? `- [STRUCTURED_DRY_RUN] ${b}` : `- [${b.code} | S${b.step} | ${b.op}] ${b.detail}`)
         .join('\n');
-      sections.push(`**BLOCKED_BY_DRY_RUN_VALIDATOR** (${aggregatedDryRunBlockers.length} blocker(s)):\n${errLines}`);
+      sections.push(`**BLOCKED_BY_DRY_RUN_VALIDATOR** (${dryRunBlockers.length} blocker(s)):\n${errLines}`);
+    }
+    if (!preflight.ok && preflight.errorText) sections.push(preflight.errorText);
+    const diskBlockers = (autoVer && !autoVer.ok && Array.isArray(autoVer.blockers)) ? autoVer.blockers : [];
+    if (diskBlockers.length > 0) {
+      sections.push(`**BLOCKED_BY_DETERMINISTIC_VERIFIER** (${diskBlockers.length} blocker(s)):\n${formatDetLines(diskBlockers)}`);
+    }
+    const bodyText = sections.join('\n\n');
+    return { isError: true, content: [{ type: 'text', text: bodyText.startsWith('[BLOCKED]') ? bodyText : `[BLOCKED] ${bodyText}` }] };
+  }
+  const autoVerBlockers = (hasSqliteNativeBlueprint && autoVer && !autoVer.ok && Array.isArray(autoVer.blockers)) ? autoVer.blockers : [];
+  if (hasSqliteNativeBlueprint && (dryRunBlockers.length > 0 || !preflight.ok)) {
+    const sections = [];
+    if (dryRunBlockers.length > 0) {
+      const errLines = dryRunBlockers.slice(0, 12)
+        .map(b => (typeof b === 'string') ? `- [STRUCTURED_DRY_RUN] ${b}` : `- [${b.code} | S${b.step} | ${b.op}] ${b.detail}`)
+        .join('\n');
+      sections.push(`**BLOCKED_BY_DRY_RUN_VALIDATOR** (${dryRunBlockers.length} blocker(s)):\n${errLines}`);
     }
     if (!preflight.ok && preflight.errorText) sections.push(preflight.errorText);
     if (autoVerBlockers.length > 0) {
@@ -291,6 +301,7 @@ function runCplanPreflightAndAutoVerify(ctx) {
   if (autoVer) {
     const slRes = checkShiftLeftAndFreshMiniParity(preflight, effectiveWsDefaults, cplanTargetFiles, completedStepNums, entry.workspaceRoot, deps);
     const polRes = evaluateCplanPolicyPredicates(preflight, cplanTargetFiles, completedStepNums, diskPlanFile, args, entry.workspaceRoot);
+    const modRes = runModularCplanPreflightChecks({ planDiskText, workspaceRoot: entry.workspaceRoot, completedStepNums, agreedReqs: args.agreed_reqs, anirPatches: (preflight.anir && preflight.anir.patches) || [] });
     const unexecPatches = (preflight.anir && Array.isArray(preflight.anir.patches))
       ? preflight.anir.patches.filter((p) => p && !completedStepNums.has(p.stepNum))
       : [];
@@ -299,8 +310,8 @@ function runCplanPreflightAndAutoVerify(ctx) {
       const dryRes = applyCompiledPatches(unexecPatches, entry.workspaceRoot, null, { dryRun: true });
       if (!dryRes.ok && dryRes.error) patchDryBlockers.push(dryRes.error);
     }
-    const parityBlockers = [...slRes.parityBlockers, ...polRes.parityBlockers, ...patchDryBlockers];
-    const parityWarnings = [...slRes.parityWarnings, ...polRes.parityWarnings];
+    const parityBlockers = [...slRes.parityBlockers, ...polRes.parityBlockers, ...modRes.parityBlockers, ...patchDryBlockers];
+    const parityWarnings = [...slRes.parityWarnings, ...polRes.parityWarnings, ...modRes.parityWarnings];
     if (parityBlockers.length > 0 || parityWarnings.length > 0) {
       const nextBlockers = [...(Array.isArray(autoVer.blockers) ? autoVer.blockers : []), ...parityBlockers];
       const nextWarnings = [...(Array.isArray(autoVer.warnings) ? autoVer.warnings : []), ...parityWarnings];

@@ -10,9 +10,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {
   SERVER_VERSION,
+  assertPlanArtifactPathAllowed,
   initSprintManifest,
+  normFsKey,
   readSprintManifest,
   resolveProgramPaths,
+  resolveProgramsBaseDir,
   snapshotRootEntries,
   syncWaveProgramState,
   writeProgramMasterMarkdown,
@@ -84,14 +87,19 @@ function syncCplanWaveProgram(state, entry, ctx) {
     });
     const targetWaveForFile = meta.cplanWaveNum || ((state.wave_program && Number(state.wave_program.active_wave)) || 1);
     const targetWaveMdPath = resolvedProgPaths.waveMdPath(targetWaveForFile);
-    if (targetWaveMdPath && planDiskText && String(planDiskText).trim()) {
-      const tmpWavePath = `${targetWaveMdPath}.tmp.${process.pid}.${Date.now()}`;
+    const progBaseDir = resolveProgramsBaseDir({});
+    const progOpts = progBaseDir ? { extraRoots: [progBaseDir] } : {};
+    const waveChk = targetWaveMdPath ? assertPlanArtifactPathAllowed(targetWaveMdPath, entry.workspaceRoot, progOpts) : { ok: false };
+    const safeWavePath = waveChk.ok ? waveChk.canonicalPath : '';
+    if (safeWavePath && planDiskText && String(planDiskText).trim()) {
+      const tmpWavePath = `${safeWavePath}.tmp.${process.pid}.${Date.now()}`;
       try {
-        fs.mkdirSync(path.dirname(targetWaveMdPath), { recursive: true });
-        const samePath = Boolean(planPath && !/^sqlite:\/\//i.test(String(planPath)) && path.resolve(String(planPath)).toLowerCase() === path.resolve(targetWaveMdPath).toLowerCase());
+        fs.mkdirSync(path.dirname(safeWavePath), { recursive: true });
+        const planChk = (planPath && !/^sqlite:\/\//i.test(String(planPath))) ? assertPlanArtifactPathAllowed(String(planPath), entry.workspaceRoot, progOpts) : null;
+        const samePath = Boolean(planChk && planChk.ok && normFsKey(planChk.canonicalPath) === normFsKey(safeWavePath));
         if (!samePath) {
           fs.writeFileSync(tmpWavePath, String(planDiskText), 'utf8');
-          fs.renameSync(tmpWavePath, targetWaveMdPath);
+          fs.renameSync(tmpWavePath, safeWavePath);
         }
       } catch (waveWriteErr) {
         try { if (fs.existsSync(tmpWavePath)) fs.unlinkSync(tmpWavePath); } catch (unlinkErr) { void unlinkErr; }
@@ -102,7 +110,7 @@ function syncCplanWaveProgram(state, entry, ctx) {
       planContent: planDiskText, waveQueue: effectiveArgs.wave_queue, waveNum: meta.cplanWaveNum,
       status: 'ACTIVE', feature: featureTitle, planPath, planNonce,
       programSlug: resolvedProgPaths.slug, programMdPath: resolvedProgPaths.programMdPath,
-      programDir: resolvedProgPaths.programDir, waveMdPath: targetWaveMdPath || undefined,
+      programDir: resolvedProgPaths.programDir, waveMdPath: safeWavePath || undefined,
       conversationId: incomingConvId || undefined, mutatedFiles: harvestedFiles
     });
     if (syncedWp && syncedWp.program_md_path) {
@@ -242,8 +250,11 @@ function commitLockedCplanState(ctx) {
     incomingConvId, isSameFeatureRefinement, pendingPlanDiskWrite, deps
   } = ctx;
   if (pendingPlanDiskWrite) {
-    fs.mkdirSync(path.dirname(pendingPlanDiskWrite.path), { recursive: true });
-    fs.writeFileSync(pendingPlanDiskWrite.path, pendingPlanDiskWrite.content, 'utf-8');
+    const progBaseDir = resolveProgramsBaseDir({});
+    const pendingChk = assertPlanArtifactPathAllowed(String(pendingPlanDiskWrite.path || ''), entry.workspaceRoot, progBaseDir ? { extraRoots: [progBaseDir] } : {});
+    if (!pendingChk.ok) throw new Error(pendingChk.error);
+    fs.mkdirSync(path.dirname(pendingChk.canonicalPath), { recursive: true });
+    fs.writeFileSync(pendingChk.canonicalPath, pendingPlanDiskWrite.content, 'utf-8');
   }
   const collM = String(planDiskText || '').match(/\[META:[^\]]*\bCOLLECTION\s*:=\s*([^|\]]+)/i);
   const parsedMetaCollection = collM ? String(collM[1]).trim() : '';
@@ -301,6 +312,7 @@ function commitLockedCplanState(ctx) {
     : initialTreeHash;
   state.working_tree_hash = laneInitialTreeHash;
   state.plan.working_tree_hash = laneInitialTreeHash;
+  delete state.lease_expired_at;
   reanchorOrInitSprintManifest(entry, state, isSameFeatureRefinement);
   if (incomingConvId && pgDb && typeof pgDb.bindConversationToLaneInSqlite === 'function') {
     try { pgDb.bindConversationToLaneInSqlite(incomingConvId, entry.workspaceRoot, entry.laneId); } catch (err) { void err; }

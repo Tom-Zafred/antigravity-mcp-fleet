@@ -16,9 +16,10 @@ const { runAnirV4CcplanLinter } = require('./pg_compiler_linter');
 
 function resolvePreflightBlueprintAndCompile(steps, planPath, workspaceRoot, args, completedStepNums) {
   const diskPath = resolvePlanDiskPath(planPath, workspaceRoot);
-  let statSize = 0;
-  let md = String(args.plan_content || '');
-  if (diskPath) {
+  const hasExplicitPlanContent = typeof args.plan_content === 'string' && args.plan_content.length > 0;
+  let statSize = (diskPath && hasExplicitPlanContent) ? Buffer.byteLength(args.plan_content, 'utf8') : 0;
+  let md = hasExplicitPlanContent ? String(args.plan_content) : '';
+  if (diskPath && !hasExplicitPlanContent) {
     try { statSize = fs.statSync(diskPath).size; } catch (statErr) { void statErr; statSize = 0; }
     try { md = fs.readFileSync(diskPath, 'utf-8'); } catch (readErr) { void readErr; md = ''; }
   }

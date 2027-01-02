@@ -19,7 +19,7 @@ const {
 } = pgDbCore;
 
 const { openPlansDb } = pgDbConn;
-const { resolveSiblingPlanViewPath } = pgDbPlanNorm;
+const { resolveSiblingPlanViewPath, assertPlanArtifactPathAllowed } = pgDbPlanNorm;
 
 function groupRowsByStepId(rows, mapper) {
   const map = new Map();
@@ -121,10 +121,17 @@ function renderPlanViewMarkdown(workspaceRoot, opts = {}) {
     if (!prog) return { ok: false, available: true, viewPath: '', reason: 'PROGRAM_NOT_FOUND' };
     const rows = loadPlanViewRows(db, programId);
     const asciiContent = sanitiseAscii(formatPlanViewLines(prog, rows).join('\n'));
-    const viewPath = opts.viewPath || prog.plan_view_path || resolveSiblingPlanViewPath(prog.plan_path, workspaceRoot, getPlansDbPath(opts.dbPath), laneId);
+    const plansDbPath = getPlansDbPath(opts.dbPath);
+    const viewPath = opts.viewPath || prog.plan_view_path || resolveSiblingPlanViewPath(prog.plan_path, workspaceRoot, plansDbPath, laneId);
     if (viewPath && opts.writeFile !== false) {
-      fs.mkdirSync(path.dirname(viewPath), { recursive: true });
-      fs.writeFileSync(viewPath, asciiContent, { encoding: 'utf8' });
+      const extraRoots = plansDbPath ? [path.dirname(path.resolve(plansDbPath))] : [];
+      const viewChk = assertPlanArtifactPathAllowed(String(viewPath), workspaceRoot, { extraRoots });
+      if (!viewChk.ok) {
+        return { ok: false, available: true, viewPath: String(viewPath), error: 'PATH_TRAVERSAL_BLOCKED', detail: viewChk.error };
+      }
+      fs.mkdirSync(path.dirname(viewChk.canonicalPath), { recursive: true });
+      fs.writeFileSync(viewChk.canonicalPath, asciiContent, { encoding: 'utf8' });
+      return { ok: true, available: true, viewPath: viewChk.canonicalPath, bytes: Buffer.byteLength(asciiContent, 'utf8'), content: asciiContent };
     }
     return { ok: true, available: true, viewPath, bytes: Buffer.byteLength(asciiContent, 'utf8'), content: asciiContent };
   } finally {

@@ -115,7 +115,72 @@ function listSiblingLeasedFilesInSqlite(workspaceRoot, currentLaneId, opts = {})
   return { ok: true, available: lanesRes.available !== false, files: files.sort(), laneByRelLower, laneByAbsLower, lanes };
 }
 
+function buildFleetLockMap(workspaceRoot, currentLaneId, opts = {}) {
+  const lanesRes = Array.isArray(opts.lanes)
+    ? { available: true, lanes: opts.lanes }
+    : listWorkspaceLanesInSqlite(workspaceRoot, {
+      db: opts.db,
+      dbPath: opts.dbPath,
+      status: 'ACTIVE',
+      nowMs: opts.nowMs
+    });
+  const curLane = normalizeLaneId(currentLaneId);
+  const laneEntries = [];
+  const fileOwners = new Map();
+  for (const lane of (lanesRes.lanes || [])) {
+    const laneId = String(lane.lane_id || 'default');
+    const leasedNorm = normalizeLaneTargetFiles(workspaceRoot, lane.leased_files);
+    laneEntries.push({
+      lane_id: laneId,
+      stage: String(lane.stage || 'STAGE_1_DISCUSSION').toUpperCase(),
+      feature: lane.feature || '',
+      is_current: laneId === curLane,
+      is_stale: Boolean(lane.is_stale),
+      files: leasedNorm
+    });
+    for (const rel of leasedNorm) {
+      const key = rel.toLowerCase();
+      if (!fileOwners.has(key)) fileOwners.set(key, { file: rel, lanes: new Set() });
+      fileOwners.get(key).lanes.add(laneId);
+    }
+  }
+  const collisions = [];
+  for (const info of fileOwners.values()) {
+    if (info.lanes.size >= 2) {
+      collisions.push({ file: info.file, lanes: Array.from(info.lanes).sort() });
+    }
+  }
+  collisions.sort((a, b) => a.file.localeCompare(b.file));
+  const laneCount = laneEntries.length;
+  const leasedFileCount = fileOwners.size;
+  const collisionCount = collisions.length;
+  let anirBanner = '';
+  if (laneCount >= 2 || collisionCount > 0) {
+    if (collisionCount > 0) {
+      const summary = collisions.slice(0, 5).map(c => `${c.file}(${c.lanes.join(',')})`).join('; ')
+        + (collisionCount > 5 ? `; +${collisionCount - 5} more` : '');
+      anirBanner = `[FLEET_LOCK_MAP | LANES=${laneCount} | FILES=${leasedFileCount} | COLLISIONS=${collisionCount} | CONFLICTS=${summary}]`;
+    } else {
+      const summary = laneEntries.slice(0, 6).map(l => `${l.lane_id}${l.is_current ? '*' : ''}:${l.files.length}f`).join(',')
+        + (laneCount > 6 ? `,+${laneCount - 6}` : '');
+      anirBanner = `[FLEET_LOCK_MAP | LANES=${laneCount} | FILES=${leasedFileCount} | COLLISIONS=0 | ACTIVE=${summary}]`;
+    }
+  }
+  return {
+    ok: collisionCount === 0,
+    available: lanesRes.available !== false,
+    laneCount,
+    leasedFileCount,
+    collisionCount,
+    hasCollisions: collisionCount > 0,
+    lanes: laneEntries,
+    collisions,
+    anirBanner
+  };
+}
+
 module.exports = {
   findTargetFileConflictsInSqlite,
-  listSiblingLeasedFilesInSqlite
+  listSiblingLeasedFilesInSqlite,
+  buildFleetLockMap
 };

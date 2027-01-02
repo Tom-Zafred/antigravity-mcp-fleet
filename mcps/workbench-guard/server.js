@@ -22,7 +22,7 @@ const readline = require('readline');
 const vm = require('vm');
 const crypto = require('crypto');
 const { pathToFileURL } = require('url');
-const { execFile, execFileSync, exec } = require('child_process');
+const { execFile, execFileSync, exec, spawnSync } = require('child_process');
 let NodeDatabaseSync = null;
 try {
   NodeDatabaseSync = require('node:sqlite').DatabaseSync;
@@ -393,6 +393,20 @@ function auditTestSuiteMutations(workspaceRoot, rawDiffOverride) {
   return Array.from(new Set(flags));
 }
 
+function resolveReceiptStoreKey(wsKey, payload) {
+  const rawLane = (payload && (payload.lane_id || payload.lane)) ? String(payload.lane_id || payload.lane).trim() : '';
+  if (!rawLane) return wsKey;
+  const normLane = rawLane
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '')
+    .slice(0, 64)
+    .replace(/^[-_]+|[-_]+$/g, '');
+  if (!normLane || normLane === 'default') return wsKey;
+  return `${wsKey}::${normLane}`;
+}
+
 function writeExecutionReceipt(workspaceRoot, payload = {}) {
   try {
     contentTreeHashCache.clear();
@@ -400,9 +414,10 @@ function writeExecutionReceipt(workspaceRoot, payload = {}) {
     const vcs = payload.exact_key ? { vcsRoot: null } : findVcsRoot(workspaceRoot);
     const root = vcs.vcsRoot || path.resolve(workspaceRoot || '.');
     const wsKey = root.toLowerCase().replace(/\\/g, '/');
+    const storeKey = resolveReceiptStoreKey(wsKey, payload);
     let store = {};
-    if (fs.existsSync(RECEIPTS_FILE)) { try { store = JSON.parse(fs.readFileSync(RECEIPTS_FILE, 'utf8')) || {}; } catch (_) {} }
-    const prevReceipt = store[wsKey] || null;
+    if (fs.existsSync(RECEIPTS_FILE)) { try { store = JSON.parse(fs.readFileSync(RECEIPTS_FILE, 'utf8')) || {}; } catch (err) { void err; } }
+    const prevReceipt = store[storeKey] || null;
     const baselines = (prevReceipt && prevReceipt.baselines) || {};
     const unresolvedFailures = (prevReceipt && typeof prevReceipt.unresolved_failures === 'object' && prevReceipt.unresolved_failures !== null)
       ? { ...prevReceipt.unresolved_failures }
@@ -459,7 +474,7 @@ function writeExecutionReceipt(workspaceRoot, payload = {}) {
       const ts = new Date().toISOString();
       const receiptSig = computeReceiptSignature(wsKey, treeHash, recStatus, recExit, recPassed, recFailed, prevCmd, recOverrides, ts);
       const record = { receipt_id: crypto.randomBytes(4).toString('hex'), receipt_sig: receiptSig, working_tree_hash: treeHash, command: prevCmd, exit_code: recExit, passed_count: recPassed, failed_count: recFailed, falsification_flags: cleanedFlags, overrides_used: recOverrides, status: recStatus, baselines, unresolved_failures: unresolvedFailures, timestamp: ts };
-      store[wsKey] = record;
+      store[storeKey] = record;
       fs.writeFileSync(RECEIPTS_FILE, JSON.stringify(store, null, 2), 'utf8');
       return record;
     }
@@ -521,7 +536,7 @@ function writeExecutionReceipt(workspaceRoot, payload = {}) {
     const ts = new Date().toISOString();
     const receiptSig = computeReceiptSignature(wsKey, treeHash, status, exitCode, passed, failed, cmdKey, overridesUsed, ts);
     const record = { receipt_id: crypto.randomBytes(4).toString('hex'), receipt_sig: receiptSig, working_tree_hash: treeHash, command: cmdKey, exit_code: exitCode, passed_count: passed, failed_count: failed, falsification_flags: flags, overrides_used: overridesUsed, status, baselines, unresolved_failures: unresolvedFailures, timestamp: ts };
-    store[wsKey] = record;
+    store[storeKey] = record;
     fs.writeFileSync(RECEIPTS_FILE, JSON.stringify(store, null, 2), 'utf8');
     return record;
   } catch (_) { return null; }
@@ -578,6 +593,150 @@ function rememberWorkspaceFromPath(resolvedPath) {
   if (vcsRoot && !isIdeRuntimeDir(vcsRoot)) {
     lastActiveWorkspaceRoot = vcsRoot;
   }
+}
+
+function normFsKey(p) {
+  const s = String(p || '').replace(/\\/g, '/');
+  return (process.platform === 'win32' || process.platform === 'darwin') ? s.toLowerCase() : s;
+}
+
+function resolveCanonicalPath(targetPath, depth = 0) {
+  if (depth > 32) {
+    throw new Error(`PATH_TRAVERSAL_BLOCKED: Symlink resolution exceeded maximum depth (32): "${targetPath}".`);
+  }
+  if (typeof targetPath !== 'string' || !targetPath.trim() || targetPath.includes('\0')) {
+    throw new Error('PATH_TRAVERSAL_BLOCKED: Invalid or null-byte path.');
+  }
+  let cursor = path.resolve(targetPath.trim());
+  const trailing = [];
+  let hops = depth;
+  while (true) {
+    try {
+      const real = fs.realpathSync(cursor);
+      return trailing.length > 0 ? path.join(real, ...trailing.reverse()) : real;
+    } catch (err) {
+      if (err && err.code === 'ELOOP') {
+        throw new Error(`PATH_TRAVERSAL_BLOCKED: Symlink loop detected at "${cursor}".`);
+      }
+    }
+    let lstat = null;
+    try {
+      lstat = fs.lstatSync(cursor);
+    } catch (err) {
+      void err;
+      lstat = null;
+    }
+    if (lstat && lstat.isSymbolicLink()) {
+      if (hops >= 32) {
+        throw new Error(`PATH_TRAVERSAL_BLOCKED: Symlink resolution exceeded maximum depth (32): "${targetPath}".`);
+      }
+      const linkTarget = fs.readlinkSync(cursor);
+      let nextTarget;
+      if (path.isAbsolute(linkTarget)) {
+        nextTarget = linkTarget;
+      } else {
+        const linkDir = path.dirname(cursor);
+        let canonDir;
+        try {
+          canonDir = fs.realpathSync(linkDir);
+        } catch (dirErr) {
+          if (dirErr && dirErr.code === 'ELOOP') {
+            throw new Error(`PATH_TRAVERSAL_BLOCKED: Symlink loop detected at "${linkDir}".`);
+          }
+          canonDir = resolveCanonicalPath(linkDir, hops + 1);
+        }
+        nextTarget = path.resolve(canonDir, linkTarget);
+      }
+      cursor = trailing.length > 0 ? path.join(nextTarget, ...trailing.reverse()) : nextTarget;
+      trailing.length = 0;
+      hops += 1;
+      continue;
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) {
+      return trailing.length > 0 ? path.join(cursor, ...trailing.reverse()) : cursor;
+    }
+    trailing.push(path.basename(cursor));
+    cursor = parent;
+  }
+}
+
+function tryResolveCanonicalPath(targetPath) {
+  try {
+    return { ok: true, value: resolveCanonicalPath(targetPath) };
+  } catch (err) {
+    return { ok: false, error: err };
+  }
+}
+
+function isPathStrictlyInsideRoot(candidatePath, rootDir) {
+  if (!candidatePath || !rootDir) return false;
+  const candRes = tryResolveCanonicalPath(candidatePath);
+  const rootRes = tryResolveCanonicalPath(rootDir);
+  if (!candRes.ok || !rootRes.ok) return false;
+  const normCand = normFsKey(candRes.value).replace(/\/+$/, '');
+  const normRoot = normFsKey(rootRes.value).replace(/\/+$/, '');
+  if (!normCand || !normRoot) return false;
+  return normCand.startsWith(normRoot + '/');
+}
+
+const PROTECTED_GOVERNANCE_BASENAMES = new Set([
+  'gemini.md', 'agents.md', 'claude.md', '.gemini-instructions.md', 'hooks.json', 'mcp_config.json', 'settings.json'
+]);
+
+function isProtectedSystemOrGovernancePath(rawPath, canonPath, opts = {}) {
+  const checks = [normFsKey(rawPath), normFsKey(canonPath)].filter(Boolean);
+  for (const normTarget of checks) {
+    if (/(?:^|\/)\.(?:svn|git)(?:\/|$)/i.test(normTarget)) return true;
+    if (/^(?:[a-z]:\/?$|\/$)/i.test(normTarget)) return true;
+    if (/^(?:[a-z]:\/(?:windows|program files|program files \(x86\)|system32)|\/(?:etc|bin|sbin|usr|boot|proc|sys))(?:\/|$)/i.test(normTarget)) return true;
+    if (/\/\.gemini\/(?:mcp-servers|config|antigravity\/(?:governance|planning-guard|spine))(?:\/|$)/i.test(normTarget)) return true;
+  }
+  if (opts.blockGovernanceBasename !== false) {
+    const rawBase = path.basename(String(rawPath || '')).toLowerCase();
+    const canonBase = path.basename(String(canonPath || '')).toLowerCase();
+    if (PROTECTED_GOVERNANCE_BASENAMES.has(rawBase) || PROTECTED_GOVERNANCE_BASENAMES.has(canonBase)) return true;
+    if (rawBase.endsWith('.anir') || canonBase.endsWith('.anir')) return true;
+  }
+  return false;
+}
+
+function assertSafeWorkspaceMutationPath(candidatePath, opts = {}) {
+  if (typeof candidatePath !== 'string' || !candidatePath.trim() || candidatePath.includes('\0')) {
+    return { ok: false, code: 'PATH_TRAVERSAL_BLOCKED', error: 'PATH_TRAVERSAL_BLOCKED: Invalid or null-byte mutation path.' };
+  }
+  const rawResolved = path.resolve(candidatePath.trim());
+  const canonRes = tryResolveCanonicalPath(rawResolved);
+  if (!canonRes.ok) {
+    return { ok: false, code: 'PATH_TRAVERSAL_BLOCKED', error: `PATH_TRAVERSAL_BLOCKED: ${canonRes.error.message}` };
+  }
+  const canonicalPath = canonRes.value;
+  if (isProtectedSystemOrGovernancePath(rawResolved, canonicalPath, opts)) {
+    return { ok: false, code: 'PATH_TRAVERSAL_BLOCKED', error: `PATH_TRAVERSAL_BLOCKED: Protected system, VCS, or governance path forbidden ("${candidatePath}").` };
+  }
+  const enforceRootContainment = Array.isArray(opts.allowedRoots) || global.__WORKBENCH_GUARD_STDIO_ACTIVE__ === true;
+  if (enforceRootContainment) {
+    const roots = Array.isArray(opts.allowedRoots) ? opts.allowedRoots : getCandidateWorkspaceRoots();
+    const allowed = roots.some((rt) => {
+      if (isPathStrictlyInsideRoot(canonicalPath, rt)) return true;
+      if (opts.allowRootDir === true) {
+        const rootRes = tryResolveCanonicalPath(rt);
+        if (rootRes.ok && normFsKey(canonicalPath).replace(/\/+$/, '') === normFsKey(rootRes.value).replace(/\/+$/, '')) {
+          return true;
+        }
+      }
+      return false;
+    });
+    if (!allowed) {
+      return { ok: false, code: 'PATH_TRAVERSAL_BLOCKED', error: `PATH_TRAVERSAL_BLOCKED: "${candidatePath}" resolves outside allowed workspace roots.` };
+    }
+  }
+  return { ok: true, rawResolved, canonicalPath };
+}
+
+function escapeSvnPathArg(targetPath) {
+  const s = String(targetPath || '');
+  return s.includes('@') ? `${s}@` : s;
 }
 
 function resolveWorkspacePath(inputPath) {
@@ -1421,6 +1580,7 @@ const TOOLS = [
         project_path: { type: 'string', description: 'Optional project file to compile and verify.' },
         commit_message: { type: 'string', description: 'Proposed commit message to audit for attribution and anti-delegation.' },
         draft_text: { type: 'string', description: 'Optional response or plan text to audit.' },
+        lane_id: { type: 'string', description: 'Optional lane ID to scope execution receipt lookup.' },
         diff_only: { type: 'boolean', description: 'Scan only added (+) diff lines for legacy jQuery/email on tracked SVN/Git M files (default: true; false forces whole-file scan).' }
       },
       required: []
@@ -1598,7 +1758,8 @@ const TOOLS = [
         reset_baseline: { type: 'boolean', description: 'Reset baseline.' },
         allow_test_edits: { type: 'boolean', description: 'Allow test edits.' },
         allow_empty_tests: { type: 'boolean', description: 'Allow 0 assertions.' },
-        compact_pass: { type: 'boolean', description: 'Terse PASS receipt.' }
+        compact_pass: { type: 'boolean', description: 'Terse PASS receipt.' },
+        lane_id: { type: 'string', description: 'Optional lane ID to scope receipt storage.' }
       },
       required: []
     }
@@ -2686,6 +2847,142 @@ function getDirSizeBytes(dirPath) {
   return total;
 }
 
+function detectActivePresenceLocks(presenceDir, opts = {}) {
+  const locked = new Set();
+  if (!presenceDir || typeof presenceDir !== 'string') return locked;
+  const resolvedDir = path.resolve(presenceDir);
+  try {
+    if (!fs.existsSync(resolvedDir) || !fs.statSync(resolvedDir).isDirectory()) return locked;
+    const entries = fs.readdirSync(resolvedDir, { withFileTypes: true });
+    const lockEntries = [];
+    for (const ent of entries) {
+      if (!ent.isFile() || ent.isSymbolicLink()) continue;
+      if (!isSafeUuidChild(resolvedDir, ent.name, '.lock')) continue;
+      lockEntries.push(ent.name);
+    }
+    if (lockEntries.length === 0) return locked;
+
+    const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : 15000;
+    const platform = opts.platform || process.platform;
+    if (platform === 'win32') {
+      const psScript = [
+        '$dir = $env:WBG_PRESENCE_DIR',
+        'if ([string]::IsNullOrEmpty($dir) -or -not (Test-Path -LiteralPath $dir -PathType Container)) { exit 0 }',
+        'foreach ($f in [System.IO.Directory]::EnumerateFiles($dir, \'*.lock\')) {',
+        '  $fs = $null',
+        '  try {',
+        '    $fs = [System.IO.File]::Open($f, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)',
+        '  } catch [System.IO.IOException] {',
+        '    $hr = $_.Exception.HResult -band 0xFFFF',
+        '    if ($hr -eq 32 -or $hr -eq 33) {',
+        '      [Console]::Out.WriteLine([System.IO.Path]::GetFileNameWithoutExtension($f))',
+        '    }',
+        '  } catch {',
+        '  } finally {',
+        '    if ($null -ne $fs) { $fs.Dispose() }',
+        '  }',
+        '}'
+      ].join('; ');
+      const res = spawnSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', psScript],
+        {
+          env: Object.assign({}, process.env, { WBG_PRESENCE_DIR: resolvedDir }),
+          encoding: 'utf8',
+          timeout: timeoutMs,
+          windowsHide: true,
+          maxBuffer: 4 * 1024 * 1024
+        }
+      );
+      if (res.error || res.signal || res.status !== 0 || typeof res.stdout !== 'string') {
+        return new Set();
+      }
+      for (const rawLine of res.stdout.split(/\r?\n/)) {
+        const baseName = rawLine.trim();
+        if (!baseName) continue;
+        if (isSafeUuidChild(resolvedDir, `${baseName}.lock`, '.lock')) {
+          locked.add(baseName);
+        }
+      }
+      return locked;
+    }
+
+    const targetPathMap = new Map();
+    const realDirs = [resolvedDir];
+    try {
+      const realDir = fs.realpathSync(resolvedDir);
+      if (realDir && realDir !== resolvedDir) realDirs.push(realDir);
+    } catch (rpErr) { void rpErr; }
+    for (const name of lockEntries) {
+      const id = name.slice(0, -5);
+      for (const dir of realDirs) {
+        targetPathMap.set(path.join(dir, name), id);
+      }
+    }
+    const stripDeletedSuffix = (p) => (p.endsWith(' (deleted)') ? p.slice(0, -10) : p);
+
+    if (platform === 'linux') {
+      try {
+        const procEntries = fs.readdirSync('/proc');
+        for (const pid of procEntries) {
+          if (!/^\d+$/.test(pid)) continue;
+          const fdDir = path.join('/proc', pid, 'fd');
+          let fds;
+          try { fds = fs.readdirSync(fdDir); } catch (fdErr) { void fdErr; continue; }
+          for (const fd of fds) {
+            let linkTarget;
+            try { linkTarget = fs.readlinkSync(path.join(fdDir, fd)); } catch (rlErr) { void rlErr; continue; }
+            const cleanTarget = stripDeletedSuffix(linkTarget);
+            const matchedId = targetPathMap.get(cleanTarget);
+            if (matchedId) locked.add(matchedId);
+          }
+          if (locked.size === lockEntries.length) break;
+        }
+      } catch (procErr) { void procErr; }
+    } else if (platform === 'darwin') {
+      const lsofDir = realDirs[realDirs.length - 1];
+      const lsofRes = spawnSync(
+        'lsof',
+        ['-n', '-P', '-F', 'n', '+D', lsofDir],
+        {
+          encoding: 'utf8',
+          timeout: Math.min(timeoutMs, 10000),
+          maxBuffer: 4 * 1024 * 1024,
+          stdio: ['ignore', 'pipe', 'ignore']
+        }
+      );
+      if (!lsofRes.error && !lsofRes.signal && typeof lsofRes.stdout === 'string') {
+        for (const rawLine of lsofRes.stdout.split(/\r?\n/)) {
+          if (!rawLine.startsWith('n')) continue;
+          const cleanTarget = stripDeletedSuffix(rawLine.slice(1));
+          const matchedId = targetPathMap.get(cleanTarget);
+          if (matchedId) locked.add(matchedId);
+        }
+      }
+    }
+
+    for (const name of lockEntries) {
+      const id = name.slice(0, -5);
+      if (locked.has(id)) continue;
+      const fullPath = path.join(resolvedDir, name);
+      const res = spawnSync(
+        'flock',
+        ['-n', '-x', '-E', '200', fullPath, 'true'],
+        { timeout: Math.min(timeoutMs, 2000), stdio: 'ignore' }
+      );
+      if (res.error && res.error.code === 'ENOENT') {
+        break;
+      }
+      if (!res.error && !res.signal && res.status === 200) {
+        locked.add(id);
+      }
+    }
+    return locked;
+  } catch (_) {
+    return new Set();
+  }
+}
+
 function readAnnotationLastViewMs(annotationsDir, convId) {
   if (!annotationsDir || !convId || typeof convId !== 'string') return 0;
   if (convId !== path.basename(convId) || convId.includes('..')) return 0;
@@ -2987,13 +3284,21 @@ function executePruneConversations(args, onDone) {
   const cutoffMs = now - retentionDays * 24 * 3600 * 1000;
   const crashCutoffMs = now - 7 * 24 * 3600 * 1000;
 
-  const isIsolatedTest = Boolean(safeArgs._conversationsDir);
-  const conversationsDir = safeArgs._conversationsDir ? path.resolve(safeArgs._conversationsDir) : CONVERSATIONS_DIR;
-  const brainDir = safeArgs._brainDir !== undefined ? (safeArgs._brainDir ? path.resolve(safeArgs._brainDir) : '') : (isIsolatedTest ? '' : BRAIN_DIR);
-  const annotationsDir = safeArgs._annotationsDir !== undefined ? (safeArgs._annotationsDir ? path.resolve(safeArgs._annotationsDir) : '') : (isIsolatedTest ? '' : ANNOTATIONS_DIR);
-  const presenceDir = safeArgs._presenceDir !== undefined ? (safeArgs._presenceDir ? path.resolve(safeArgs._presenceDir) : '') : (isIsolatedTest ? '' : PRESENCE_DIR);
-  const crashesDir = safeArgs._crashesDir !== undefined ? (safeArgs._crashesDir ? path.resolve(safeArgs._crashesDir) : '') : (isIsolatedTest ? '' : CRASHES_DIR);
-  const latestFile = safeArgs._latestFile !== undefined ? safeArgs._latestFile : (isIsolatedTest ? '' : path.join(USER_HOME, '.gemini', 'config', 'chat-migrate', 'latest.json'));
+  const isStdioActive = global.__WORKBENCH_GUARD_STDIO_ACTIVE__ === true;
+  const overrideKeys = ['_conversationsDir', '_brainDir', '_annotationsDir', '_presenceDir', '_crashesDir', '_latestFile', '_activePresenceIds'];
+  if (isStdioActive && overrideKeys.some((k) => safeArgs[k] !== undefined)) {
+    return onDone({
+      isError: true,
+      content: [{ type: 'text', text: 'BLOCKED_BY_STDIO_GUARD: Internal directory override parameters are forbidden over MCP stdio.' }]
+    }, { purgedDbs: 0, reclaimedBytes: 0, dryRun });
+  }
+  const isIsolatedTest = !isStdioActive && Boolean(safeArgs._conversationsDir);
+  const conversationsDir = (!isStdioActive && safeArgs._conversationsDir) ? path.resolve(safeArgs._conversationsDir) : CONVERSATIONS_DIR;
+  const brainDir = (!isStdioActive && safeArgs._brainDir !== undefined) ? (safeArgs._brainDir ? path.resolve(safeArgs._brainDir) : '') : (isIsolatedTest ? '' : BRAIN_DIR);
+  const annotationsDir = (!isStdioActive && safeArgs._annotationsDir !== undefined) ? (safeArgs._annotationsDir ? path.resolve(safeArgs._annotationsDir) : '') : (isIsolatedTest ? '' : ANNOTATIONS_DIR);
+  const presenceDir = (!isStdioActive && safeArgs._presenceDir !== undefined) ? (safeArgs._presenceDir ? path.resolve(safeArgs._presenceDir) : '') : (isIsolatedTest ? '' : PRESENCE_DIR);
+  const crashesDir = (!isStdioActive && safeArgs._crashesDir !== undefined) ? (safeArgs._crashesDir ? path.resolve(safeArgs._crashesDir) : '') : (isIsolatedTest ? '' : CRASHES_DIR);
+  const latestFile = (!isStdioActive && safeArgs._latestFile !== undefined) ? safeArgs._latestFile : (isIsolatedTest ? '' : path.join(USER_HOME, '.gemini', 'config', 'chat-migrate', 'latest.json'));
 
   if (!fs.existsSync(conversationsDir)) {
     return onDone({ content: [{ type: 'text', text: 'Conversations directory not found.' }] }, { purgedDbs: 0, reclaimedBytes: 0, dryRun });
@@ -3016,6 +3321,14 @@ function executePruneConversations(args, onDone) {
   } else if (typeof safeArgs.exclude_ids === 'string' && safeArgs.exclude_ids.trim()) {
     safeArgs.exclude_ids.split(',').map(s => s.trim()).filter(Boolean).forEach(id => excludedIds.add(id));
   }
+
+  const activePresenceLockedIds = Array.isArray(safeArgs._activePresenceIds)
+    ? new Set(safeArgs._activePresenceIds.map(id => String(id || '').trim()).filter(id => id && UUID_ENTRY_REGEX.test(id)))
+    : detectActivePresenceLocks(presenceDir);
+  for (const lockedId of activePresenceLockedIds) {
+    excludedIds.add(lockedId);
+  }
+  const activePresenceShielded = activePresenceLockedIds.size;
 
   const entries = fs.readdirSync(conversationsDir, { withFileTypes: true });
   const candidates = [];
@@ -3187,10 +3500,10 @@ function executePruneConversations(args, onDone) {
       {
         content: [{
           type: 'text',
-          text: `### \u{1F9F9} Conversation Fleet Pruning Result\n**Status**: \u2705 Clean\n**Retention Threshold**: Older than ${retentionDays} days\nZero conversation databases are older than ${retentionDays} days. No action needed.`
+          text: `### \u{1F9F9} Conversation Fleet Pruning Result\n**Status**: \u2705 Clean\n**Retention Threshold**: Older than ${retentionDays} days\n${activePresenceShielded > 0 ? `**Active Presence Locks Shielded**: ${activePresenceShielded}\n` : ''}Zero conversation databases are older than ${retentionDays} days. No action needed.`
         }]
       },
-      { purgedDbs: 0, deletedBrain: 0, deletedAnnotations: 0, deletedPresence: 0, deletedCrashes: 0, deletedColdArchive: false, reclaimedBytes: 0, reclaimedMb: '0.00', reclaimedGb: '0.000', skippedLocked: 0, dryRun }
+      { purgedDbs: 0, deletedBrain: 0, deletedAnnotations: 0, deletedPresence: 0, deletedCrashes: 0, deletedColdArchive: false, reclaimedBytes: 0, reclaimedMb: '0.00', reclaimedGb: '0.000', skippedLocked: 0, activePresenceShielded, dryRun }
     );
   }
 
@@ -3208,6 +3521,7 @@ function executePruneConversations(args, onDone) {
     if (purge) {
       out += `**Orphan/Companion Sweep**: ${annotationCandidates.length} annotation(s), ${presenceCandidates.length} presence lock(s), ${crashCandidates.length} stale 0-byte crash stub(s)\n`;
     }
+    if (activePresenceShielded > 0) out += `**Active Presence Locks Shielded**: ${activePresenceShielded}\n`;
     out += `**Reclaimable NVMe Space**: **${reclaimableMb} MB** (${reclaimableGb} GB)\n\n`;
     if (candidates.length > 0) {
       out += `| Conversation ID | Last Active | Database Size |\n`;
@@ -3222,7 +3536,7 @@ function executePruneConversations(args, onDone) {
     out += `\n> [!TIP]\n> To execute ${purge ? 'permanent purge' : 'safe 7z cold archival'} and reclaim ${reclaimableMb} MB, rerun with \`dry_run: false\`.`;
     return onDone(
       { content: [{ type: 'text', text: out }] },
-      { purgedDbs: 0, deletedBrain: 0, deletedAnnotations: 0, deletedPresence: 0, deletedCrashes: 0, deletedColdArchive: false, reclaimedBytes: totalCandidateBytes, reclaimedMb: reclaimableMb, reclaimedGb: reclaimableGb, skippedLocked: 0, dryRun: true }
+      { purgedDbs: 0, deletedBrain: 0, deletedAnnotations: 0, deletedPresence: 0, deletedCrashes: 0, deletedColdArchive: false, reclaimedBytes: totalCandidateBytes, reclaimedMb: reclaimableMb, reclaimedGb: reclaimableGb, skippedLocked: 0, activePresenceShielded, dryRun: true }
     );
   }
 
@@ -3331,6 +3645,7 @@ function executePruneConversations(args, onDone) {
     if (includeBrain) out += `**Brain Directories Removed**: **${deletedBrainCount} folders**\n`;
     if (deletedColdArchive) out += `**Cold Archive Deleted**: \`conversations_cold_storage.7z\`\n`;
     out += `**Orphan/Companion Sweep**: ${deletedAnnotationsCount} annotation(s), ${deletedPresenceCount} presence lock(s), ${deletedCrashCount} stale 0-byte crash stub(s)\n`;
+    if (activePresenceShielded > 0) out += `**Active Presence Locks Shielded**: ${activePresenceShielded}\n`;
     out += `**Files Safely Unlinked**: **${deletedFiles} files**${deletedDirs ? ` + **${deletedDirs} directories**` : ''}\n`;
     if (skippedLocked > 0) out += `**Locked Entries Skipped**: ${skippedLocked}\n`;
     out += `**NVMe Space Reclaimed**: **${freedMb} MB** (${freedGb} GB)\n`;
@@ -3350,6 +3665,7 @@ function executePruneConversations(args, onDone) {
         reclaimedMb: freedMb,
         reclaimedGb: freedGb,
         skippedLocked,
+        activePresenceShielded,
         dryRun: false
       }
     );
@@ -3425,6 +3741,7 @@ function executePruneConversations(args, onDone) {
       out += `**Compressed Archive**: \`${archivePath}\`\n`;
       out += `**Databases Archived**: **${candidates.length} sessions**\n`;
       if (includeBrain) out += `**Brain Directories Removed**: **${deletedBrainCount} folders**\n`;
+      if (activePresenceShielded > 0) out += `**Active Presence Locks Shielded**: ${activePresenceShielded}\n`;
       out += `**Files Safely Unlinked**: **${deletedCount} files**\n`;
       out += `**NVMe Space Reclaimed**: **${freedMb} MB**\n`;
       onDone(
@@ -3442,6 +3759,7 @@ function executePruneConversations(args, onDone) {
           reclaimedMb: freedMb,
           reclaimedGb: freedGb,
           skippedLocked,
+          activePresenceShielded,
           dryRun: false
         }
       );
@@ -4434,8 +4752,19 @@ function nativeMinifySource(sourceContent, ext, preserveNewlines = false) {
 // 5.8 workbench_asset_minimiser
 function runAssetMinimiser(args, callback) {
   const rawSourcePath = args.source_path || args.input_path || args.input_file || args.target_path || args.file_path || args.path;
-  const sourcePath = rawSourcePath ? resolveWorkspacePath(rawSourcePath) : '';
-  if (!sourcePath || !fs.existsSync(sourcePath)) {
+  if (typeof rawSourcePath === 'string' && rawSourcePath.includes('\0')) {
+    return callback({ isError: true, content: [{ type: 'text', text: 'PATH_TRAVERSAL_BLOCKED: Null byte in source_path.' }] });
+  }
+  const sourcePathRaw = rawSourcePath ? resolveWorkspacePath(rawSourcePath) : '';
+  if (!sourcePathRaw) {
+    return callback({ isError: true, content: [{ type: 'text', text: `Source asset not found: \`${rawSourcePath || sourcePathRaw}\`` }] });
+  }
+  const sourceCheck = assertSafeWorkspaceMutationPath(sourcePathRaw, { blockGovernanceBasename: false });
+  if (!sourceCheck.ok) {
+    return callback({ isError: true, content: [{ type: 'text', text: sourceCheck.error }] });
+  }
+  const sourcePath = sourceCheck.canonicalPath;
+  if (!fs.existsSync(sourcePath)) {
     return callback({ isError: true, content: [{ type: 'text', text: `Source asset not found: \`${rawSourcePath || sourcePath}\`` }] });
   }
 
@@ -4443,7 +4772,15 @@ function runAssetMinimiser(args, callback) {
   const dir = path.dirname(sourcePath);
   const base = path.basename(sourcePath, ext);
   const rawOutputPath = args.output_path || args.output_file;
-  const outputPath = rawOutputPath ? resolveWorkspacePath(rawOutputPath) : path.join(dir, `${base}.min${ext}`);
+  if (typeof rawOutputPath === 'string' && rawOutputPath.includes('\0')) {
+    return callback({ isError: true, content: [{ type: 'text', text: 'PATH_TRAVERSAL_BLOCKED: Null byte in output_path.' }] });
+  }
+  const outputPathRaw = rawOutputPath ? resolveWorkspacePath(rawOutputPath) : path.join(dir, `${base}.min${ext}`);
+  const outputCheck = assertSafeWorkspaceMutationPath(outputPathRaw, { blockGovernanceBasename: true });
+  if (!outputCheck.ok) {
+    return callback({ isError: true, content: [{ type: 'text', text: outputCheck.error }] });
+  }
+  const outputPath = outputCheck.canonicalPath;
   const preserveBom = args.preserve_bom === true;
   const eolMode = args.eol ? String(args.eol).trim().toLowerCase() : '';
 
@@ -4526,29 +4863,42 @@ function runAssetMinimiser(args, callback) {
 // 5.9 workbench_archive_packer
 function runArchivePacker(args, callback) {
   const rawSourcePath = args.source_path || args.input_path || args.target_path || args.file_path || args.path;
-  const sourcePath = rawSourcePath ? resolveWorkspacePath(rawSourcePath) : '';
   const rawOutputArchive = args.output_archive || args.archive_path || args.output_path;
-  const outputArchive = rawOutputArchive ? resolveWorkspacePath(rawOutputArchive) : '';
+  if ((typeof rawSourcePath === 'string' && rawSourcePath.includes('\0')) || (typeof rawOutputArchive === 'string' && rawOutputArchive.includes('\0'))) {
+    return callback({ isError: true, content: [{ type: 'text', text: 'PATH_TRAVERSAL_BLOCKED: Null byte in archive path.' }] });
+  }
+  const sourcePathRaw = rawSourcePath ? resolveWorkspacePath(rawSourcePath) : '';
+  const outputArchiveRaw = rawOutputArchive ? resolveWorkspacePath(rawOutputArchive) : '';
   const level = Math.max(1, Math.min(args.compression_level || 9, 9));
 
-  if (!sourcePath || !fs.existsSync(sourcePath)) {
+  if (!sourcePathRaw) {
+    return callback({ isError: true, content: [{ type: 'text', text: `Source path not found: \`${rawSourcePath || sourcePathRaw}\`` }] });
+  }
+  if (path.parse(path.resolve(sourcePathRaw)).root === path.resolve(sourcePathRaw)) {
+    return callback({ isError: true, content: [{ type: 'text', text: `Drive-root protection barrier: cannot archive filesystem root \`${sourcePathRaw}\`.` }] });
+  }
+  const sourceCheck = assertSafeWorkspaceMutationPath(sourcePathRaw, { allowRootDir: true, blockGovernanceBasename: false });
+  if (!sourceCheck.ok) {
+    return callback({ isError: true, content: [{ type: 'text', text: sourceCheck.error }] });
+  }
+  const sourcePath = sourceCheck.canonicalPath;
+  if (!fs.existsSync(sourcePath)) {
     return callback({ isError: true, content: [{ type: 'text', text: `Source path not found: \`${rawSourcePath || sourcePath}\`` }] });
   }
-  if (path.parse(sourcePath).root === sourcePath) {
-    return callback({ isError: true, content: [{ type: 'text', text: `Drive-root protection barrier: cannot archive filesystem root \`${sourcePath}\`.` }] });
-  }
-  if (!outputArchive) {
+  if (!outputArchiveRaw) {
     return callback({ isError: true, content: [{ type: 'text', text: `Destination archive path (output_archive) is required.` }] });
   }
-  if (path.parse(outputArchive).root === outputArchive) {
-    return callback({ isError: true, content: [{ type: 'text', text: `Drive-root protection barrier: destination archive cannot be filesystem root \`${outputArchive}\`.` }] });
+  if (path.parse(path.resolve(outputArchiveRaw)).root === path.resolve(outputArchiveRaw)) {
+    return callback({ isError: true, content: [{ type: 'text', text: `Drive-root protection barrier: destination archive cannot be filesystem root \`${outputArchiveRaw}\`.` }] });
   }
-  const resolvedArchSrc = path.resolve(sourcePath);
-  const resolvedArchDst = path.resolve(outputArchive);
-  const normArchSrc = process.platform === 'win32' ? resolvedArchSrc.toLowerCase() : resolvedArchSrc;
-  const normArchDst = process.platform === 'win32' ? resolvedArchDst.toLowerCase() : resolvedArchDst;
-  const archSrcPrefix = normArchSrc.endsWith(path.sep) ? normArchSrc : normArchSrc + path.sep;
-  if (normArchDst === normArchSrc || normArchDst.startsWith(archSrcPrefix)) {
+  const outputCheck = assertSafeWorkspaceMutationPath(outputArchiveRaw, { blockGovernanceBasename: true });
+  if (!outputCheck.ok) {
+    return callback({ isError: true, content: [{ type: 'text', text: outputCheck.error }] });
+  }
+  const outputArchive = outputCheck.canonicalPath;
+  const normArchSrc = normFsKey(sourcePath).replace(/\/+$/, '');
+  const normArchDst = normFsKey(outputArchive).replace(/\/+$/, '');
+  if (normArchDst === normArchSrc || normArchDst.startsWith(normArchSrc + '/')) {
     return callback({
       isError: true,
       content: [{ type: 'text', text: `Self-containment barrier: output_archive \`${outputArchive}\` cannot equal or reside inside source_path \`${sourcePath}\`.` }]
@@ -4667,9 +5017,10 @@ function extractAddedDiffLinesForFile(filePath) {
     if (!vcs || !vcs.vcsRoot) return { isTrackedModified: false, addedText: '', addedLineNumbers: [], deletedLineCount: 0 };
     const execOpts = { cwd: vcs.vcsRoot, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 8 * 1024 * 1024, timeout: 15000, windowsHide: true };
     if (vcs.vcsType === 'svn') {
-      const st = execFileSync('svn', ['status', absFile], execOpts).toString('utf8');
+      const svnArg = escapeSvnPathArg(absFile);
+      const st = execFileSync('svn', ['status', '--', svnArg], execOpts).toString('utf8');
       if (!/^M/m.test(st)) return { isTrackedModified: false, addedText: '', addedLineNumbers: [], deletedLineCount: 0 };
-      const diffOut = execFileSync('svn', ['diff', absFile], execOpts).toString('utf8');
+      const diffOut = execFileSync('svn', ['diff', '--', svnArg], execOpts).toString('utf8');
       const parsed = parseUnifiedDiffAddedLines(diffOut);
       return { isTrackedModified: true, addedText: parsed.addedText, addedLineNumbers: parsed.addedLineNumbers, deletedLineCount: parsed.deletedLineCount };
     }
@@ -4890,65 +5241,122 @@ function runPreCommitGate(args, callback) {
     return Number.isFinite(ms) ? ms : 0;
   }
 
+  function getFirstFileDir(list) {
+    if (!Array.isArray(list) || list.length === 0) return '';
+    const first = list[0];
+    try {
+      return (fs.existsSync(first) && fs.statSync(first).isDirectory()) ? first : path.dirname(first);
+    } catch (_) {
+      return path.dirname(first);
+    }
+  }
+
   results.receiptAndParityPassed = true;
+  // 5a. Execution Receipt Verification (fail-closed)
   try {
-    const wsRoot = projectPath || resolveWorkspacePath('.');
+    const firstFileDir = getFirstFileDir(files);
+    const wsRoot = projectPath || firstFileDir || resolveWorkspacePath('.');
     const vcs = findVcsRoot(wsRoot);
     const rootDir = vcs.vcsRoot || wsRoot;
     const rootKey = rootDir.toLowerCase().replace(/\\/g, '/');
+    const laneArg = args && (args.lane_id || args.lane) ? String(args.lane_id || args.lane).trim() : '';
+    const storeKey = resolveReceiptStoreKey(rootKey, { lane_id: laneArg });
+    const isLaneScoped = storeKey !== rootKey;
+
     let jsonRec = null;
     let sqliteRec = null;
     const recKeys = [rootKey];
     const sqliteRecKeys = [];
-    if (RECEIPTS_FILE && fs.existsSync(RECEIPTS_FILE)) {
-      const store = JSON.parse(fs.readFileSync(RECEIPTS_FILE, 'utf8')) || {};
-      if (store[rootKey]) jsonRec = store[rootKey];
+
+    const candRoots = [];
+    const seenCands = new Set();
+    const pushCand = (dirPath) => {
+      if (!dirPath) return;
+      const norm = path.resolve(dirPath).replace(/\\/g, '/').toLowerCase();
+      if (!seenCands.has(norm)) {
+        seenCands.add(norm);
+        candRoots.push(norm);
+      }
+    };
+    pushCand(rootDir);
+    pushCand(wsRoot);
+    if (!vcs.vcsRoot && !projectPath && firstFileDir) {
+      let cur = path.resolve(firstFileDir);
+      for (let depth = 0; depth < 8; depth++) {
+        const parent = path.dirname(cur);
+        if (!parent || parent === cur) break;
+        const parentParent = path.dirname(parent);
+        if (!parentParent || parentParent === parent) break;
+        pushCand(parent);
+        cur = parent;
+      }
     }
-    if (NodeDatabaseSync) {
+
+    if (RECEIPTS_FILE && fs.existsSync(RECEIPTS_FILE)) {
+      const store = JSON.parse(fs.readFileSync(RECEIPTS_FILE, 'utf8'));
+      if (!store || typeof store !== 'object' || Array.isArray(store)) {
+        throw new Error('execution_receipts.json must contain a JSON object');
+      }
+      for (const cand of candRoots) {
+        const candStoreKey = resolveReceiptStoreKey(cand, { lane_id: laneArg });
+        if (Object.prototype.hasOwnProperty.call(store, candStoreKey)) {
+          const entry = store[candStoreKey];
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+            throw new Error(`Invalid receipt entry for ${candStoreKey}`);
+          }
+          jsonRec = entry;
+          if (!recKeys.includes(cand)) recKeys.push(cand);
+          break;
+        }
+      }
+    }
+    if (!isLaneScoped && NodeDatabaseSync) {
       const dbPath = getPlansDbPathForReadOnly();
       if (dbPath && fs.existsSync(dbPath)) {
         let roDb = null;
         try {
           roDb = openPlansDbReadOnlyForAudit(dbPath);
-          const rcpTbl = roDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'receipts'").get();
-          if (rcpTbl) {
-            const candRoots = Array.from(new Set([
-              path.resolve(rootDir).replace(/\\/g, '/').toLowerCase(),
-              path.resolve(wsRoot).replace(/\\/g, '/').toLowerCase()
-            ]));
-            for (const cand of candRoots) {
-              const wsHash = crypto.createHash('sha256').update(cand).digest('hex').slice(0, 16);
-              const progId = `PRG-${wsHash}`;
-              const row = roDb.prepare(`
-                SELECT r.*, p.workspace_root
-                FROM receipts r
-                JOIN programs p ON p.program_id = r.program_id
-                WHERE r.program_id = ?
-                ORDER BY r.created_at DESC, r.rowid DESC
-                LIMIT 1
-              `).get(progId);
-              if (row) {
-                sqliteRec = {
-                  status: row.status || '',
-                  exit_code: (row.status === 'VERIFIED_PASS' || row.status === 'PASS' || row.status === 'SYNTAX_ONLY') ? 0 : 1,
-                  passed_count: Number(row.passed_count || 0),
-                  failed_count: Number(row.failed_count || 0),
-                  command: String(row.command || 'default').trim(),
-                  working_tree_hash: String(row.working_tree_hash || ''),
-                  receipt_sig: String(row.receipt_sig || ''),
-                  overrides_used: [],
-                  timestamp: String(row.created_at || '').trim()
-                };
-                if (!sqliteRecKeys.includes(cand)) sqliteRecKeys.push(cand);
-                if (row.workspace_root) {
-                  const rowKey = String(row.workspace_root).replace(/\\/g, '/').toLowerCase();
-                  if (!sqliteRecKeys.includes(rowKey)) sqliteRecKeys.push(rowKey);
+          if (roDb) {
+            const rcpTbl = roDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'receipts'").get();
+            const prgTbl = roDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'programs'").get();
+            if (rcpTbl && prgTbl) {
+              for (const cand of candRoots) {
+                const wsHash = crypto.createHash('sha256').update(cand).digest('hex').slice(0, 16);
+                const progId = `PRG-${wsHash}`;
+                const row = roDb.prepare(`
+                  SELECT r.*, p.workspace_root
+                  FROM receipts r
+                  JOIN programs p ON p.program_id = r.program_id
+                  WHERE r.program_id = ?
+                  ORDER BY r.created_at DESC, r.rowid DESC
+                  LIMIT 1
+                `).get(progId);
+                if (row) {
+                  sqliteRec = {
+                    status: row.status || '',
+                    exit_code: (row.status === 'VERIFIED_PASS' || row.status === 'PASS' || row.status === 'SYNTAX_ONLY') ? 0 : 1,
+                    passed_count: Number(row.passed_count || 0),
+                    failed_count: Number(row.failed_count || 0),
+                    command: String(row.command || 'default').trim(),
+                    working_tree_hash: String(row.working_tree_hash || ''),
+                    receipt_sig: String(row.receipt_sig || ''),
+                    overrides_used: [],
+                    timestamp: String(row.created_at || '').trim()
+                  };
+                  if (!sqliteRecKeys.includes(cand)) sqliteRecKeys.push(cand);
+                  if (row.workspace_root) {
+                    const rowKey = String(row.workspace_root).replace(/\\/g, '/').toLowerCase();
+                    if (!sqliteRecKeys.includes(rowKey)) sqliteRecKeys.push(rowKey);
+                  }
+                  break;
                 }
-                break;
               }
             }
           }
-        } catch (_) {} finally {
+        } catch (dbErr) {
+          results.receiptAndParityPassed = false;
+          results.issues.push(`SQLite Execution Receipt Verification Error: ${dbErr.message}`);
+        } finally {
           if (roDb) { try { roDb.close(); } catch (_) {} }
         }
       }
@@ -4992,27 +5400,76 @@ function runPreCommitGate(args, callback) {
         results.issues.push('Active Execution Receipt has an invalid HMAC signature. Re-run workbench_run_tests.');
       }
     }
-    const candidateServers = new Set(files);
-    for (const srv of ['workbench-guard', 'planning-guard', 'session-guard', 'governance-guard']) {
-      const candidate = path.join(rootDir, 'mcps', srv, 'server.js');
-      if (fs.existsSync(candidate)) candidateServers.add(candidate);
+  } catch (err) {
+    results.receiptAndParityPassed = false;
+    results.issues.push(`Execution Receipt Verification Error: ${err.message}`);
+  }
+
+  // 5b. Workstation Split-Brain Modular MCP Parity Check (fail-closed, LF-normalised SHA-256)
+  try {
+    const firstFileDirForParity = getFirstFileDir(files);
+    const wsRootForParity = projectPath || firstFileDirForParity || resolveWorkspacePath('.');
+    const vcsForParity = findVcsRoot(wsRootForParity);
+    const parityRootDir = vcsForParity.vcsRoot || wsRootForParity;
+    const parityServers = new Set(['workbench-guard', 'planning-guard', 'session-guard', 'governance-guard', 'laba-svn']);
+    const inferredRoots = new Set();
+    if (parityRootDir && fs.existsSync(path.join(parityRootDir, 'mcps'))) {
+      inferredRoots.add(path.resolve(parityRootDir));
     }
-    for (const cf of candidateServers) {
-      const m = String(cf).replace(/\\/g, '/').match(/(?:^|\/)mcps\/([^\/]+)\/server\.js$/i);
+    for (const cf of files) {
+      const m = String(cf).replace(/\\/g, '/').match(/^(.+?)\/mcps\/([^\/]+)(?:\/|$)/i);
       if (m) {
-        const srvName = m[1];
-        const liveFile = path.join(USER_HOME, '.gemini', 'mcp-servers', srvName, 'server.js');
-        if (fs.existsSync(cf) && fs.existsSync(liveFile)) {
-          const h1 = crypto.createHash('sha256').update(fs.readFileSync(cf)).digest('hex');
-          const h2 = crypto.createHash('sha256').update(fs.readFileSync(liveFile)).digest('hex');
-          if (h1 !== h2) {
-            results.receiptAndParityPassed = false;
-            results.issues.push(`Workstation Split-Brain Detected: mcps/${srvName}/server.js differs from ~/.gemini/mcp-servers/${srvName}/server.js. Run node mcps/${srvName}/install.js.`);
+        if (m[1]) inferredRoots.add(path.resolve(m[1]));
+        if (m[2]) parityServers.add(m[2]);
+      }
+    }
+    const collectDeployedParityFiles = (dir, relPrefix = '', out = []) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === '.svn') continue;
+        const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          collectDeployedParityFiles(full, rel, out);
+        } else if (entry.isFile()) {
+          const lower = entry.name.toLowerCase();
+          if (lower !== 'checksums.json' && (lower.endsWith('.js') || lower.endsWith('.html') || lower === 'package.json')) {
+            out.push(rel);
+          }
+        }
+      }
+      return out;
+    };
+    const hashLfFile = (filePath) => {
+      const text = fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
+      return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+    };
+    const checkedPairs = new Set();
+    if (USER_HOME) {
+      for (const baseRoot of inferredRoots) {
+        for (const srvName of parityServers) {
+          const repoSrvDir = path.join(baseRoot, 'mcps', srvName);
+          const liveSrvDir = path.join(USER_HOME, '.gemini', 'mcp-servers', srvName);
+          if (!fs.existsSync(repoSrvDir) || !fs.existsSync(liveSrvDir)) continue;
+          const deployedRelFiles = collectDeployedParityFiles(liveSrvDir).sort();
+          for (const relName of deployedRelFiles) {
+            const pairKey = `${baseRoot}:${srvName}:${relName}`.toLowerCase();
+            if (checkedPairs.has(pairKey)) continue;
+            const repoFile = path.join(repoSrvDir, relName);
+            const liveFile = path.join(liveSrvDir, relName);
+            if (!fs.existsSync(repoFile)) continue;
+            checkedPairs.add(pairKey);
+            if (hashLfFile(repoFile) !== hashLfFile(liveFile)) {
+              results.receiptAndParityPassed = false;
+              results.issues.push(`Workstation Split-Brain Detected: mcps/${srvName}/${relName} differs from ~/.gemini/mcp-servers/${srvName}/${relName}. Run node mcps/${srvName}/install.js.`);
+            }
           }
         }
       }
     }
-  } catch (_) {}
+  } catch (err) {
+    results.receiptAndParityPassed = false;
+    results.issues.push(`Workstation Parity Verification Error: ${err.message}`);
+  }
 
   const finishReport = () => {
     const isGatePassed = results.delegationPassed && results.syntaxPassed && results.secretsPassed && results.compilerPassed && results.governancePassed && results.policyPassed && results.receiptAndParityPassed;
@@ -6280,7 +6737,15 @@ function runGetSymbolBody(args, callback) {
 
 // --- 5.15 workbench_replace_symbol_body ---
 function replaceSymbolBody(filePath, symbolName, newBody, dryRun = false, occurrenceIndex = 0) {
-  const resolved = resolveWorkspacePath(filePath);
+  if (typeof filePath === 'string' && filePath.includes('\0')) {
+    throw new Error('PATH_TRAVERSAL_BLOCKED: Null byte in file_path.');
+  }
+  const resolvedRaw = resolveWorkspacePath(filePath);
+  const targetCheck = assertSafeWorkspaceMutationPath(resolvedRaw, { blockGovernanceBasename: true });
+  if (!targetCheck.ok) {
+    throw new Error(targetCheck.error);
+  }
+  const resolved = targetCheck.canonicalPath;
   const data = extractFileSignatures(resolved);
   const { content, hasBom } = readTextWithBom(resolved);
   const eol = content.includes('\r\n') ? '\r\n' : '\n';
@@ -6612,9 +7077,17 @@ function refactorSymbol(targetSymbol, newName, targetDir = '.', fileGlob = null,
     throw new Error(`Invalid identifier: "${newName}". Must be a valid alphanumeric identifier.`);
   }
 
-  const resolvedDir = resolveWorkspacePath(targetDir);
+  if (typeof targetDir === 'string' && targetDir.includes('\0')) {
+    throw new Error('PATH_TRAVERSAL_BLOCKED: Null byte in target_dir.');
+  }
+  const resolvedDirRaw = resolveWorkspacePath(targetDir);
+  const dirCheck = assertSafeWorkspaceMutationPath(resolvedDirRaw, { allowRootDir: true, blockGovernanceBasename: false });
+  if (!dirCheck.ok) {
+    throw new Error(dirCheck.error);
+  }
+  const resolvedDir = dirCheck.canonicalPath;
   if (!fs.existsSync(resolvedDir)) {
-    return callback({ isError: true, content: [{ type: 'text', text: `Directory not found: \`${resolvedDir}\`` }] });
+    throw new Error(`Directory not found: \`${resolvedDir}\``);
   }
   const fileGlobRegex = fileGlob ? globToRegex(fileGlob) : null;
   const allFiles = nativeRecursiveWalk(resolvedDir, 2000);
@@ -6679,19 +7152,22 @@ function refactorSymbol(targetSymbol, newName, targetDir = '.', fileGlob = null,
 
   for (const f of candidateFiles) {
     try {
-      const { content, hasBom } = readTextWithBom(f);
+      const fCheck = assertSafeWorkspaceMutationPath(f, { blockGovernanceBasename: true });
+      if (!fCheck.ok) continue;
+      const canonF = fCheck.canonicalPath;
+      const { content, hasBom } = readTextWithBom(canonF);
       if (wordRegex.test(content)) {
-        const lang = detectLanguage(f);
+        const lang = detectLanguage(canonF);
         const { matchCount, updatedContent } = replaceSymbolOutsideLiterals(content, lang);
         if (matchCount > 0) {
           plan.push({
-            filePath: f,
+            filePath: canonF,
             hasBom,
             matchCount,
             originalContent: content,
             updatedContent
           });
-          snapshot.set(f, { content, hasBom });
+          snapshot.set(canonF, { content, hasBom });
         }
       }
     } catch (e) {}
@@ -7009,13 +7485,13 @@ function inspectChanges(targetPath = '.', format = 'markdown', rawDiffOverride =
     if (vcsType === 'none') vcsType = 'synthetic';
   } else if (vcsType === 'svn') {
     try {
-      rawDiff = execFileSync('svn', ['diff', resolved], { cwd: vcsRoot || process.cwd(), encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024, windowsHide: true, timeout: 15000 });
+      rawDiff = execFileSync('svn', ['diff', '--', escapeSvnPathArg(resolved)], { cwd: vcsRoot || process.cwd(), encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024, windowsHide: true, timeout: 15000 });
     } catch (e) {
       rawDiff = e.stdout || '';
     }
   } else if (vcsType === 'git') {
     try {
-      rawDiff = execFileSync('git', ['diff', resolved], { cwd: vcsRoot || process.cwd(), encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024, windowsHide: true, timeout: 15000 });
+      rawDiff = execFileSync('git', ['diff', '--', resolved], { cwd: vcsRoot || process.cwd(), encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024, windowsHide: true, timeout: 15000 });
     } catch (e) {
       rawDiff = e.stdout || '';
     }
@@ -7615,6 +8091,54 @@ function resolveDefaultTestTimeoutMs(args, command) {
   return /\bverify\.js\b/i.test(String(command || '')) ? 90000 : 30000;
 }
 
+function formatRunTestsScorecard({ args, command, cwd, elapsed, timeoutMs, exitCode, timedOut, combined, passedCount, failedCount, receipt }) {
+  const isSuccess = exitCode === 0;
+  const receiptStatus = receipt ? receipt.status : (isSuccess ? 'VERIFIED_PASS' : 'VERIFIED_FAIL');
+  const receiptTree = receipt ? receipt.working_tree_hash : 'none';
+  const receiptSig = receipt && receipt.receipt_sig ? receipt.receipt_sig : 'unsigned';
+  const compactPass = args.compact_pass !== undefined ? Boolean(args.compact_pass) : !args.verbose;
+
+  if (isSuccess && compactPass && receiptStatus === 'VERIFIED_PASS') {
+    const terse = `[TESTS:PASSED | pass:${passedCount} | fail:${failedCount} | exit:0 | ${elapsed}ms]\n[RECEIPT: ${receiptStatus} | tree:${receiptTree} | sig:${receiptSig} | cmd:${command.slice(0, 72)}]`;
+    return { isError: false, text: terse };
+  }
+
+  const falsificationFlags = (receipt && Array.isArray(receipt.falsification_flags)) ? receipt.falsification_flags : [];
+  const receiptFlags = falsificationFlags.length > 0
+    ? `\n- **Falsification / Integrity Flags**: ${falsificationFlags.join('; ')}`
+    : '';
+  const isIntegrityFlagged = receiptStatus === 'PARTIAL' || falsificationFlags.length > 0;
+  const scorecardLabel = timedOut ? 'TIMED_OUT' : (!isSuccess ? 'FAILED' : (isIntegrityFlagged ? 'PARTIAL - INTEGRITY FLAGGED' : 'PASSED'));
+  const allowEmptyTests = Boolean(args.allow_empty_tests);
+  const hasVacuousRun = falsificationFlags.some(f => String(f).includes('VACUOUS_TEST_RUN_DETECTED'));
+  const shouldFailError = !isSuccess || (allowEmptyTests === false && hasVacuousRun);
+
+  let text = `### Test Runner Scorecard (${scorecardLabel} in ${elapsed}ms, exit code ${exitCode})\n`;
+  text += `- **Command**: \`${command}\`\n`;
+  text += `- **Directory**: \`${cwd}\`\n`;
+  text += `- **Indicators**: ~${passedCount} passed, ~${failedCount} failed${receiptFlags}\n`;
+  text += `[RECEIPT: ${receiptStatus} | tree:${receiptTree} | sig:${receiptSig} | exit:${exitCode} | pass:${passedCount} | fail:${failedCount} | ${elapsed}ms]\n\n`;
+
+  if (!isSuccess) {
+    const lines = combined.split(/\r?\n/).filter(l => l.trim().length > 0);
+    if (timedOut) {
+      text += `#### Execution Timeout (${elapsed}ms / ${timeoutMs}ms limit)\n`;
+      text += `Process was terminated after reaching the ${timeoutMs}ms timeout. Tail output showing the last active test:\n\`\`\`text\n`;
+      text += (lines.slice(-25).join('\n') || '(no output captured before timeout)').trim();
+      text += '\n```\n';
+    } else {
+      text += '#### Failure Output and Assertions\n```text\n';
+      const failLines = lines.filter(l => /(?:FAIL|Error|Assert|failed)/i.test(l)).slice(0, 30);
+      text += (failLines.length > 0 ? failLines.join('\n') : lines.slice(-25).join('\n')).trim();
+      text += '\n```\n';
+    }
+  } else if (args.verbose || (receipt && receipt.status !== 'VERIFIED_PASS')) {
+    text += '```text\n' + combined.trim().slice(-600) + '\n```';
+  }
+
+  return { isError: shouldFailError, text: text.trim() };
+}
+
 function runRunTests(args, callback) {
   let command = args.command || '';
   const cwd = resolveWorkspacePath(args.cwd || args.target_dir || '.');
@@ -7638,17 +8162,11 @@ function runRunTests(args, callback) {
 
     if (matchedFiles.length > 0) {
       const targetFile = matchedFiles[0];
-      const ext = path.extname(targetFile).toLowerCase();
-      if (ext === '.py') {
-        command = `python "${targetFile}"`;
-      } else {
-        command = `node "${targetFile}"`;
-      }
+      command = path.extname(targetFile).toLowerCase() === '.py' ? `python "${targetFile}"` : `node "${targetFile}"`;
     }
   }
 
-  const rawTimeout = resolveDefaultTestTimeoutMs(args, command);
-  const timeoutMs = Math.max(1000, Math.min(rawTimeout, 120000));
+  const timeoutMs = Math.max(1000, Math.min(resolveDefaultTestTimeoutMs(args, command), 120000));
   if (!command) {
     return callback({ isError: true, content: [{ type: 'text', text: 'Parameter `command` (or `target_dir` / `test_pattern` matching a test file) is required.' }] });
   }
@@ -7658,6 +8176,7 @@ function runRunTests(args, callback) {
   const childEnv = {
     ...process.env,
     WORKBENCH_VERIFY_CHILD: '1',
+    PYTHONUNBUFFERED: '1',
     PYTHONPATH: process.env.PYTHONPATH ? `${cwd}${path.delimiter}${process.env.PYTHONPATH}` : cwd
   };
 
@@ -7665,61 +8184,21 @@ function runRunTests(args, callback) {
     const elapsed = Date.now() - startTime;
     const combined = `${stdout || ''}\n${stderr || ''}`;
     const exitCode = err ? (err.code || 1) : 0;
-    const isSuccess = exitCode === 0;
-
+    const timedOut = Boolean(err && err.killed && elapsed >= timeoutMs - 250);
     const { passedCount, failedCount } = countTestIndicators(combined);
     const receipt = writeExecutionReceipt(cwd, {
       command,
       exit_code: exitCode,
       passed_count: passedCount,
       failed_count: failedCount,
+      extra_flags: timedOut ? [`EXECUTION_TIMEOUT (${timeoutMs}ms)`] : [],
       reset_baseline: !!args.reset_baseline,
       allow_test_edits: !!args.allow_test_edits,
-      allow_empty_tests: !!args.allow_empty_tests
+      allow_empty_tests: !!args.allow_empty_tests,
+      lane_id: args.lane_id || args.lane || undefined
     });
-    const receiptStatus = receipt ? receipt.status : (isSuccess ? 'VERIFIED_PASS' : 'VERIFIED_FAIL');
-    const receiptTree = receipt ? receipt.working_tree_hash : 'none';
-    const receiptSig = receipt && receipt.receipt_sig ? receipt.receipt_sig : 'unsigned';
-    const compactPass = args.compact_pass !== undefined ? Boolean(args.compact_pass) : !args.verbose;
-
-    if (isSuccess && compactPass && receiptStatus === 'VERIFIED_PASS') {
-      const terse = `[TESTS:PASSED | pass:${passedCount} | fail:${failedCount} | exit:0 | ${elapsed}ms]\n[RECEIPT: ${receiptStatus} | tree:${receiptTree} | sig:${receiptSig} | cmd:${command.slice(0, 72)}]`;
-      return callback({
-        isError: false,
-        content: [{ type: 'text', text: terse }]
-      });
-    }
-
-    const falsificationFlags = (receipt && Array.isArray(receipt.falsification_flags)) ? receipt.falsification_flags : [];
-    const receiptFlags = falsificationFlags.length > 0
-      ? `\n- **Falsification / Integrity Flags**: ${falsificationFlags.join('; ')}`
-      : '';
-    const isIntegrityFlagged = receiptStatus === 'PARTIAL' || falsificationFlags.length > 0;
-    const scorecardLabel = !isSuccess ? 'FAILED' : (isIntegrityFlagged ? 'PARTIAL - INTEGRITY FLAGGED' : 'PASSED');
-    const allowEmptyTests = Boolean(args.allow_empty_tests);
-    const hasVacuousRun = falsificationFlags.some(f => String(f).includes('VACUOUS_TEST_RUN_DETECTED'));
-    const shouldFailError = !isSuccess || (allowEmptyTests === false && hasVacuousRun);
-
-    let text = `### Test Runner Scorecard (${scorecardLabel} in ${elapsed}ms, exit code ${exitCode})\n`;
-    text += `- **Command**: \`${command}\`\n`;
-    text += `- **Directory**: \`${cwd}\`\n`;
-    text += `- **Indicators**: ~${passedCount} passed, ~${failedCount} failed${receiptFlags}\n`;
-    text += `[RECEIPT: ${receiptStatus} | tree:${receiptTree} | sig:${receiptSig} | exit:${exitCode} | pass:${passedCount} | fail:${failedCount} | ${elapsed}ms]\n\n`;
-
-    if (!isSuccess) {
-      text += '#### Failure Output and Assertions\n```text\n';
-      const lines = combined.split('\n');
-      const failLines = lines.filter(l => /(?:FAIL|Error|Assert|failed)/i.test(l)).slice(0, 30);
-      text += (failLines.length > 0 ? failLines.join('\n') : lines.slice(-25).join('\n')).trim();
-      text += '\n```\n';
-    } else if (args.verbose || (receipt && receipt.status !== 'VERIFIED_PASS')) {
-      text += '```text\n' + combined.trim().slice(-600) + '\n```';
-    }
-
-    callback({
-      isError: shouldFailError,
-      content: [{ type: 'text', text: text.trim() }]
-    });
+    const out = formatRunTestsScorecard({ args, command, cwd, elapsed, timeoutMs, exitCode, timedOut, combined, passedCount, failedCount, receipt });
+    callback({ isError: out.isError, content: [{ type: 'text', text: out.text }] });
   });
 }
 
@@ -7964,6 +8443,7 @@ const RECEIPT_HMAC_PATH = path.join(__dirname, 'receipt_hmac.js');
 const PLANS_DB_CONTRACT_PATH = path.join(__dirname, 'plans_db_contract.js');
 const WG_ENCYCLOPEDIA_PATH = path.join(__dirname, 'wg_encyclopedia.js');
 const WG_XPLAN_AUDIT_PATH = path.join(__dirname, 'wg_xplan_audit.js');
+const WG_XPLAN_AFFECTED_PATH = path.join(__dirname, 'wg_xplan_affected.js');
 const POLICY_PREDICATES_PATH = path.join(__dirname, 'policy_predicates.js');
 const WATCHED_ENGINE_PATHS = Object.freeze([
   __filename,
@@ -7972,6 +8452,7 @@ const WATCHED_ENGINE_PATHS = Object.freeze([
   PLANS_DB_CONTRACT_PATH,
   WG_ENCYCLOPEDIA_PATH,
   WG_XPLAN_AUDIT_PATH,
+  WG_XPLAN_AFFECTED_PATH,
   POLICY_PREDICATES_PATH
 ]);
 
@@ -7995,7 +8476,7 @@ function getActiveEngine() {
   try {
     const currentMtime = getWatchedEngineMtime();
     if (currentMtime > activeModuleMtime) {
-      for (const depPath of [CONTEXT_TELEMETRY_PATH, RECEIPT_HMAC_PATH, PLANS_DB_CONTRACT_PATH, WG_ENCYCLOPEDIA_PATH, WG_XPLAN_AUDIT_PATH, POLICY_PREDICATES_PATH]) {
+      for (const depPath of [CONTEXT_TELEMETRY_PATH, RECEIPT_HMAC_PATH, PLANS_DB_CONTRACT_PATH, WG_ENCYCLOPEDIA_PATH, WG_XPLAN_AUDIT_PATH, WG_XPLAN_AFFECTED_PATH, POLICY_PREDICATES_PATH]) {
         try {
           const resolvedDep = require.resolve(depPath);
           delete require.cache[resolvedDep];
@@ -8077,6 +8558,8 @@ if (require.main === module) {
       process.exit(1);
     }
   } else {
+
+  global.__WORKBENCH_GUARD_STDIO_ACTIVE__ = true;
 
   const rl = readline.createInterface({
     input: process.stdin,
@@ -8282,6 +8765,7 @@ if (typeof module !== 'undefined') {
     runRestoreConversation,
     isSafeUuidChild,
     getDirSizeBytes,
+    detectActivePresenceLocks,
     readAnnotationLastViewMs,
     getBrainEffectiveMtimeMs,
     parsePruneCliArgs,
@@ -8305,6 +8789,12 @@ if (typeof module !== 'undefined') {
     runRg,
     runFd,
     resolveWorkspacePath,
+    normFsKey,
+    resolveCanonicalPath,
+    tryResolveCanonicalPath,
+    isPathStrictlyInsideRoot,
+    assertSafeWorkspaceMutationPath,
+    escapeSvnPathArg,
     formatRelPath,
     countTestIndicators,
     CORE_TOOL_NAMES,

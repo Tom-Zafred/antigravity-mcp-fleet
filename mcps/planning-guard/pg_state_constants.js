@@ -53,6 +53,10 @@ const NEXT_STEP_CONTEXT_MAX_BYTES = 7168;
 
 const NEXT_STEP_CONTEXT_MAX_LINES = 60;
 
+const JIT_ANCHOR_WINDOW_RADIUS = 25;
+
+const STEP_RECEIPT_MAX_LINES = 5;
+
 const SYNTHETIC_HOOK_REGEX = /\b(?:auto-approved|review\s+policy|stop\s+hook|system(?:_message)?|automated|synthetic|undefined|policy|hook)\b/i;
 
 const ANIR_PLAN_VERSION = '4.1';
@@ -166,6 +170,114 @@ function sleepMsNonSpinning(ms) {
   }
 }
 
+const IS_CASE_INSENSITIVE_OS = process.platform === 'win32' || process.platform === 'darwin';
+const stripFileUri = (p) => (/^file:\/\/\/[A-Za-z]:[\\/]/i.test(p) ? p.slice(8) : p.replace(/^file:\/\//i, ''));
+
+function normFsKey(filePath, platform = process.platform) {
+  const n = String(filePath || '').replace(/\\/g, '/');
+  return (platform === process.platform ? IS_CASE_INSENSITIVE_OS : (platform === 'win32' || platform === 'darwin')) ? n.toLowerCase() : n;
+}
+
+function resolveCanonicalPath(targetPath, depth = 0) {
+  if (typeof targetPath !== 'string' || !targetPath || targetPath.includes('\0')) throw new Error('INVALID_PATH: Path must be a non-empty string without null bytes');
+  if (depth >= 32) throw new Error(`SYMLINK_LOOP_DETECTED: Exceeded 32 symlink resolution hops for "${targetPath}"`);
+  const resolved = path.resolve(targetPath), trailing = [];
+  let cursor = resolved;
+  while (true) {
+    try {
+      const real = fs.realpathSync(cursor);
+      return trailing.length > 0 ? path.join(real, ...trailing.reverse()) : real;
+    } catch (err) {
+      let lstat = null;
+      try { lstat = fs.lstatSync(cursor); } catch (_) { lstat = null; }
+      if (lstat && lstat.isSymbolicLink()) {
+        const linkDir = path.dirname(cursor);
+        let canonDir;
+        try { canonDir = fs.realpathSync(linkDir); } catch (_) { canonDir = resolveCanonicalPath(linkDir, depth + 1); }
+        const nextAbs = path.resolve(canonDir, fs.readlinkSync(cursor));
+        return resolveCanonicalPath(trailing.length > 0 ? path.join(nextAbs, ...trailing.reverse()) : nextAbs, depth + 1);
+      }
+      if (err && err.code === 'ELOOP') throw new Error(`SYMLINK_LOOP_DETECTED: Filesystem reported ELOOP for "${cursor}"`);
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return resolved;
+      trailing.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function tryResolveCanonicalPath(targetPath) {
+  try { return { ok: true, value: resolveCanonicalPath(targetPath) }; } catch (error) { return { ok: false, error }; }
+}
+
+function isPathStrictlyInsideRoot(candidateCanon, rootCanon, platform = process.platform) {
+  const c = normFsKey(candidateCanon, platform).replace(/\/+$/, '');
+  const r = normFsKey(rootCanon, platform).replace(/\/+$/, '');
+  return Boolean(c && r && c.startsWith(r + '/'));
+}
+
+function isProtectedGovernancePath(rawResolvedTarget, normTarget) {
+  const gov = (n) => (
+    n === 'gemini.md' ||
+    n === 'agents.md' ||
+    n === 'claude.md' ||
+    n === '.gemini-instructions.md' ||
+    n === 'hooks.json' ||
+    n === 'mcp_config.json' ||
+    n === 'settings.json' ||
+    n.endsWith('.anir')
+  );
+  return gov(path.basename(String(normTarget || '').replace(/\\/g, '/')).toLowerCase()) ||
+    gov(path.basename(String(rawResolvedTarget || '').replace(/\\/g, '/')).toLowerCase());
+}
+
+function getAllowedPlanArtifactRoots(workspaceRoot, opts = {}) {
+  const dynProgDir = (process.env.PLANNING_GUARD_PROGRAMS_DIR && String(process.env.PLANNING_GUARD_PROGRAMS_DIR).trim())
+    ? path.resolve(String(process.env.PLANNING_GUARD_PROGRAMS_DIR).trim())
+    : ((process.env.PLANNING_GUARD_PLANS_DB && String(process.env.PLANNING_GUARD_PLANS_DB).trim())
+      ? path.join(path.dirname(path.resolve(String(process.env.PLANNING_GUARD_PLANS_DB).trim())), 'programs')
+      : '');
+  const dynHomeProgDir = (process.env.PLANNING_GUARD_HOME_DIR && String(process.env.PLANNING_GUARD_HOME_DIR).trim())
+    ? path.join(path.resolve(String(process.env.PLANNING_GUARD_HOME_DIR).trim()), 'programs')
+    : '';
+  const raw = Array.isArray(opts.allowedRoots)
+    ? opts.allowedRoots
+    : [workspaceRoot, RESOLVED_BRAIN_DIR, PROGRAMS_DIR, dynProgDir, dynHomeProgDir, ...(Array.isArray(opts.extraRoots) ? opts.extraRoots : [])];
+  const seen = new Set(), out = [];
+  for (const r of raw) {
+    if (typeof r !== 'string' || !r.trim() || r.includes('\0')) continue;
+    const res = tryResolveCanonicalPath(r.trim());
+    if (!res.ok) continue;
+    const k = normFsKey(res.value).replace(/\/+$/, '');
+    if (k && !seen.has(k)) { seen.add(k); out.push(res.value); }
+  }
+  return out;
+}
+
+function assertPlanArtifactPathAllowed(candidatePath, workspaceRoot, opts = {}) {
+  if (typeof candidatePath !== 'string' || !candidatePath.trim() || candidatePath.includes('\0')) {
+    return { ok: false, code: 'PATH_TRAVERSAL_BLOCKED', error: 'PATH_TRAVERSAL_BLOCKED: Invalid or null-byte plan artefact path.' };
+  }
+  const clean = stripFileUri(candidatePath.trim());
+  if (!clean || clean.includes('\0')) return { ok: false, code: 'PATH_TRAVERSAL_BLOCKED', error: 'PATH_TRAVERSAL_BLOCKED: Empty or null-byte plan artefact path.' };
+  const rawResolved = path.isAbsolute(clean) ? path.resolve(clean) : (workspaceRoot ? path.resolve(workspaceRoot, clean) : path.resolve(clean));
+  const canonRes = tryResolveCanonicalPath(rawResolved);
+  if (!canonRes.ok) return { ok: false, code: 'PATH_TRAVERSAL_BLOCKED', error: `PATH_TRAVERSAL_BLOCKED: ${canonRes.error.message}` };
+  const canonicalPath = canonRes.value;
+  if (path.extname(rawResolved).toLowerCase() !== '.md' || path.extname(canonicalPath).toLowerCase() !== '.md') {
+    return { ok: false, code: 'PATH_TRAVERSAL_BLOCKED', error: `PATH_TRAVERSAL_BLOCKED: Plan artefact must be a .md file ("${clean}").` };
+  }
+  const vcsRx = /(?:^|\/)\.(?:svn|git)(?:\/|$)/i;
+  if (isProtectedGovernancePath(rawResolved, canonicalPath) || vcsRx.test(normFsKey(canonicalPath)) || vcsRx.test(normFsKey(rawResolved))) {
+    return { ok: false, code: 'PATH_TRAVERSAL_BLOCKED', error: `PATH_TRAVERSAL_BLOCKED: Protected governance or VCS path forbidden ("${clean}").` };
+  }
+  const roots = getAllowedPlanArtifactRoots(workspaceRoot, opts);
+  if (!roots.some((rt) => isPathStrictlyInsideRoot(canonicalPath, rt))) {
+    return { ok: false, code: 'PATH_TRAVERSAL_BLOCKED', error: `PATH_TRAVERSAL_BLOCKED: "${clean}" resolves outside allowed plan artefact roots.` };
+  }
+  return { ok: true, rawResolved, canonicalPath, allowedRoots: roots };
+}
+
 module.exports = {
   SERVER_VERSION,
   USER_HOME,
@@ -193,6 +305,8 @@ module.exports = {
   ANIR_PLAN_HEADER_REGEX,
   CPLAN_COMMAND_REGEX,
   EXPLICIT_NEON_PROFILE_REGEX,
+  JIT_ANCHOR_WINDOW_RADIUS,
+  STEP_RECEIPT_MAX_LINES,
   QUICK_FIX_LEADING_FLAG_REGEX,
   QUICK_FIX_EXPLICIT_FLAG_REGEX,
   QUICK_FIX_NATURAL_FIX_REGEX,
@@ -222,5 +336,12 @@ module.exports = {
   PROSE_TEST_CLAIM_REGEX,
   RESOLVED_BRAIN_DIR,
   sleepSharedBuf,
-  sleepMsNonSpinning
+  sleepMsNonSpinning,
+  normFsKey,
+  resolveCanonicalPath,
+  tryResolveCanonicalPath,
+  isPathStrictlyInsideRoot,
+  isProtectedGovernancePath,
+  getAllowedPlanArtifactRoots,
+  assertPlanArtifactPathAllowed
 };

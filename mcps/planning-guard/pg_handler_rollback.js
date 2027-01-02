@@ -203,14 +203,14 @@ function syncRollbackToSqliteAndAudit(entry, state, scope, restoreRes) {
       delete state.auto_applied_patches[rb.step];
     }
     if (state.plan && state.plan.plan_path) {
-      syncPlanMarkdownStep(state.plan.plan_path, rb.step, 'WAITING APPROVAL');
+      syncPlanMarkdownStep(state.plan.plan_path, rb.step, 'WAITING APPROVAL', entry && entry.workspaceRoot);
     }
   }
   if (dagInvalidatedSet.size > 0) {
     state.completed_steps = (state.completed_steps || []).filter(s => !dagInvalidatedSet.has(Number(s && s.step)));
     if (state.plan && state.plan.plan_path) {
       for (const invStep of dagInvalidatedSet) {
-        syncPlanMarkdownStep(state.plan.plan_path, invStep, 'WAITING APPROVAL');
+        syncPlanMarkdownStep(state.plan.plan_path, invStep, 'WAITING APPROVAL', entry && entry.workspaceRoot);
       }
     }
   }

@@ -686,58 +686,19 @@ async function main() {
     }
   }
 
-  // Deploy Antigravity Skill
+  // Deploy Antigravity Skill (ANIR v2.0 - matches scripts/compile_global_skills.js GOV_SKILL_ANIR)
   const skillContent = `---
 name: gov
 description: "[SKILL:GOV] Trigger: /gov or /gov?. Manage enterprise rules, repo families, validation, sync & rollback via governance-guard."
 ---
-
-# Enterprise Rule Governance Studio (\`/gov\`)
-**Author**: \`@Tom-Zafred\` | **Maintained by**: Biomed Systems Ltd (UK)  
-**Standard**: British English (\`en-GB\`)
-
-Trigger the interactive governance studio at any time:
-\`\`\`text
-/gov
-\`\`\`
-Or with numeric shortcuts and aliases:
-\`\`\`text
-/gov wizard                     # Wizard: 3-step guided configuration wizard (/gov setup)
-/gov 1                          # Status: Inspect workspace & vault integrity (/gov 1 --gate)
-/gov 2 [family]                 # Explain: Decompile rules into British English
-/gov 3 <path> <family>          # Enrol: Link existing directory to a family (auto-wires Git sentinel)
-/gov 4 <path> <family>          # Create Workspace: Initialise new project under a family (/gov cworkspace)
-/gov 5 [workspace]              # Rollback: 1-Click nuclear restore
-/gov 6 <name> [mode]            # Create Family: Scaffold new governance family (/gov cfamily)
-/gov 7 <family> "<rule>"        # Propose Rule: Run pre-commit dual-pass validation gate
-/gov 8 [family] <rule|--file>   # Commit Rule: Zero-friction broadcast (Tier 1: Family, Tier 2: --global, Tier 3: --local)
-/gov 9 [--yes]                  # Onboard: Auto-discover workspaces & scaffold family tree
-/gov 10 [--preview]             # Clean Start: Compile all configs to ANIR (100% reversible)
-/gov 11 [family] [index|query]  # Revoke Rule: Delete rule from AST and recompile machine code
-/gov 12 [family] [index] "<rule>" # Edit Rule: In-place AST node replacement & recompilation
-/gov 13 <family>                # Switch Family: Reassign workspace to another family (/gov switch)
-/gov 14                         # Delete Family: Safe interactive deletion of empty families (/gov delfam)
-/gov 15 <new-name>              # Rename Family: Rename display title without breaking links (/gov famrename)
-/gov 16                         # Heal: Re-establish severed physical hardlink (/gov heal)
-/gov 0 [--yes]                  # Uninstall: Complete system teardown & multi-repo rollback
-/gov?                           # Interactive Operator Manual & Help
-\`\`\`
-
-### Zero-Friction Clean Start & Rule Governance Examples:
-\`\`\`text
-/gov wizard                          # 3-step guided onboarding & configuration wizard
-/gov 10                              # Interactive Clean Start with token ROI scorecard
-/gov 10 --preview                    # Non-destructive simulation (calculates ROI, 0 files modified)
-/gov 10 --include-aux                # Clean start including auxiliary instructions
-/gov 8 Strictly use Pure Vanilla JavaScript
-/gov 8 --ttl=14d --tag=sprint-42 Strictly enforce HTTPS on internal endpoints
-/gov 8 --diff Strictly enforce HTTPS on internal endpoints
-/gov 8 --file docs/Plan_Feature_Teardown.md
-/gov 11 enterprise-core 2            # Revoke rule #2 from enterprise-core
-/gov 12 enterprise-core 2 "Strictly use Vanilla DOM" # Edit rule #2 in-place
-/gov 16                              # Re-establish severed physical hardlink
-\`\`\`
-`;
+[ANIR_SKILL:GOV|VER:2.0|STD:en-GB|MCP:governance-guard]
+[CMDS: /gov=menu|/gov wizard=setup|/gov 1=status(--gate)|/gov 2 [fam]=explain|/gov 3 <path> <fam>=enrol|/gov 4 <path> <fam>=init_ws]
+[CMDS2: /gov 5 [ws]=rollback|/gov 6 <name> [mode]=create_fam|/gov 7 <fam> "<rule>"=propose|/gov 8 [fam] <rule|--file>=commit]
+[CMDS3: /gov 9 [--yes]=onboard|/gov 10 [--preview|--include-aux]=clean_start_anir|/gov 11 [fam] [idx|q]=revoke|/gov 12 [fam] [idx] "<rule>"=edit]
+[CMDS4: /gov 13 <fam>=switch|/gov 14=delete_fam|/gov 15 <name>=rename_fam|/gov 16=heal_link|/gov 0 [--yes]=uninstall|/gov?=help]
+[TIERS: T1=family|T2=--global|T3=--local|FLAGS:--ttl=<d>,--tag=<t>,--diff,--file=<path>]
+[RULES: !RAW_EDIT_GEMINI_MD|USE_GOVERNANCE_GUARD_MCP|SIMULATE_BEFORE_COMMIT|PRESERVE_AUDIT_LOG]
+`.replace(/\r\n/g, '\n');
   fs.writeFileSync(path.join(skillDir, 'SKILL.md'), skillContent, 'utf8');
 
   // Recycle background daemon if requested

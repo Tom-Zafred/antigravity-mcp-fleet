@@ -6,7 +6,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { PROGRAMS_DIR } = require('./pg_state_constants');
+const { PROGRAMS_DIR, assertPlanArtifactPathAllowed } = require('./pg_state_constants');
 const {
   normalizeLaneId,
   computeLanePartitionKey,
@@ -22,6 +22,9 @@ function resolveProgramsBaseDir(opts = {}) {
   }
   if (process.env.PLANNING_GUARD_PLANS_DB && String(process.env.PLANNING_GUARD_PLANS_DB).trim()) {
     return path.join(path.dirname(path.resolve(String(process.env.PLANNING_GUARD_PLANS_DB).trim())), 'programs');
+  }
+  if (process.env.PLANNING_GUARD_HOME_DIR && String(process.env.PLANNING_GUARD_HOME_DIR).trim()) {
+    return path.join(path.resolve(String(process.env.PLANNING_GUARD_HOME_DIR).trim()), 'programs');
   }
   return PROGRAMS_DIR;
 }
@@ -55,9 +58,12 @@ function resolveProgramPaths(workspaceRoot, opts = {}) {
   const programDir = baseDir ? path.join(baseDir, wsHash, slug) : '';
   const explicitMd = opts.programMdPath || opts.program_md_path;
   const hasExplicitMd = Boolean(explicitMd && String(explicitMd).trim());
-  const programMdPath = hasExplicitMd
-    ? path.resolve(String(explicitMd).trim())
-    : (programDir ? path.join(programDir, 'program.md') : '');
+  let programMdPath = programDir ? path.join(programDir, 'program.md') : '';
+  if (hasExplicitMd) {
+    const chk = assertPlanArtifactPathAllowed(String(explicitMd).trim(), workspaceRoot, baseDir ? { extraRoots: [baseDir] } : {});
+    if (!chk.ok) throw new Error(chk.error);
+    programMdPath = chk.canonicalPath;
+  }
   const effectiveProgramDir = hasExplicitMd
     ? path.dirname(programMdPath)
     : programDir;
@@ -160,8 +166,12 @@ function renderProgramMasterMarkdown(programMeta = {}) {
 }
 
 function writeProgramMasterMarkdown(programMdPath, programMeta = {}) {
-  const target = programMdPath ? path.resolve(String(programMdPath).trim()) : '';
-  if (!target) return { ok: false, error: 'Missing programMdPath' };
+  const rawTarget = programMdPath ? String(programMdPath).trim() : '';
+  if (!rawTarget) return { ok: false, error: 'Missing programMdPath' };
+  const baseDir = resolveProgramsBaseDir(programMeta);
+  const chk = assertPlanArtifactPathAllowed(rawTarget, programMeta.workspace_root || programMeta.workspaceRoot || '', baseDir ? { extraRoots: [baseDir] } : {});
+  if (!chk.ok) return { ok: false, code: 'PATH_TRAVERSAL_BLOCKED', path: rawTarget, error: chk.error };
+  const target = chk.canonicalPath;
   const dir = path.dirname(target);
   const content = renderProgramMasterMarkdown(programMeta);
   const tmpPath = `${target}.tmp.${process.pid}.${Date.now()}`;

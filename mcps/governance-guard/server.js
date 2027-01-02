@@ -168,7 +168,8 @@ const TOOLS = [
         auto_decompose: { type: 'boolean', description: 'Auto-split compound rules.' },
         scope: { type: 'string', enum: ['family', 'global'], description: 'Rule scope.' },
         predicate: { type: 'object', description: 'Optional RFC-004 Policy-as-Code predicate specification.' },
-        predicate_only: { type: 'boolean', description: 'Validate predicate only without prose rule checks.' }
+        predicate_only: { type: 'boolean', description: 'Validate predicate only without prose rule checks.' },
+        allow_advisory_override: { type: 'boolean', description: 'Explicit override allowing unbacked advisory rules.' }
       },
       required: ['family_id', 'rule_text']
     }
@@ -189,6 +190,7 @@ const TOOLS = [
         workspace_path: { type: 'string', description: 'Optional workspace path for workspace-scoped predicates.' },
         predicate: { type: 'object', description: 'Optional RFC-004 Policy-as-Code predicate specification.' },
         predicate_only: { type: 'boolean', description: 'Persist predicate to policy_predicates.json only with zero GEMINI.md/AGENTS.md prose bloat.' },
+        allow_advisory_override: { type: 'boolean', description: 'Explicit override allowing unbacked advisory rules.' },
         transcript_path: { type: 'string', description: 'Optional transcript.jsonl path for model sentry.' }
       },
       required: ['family_id', 'rule_text']
@@ -213,6 +215,7 @@ const TOOLS = [
       properties: {
         family_name: { type: 'string', description: 'Family display name.' },
         mode: { type: 'string', enum: ['machine', 'human'], description: 'Format mode.' },
+        allow_legacy_prose_mode: { type: 'boolean', description: 'Explicit override allowing legacy human/prose mode.' },
         description: { type: 'string', description: 'Family domain description.' }
       },
       required: ['family_name']
@@ -310,7 +313,8 @@ const TOOLS = [
         new_rule_text: { type: 'string', description: 'Updated rule text or ANIR.' },
         phase: { type: 'string', enum: ['BEFORE', 'DURING', 'AFTER'], description: 'Optional phase override.' },
         predicate: { type: 'object', description: 'Optional RFC-004 Policy-as-Code predicate specification.' },
-        predicate_only: { type: 'boolean', description: 'Upsert predicate only without editing prose rule files.' }
+        predicate_only: { type: 'boolean', description: 'Upsert predicate only without editing prose rule files.' },
+        allow_advisory_override: { type: 'boolean', description: 'Explicit override allowing unbacked advisory rules.' }
       },
       required: ['family_id', 'new_rule_text']
     }
@@ -474,6 +478,7 @@ const FACADE_TOOLS = [
         predicate: { type: 'object', description: 'Optional RFC-004 Policy-as-Code predicate spec.' },
         predicate_id: { type: 'string', description: 'Predicate ID for removal.' },
         predicate_only: { type: 'boolean', description: 'Persist/remove predicate only without prose edits.' },
+        allow_advisory_override: { type: 'boolean', description: 'Explicit override allowing unbacked advisory rules.' },
         active_only: { type: 'boolean', description: 'Filter to active predicates for workspace.' },
         transcript_path: { type: 'string', description: 'Optional transcript.jsonl path.' },
         verbose: { type: 'boolean', description: 'Verbose output.' }
@@ -498,6 +503,7 @@ const FACADE_TOOLS = [
         new_description: { type: 'string', description: 'Updated family description.' },
         description: { type: 'string', description: 'Family description.' },
         mode: { type: 'string', enum: ['machine', 'human'], description: 'Family format mode.' },
+        allow_legacy_prose_mode: { type: 'boolean', description: 'Explicit override allowing legacy human/prose mode.' },
         all: { type: 'boolean', description: 'Apply to all families (upgrade_mode).' },
         workspace_path: { type: 'string', description: 'Workspace path.' },
         target_file: { type: 'string', description: 'Target rules filename (default: AGENTS.md).' },
@@ -609,7 +615,9 @@ function handleInspectWorkspace(args) {
     if (isRegistered && !isUnmanaged) {
       try {
         linkIntegrity = engine.checkLinkIntegrity(ws, 'AGENTS.md', true);
-      } catch (_) {}
+      } catch (err) {
+        void err;
+      }
     }
 
     const modelAudit = engine.auditModelCompliance({
@@ -621,6 +629,27 @@ function handleInspectWorkspace(args) {
     const linkCode = linkIntegrity ? (linkIntegrity.isLinked ? 'OK' : 'SEVERED') : 'NA';
     const staleCheck = checkMcpProcessStaleness();
     const anir = `[GOV|WS:${wsState}|FAM:${resolved ? resolved.familyId : 'NONE'}|LINK:${linkCode}|M:${modelTier}${modelAudit.compliant ? '' : '|BLOCK:RETIRED_MODEL'}${staleCheck.stale ? '|STALE_MCP' : ''}]`;
+
+    let autonomyTier = isUnmanaged ? 1 : (isRegistered ? 2 : 1);
+    if (ws) {
+      try {
+        const pgDbPath = path.resolve(__dirname, '..', 'planning-guard', 'pg_db.js');
+        if (fs.existsSync(pgDbPath)) {
+          const pgDb = require(pgDbPath);
+          if (pgDb && typeof pgDb.getWorkspaceDefaultsInSqlite === 'function') {
+            const wdRes = pgDb.getWorkspaceDefaultsInSqlite(ws);
+            const rawTier = wdRes && wdRes.found && wdRes.defaults && wdRes.defaults.extras
+              ? wdRes.defaults.extras.autonomy_tier
+              : undefined;
+            if (Number.isInteger(rawTier) && rawTier >= 0 && rawTier <= 3) {
+              autonomyTier = rawTier;
+            }
+          }
+        }
+      } catch (err) {
+        void err;
+      }
+    }
 
     let compactDigest = null;
     if (args.compact_digest && isRegistered && !isUnmanaged && resolved && resolved.familyId) {
@@ -636,6 +665,7 @@ function handleInspectWorkspace(args) {
       isRegistered,
       isUnmanaged,
       needsIntake: !isRegistered,
+      autonomyTier,
       resolvedFamily: resolved ? resolved.familyId : null,
       familyName: resolved && resolved.family ? resolved.family.name : null,
       matchType: resolved ? resolved.matchType : 'unregistered',
@@ -725,8 +755,14 @@ function handleProposeRule(args) {
       workspacePath: args.workspace_path,
       tag: args.tag,
       predicate: args.predicate,
-      predicateOnly: args.predicate_only === true
+      predicateOnly: args.predicate_only === true,
+      verifier: args.verifier,
+      enforceVerifierBinding: true,
+      allowAdvisoryOverride: args.allow_advisory_override === true
     });
+    if (validation && validation.isVerifierBindingRejection) {
+      return { isError: true, content: [{ type: 'text', text: validation.error }] };
+    }
     return formatJsonResponse(validation, args);
   } catch (err) {
     return { isError: true, content: [{ type: 'text', text: `Validation Gate Error: ${err.message}` }] };
@@ -743,6 +779,9 @@ function handleCommitRule(args) {
       workspacePath: args.workspace_path,
       predicate: args.predicate,
       predicateOnly: args.predicate_only === true,
+      verifier: args.verifier,
+      enforceVerifierBinding: true,
+      allowAdvisoryOverride: args.allow_advisory_override === true,
       transcriptPath: args.transcript_path,
       bypassModelGate: args.bypass_model_gate === true
     });
@@ -782,7 +821,9 @@ function handleCreateFamily(args) {
   try {
     const result = engine.createFamily(args.family_name, {
       mode: args.mode || 'machine',
-      description: args.description
+      description: args.description,
+      enforceMachineMode: true,
+      allowLegacyProseMode: args.allow_legacy_prose_mode === true
     });
     return formatJsonResponse(result, args);
   } catch (err) {
@@ -918,7 +959,10 @@ function handleEditRule(args) {
       workspacePath: args.workspace_path,
       tag: args.tag,
       predicate: args.predicate,
-      predicateOnly: args.predicate_only === true
+      predicateOnly: args.predicate_only === true,
+      verifier: args.verifier,
+      enforceVerifierBinding: true,
+      allowAdvisoryOverride: args.allow_advisory_override === true
     });
     return formatJsonResponse(res, args);
   } catch (err) {

@@ -136,6 +136,7 @@ function verifyExplicitNeonProfileIntent(transcriptPath, opts = {}) {
 }
 
 const QUICK_FIX_AFFIRMATIVE_REGEX = /^\s*(?:yes|yep|yeah|sure|ok|okay|fix\s+it|fix\s+that|go\s+ahead|do\s+it|please\s+fix(?:\s+(?:it|that|this))?|apply\s+it|proceed|take\s+it)\b[.!]*\s*$/i;
+const QUICK_FIX_QUOTED_GO_REGEX = /^\s*(?:"go"|'go'|go)[.!]*\s*$/i;
 const QUICK_FIX_PROPOSAL_SIGNAL_REGEX = /\b(?:quick_fix|QUICK_FIX_P2|P2_BACKLOG_DEFERRED|DEFERRED_P2|same[\s-]chat|bounded\s+(?:1|2|<=?\s*2)[\s-]file|shall\s+we\s+fix|fix\s+(?:this|the)\s+(?:deferred\s+)?P2)\b/i;
 
 function readLatestTranscriptUserText(transcriptPath) {
@@ -223,10 +224,14 @@ function evaluateQuickFixPromptPolicy(probeText, summaryStr, sourceFile, prevAss
   const hasLeadingFixFlag = QUICK_FIX_LEADING_FLAG_REGEX.test(probeText);
   const hasExplicitFixFlag = QUICK_FIX_EXPLICIT_FLAG_REGEX.test(probeText) && (hasLeadingFixFlag || !QUICK_FIX_TRAILING_CLI_LINE_REGEX.test(probeText));
   const hasNaturalFixImperative = !hasExplicitFixFlag && QUICK_FIX_NATURAL_FIX_REGEX.test(probeText);
+  const hasProposalSignal = QUICK_FIX_PROPOSAL_SIGNAL_REGEX.test(String(prevAssistantText || ''));
   const hasAffirmativeFollowup = !hasExplicitFixFlag && !hasNaturalFixImperative &&
     QUICK_FIX_AFFIRMATIVE_REGEX.test(probeText) &&
-    QUICK_FIX_PROPOSAL_SIGNAL_REGEX.test(String(prevAssistantText || ''));
-  if (!hasExplicitFixFlag && !hasNaturalFixImperative && !hasAffirmativeFollowup) {
+    hasProposalSignal;
+  const hasQuotedGoFollowup = !hasExplicitFixFlag && !hasNaturalFixImperative && !hasAffirmativeFollowup &&
+    QUICK_FIX_QUOTED_GO_REGEX.test(probeText) &&
+    hasProposalSignal;
+  if (!hasExplicitFixFlag && !hasNaturalFixImperative && !hasAffirmativeFollowup && !hasQuotedGoFollowup) {
     return {
       ok: false,
       code: 'BLOCKED_BY_QUICK_FIX_INTENT',
@@ -259,9 +264,11 @@ function evaluateQuickFixPromptPolicy(probeText, summaryStr, sourceFile, prevAss
   }
   return {
     ok: true,
-    matchedIntent: hasAffirmativeFollowup
-      ? 'affirmative_followup_quick_fix'
-      : (hasNaturalFixImperative ? 'natural_fix_imperative' : 'explicit_fix_flag'),
+    matchedIntent: hasQuotedGoFollowup
+      ? 'quoted_go_quick_fix'
+      : (hasAffirmativeFollowup
+        ? 'affirmative_followup_quick_fix'
+        : (hasNaturalFixImperative ? 'natural_fix_imperative' : 'explicit_fix_flag')),
     isOperational: true,
     allowCommit,
     allowGistApply,

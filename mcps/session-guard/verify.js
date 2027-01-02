@@ -1854,11 +1854,20 @@ async function runGate(name, fn) {
       const sgMod = require(SERVER_PATH);
       sgMod.buildCockpitSnapshot({ conversation_id: cid2 });
       const revWarm = sgMod.buildCockpitSnapshot({ conversation_id: cid2 }).revision;
-      const t0 = process.hrtime.bigint();
-      const fastRes = sgMod.buildCockpitSnapshot({ conversation_id: cid2, last_revision: revWarm });
-      const fastMs = Number(process.hrtime.bigint() - t0) / 1e6;
+      const fastWarm = sgMod.buildCockpitSnapshot({ conversation_id: cid2, last_revision: revWarm });
+      assert.strictEqual(fastWarm.unchanged, true, 'Direct fast-path warm-up must return unchanged:true');
+      const fastSamples = [];
+      let fastRes = fastWarm;
+      for (let fIdx = 0; fIdx < 3; fIdx++) {
+        const t0 = process.hrtime.bigint();
+        fastRes = sgMod.buildCockpitSnapshot({ conversation_id: cid2, last_revision: revWarm });
+        fastSamples.push(Number(process.hrtime.bigint() - t0) / 1e6);
+      }
+      fastSamples.sort((a, b) => a - b);
+      const fastMs = fastSamples[1];
+      const maxFastMs = (process.env.CI || process.env.GITHUB_ACTIONS) ? 25 : 5;
       assert.strictEqual(fastRes.unchanged, true, 'Direct fast-path must return unchanged:true');
-      assert.ok(fastMs < 5, `Fast-path unchanged check too slow: ${fastMs.toFixed(3)}ms`);
+      assert.ok(fastMs < maxFastMs, `Fast-path unchanged check median too slow: ${fastMs.toFixed(3)}ms (limit ${maxFastMs}ms, samples=${fastSamples.map(x => x.toFixed(3)).join(',')})`);
 
       // 8. Conversation switching via session_refresh_cockpit({ conversation_id: cid1 })
       const switchRes = await rpc('tools/call', {
@@ -5365,7 +5374,7 @@ async function runGate(name, fn) {
       }
       warmSamples.sort((a, b) => a - b);
       const medianWarmMs = warmSamples[Math.floor(warmSamples.length / 2)];
-      const maxWarmMs = process.env.CI ? 30 : 12;
+      const maxWarmMs = (process.env.CI || process.env.GITHUB_ACTIONS) ? 50 : 12;
       assert.ok(medianWarmMs <= maxWarmMs, `Expected warm handleGetHealth(resume:true) median <=${maxWarmMs}ms, got ${medianWarmMs.toFixed(2)}ms (samples=${warmSamples.map(x => x.toFixed(2)).join(',')})`);
       assert.ok(lastWarmText.includes('[WAVE_QUEUE:'), `Warm resume must emit [WAVE_QUEUE:] even with sprint_ready=null:\n${lastWarmText}`);
       assert.ok(lastWarmText.includes('[PROGRAM_REHYDRATE:'), `Warm resume must emit [PROGRAM_REHYDRATE:] even with sprint_ready=null:\n${lastWarmText}`);

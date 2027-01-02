@@ -9,6 +9,11 @@ const {
   HEAVY_HELIUM_UPSHIFT_BYTES,
   HEAVY_HYDROGEN_UPSHIFT_BYTES
 } = require('./pg_state');
+const {
+  isHardHumanStopGate,
+  formatAnirNextDirective,
+  formatAnirStopGate
+} = require('./pg_anir_directives');
 
 function resolveFooterPhase(stage, opts) {
   return String(opts.workflowPhase || (
@@ -188,16 +193,23 @@ function formatOperatorOptionsFooter(opts = {}) {
   const activeModel = opts.activeModel || 'current';
   const targetModel = opts.targetModel || 'Gemini 4 Neon (High)';
   const phase = resolveFooterPhase(stage, opts);
+  const isHardStop = isHardHumanStopGate(opts.stopGate);
 
   const guidance = (stage === 'AWAITING_APPROVAL' || phase === 'PLAN_LOCKED' || phase === 'CCPLAN_PASSED')
     ? resolveAwaitingApprovalGuidance(phase, opts, activeModel, targetModel, effKb, needsMigrate)
     : resolveActiveOrPostGuidance(phase, opts, activeModel, targetModel, effKb, needsMigrate);
 
+  const anirLine = isHardStop
+    ? formatAnirStopGate({ gate: opts.stopGate, reason: opts.stopReason || guidance.recommended, cmd: guidance.items[0] || 'confirm', model: targetModel })
+    : formatAnirNextDirective({ act: phase, model: targetModel, cmd: guidance.items[0] || 'continue', ctx: `${effKb}KB` });
   const extraBlock = buildFooterExtraLines(opts, phase, guidance.recommended, needsMigrate);
-  if (opts.compact) {
-    return `\n[NEXT_STEP_GUIDE | Project: ${projectName} | Phase: ${phase} | Model: ${activeModel} -> ${targetModel} | Context: ${effKb}KB]\n- RECOMMENDED: ${guidance.recommended}${extraBlock}\n[OPERATOR_OPTIONS: ${guidance.items.join(' | ')}]`;
+  const header = `[NEXT_STEP_GUIDE | Project: ${projectName} | Phase: ${phase} | Model: ${activeModel} -> ${targetModel} | Context: ${effKb}KB]`;
+  const opLine = `[OPERATOR_OPTIONS: ${isHardStop ? guidance.items.join(' | ') : (guidance.items[0] || 'continue')}]`;
+  if (isHardStop || opts.verboseMenu) {
+    return `\n${header}\n${anirLine}\n- RECOMMENDED: ${guidance.recommended}\n- ALTERNATIVES: ${guidance.alternatives}\n- DO_NOT_RUN: ${guidance.doNotRun}${extraBlock}\n${opLine}`;
   }
-  return `\n[NEXT_STEP_GUIDE | Project: ${projectName} | Phase: ${phase} | Model: ${activeModel} -> ${targetModel} | Context: ${effKb}KB]\n- RECOMMENDED: ${guidance.recommended}\n- ALTERNATIVES: ${guidance.alternatives}\n- DO_NOT_RUN: ${guidance.doNotRun}${extraBlock}\n[OPERATOR_OPTIONS: ${guidance.items.join(' | ')}]`;
+  const compatDoNotRun = (!opts.compact && (phase === 'PLAN_LOCKED' || phase === 'CCPLAN_PASSED')) ? `\n- DO_NOT_RUN: ${guidance.doNotRun}` : '';
+  return `\n${header}\n${anirLine}${compatDoNotRun}${extraBlock}\n${opLine}`;
 }
 
 module.exports = {

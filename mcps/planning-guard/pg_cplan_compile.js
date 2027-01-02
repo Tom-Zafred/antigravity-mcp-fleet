@@ -9,12 +9,14 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {
+  assertPlanArtifactPathAllowed,
   formatWaveFileName,
   getSanitisedTreeHash,
   invalidateTreeHashCache,
   normaliseStepsArray,
   resolvePlanDiskPath,
-  resolveProgramPaths
+  resolveProgramPaths,
+  resolveProgramsBaseDir
 } = require('./pg_state');
 const {
   compileIrOpsToAnirPlan,
@@ -58,8 +60,12 @@ function resolveAutoWavePlanPath(effectiveArgs, state, entry, explicitPlanPath, 
     });
     if (rp && rp.waveMdPath) candidates.push(rp.waveMdPath(targetWaveNum));
   }
+  const progBaseDir = resolveProgramsBaseDir({});
+  const progOpts = progBaseDir ? { extraRoots: [progBaseDir] } : {};
   for (const cand of candidates) {
-    if (cand && fs.existsSync(cand)) return cand;
+    if (!cand) continue;
+    const chk = assertPlanArtifactPathAllowed(cand, entry.workspaceRoot, progOpts);
+    if (chk.ok && fs.existsSync(chk.canonicalPath)) return chk.canonicalPath;
   }
   return '';
 }
@@ -115,22 +121,37 @@ function compileSqliteNativeBlueprint(ctx) {
   const inMemoryCompiledMd = normalisePlanBritishEnglish(compiledIrMdRaw);
   let pendingPlanDiskWrite = null;
   if (explicitPlanPath && !/^sqlite:\/\//i.test(String(explicitPlanPath).trim())) {
-    const cleanTarget = planPath.trim().replace(/^file:\/\/\//i, '');
-    const resolvedPlanDisk = path.isAbsolute(cleanTarget) ? path.resolve(cleanTarget) : path.resolve(entry.workspaceRoot, cleanTarget);
-    if (planAlreadyExistedOnDisk) {
-      fs.mkdirSync(path.dirname(resolvedPlanDisk), { recursive: true });
-      fs.writeFileSync(resolvedPlanDisk, inMemoryCompiledMd, 'utf8');
-    } else {
-      pendingPlanDiskWrite = { path: resolvedPlanDisk, content: inMemoryCompiledMd };
+    const chk = assertPlanArtifactPathAllowed(String(planPath), entry.workspaceRoot);
+    if (!chk.ok) {
+      return { inMemoryCompiledMd, aggregatedDryRunBlockers, pendingPlanDiskWrite: null, pathBlockedError: chk.error };
     }
+    pendingPlanDiskWrite = { path: chk.canonicalPath, content: inMemoryCompiledMd };
   }
   return { inMemoryCompiledMd, aggregatedDryRunBlockers, pendingPlanDiskWrite };
+}
+
+function makeBlockedCompileResult(featureTitle, explicitPlanPath, pathBlockedError) {
+  return {
+    featureTitle, explicitPlanPath, hasDirectIrOps: false, hasSqliteNativeBlueprint: false,
+    planPath: String(explicitPlanPath || ''), initialTreeHash: '', planAlreadyExistedOnDisk: false,
+    callerProvidedPlanContent: false, redundantPlanContentPassed: false, effectiveWsDefaults: {},
+    structuredPlanBundle: null, structuredStepsInput: [], hasAnyStructuredStep: false,
+    normalisedIrOpsInput: [], inMemoryCompiledMd: '', aggregatedDryRunBlockers: [],
+    pendingPlanDiskWrite: null, pathBlockedError
+  };
 }
 
 function preparePlanContentAndCompile(effectiveArgs, entry, state, flags) {
   const { committedFromDraft, patchedLockedPlan } = flags;
   const featureTitle = normalisePlanBritishEnglish(effectiveArgs.feature || effectiveArgs.title || effectiveArgs.name || 'Untitled Blueprint');
   const explicitPlanPath = effectiveArgs.plan_path || effectiveArgs.plan_file || effectiveArgs.artifact_path || effectiveArgs.path;
+  const pathAliases = [effectiveArgs.plan_path, effectiveArgs.plan_file, effectiveArgs.artifact_path, effectiveArgs.path];
+  for (const aliasVal of pathAliases) {
+    if (aliasVal !== undefined && aliasVal !== null && String(aliasVal).trim() !== '' && !/^sqlite:\/\//i.test(String(aliasVal).trim())) {
+      const aliasCheck = assertPlanArtifactPathAllowed(String(aliasVal), entry.workspaceRoot);
+      if (!aliasCheck.ok) return makeBlockedCompileResult(featureTitle, aliasVal, aliasCheck.error);
+    }
+  }
   const hasDirectIrOps = Array.isArray(effectiveArgs.ir_ops) && effectiveArgs.ir_ops.length > 0;
   const hasStructuredStepObjects = Array.isArray(effectiveArgs.steps) && effectiveArgs.steps.some(st => st && typeof st === 'object');
   const hasNestedStructuredOpsEarly = Array.isArray(effectiveArgs.steps) && effectiveArgs.steps.some(st => {
@@ -176,29 +197,29 @@ function preparePlanContentAndCompile(effectiveArgs, entry, state, flags) {
   let inMemoryCompiledMd = '';
   let aggregatedDryRunBlockers = [];
   let pendingPlanDiskWrite = null;
+  let pathBlockedError = '';
   if (callerProvidedPlanContent) {
+    if (global.__PLANNING_GUARD_STDIO_ACTIVE__ === true && process.env.AGY_ALLOW_TEST_PLAN_CONTENT !== '1') {
+      return makeBlockedCompileResult(featureTitle, explicitPlanPath || planPath, 'PATH_TRAVERSAL_BLOCKED: Undocumented plan_content is disabled over live stdio.');
+    }
     effectiveArgs.plan_content = normalisePlanBritishEnglish(effectiveArgs.plan_content);
     const stampedContent = /\[GROUNDING:\s*(?:VERIFIED|EXEMPT)/i.test(effectiveArgs.plan_content)
       ? effectiveArgs.plan_content
       : `[GROUNDING: VERIFIED ${initialTreeHash}]\n` + effectiveArgs.plan_content;
     effectiveArgs.plan_content = stampedContent;
     if (!/^sqlite:\/\//i.test(String(planPath || '').trim())) {
-      const cleanTarget = planPath.trim().replace(/^file:\/\/\//i, '');
-      const resolvedPlanDisk = path.isAbsolute(cleanTarget) ? path.resolve(cleanTarget) : path.resolve(entry.workspaceRoot, cleanTarget);
-      if (planAlreadyExistedOnDisk) {
-        fs.mkdirSync(path.dirname(resolvedPlanDisk), { recursive: true });
-        fs.writeFileSync(resolvedPlanDisk, stampedContent, 'utf-8');
-      } else {
-        pendingPlanDiskWrite = { path: resolvedPlanDisk, content: stampedContent };
-      }
+      const targetCheck = assertPlanArtifactPathAllowed(String(planPath), entry.workspaceRoot);
+      if (!targetCheck.ok) return makeBlockedCompileResult(featureTitle, explicitPlanPath || planPath, targetCheck.error);
+      pendingPlanDiskWrite = { path: targetCheck.canonicalPath, content: stampedContent };
     } else {
       inMemoryCompiledMd = stampedContent;
     }
   } else if (hasSqliteNativeBlueprint) {
-    ({ inMemoryCompiledMd, aggregatedDryRunBlockers, pendingPlanDiskWrite } = compileSqliteNativeBlueprint({
+    ({ inMemoryCompiledMd, aggregatedDryRunBlockers, pendingPlanDiskWrite, pathBlockedError = '' } = compileSqliteNativeBlueprint({
       effectiveArgs, entry, featureTitle, explicitPlanPath, planPath, planAlreadyExistedOnDisk,
       effectiveWsDefaults, structuredPlanBundle, structuredStepsInput, hasAnyStructuredStep, normalisedIrOpsInput
     }));
+    if (pathBlockedError) return makeBlockedCompileResult(featureTitle, explicitPlanPath || planPath, pathBlockedError);
   }
   return {
     featureTitle, explicitPlanPath, hasDirectIrOps, hasSqliteNativeBlueprint, planPath, initialTreeHash,
@@ -336,5 +357,7 @@ module.exports = {
   preparePlanContentAndCompile,
   extractPlanStepsAndProfile,
   resolveEffectiveBlastRadiusAndFastLane,
-  checkCplanTargetFileConflicts
+  checkCplanTargetFileConflicts,
+  assertPlanArtifactPathAllowed,
+  resolveProgramsBaseDir
 };

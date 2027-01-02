@@ -9,6 +9,60 @@ const { prep, computeWorkspaceHash, normalizeLaneId, sanitiseAscii, closePlansDb
 const { openPlansDb } = require('./pg_db_conn');
 
 const VALID_HANDOFF_STATUSES = new Set(['PENDING_RESUMPTION', 'CONSUMED', 'SUPERSEDED', 'ARCHIVED']);
+const DEFAULT_STALE_PENDING_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const REAL_EPOCH_MS_FLOOR = 1e12;
+
+function gcStalePendingHandoffsInSqlite(workspaceRoot, opts = {}) {
+  const localDb = !opts.db;
+  const db = opts.db || openPlansDb(opts.dbPath);
+  const wsHash = (opts && typeof opts.workspaceHash === 'string' && opts.workspaceHash.trim())
+    ? opts.workspaceHash.trim().toLowerCase()
+    : resolveWsHash(workspaceRoot, null);
+  if (!db) return { ok: false, available: false, workspaceHash: wsHash, supersededCount: 0, expiredCount: 0 };
+  try {
+    if (!prep(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_handoffs'").get()) {
+      return { ok: true, available: true, workspaceHash: wsHash, supersededCount: 0, expiredCount: 0 };
+    }
+    const { tsMs, iso } = resolveNow(opts);
+    const rawTtl = opts.ttlMs !== undefined ? Number(opts.ttlMs) : DEFAULT_STALE_PENDING_TTL_MS;
+    const ttlMs = (Number.isFinite(rawTtl) && rawTtl > 0) ? Math.floor(rawTtl) : DEFAULT_STALE_PENDING_TTL_MS;
+    const cutoffMs = tsMs - ttlMs;
+    const scopeClause = wsHash ? 'workspace_hash = ? AND ' : '';
+    const scopeParams = wsHash ? [wsHash] : [];
+    const supRes = prep(db, `
+      UPDATE session_handoffs
+      SET status = 'SUPERSEDED', updated_at = ?
+      WHERE ${scopeClause}status = 'PENDING_RESUMPTION'
+        AND EXISTS (
+          SELECT 1 FROM session_handoffs c
+          WHERE c.workspace_hash = session_handoffs.workspace_hash
+            AND c.lane_id = session_handoffs.lane_id
+            AND COALESCE(c.channel_name, '') = COALESCE(session_handoffs.channel_name, '')
+            AND c.status = 'CONSUMED'
+            AND c.ts_ms > session_handoffs.ts_ms
+        )
+    `).run(iso, ...scopeParams);
+    const expRes = prep(db, `
+      UPDATE session_handoffs
+      SET status = 'SUPERSEDED', updated_at = ?
+      WHERE ${scopeClause}status = 'PENDING_RESUMPTION'
+        AND ts_ms >= ?
+        AND ts_ms < ?
+    `).run(iso, ...scopeParams, REAL_EPOCH_MS_FLOOR, cutoffMs);
+    const supersededCount = Number(supRes && supRes.changes) || 0;
+    const expiredCount = Number(expRes && expRes.changes) || 0;
+    return {
+      ok: true,
+      available: true,
+      workspaceHash: wsHash,
+      supersededCount,
+      expiredCount,
+      totalTransitioned: supersededCount + expiredCount
+    };
+  } finally {
+    if (localDb) closePlansDb(db);
+  }
+}
 
 function resolveNow(opts) {
   const tsMs = (opts && Number.isFinite(Number(opts.nowMs))) ? Math.floor(Number(opts.nowMs)) : Date.now();
@@ -60,6 +114,13 @@ function saveSessionHandoffInSqlite(workspaceRoot, packet = {}, opts = {}) {
       : `hnd-${crypto.createHash('sha256').update(`${wsHash}|${laneId}|${parentId || ''}|${effectiveTs}|${modName}${channelName ? `|chan:${channelName}` : ''}`).digest('hex').slice(0, 20)}`;
 
     pkt.workspace_hash = wsHash; pkt.lane_id = laneId; pkt.status = status; pkt.timestamp = createdAt;
+    if (opts.runGc !== false) {
+      try {
+        gcStalePendingHandoffsInSqlite(workspaceRoot, { db, workspaceHash: wsHash, nowMs: tsMs, nowIso: iso, ttlMs: opts.ttlMs });
+      } catch (gcErr) {
+        void gcErr;
+      }
+    }
     if (opts.supersedePrevious !== false && status === 'PENDING_RESUMPTION') {
       prep(db, "UPDATE session_handoffs SET status = 'SUPERSEDED', updated_at = ? WHERE workspace_hash = ? AND lane_id = ? AND COALESCE(channel_name, '') = COALESCE(?, '') AND status = 'PENDING_RESUMPTION' AND handoff_id != ?")
         .run(iso, wsHash, laneId, channelName, handoffId);
@@ -293,6 +354,7 @@ function readSessionHealthCacheFromSqlite(conversationId, opts = {}) {
 }
 
 module.exports = {
+  gcStalePendingHandoffsInSqlite,
   saveSessionHandoffInSqlite,
   loadPendingSessionHandoffFromSqlite,
   listPendingSessionHandoffsInSqlite,

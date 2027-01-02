@@ -29,7 +29,8 @@ const EXTRAS_ALIAS_PAIRS = [
   ['post_edit_minify_cmd', 'postEditMinifyCmd'],
   ['companion_rules', 'companionRules'],
   ['build_cmd', 'buildCmd'],
-  ['uat_profile', 'uatProfile']
+  ['uat_profile', 'uatProfile'],
+  ['autonomy_tier', 'autonomyTier']
 ];
 
 function safeJsonParseOrNull(raw) {
@@ -107,6 +108,15 @@ function normaliseWorkspaceDefaultsExtras(src, prev) {
       else delete extras.uat_profile;
     } else if (!extras.uat_profile || typeof extras.uat_profile !== 'object') {
       delete extras.uat_profile;
+    }
+  }
+  if (extras.autonomy_tier !== undefined) {
+    const rawTier = extras.autonomy_tier;
+    const numTier = (typeof rawTier === 'number' || (typeof rawTier === 'string' && rawTier.trim() !== '')) ? Number(rawTier) : NaN;
+    if (Number.isInteger(numTier) && numTier >= 0 && numTier <= 3) {
+      extras.autonomy_tier = numTier;
+    } else {
+      delete extras.autonomy_tier;
     }
   }
   return extras;

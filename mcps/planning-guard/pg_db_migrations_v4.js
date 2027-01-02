@@ -48,14 +48,26 @@ function ensureReceiptsStatusCheck(db) {
   });
 }
 
+function runMigrationTx(db, spName, fn) {
+  const inTx = Boolean(db && db.isTransaction);
+  db.exec(inTx ? `SAVEPOINT ${spName};` : 'BEGIN IMMEDIATE;');
+  try {
+    const res = fn();
+    db.exec(inTx ? `RELEASE SAVEPOINT ${spName};` : 'COMMIT;');
+    return res;
+  } catch (err) {
+    try { db.exec(inTx ? `ROLLBACK TO SAVEPOINT ${spName}; RELEASE SAVEPOINT ${spName};` : 'ROLLBACK;'); } catch (rbErr) { void rbErr; }
+    throw err;
+  }
+}
+
 function ensureWaveScopedSnapshotsAndTriggers(db) {
   const snapTable = prep(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'op_snapshots'").get();
   if (snapTable) {
     const snapCols = db.prepare('PRAGMA table_info(op_snapshots)').all();
     const hasWaveNum = snapCols.some(c => String(c && c.name).toLowerCase() === 'wave_num');
     if (!hasWaveNum) {
-      db.exec('BEGIN IMMEDIATE;');
-      try {
+      runMigrationTx(db, 'sp_mig_op_snapshots', () => {
         db.exec(`
           CREATE TABLE op_snapshots_v2_mig (
             snapshot_id TEXT PRIMARY KEY,
@@ -87,11 +99,7 @@ function ensureWaveScopedSnapshotsAndTriggers(db) {
           ALTER TABLE op_snapshots_v2_mig RENAME TO op_snapshots;
           CREATE INDEX IF NOT EXISTS idx_snapshots_step ON op_snapshots(program_id, wave_num, step_num);
         `);
-        db.exec('COMMIT;');
-      } catch (migErr) {
-        try { db.exec('ROLLBACK;'); } catch (rbErr) { void rbErr; }
-        throw migErr;
-      }
+      });
     }
   }
   ensureReceiptsStatusCheck(db);
@@ -262,17 +270,12 @@ function ensureV4MetricsHotspotsAndExternalFts(db) {
   const trgCountRow = prep(db, "SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'trigger' AND name IN ('trg_defect_history_ai', 'trg_defect_history_ad', 'trg_defect_history_au')").get();
   const hasAllFtsTrg = trgCountRow && Number(trgCountRow.cnt) === 3;
   if (!dhTbl || !hasIdPk || !ftsIsExternal || !hasAllFtsTrg) {
-    db.exec('BEGIN IMMEDIATE;');
-    try {
+    runMigrationTx(db, 'sp_mig_v4_fts', () => {
       const recreatedTable = rebuildOrCreateDefectHistoryTable(db, dhTbl, hasIdPk);
       db.exec('CREATE INDEX IF NOT EXISTS idx_defect_history_ws ON defect_history(workspace_hash, status);');
       ensureDefectHistoryFtsAndTriggers(db, recreatedTable || !ftsIsExternal);
-      db.exec('COMMIT;');
-      clearStmtCache(db);
-    } catch (migErr) {
-      try { db.exec('ROLLBACK;'); } catch (rbErr) { void rbErr; }
-      throw migErr;
-    }
+    });
+    clearStmtCache(db);
   }
   ensureMetricsAndFileRiskTables(db);
 }

@@ -428,7 +428,7 @@ async function main() {
   let skipped = 0;
   const recordWrite = (didWrite) => { if (didWrite) written++; else skipped++; };
   const localCandidates = [__dirname, process.cwd()];
-  const requiredRuntimeModules = ['context_telemetry.js', 'code_hygiene.js', 'receipt_hmac.js', 'plans_db_contract.js', 'policy_predicates.js', 'wg_encyclopedia.js', 'wg_xplan_audit.js'];
+  const requiredRuntimeModules = ['context_telemetry.js', 'code_hygiene.js', 'receipt_hmac.js', 'plans_db_contract.js', 'policy_predicates.js', 'wg_encyclopedia.js', 'wg_xplan_affected.js', 'wg_xplan_audit.js'];
   for (const modFile of requiredRuntimeModules) {
     const modContent = await getFileContent(modFile, localCandidates.map(d => path.join(d, modFile)));
     recordWrite(writeFileIfChanged(path.join(mcpServerDir, modFile), modContent));

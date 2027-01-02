@@ -158,11 +158,11 @@ function maybeMaterialiseProgramMd(db, workspaceRoot, opts, ctx) {
   const { programId, laneId, progSlug, progMdPath, activeWave, nowIso } = ctx;
   const progRow = db.prepare('SELECT * FROM programs WHERE program_id = ?').get(programId);
   const explicitOrSavedMd = progMdPath || (progRow && progRow.program_md_path) || '';
+  const derivedProgramsDir = opts.programsDir || (
+    opts.dbPath ? path.join(path.dirname(path.resolve(opts.dbPath)), 'programs') : undefined
+  );
   let fallbackResolved = null;
   if (!explicitOrSavedMd && typeof pgState.resolveProgramPaths === 'function') {
-    const derivedProgramsDir = opts.programsDir || (
-      opts.dbPath ? path.join(path.dirname(path.resolve(opts.dbPath)), 'programs') : undefined
-    );
     fallbackResolved = pgState.resolveProgramPaths(workspaceRoot, {
       laneId,
       programsDir: derivedProgramsDir,
@@ -176,6 +176,7 @@ function maybeMaterialiseProgramMd(db, workspaceRoot, opts, ctx) {
     title: opts.feature || (progRow && progRow.feature) || progSlug || 'Program Roadmap',
     program_slug: progSlug || (progRow && progRow.program_slug) || (fallbackResolved ? fallbackResolved.slug : undefined),
     workspace_root: workspaceRoot,
+    programsDir: derivedProgramsDir,
     active_wave: activeWave,
     total_waves: allWaves.length,
     waves: allWaves,
@@ -200,6 +201,43 @@ function maybeMaterialiseProgramMd(db, workspaceRoot, opts, ctx) {
   return programMdWrite;
 }
 
+function validateWaveProgramPaths(workspaceRoot, progMdPath, normalizedWaves, derivedProgramsDir) {
+  if (typeof pgState.assertPlanArtifactPathAllowed !== 'function') {
+    return { ok: true, progMdPath, waves: normalizedWaves };
+  }
+  const extraRoots = derivedProgramsDir ? [derivedProgramsDir] : [];
+  const checkOpts = extraRoots.length > 0 ? { extraRoots } : {};
+  let safeProgMdPath = progMdPath;
+  if (progMdPath) {
+    const chk = pgState.assertPlanArtifactPathAllowed(String(progMdPath), workspaceRoot, checkOpts);
+    if (!chk || !chk.ok) {
+      return {
+        ok: false,
+        code: (chk && chk.code) || 'PATH_TRAVERSAL_BLOCKED',
+        error: (chk && chk.error) || 'PATH_TRAVERSAL_BLOCKED: Invalid program_md_path.'
+      };
+    }
+    safeProgMdPath = chk.canonicalPath;
+  }
+  const safeWaves = [];
+  for (const nw of normalizedWaves) {
+    if (nw && nw.waveMdPath) {
+      const wChk = pgState.assertPlanArtifactPathAllowed(String(nw.waveMdPath), workspaceRoot, checkOpts);
+      if (!wChk || !wChk.ok) {
+        return {
+          ok: false,
+          code: (wChk && wChk.code) || 'PATH_TRAVERSAL_BLOCKED',
+          error: (wChk && wChk.error) || `PATH_TRAVERSAL_BLOCKED: Invalid wave_md_path for wave ${nw.wNum}.`
+        };
+      }
+      safeWaves.push({ ...nw, waveMdPath: wChk.canonicalPath });
+    } else {
+      safeWaves.push(nw);
+    }
+  }
+  return { ok: true, progMdPath: safeProgMdPath, waves: safeWaves };
+}
+
 function syncWaveProgramToSqlite(workspaceRoot, waveProgram, opts = {}) {
   if (!waveProgram || typeof waveProgram !== 'object' || !Array.isArray(waveProgram.waves) || waveProgram.waves.length === 0) {
     return { ok: true, available: true, synced: 0 };
@@ -211,8 +249,24 @@ function syncWaveProgramToSqlite(workspaceRoot, waveProgram, opts = {}) {
   try {
     const laneId = resolveLaneOpt(opts, waveProgram);
     const progSlug = waveProgram.program_slug || opts.programSlug || opts.program_slug || undefined;
-    const progMdPath = waveProgram.program_md_path || opts.programMdPath || opts.program_md_path || undefined;
+    const rawProgMdPath = waveProgram.program_md_path || opts.programMdPath || opts.program_md_path || undefined;
     const progDir = waveProgram.program_dir || opts.programDir || opts.program_dir || undefined;
+    const derivedProgramsDir = opts.programsDir || (
+      opts.dbPath ? path.join(path.dirname(path.resolve(opts.dbPath)), 'programs') : undefined
+    );
+    const provisionalProgramId = computeProgramId(workspaceRoot, laneId);
+    const preNormalized = normaliseWaveEntries(waveProgram, provisionalProgramId, resetWaves);
+    const pathCheck = validateWaveProgramPaths(workspaceRoot, rawProgMdPath, preNormalized.normalizedWaves, derivedProgramsDir);
+    if (!pathCheck.ok) {
+      return {
+        ok: false,
+        available: true,
+        synced: 0,
+        code: pathCheck.code || 'PATH_TRAVERSAL_BLOCKED',
+        error: pathCheck.error
+      };
+    }
+    const progMdPath = pathCheck.progMdPath;
     const { programId, nowIso } = upsertProgramStub(db, workspaceRoot, {
       feature: opts.feature,
       laneId,
@@ -222,7 +276,10 @@ function syncWaveProgramToSqlite(workspaceRoot, waveProgram, opts = {}) {
       total_waves: waveProgram.waves.length
     });
     const activeWave = Math.max(1, parseInt(waveProgram.active_wave, 10) || 1);
-    const { normalizedWaves, keepNums } = normaliseWaveEntries(waveProgram, programId, resetWaves);
+    const normalizedWaves = programId === provisionalProgramId
+      ? pathCheck.waves
+      : pathCheck.waves.map((nw) => ({ ...nw, wId: `${programId}:W${nw.wNum}` }));
+    const keepNums = preNormalized.keepNums;
     const { synced, pruned } = persistWaveRowsInTx(db, {
       programId, activeWave, progSlug, progMdPath, progDir, nowIso,
       resetWaves, preserveWavePlanNonce: opts.preserveWavePlanNonce === true,

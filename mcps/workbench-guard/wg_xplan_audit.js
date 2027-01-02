@@ -10,6 +10,7 @@
  */
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
@@ -24,6 +25,13 @@ try {
 let codeHygiene = null;
 try {
   codeHygiene = require('./code_hygiene');
+} catch (err) {
+  if (!err || err.code !== 'MODULE_NOT_FOUND') throw err;
+}
+
+let xplanAffected = null;
+try {
+  xplanAffected = require('./wg_xplan_affected');
 } catch (err) {
   if (!err || err.code !== 'MODULE_NOT_FOUND') throw err;
 }
@@ -1005,8 +1013,10 @@ function createXplanAuditEngine(deps = {}) {
         }
       }
 
+      const opsCols = new Set(roDb.prepare('PRAGMA table_info(ops)').all().map(c => String(c.name || '').toLowerCase()));
+      const specColSql = opsCols.has('spec_text') ? ', o.spec_text' : '';
       const opRows = roDb.prepare(`
-        SELECT o.op_code, o.verb, o.target_file, s.step_num
+        SELECT o.op_code, o.verb, o.target_file, s.step_num${specColSql}
         FROM ops o
         JOIN steps s ON s.step_id = o.step_id
         WHERE s.wave_id = ?
@@ -1021,7 +1031,8 @@ function createXplanAuditEngine(deps = {}) {
           op_code: r.op_code || null,
           verb: String((r && r.verb) || 'EDIT').toUpperCase(),
           target_file: tf,
-          step_num: Number(r.step_num) || 1
+          step_num: Number(r.step_num) || 1,
+          spec_text: opsCols.has('spec_text') ? String((r && r.spec_text) || '') : ''
         });
       }
       ops.sort((a, b) => (a.step_num - b.step_num) || compareOpCodeOrder(a, b));
@@ -1650,6 +1661,48 @@ function createXplanAuditEngine(deps = {}) {
     };
     cache.set(cacheKey, info);
     return info;
+  }
+
+  function auditLanguagePlaneViolations(files, wsRoot) {
+    const fileList = Array.isArray(files) ? files : [];
+    const rootDir = resolveWorkspacePath(wsRoot || '.');
+    let pp = null;
+    for (const rel of ['./policy_predicates.js', '../../shared/policy_predicates.js']) {
+      try { pp = require(rel); break; } catch (err) { void err; }
+    }
+    if (!pp || typeof pp.auditPlaneLanguageCompliance !== 'function') return [];
+    const testPathRx = /(?:^|\/)(?:tests?|__tests__|scratch|fixtures?)\/|test_[^/]+\.(?:js|md)$/i;
+    const planeExtRx = /\.(?:md|markdown|anir|html|htm|txt)$/i;
+    const findings = [];
+    for (const rawFile of fileList) {
+      if (findings.length >= 30) break;
+      if (!rawFile || typeof rawFile !== 'string') continue;
+      const absFile = path.isAbsolute(rawFile) ? path.resolve(rawFile) : path.resolve(rootDir, rawFile);
+      const relFile = path.relative(rootDir, absFile).replace(/\\/g, '/') || path.basename(absFile);
+      if (testPathRx.test(relFile) || !planeExtRx.test(relFile)) continue;
+      let content = '';
+      try {
+        if (!fs.existsSync(absFile) || !fs.statSync(absFile).isFile()) continue;
+        content = fs.readFileSync(absFile, 'utf8');
+      } catch (err) {
+        void err;
+        continue;
+      }
+      const res = pp.auditPlaneLanguageCompliance(absFile, content, { isWrite: false });
+      if (res && !res.ok && Array.isArray(res.violations)) {
+        for (const v of res.violations) {
+          if (findings.length >= 30) break;
+          findings.push({
+            file: relFile,
+            line: v.line || 0,
+            severity: v.severity || 'P1',
+            code: v.code,
+            message: v.message
+          });
+        }
+      }
+    }
+    return findings;
   }
 
   function auditLocalModuleContracts(files, wsRoot) {
@@ -3234,6 +3287,9 @@ function createXplanAuditEngine(deps = {}) {
     for (const c of auditLocalModuleContracts(sprintFiles, wsRoot)) {
       diffLintFails.push(`${c.file}:CONTRACT_DRIFT(${c.reason}:${c.symbol ? c.symbol + '@' : ''}${c.target})`);
     }
+    for (const pv of auditLanguagePlaneViolations(sprintFiles, wsRoot)) {
+      diffLintFails.push(`${pv.file}@L${pv.line}:${pv.code}(${pv.severity})`);
+    }
 
     // 4. TEST_DIFF anti-falsification check (fail closed on audit errors)
     let testDiffStatus = 'OK';
@@ -3246,6 +3302,82 @@ function createXplanAuditEngine(deps = {}) {
     } catch (tdErr) {
       testDiffStatus = 'TEST_DIFF_ERROR';
       findings.push(`TEST_DIFF_ERROR: ${String((tdErr && tdErr.message) || tdErr).slice(0, 100)}`);
+    }
+
+    // 4a. Diff integrity and test oracle audit (silent deletions, happy-path-only, mock-only)
+    let diffIntegrityFindings = [];
+    let refParityFindings = [];
+    try {
+      const diDeclaredFiles = new Set(declaredDeleteSet);
+      const diNewFiles = new Set([...vcsUntrackedNormSet, ...vcsAddedNormSet]);
+      const diPlan = readPlannedOpsFromPlansDb(wsRoot, {
+        dbPath: args && args.plans_db_path,
+        ...(explicitSprintHash ? { workspaceHash: explicitSprintHash } : {}),
+        ...(laneCtx && laneCtx.laneId !== 'default' ? { laneId: laneCtx.laneId } : {})
+      });
+      if (diPlan && Array.isArray(diPlan.ops)) {
+        for (const op of diPlan.ops) {
+          if (!op || !op.target_file) continue;
+          const v = String(op.verb || '').trim().toUpperCase();
+          const sp = String(op.spec_text || '');
+          const rawTf = String(op.target_file).trim();
+          const resolvedTf = (wsRoot && !path.isAbsolute(rawTf)) ? path.resolve(wsRoot, rawTf) : rawTf;
+          const normTf = resolvedTf.replace(/\\/g, '/');
+          if (v === 'WRITE' || v === 'CREATE') {
+            diNewFiles.add(normTf);
+          }
+          if (v === 'WRITE' || v === 'CREATE' || v === 'DELETE' || /\b(?:FULL_REWRITE|REFACTOR|EXTRACT(?:ION|ED|S)?|SPLIT(?:TING)?|DECOMPOS(?:E|ITION)|MODULARI[SZ](?:E|ATION)|MIGRAT(?:E|ION)|DEDUP(?:LICAT(?:E|ED|ION))?)\b/i.test(sp)) {
+            diDeclaredFiles.add(normTf);
+          }
+        }
+      }
+      const diRes = auditDiffIntegrityAndTestOracles(vcsRoot, {
+        vcsType: (vcs && vcs.vcsType) || undefined,
+        targetFiles: sprintFiles,
+        declaredFiles: Array.from(diDeclaredFiles),
+        newFiles: Array.from(diNewFiles)
+      });
+      if (diRes && Array.isArray(diRes.findings) && diRes.findings.length > 0) {
+        diffIntegrityFindings = diRes.findings;
+      }
+      const normDirCheck = (p) => path.resolve(String(p || '')).replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
+      const tmpNorm = normDirCheck(os.tmpdir());
+      const wsNormCheck = normDirCheck(wsRoot || vcsRoot);
+      const isTempWs = Boolean(tmpNorm && (wsNormCheck === tmpNorm || wsNormCheck.startsWith(`${tmpNorm}/`)));
+      const checkLive = !(args && args.check_live_parity === false) && !isTempWs;
+      const userHomeDir = process.env.USERPROFILE || process.env.HOME || os.homedir() || '';
+      const baseRuntimeCheck = path.resolve(String(vcsRoot || wsRoot || '.'));
+      const hasWorkspaceRuntimeAssets = (
+        fs.existsSync(path.join(baseRuntimeCheck, 'mcps')) ||
+        fs.existsSync(path.join(baseRuntimeCheck, 'scripts', 'context_radar_hook.js')) ||
+        fs.existsSync(path.join(baseRuntimeCheck, 'scripts', 'subagent_guard_hook.js')) ||
+        fs.existsSync(path.join(baseRuntimeCheck, 'scripts', 'read_ledger_hook.js')) ||
+        fs.existsSync(path.join(baseRuntimeCheck, 'scripts', 'windows_shell_guard_hook.js'))
+      );
+      const defMcpServersDir = userHomeDir ? path.join(userHomeDir, '.gemini', 'mcp-servers') : '';
+      const defHooksDir = userHomeDir ? path.join(userHomeDir, '.gemini', 'config', 'hooks') : '';
+      const defHooksJsonPath = userHomeDir ? path.join(userHomeDir, '.gemini', 'config', 'hooks.json') : '';
+      const mcpServersDir = (args && args.mcp_servers_dir !== undefined)
+        ? args.mcp_servers_dir
+        : (checkLive && hasWorkspaceRuntimeAssets && defMcpServersDir && fs.existsSync(defMcpServersDir) ? defMcpServersDir : undefined);
+      const hooksDir = (args && args.hooks_dir !== undefined)
+        ? args.hooks_dir
+        : (checkLive && hasWorkspaceRuntimeAssets && defHooksDir && fs.existsSync(defHooksDir) ? defHooksDir : undefined);
+      const hooksJsonPath = (args && args.hooks_json_path !== undefined)
+        ? args.hooks_json_path
+        : (checkLive && hasWorkspaceRuntimeAssets && defHooksJsonPath && fs.existsSync(defHooksJsonPath) ? defHooksJsonPath : undefined);
+      const rpRes = auditReferencedPathsAndRuntimeParity(vcsRoot, {
+        targetFiles: sprintFiles,
+        wsRoot,
+        mcpServersDir,
+        hooksDir,
+        hooksJsonPath
+      });
+      if (rpRes && Array.isArray(rpRes.findings) && rpRes.findings.length > 0) {
+        refParityFindings = rpRes.findings;
+      }
+    } catch (diErr) {
+      void diErr;
     }
 
     // 4b. GATE_REGRESSION check comparing current test gate counts against prior wave manifests
@@ -3439,6 +3571,35 @@ function createXplanAuditEngine(deps = {}) {
       if (priorMaxGateCount > 0 && currentGateCount > 0 && currentGateCount < priorMaxGateCount) {
         gateRegressionStatus = `GATE_REGRESSION(${currentGateCount}<${priorMaxGateCount})`;
         findings.push(`GATE_REGRESSION: current gate count (${currentGateCount}) regressed below prior wave baseline (${priorMaxGateCount})`);
+      }
+    }
+
+    // 4b2. Reverse-import VERIFY_ALL_AFFECTED and all-waves receipt gate
+    const allWavesReceiptFails = [];
+    if (xplanAffected && typeof xplanAffected.resolveAffectedTestSuites === 'function') {
+      const affectedRes = xplanAffected.resolveAffectedTestSuites(sprintFiles, wsRoot, priorWaveSource);
+      if (allWaves && args && args.enforce_all_waves_receipts !== false) {
+        const receiptGate = xplanAffected.enforceAllWavesTestReceipts({
+          allWaves,
+          declaredWaveSuites: affectedRes.declaredWaveSuites,
+          affectedSuites: affectedRes.affectedSuites,
+          includeReverseImports: Boolean(args.include_reverse_import_receipts),
+          workspaceRoot: wsRoot,
+          workspaceHash: laneCtx && laneCtx.baseWsHash,
+          expectedTreeHash: args.expected_tree_hash || '',
+          receipts: args.wave_receipts,
+          receiptsPath: args.receipts_path,
+          userHome: safeDeps && safeDeps.USER_HOME
+        });
+        if (!receiptGate.ok) {
+          const rFindings = Array.isArray(receiptGate.findings) && receiptGate.findings.length > 0
+            ? receiptGate.findings
+            : ['ALL_WAVES_RECEIPT_MISSING: all-waves receipt verification failed'];
+          for (const rf of rFindings) {
+            allWavesReceiptFails.push(rf);
+            findings.push(rf);
+          }
+        }
       }
     }
 
@@ -3800,6 +3961,13 @@ function createXplanAuditEngine(deps = {}) {
     if (diffLintFails.length > 0) findings.push(`DIFF_LINT: ${diffLintFails.join('; ')}`);
     if (hygieneFails.length > 0) findings.push(`HYGIENE: ${hygieneFails.join('; ')}`);
     if (freshnessFails.length > 0) findings.push(`FRESHNESS: ${freshnessFails.join('; ')}`);
+    for (const dif of diffIntegrityFindings) {
+      findings.push(typeof dif === 'string' ? dif : `${dif.code}(${dif.severity}): ${dif.file} ${dif.detail}`);
+    }
+    for (const rpf of refParityFindings) {
+      findings.push(typeof rpf === 'string' ? rpf : `${rpf.code}(${rpf.severity}): ${rpf.file} ${rpf.detail}`);
+    }
+    const hasP1RefParity = refParityFindings.some((f) => f && f.severity === 'P1');
     if (unversionedRoot.length > 0) findings.push(`UNVERSIONED_ROOT: ${unversionedRoot.join(', ')}`);
     if (unversionedNested.length > 0) findings.push(`UNVERSIONED_NESTED: ${unversionedNested.join(', ')}`);
     for (const unreg of unregisteredNewModules) {
@@ -3820,8 +3988,11 @@ function createXplanAuditEngine(deps = {}) {
       diffLintFails.length > 0 ||
       hygieneFails.length > 0 ||
       freshnessFails.length > 0 ||
+      diffIntegrityFindings.length > 0 ||
+      hasP1RefParity ||
       testDiffStatus !== 'OK' ||
       gateRegressionStatus !== 'OK' ||
+      allWavesReceiptFails.length > 0 ||
       unversionedRoot.length > 0 ||
       unversionedNested.length > 0 ||
       unregisteredNewModules.length > 0 ||
@@ -4427,6 +4598,491 @@ function createXplanAuditEngine(deps = {}) {
     return callerMap;
   }
 
+  function isAuditTestFile(relPath) {
+    const norm = String(relPath || '').replace(/\\/g, '/');
+    return /(?:^|\/)(?:tests?|__tests__|spec)\/|(?:^|\/)(?:test_[^/]+|verify(?:_[^/]+)?|[^/]+\.(?:test|spec))\.(?:js|mjs|cjs|ts|tsx|jsx|py)$/i.test(norm);
+  }
+
+  function extractExportedSymbolsFromLines(lines) {
+    const syms = new Set();
+    for (const raw of lines) {
+      const line = String(raw || '').trim();
+      if (!line || line.startsWith('//') || line.startsWith('#') || line.startsWith('*')) continue;
+      const mExportDecl = line.match(/^export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let|var)\s+([A-Za-z_$][\w$]*)/);
+      if (mExportDecl) syms.add(mExportDecl[1]);
+      const mExportsProp = line.match(/^(?:module\.)?exports\.([A-Za-z_$][\w$]*)\s*=/);
+      if (mExportsProp) syms.add(mExportsProp[1]);
+      const mPyDef = line.match(/^(?:async\s+)?(?:def|class)\s+([A-Za-z_]\w*)\s*[:(]/);
+      if (mPyDef && !mPyDef[1].startsWith('_')) syms.add(mPyDef[1]);
+      const mBraceExport = line.match(/^(?:module\.exports\s*=\s*|export\s*)\{([^}]+)\}/);
+      if (mBraceExport) {
+        for (const tok of mBraceExport[1].split(',')) {
+          const clean = tok.trim().split(/\s+as\s+/i)[0].split(':')[0].trim();
+          if (/^[A-Za-z_$][\w$]*$/.test(clean)) syms.add(clean);
+        }
+      }
+    }
+    return syms;
+  }
+
+  function countAssertionsInDiffLines(lines) {
+    let count = 0;
+    const rx = /\b(?:assert(?:\.\w+)?|self\.assert\w+|expect)\s*\(/g;
+    for (const raw of lines) {
+      const line = String(raw || '').trim();
+      if (!line || line.startsWith('//') || line.startsWith('#') || line.startsWith('*')) continue;
+      const m = line.match(rx);
+      if (m) count += m.length;
+    }
+    return count;
+  }
+
+  function parseUnifiedDiffEntriesForIntegrity(diffText, vcsRoot) {
+    const text = String(diffText || '');
+    if (!text.trim()) return [];
+    const entries = [];
+    const splitRx = /^diff --git /m.test(text) ? /^diff --git /m : /^Index: /m;
+    const isGit = /^diff --git /m.test(text);
+    const sections = text.split(splitRx);
+    for (const rawSection of sections) {
+      if (!rawSection || !rawSection.trim()) continue;
+      const lines = rawSection.split(/\r?\n/);
+      const hdr = lines[0] || '';
+      let relFile = '';
+      if (isGit) {
+        const gm = hdr.match(/b\/(.+?)\s*$/);
+        if (gm) relFile = gm[1].trim();
+      } else {
+        relFile = hdr.trim();
+      }
+      if (!relFile) continue;
+      const addedLines = [];
+      const removedLines = [];
+      for (let i = 1; i < lines.length; i++) {
+        const ln = lines[i];
+        if (ln.startsWith('+++ ') || ln.startsWith('--- ') || ln.startsWith('@@ ')) continue;
+        if (ln.startsWith('+')) addedLines.push(ln.slice(1));
+        else if (ln.startsWith('-')) removedLines.push(ln.slice(1));
+      }
+      let totalLines = removedLines.length;
+      if (vcsRoot) {
+        try {
+          const absP = path.resolve(vcsRoot, relFile);
+          if (fs.existsSync(absP) && fs.statSync(absP).isFile()) {
+            const curLines = fs.readFileSync(absP, 'utf8').split(/\r?\n/).length;
+            totalLines = Math.max(removedLines.length, curLines + removedLines.length - addedLines.length);
+          }
+        } catch (statErr) { void statErr; }
+      }
+      entries.push({ file: relFile.replace(/\\/g, '/'), addedLines, removedLines, totalLines });
+    }
+    return entries;
+  }
+
+  function collectDiffIntegrityEntries(vcsRoot, safeOpts) {
+    if (Array.isArray(safeOpts.diffs)) {
+      return safeOpts.diffs.map((d) => ({
+        file: String((d && d.file) || '').replace(/\\/g, '/'),
+        addedLines: Array.isArray(d && d.addedLines) ? d.addedLines : [],
+        removedLines: Array.isArray(d && d.removedLines) ? d.removedLines : [],
+        totalLines: Number.isFinite(Number(d && d.totalLines)) ? Math.max(0, Math.trunc(Number(d.totalLines))) : 0,
+        isDeclaredRefactor: Boolean(d && d.isDeclaredRefactor),
+        isTestFile: (d && typeof d.isTestFile === 'boolean') ? d.isTestFile : isAuditTestFile(d && d.file)
+      })).filter((d) => d.file);
+    }
+    let rawDiff = (typeof safeOpts.diffText === 'string') ? safeOpts.diffText : '';
+    if (!rawDiff && vcsRoot) {
+      const vType = safeOpts.vcsType || ((findVcsRoot(vcsRoot) || {}).vcsType || '');
+      if (vType === 'svn' || vType === 'git') {
+        try {
+          const bin = vType === 'svn' ? 'svn' : 'git';
+          rawDiff = execFileSync(bin, ['diff'], {
+            cwd: vcsRoot,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+            maxBuffer: 16 * 1024 * 1024,
+            timeout: 8000,
+            windowsHide: true
+          });
+        } catch (diffErr) { void diffErr; rawDiff = ''; }
+      }
+    }
+    return parseUnifiedDiffEntriesForIntegrity(rawDiff, vcsRoot).map((e) => ({
+      ...e,
+      isDeclaredRefactor: false,
+      isTestFile: isAuditTestFile(e.file)
+    }));
+  }
+
+  function isVerifiedModifiedSiblingLift(candKey, spec, addedSrc, removedFns, entriesByKey, escapeRx, candDirPrefix = '', candPath = '') {
+    if (!removedFns || removedFns.size === 0) return false;
+    const candEntry = entriesByKey.has(candKey) ? entriesByKey.get(candKey) : null;
+    const hasCandEntry = Boolean(candEntry && Array.isArray(candEntry.addedLines));
+    const hasCandDiskFile = Boolean(candPath && fs.existsSync(candPath) && fs.statSync(candPath).isFile());
+    if (!hasCandEntry && !hasCandDiskFile) return false;
+    const candAddedLines = hasCandEntry ? candEntry.addedLines : [];
+    const candNonEmptyAdded = candAddedLines.filter((ln) => String(ln || '').trim().length > 0).length;
+    const candAddedSrc = candAddedLines.join('\n');
+    const dirPrefix = candDirPrefix || (candKey.includes('/') ? candKey.slice(0, candKey.lastIndexOf('/') + 1) : '');
+    let candDiskSrc = null;
+    const getCandDiskSrc = () => {
+      if (candDiskSrc !== null) return candDiskSrc;
+      try {
+        candDiskSrc = hasCandDiskFile ? fs.readFileSync(candPath, 'utf8') : '';
+      } catch (err) {
+        void err;
+        candDiskSrc = '';
+      }
+      return candDiskSrc;
+    };
+    const specEsc = escapeRx(spec);
+    const specCall = `(?:['"]${specEsc}['"]|path\\.(?:join|resolve)\\s*\\(\\s*__dirname\\s*,\\s*['"]${specEsc}['"]\\s*\\))`;
+    for (const sym of removedFns) {
+      const symEsc = escapeRx(sym);
+      const localImportRx = new RegExp(
+        `(?:\\{[^{}]*\\b${symEsc}\\b[^{}]*\\}\\s*=\\s*require\\s*\\(\\s*${specCall}\\s*\\)` +
+        `|\\b(?:import|export)\\s*\\{[^{}]*\\b${symEsc}\\b[^{}]*\\}\\s*from\\s*['"]${specEsc}['"]` +
+        `|\\b(?:const|let|var)\\s+${symEsc}\\s*=\\s*require\\s*\\(\\s*${specCall}\\s*\\)\\s*(?:\\.${symEsc}\\b|\\[\\s*['"]${symEsc}['"]\\s*\\]))`
+      );
+      if (!localImportRx.test(addedSrc)) continue;
+      const sibFnRx = new RegExp(`(?:^|\\n)\\s*(?:export\\s+(?:default\\s+)?)?(?:async\\s+)?function\\s+${symEsc}\\s*\\(`);
+      if (candNonEmptyAdded >= 20 && sibFnRx.test(candAddedSrc)) return true;
+      const symWordRx = new RegExp(`\\b${symEsc}\\b`);
+      const barrelMentionsSym = symWordRx.test(candAddedSrc) || symWordRx.test(getCandDiskSrc());
+      if (!barrelMentionsSym) continue;
+      for (const [sibKey, sibEntry] of entriesByKey.entries()) {
+        if (sibKey === candKey) continue;
+        if (dirPrefix && !sibKey.startsWith(dirPrefix)) continue;
+        if (!sibEntry || !Array.isArray(sibEntry.addedLines)) continue;
+        const sibNonEmptyAdded = sibEntry.addedLines.filter((ln) => String(ln || '').trim().length > 0).length;
+        if (sibNonEmptyAdded < 20) continue;
+        if (sibFnRx.test(sibEntry.addedLines.join('\n'))) return true;
+      }
+    }
+    return false;
+  }
+
+  function isVerifiedSiblingExtraction(entry, vcsRoot, newFilesSet, normDiffEntryKey, allEntries = null) {
+    if (!entry || !vcsRoot) return false;
+    const hasNewFiles = Boolean(newFilesSet && newFilesSet.size > 0);
+    const hasAllEntries = Array.isArray(allEntries) && allEntries.length > 0;
+    if (!hasNewFiles && !hasAllEntries) return false;
+    if (!Array.isArray(entry.addedLines) || entry.addedLines.length === 0) return false;
+    const rootAbs = path.resolve(vcsRoot);
+    const entryAbs = path.isAbsolute(entry.file) ? path.resolve(entry.file) : path.resolve(rootAbs, entry.file);
+    const entryKey = normDiffEntryKey(entryAbs);
+    const entryDir = path.dirname(entryAbs);
+    const addedSrc = entry.addedLines.join('\n');
+    const localSpecs = new Set();
+    const specPatterns = [
+      /require\s*\(\s*['"](\.\.?\/[^'"]+)['"]\s*\)/g,
+      /require\s*\(\s*path\.(?:join|resolve)\s*\(\s*__dirname\s*,\s*['"]([^'"]+)['"]\s*\)\s*\)/g,
+      /\bfrom\s+['"](\.\.?\/[^'"]+)['"]/g,
+      /\bimport\s*\(\s*['"](\.\.?\/[^'"]+)['"]\s*\)/g
+    ];
+    for (const rx of specPatterns) {
+      let m;
+      while ((m = rx.exec(addedSrc)) !== null) {
+        if (m[1]) localSpecs.add(m[1].trim());
+      }
+    }
+    if (localSpecs.size === 0) return false;
+    const removedFns = new Set();
+    const fnDeclRx = /^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(/;
+    for (const ln of (Array.isArray(entry.removedLines) ? entry.removedLines : [])) {
+      const m = fnDeclRx.exec(String(ln || ''));
+      if (m && m[1]) removedFns.add(m[1]);
+    }
+    const entriesByKey = new Map();
+    if (hasAllEntries) {
+      for (const other of allEntries) {
+        const k = other && other.file ? normDiffEntryKey(other.file) : '';
+        if (k && k !== entryKey) entriesByKey.set(k, other);
+      }
+    }
+    const escapeRx = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const exts = ['', '.js', '.cjs', '.mjs', '.ts', '.py'];
+    for (const spec of localSpecs) {
+      const base = path.resolve(entryDir, spec);
+      const candidates = [...exts.map((ext) => `${base}${ext}`), path.join(base, 'index.js')];
+      for (const cand of candidates) {
+        try {
+          const relToRoot = path.relative(rootAbs, cand);
+          if (!relToRoot || relToRoot.startsWith('..') || path.isAbsolute(relToRoot)) continue;
+          const candKey = normDiffEntryKey(cand);
+          if (!candKey || candKey === entryKey) continue;
+          if (hasNewFiles && newFilesSet.has(candKey) && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+            const nonEmptyCount = fs.readFileSync(cand, 'utf8').split(/\r?\n/).filter((ln) => ln.trim().length > 0).length;
+            if (nonEmptyCount >= 20) return true;
+          }
+          const candDirPrefix = candKey.includes('/') ? candKey.slice(0, candKey.lastIndexOf('/') + 1) : '';
+          if (isVerifiedModifiedSiblingLift(candKey, spec, addedSrc, removedFns, entriesByKey, escapeRx, candDirPrefix, cand)) return true;
+        } catch (err) {
+          void err;
+        }
+      }
+    }
+    return false;
+  }
+
+  function evaluateSingleDiffIntegrityEntry(entry, isDeclared, findings, isVerifiedExtraction = false) {
+    const negativeOracleRx = /(?:!==|!=|!\s*[A-Za-z_]\w*\.(?:ok|valid|success|allowed|includes|match|test)\b|\b(?:deny|denied|block(?:ed|s)?|reject(?:s|ed)?|throws?|assertRaises|assertFalse|assertIsNone|assertNotIn|assertNotEqual|doesNotThrow|isError|invalid|fail(?:s|ed|ure)?|error|forbid(?:den)?|unauthori[sz]ed|missing|empty|malformed|forged|stale|mismatch(?:ed)?|corrupt(?:ed)?|tamper(?:ed)?|untrusted|timeout|exceed(?:s|ed)?|overflow|boundary|pytest\.raises|toThrow|toBeFalsy|toBeNull|toBeUndefined|notEqual|notStrictEqual)\b|strictEqual\([^,]+,\s*(?:false|null|undefined|0|''|"")\))/i;
+    const mockRx = /\b(?:jest\.mock|sinon\.stub|sinon\.mock|unittest\.mock|mock\.patch|@patch|MagicMock|createMock|stubFn|fakeImpl|mockReturnValue|mockImplementation)\b/;
+    const realInvokeRx = /(?:require\s*\(\s*['"]\.\.?\/|from\s+(?!unittest\b|pytest\b|mock\b)[A-Za-z_][\w.]*\s+import\b|import\s+(?!unittest\b|pytest\b|mock\b|assert\b|node:assert\b|sinon\b|jest\b|type\b)[A-Za-z_][\w.]*|\bimport\s+(?!type\b)(?:\{[^}]*\}|\*\s+as\s+[A-Za-z_$][\w$]*|[A-Za-z_$][\w$]*\s*,\s*(?:\{[^}]*\}|\*\s+as\s+[A-Za-z_$][\w$]*))\s+from\s+['"]\.\.?\/|\bimport\s*\(\s*['"]\.\.?\/|\b(?:execFileSync|spawnSync|handleToolCall|evaluateToolCall|evaluateCommand|runXplanAudit)\s*\()/;
+    const removedCount = entry.removedLines.length;
+    const addedCount = entry.addedLines.length;
+
+    if (!isDeclared && !isVerifiedExtraction && removedCount >= 20 && entry.totalLines > 0 && (removedCount / entry.totalLines) > 0.20) {
+      const pct = Math.round((removedCount / entry.totalLines) * 100);
+      findings.push({
+        code: 'UNDECLARED_BULK_DELETION',
+        severity: 'P1',
+        file: entry.file,
+        detail: `deleted ${removedCount}/${entry.totalLines} lines (${pct}%) without declared refactor`
+      });
+    }
+    if (!isDeclared && removedCount > 0) {
+      const remExports = extractExportedSymbolsFromLines(entry.removedLines);
+      const addExports = extractExportedSymbolsFromLines(entry.addedLines);
+      const dropped = Array.from(remExports).filter((sym) => !addExports.has(sym));
+      if (dropped.length > 0) {
+        findings.push({
+          code: 'SILENT_EXPORT_DELETION',
+          severity: 'P1',
+          file: entry.file,
+          detail: `dropped export(s) [${dropped.join(', ')}]`
+        });
+      }
+    }
+    if (entry.isTestFile) {
+      const remAsserts = countAssertionsInDiffLines(entry.removedLines);
+      const addAsserts = countAssertionsInDiffLines(entry.addedLines);
+      if (!isDeclared && remAsserts > addAsserts) {
+        findings.push({
+          code: 'SILENT_ASSERTION_DELETION',
+          severity: 'P1',
+          file: entry.file,
+          detail: `net assertion drop (-${remAsserts - addAsserts}: removed ${remAsserts}, added ${addAsserts})`
+        });
+      }
+      if (addedCount > 0) {
+        const addedJoined = entry.addedLines.join('\n');
+        if (addAsserts >= 3 && !negativeOracleRx.test(addedJoined)) {
+          findings.push({
+            code: 'TEST_ORACLE_HAPPY_PATH_ONLY',
+            severity: 'P2',
+            file: entry.file,
+            detail: `added ${addAsserts} assertion(s) with 0 negative/failure-path oracles`
+          });
+        }
+        if (mockRx.test(addedJoined) && !realInvokeRx.test(addedJoined)) {
+          findings.push({
+            code: 'TEST_ORACLE_MOCK_ONLY',
+            severity: 'P2',
+            file: entry.file,
+            detail: 'mocks/stubs target with 0 real module invocations'
+          });
+        }
+      }
+    }
+  }
+
+  function auditDiffIntegrityAndTestOracles(vcsRoot, opts = {}) {
+    const safeOpts = (opts && typeof opts === 'object') ? opts : {};
+    const entries = collectDiffIntegrityEntries(vcsRoot, safeOpts);
+    const normDiffEntryKey = (rawPath) => {
+      if (!rawPath) return '';
+      let s = String(rawPath).trim().replace(/^['"`]+|['"`]+$/g, '');
+      if (!s) return '';
+      if (vcsRoot && path.isAbsolute(s)) {
+        const rel = path.relative(path.resolve(vcsRoot), path.resolve(s));
+        if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) s = rel;
+      }
+      return s.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+    };
+    const declaredSet = new Set();
+    if (safeOpts.declaredFiles) {
+      for (const df of safeOpts.declaredFiles) {
+        const k = normDiffEntryKey(df);
+        if (k) declaredSet.add(k);
+      }
+    }
+    const newFilesSet = new Set();
+    if (safeOpts.newFiles) {
+      for (const nf of safeOpts.newFiles) {
+        const k = normDiffEntryKey(nf);
+        if (k) newFilesSet.add(k);
+      }
+    }
+    const targetSet = (safeOpts.targetFiles && (Array.isArray(safeOpts.targetFiles) || safeOpts.targetFiles instanceof Set))
+      ? new Set(Array.from(safeOpts.targetFiles).map((tf) => normDiffEntryKey(tf)).filter(Boolean))
+      : null;
+    const findings = [];
+    for (const entry of entries) {
+      const normLower = normDiffEntryKey(entry.file);
+      if (targetSet && targetSet.size > 0 && !targetSet.has(normLower)) continue;
+      const isDeclared = entry.isDeclaredRefactor || declaredSet.has(normLower);
+      const isVerifiedExtraction = !isDeclared && isVerifiedSiblingExtraction(entry, vcsRoot, newFilesSet, normDiffEntryKey, entries);
+      evaluateSingleDiffIntegrityEntry(entry, isDeclared, findings, isVerifiedExtraction);
+    }
+    return { ok: findings.length === 0, findings };
+  }
+
+  function lfSha256File(filePath) {
+    const txt = fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
+    return crypto.createHash('sha256').update(txt, 'utf8').digest('hex').toLowerCase();
+  }
+
+  function checkLiveArtifactParity(rootDir, opts, findings) {
+    const hookPairs = [
+      ['scripts/windows_shell_guard_hook.js', 'windows_shell_guard_hook.js'],
+      ['mcps/planning-guard/planning_guard_stage1_hook.js', 'planning_guard_stage1_hook.js'],
+      ['scripts/subagent_guard_hook.js', 'subagent_guard_hook.js'],
+      ['scripts/context_radar_hook.js', 'context_radar_hook.js'],
+      ['scripts/read_ledger_hook.js', 'read_ledger_hook.js']
+    ];
+    if (opts.hooksDir && fs.existsSync(opts.hooksDir)) {
+      for (const [srcRel, dstBase] of hookPairs) {
+        const srcPath = path.join(rootDir, srcRel);
+        const dstPath = path.join(opts.hooksDir, dstBase);
+        if (!fs.existsSync(srcPath)) continue;
+        if (!fs.existsSync(dstPath) || lfSha256File(srcPath) !== lfSha256File(dstPath)) {
+          findings.push({ code: 'LIVE_RUNTIME_PARITY_DRIFT', severity: 'P1', file: srcRel, detail: `live hook drift or missing: ${dstPath}` });
+        }
+      }
+    }
+    if (opts.mcpServersDir && fs.existsSync(opts.mcpServersDir)) {
+      const mcpsRoot = path.join(rootDir, 'mcps');
+      if (fs.existsSync(mcpsRoot)) {
+        for (const ent of fs.readdirSync(mcpsRoot, { withFileTypes: true })) {
+          if (!ent.isDirectory()) continue;
+          const livePkgDir = path.join(opts.mcpServersDir, ent.name);
+          if (!fs.existsSync(livePkgDir)) continue;
+          const srcPkgDir = path.join(mcpsRoot, ent.name);
+          for (const f of fs.readdirSync(srcPkgDir)) {
+            if (!f.endsWith('.js') || f.endsWith('.min.js') || f.endsWith('-mini.js')) continue;
+            const srcPath = path.join(srcPkgDir, f);
+            const dstPath = path.join(livePkgDir, f);
+            if (!fs.existsSync(dstPath) || lfSha256File(srcPath) !== lfSha256File(dstPath)) {
+              findings.push({ code: 'LIVE_RUNTIME_PARITY_DRIFT', severity: 'P1', file: `mcps/${ent.name}/${f}`, detail: `live MCP drift or missing: ${dstPath}` });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  function extractNodeHookTarget(commandStr, baseDir) {
+    if (typeof commandStr !== 'string' || !commandStr.trim()) return '';
+    const m = commandStr.trim().match(/^(?:node(?:\.exe)?|["'][^"']*node(?:\.exe)?["'])\s+(.+)$/i);
+    if (!m) return '';
+    const tokens = [];
+    const tokRx = /"([^"]*)"|'([^']*)'|(\S+)/g;
+    let tm;
+    while ((tm = tokRx.exec(m[1])) !== null) tokens.push(tm[1] !== undefined ? tm[1] : (tm[2] !== undefined ? tm[2] : tm[3]));
+    const flagsWithArg = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader', '--env-file', '--conditions', '-C']);
+    let rawTarget = '';
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (!tok) continue;
+      if (tok === '--') { rawTarget = tokens[i + 1] || ''; break; }
+      if (tok.startsWith('-')) {
+        if (tok === '-e' || tok === '--eval' || tok === '-p' || tok === '--print' || tok === '-c' || tok === '--check') return '';
+        if (flagsWithArg.has(tok)) i++;
+        continue;
+      }
+      rawTarget = tok;
+      break;
+    }
+    if (!rawTarget) return '';
+    return path.isAbsolute(rawTarget) ? path.resolve(rawTarget) : path.resolve(baseDir, rawTarget);
+  }
+
+  function hasNonEmptyHookCommand(handlers) {
+    return Array.isArray(handlers) && handlers.some((h) => h && typeof h === 'object' && ((typeof h.command === 'string' && h.command.trim().length > 0) || hasNonEmptyHookCommand(h.hooks)));
+  }
+
+  function checkHooksJsonParity(hooksJsonPath, findings) {
+    if (!hooksJsonPath) return;
+    if (!fs.existsSync(hooksJsonPath)) {
+      findings.push({ code: 'HOOKS_CONFIG_AUDIT_FAIL', severity: 'P1', file: hooksJsonPath, detail: 'hooks.json not found' });
+      return;
+    }
+    let parsed;
+    try { parsed = JSON.parse(fs.readFileSync(hooksJsonPath, 'utf8')); }
+    catch (err) { findings.push({ code: 'HOOKS_CONFIG_AUDIT_FAIL', severity: 'P1', file: hooksJsonPath, detail: `parse error: ${String((err && err.message) || err)}` }); return; }
+    const baseDir = path.dirname(path.resolve(String(hooksJsonPath)));
+    const req = ['run_command', 'edit_file', 'write_file', 'invoke_subagent', 'swarm'];
+    const found = new Set();
+    const wildcards = [];
+    const missingTargets = [];
+    const scanHandlers = (k, ph, handlers) => {
+      if (!Array.isArray(handlers)) return;
+      for (const h of handlers) {
+        if (!h || typeof h !== 'object') continue;
+        if (typeof h.matcher === 'string' && h.matcher.includes('*')) wildcards.push(`${k}:${ph}:${h.matcher.trim()}`);
+        if (typeof h.command === 'string' && h.command.trim()) {
+          const target = extractNodeHookTarget(h.command, baseDir);
+          if (target && !fs.existsSync(target)) missingTargets.push(`${k}:${ph}:${target}`);
+        }
+        if (Array.isArray(h.hooks)) scanHandlers(k, ph, h.hooks);
+      }
+    };
+    for (const [k, entry] of Object.entries(parsed || {})) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry) || entry.enabled === false) continue;
+      if (Array.isArray(entry.PreToolUse)) {
+        for (const grp of entry.PreToolUse) {
+          if (!grp || typeof grp !== 'object') continue;
+          const m = typeof grp.matcher === 'string' ? grp.matcher.trim() : '';
+          const handlers = Array.isArray(grp.hooks) ? grp.hooks : [grp];
+          if (m.includes('*')) wildcards.push(`${k}:PreToolUse:${m}`);
+          else if (m && hasNonEmptyHookCommand(handlers)) for (const p of m.split('|')) if (p.trim()) found.add(p.trim());
+          scanHandlers(k, 'PreToolUse', Array.isArray(grp.hooks) ? grp.hooks : [{ ...grp, matcher: undefined }]);
+        }
+      }
+      for (const ph of ['PostToolUse', 'PreInvocation', 'PostInvocation']) {
+        if (Array.isArray(entry[ph])) scanHandlers(k, ph, entry[ph]);
+      }
+    }
+    const missing = req.filter((m) => !found.has(m));
+    if (missing.length > 0 || wildcards.length > 0 || missingTargets.length > 0) {
+      findings.push({ code: 'HOOKS_CONFIG_AUDIT_FAIL', severity: 'P1', file: hooksJsonPath, detail: `missing=[${missing.join(',')}] wildcards=[${wildcards.join(',')}] missingTargets=[${missingTargets.join(',')}]` });
+    }
+  }
+
+  function auditReferencedPathsAndRuntimeParity(vcsRoot, opts = {}) {
+    const safeOpts = (opts && typeof opts === 'object') ? opts : {};
+    const rootDir = path.resolve(String(vcsRoot || safeOpts.wsRoot || '.'));
+    const findings = [];
+    const targetFiles = Array.isArray(safeOpts.targetFiles) ? safeOpts.targetFiles : [];
+    const refRx = /`((?:mcps|scripts|shared|tests|docs|\.agents)\/[A-Za-z0-9._\/-]+\.(?:js|cjs|mjs|json|md|ts|ps1|sh))`/g;
+    const placeholderPathRx = /(?:^|\/)(?:my[-_](?:server|mcp|app|plugin|skill|hook|tool|module)|your[-_][a-z0-9_-]+)\//i;
+    const isTestFile = (rel) => /(?:^|\/)(?:tests?|__tests__|spec|fixtures?)\//i.test(rel) || /(?:^|\/)(?:test_[^/]+|[^/]+\.(?:test|spec)\.[^/]+|verify\.js)$/i.test(rel);
+    for (const rawTf of targetFiles) {
+      if (!rawTf || typeof rawTf !== 'string') continue;
+      const absTf = path.isAbsolute(rawTf) ? path.resolve(rawTf) : path.resolve(rootDir, rawTf);
+      const relTf = path.relative(rootDir, absTf).replace(/\\/g, '/');
+      if (isTestFile(relTf) || !/\.(?:js|cjs|mjs|json|md|ts)$/i.test(relTf) || !fs.existsSync(absTf)) continue;
+      let st; try { st = fs.statSync(absTf); } catch (err) { void err; continue; }
+      if (!st.isFile() || st.size > 512 * 1024) continue;
+      const text = fs.readFileSync(absTf, 'utf8');
+      const seen = new Set();
+      let m;
+      refRx.lastIndex = 0;
+      while ((m = refRx.exec(text)) !== null) {
+        const refPath = m[1];
+        if (seen.has(refPath) || /[*{}<>$]/.test(refPath) || placeholderPathRx.test(refPath)) continue;
+        seen.add(refPath);
+        if (!fs.existsSync(path.resolve(rootDir, refPath))) {
+          findings.push({ code: 'DANGLING_REFERENCED_PATH', severity: 'P2', file: relTf, ref: refPath, detail: `referenced path does not exist: ${refPath}` });
+        }
+      }
+    }
+    checkLiveArtifactParity(rootDir, safeOpts, findings);
+    if (safeOpts.hooksJsonPath) checkHooksJsonParity(safeOpts.hooksJsonPath, findings);
+    return { ok: findings.length === 0, hasP1: findings.some((f) => f.severity === 'P1'), findings };
+  }
+
   return {
     detectWorkspaceEncodingPolicy,
     resolveEncodingPolicyForFile,
@@ -4440,7 +5096,10 @@ function createXplanAuditEngine(deps = {}) {
     listSiblingLaneLeasedFilesFromPlansDb,
     readPlannedOpsFromPlansDb,
     scanPersonalPathLeaks,
+    auditLanguagePlaneViolations,
     auditLocalModuleContracts,
+    auditDiffIntegrityAndTestOracles,
+    auditReferencedPathsAndRuntimeParity,
     buildDiffCallerMap,
     runXplanAudit
   };

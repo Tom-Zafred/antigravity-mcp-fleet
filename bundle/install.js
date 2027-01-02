@@ -152,7 +152,7 @@ const FLEET_MANIFEST = {
     description: 'Sub-ms Search Caching, Codebase Studio, Diff-Scoped Pre-Commit Gate, BOM/CRLF Minimiser, Terse Test Receipts, Full-File Markdown Em-Dash/BOM XPLAN Audit & 3-Zoom SQLite Encyclopaedia',
     serverFile: 'server.js',
     toolCount: 27,
-    files: ['context_telemetry.js', 'code_hygiene.js', 'receipt_hmac.js', 'plans_db_contract.js', 'policy_predicates.js', 'wg_encyclopedia.js', 'wg_xplan_audit.js', 'server.js', 'verify.js', 'package.json', 'install.js', 'uninstall.js', 'instructions.md', 'README.md', 'NOTICE', 'LICENSE']
+    files: ['context_telemetry.js', 'code_hygiene.js', 'receipt_hmac.js', 'plans_db_contract.js', 'policy_predicates.js', 'wg_encyclopedia.js', 'wg_xplan_affected.js', 'wg_xplan_audit.js', 'server.js', 'verify.js', 'package.json', 'install.js', 'uninstall.js', 'instructions.md', 'README.md', 'NOTICE', 'LICENSE']
   },
   'planning-guard': {
     name: 'planning-guard',
@@ -164,7 +164,7 @@ const FLEET_MANIFEST = {
     toolCount: 9,
     files: [
       'receipt_hmac.js', 'plans_db_contract.js', 'policy_predicates.js', 'context_telemetry.js', 'code_hygiene.js',
-      'pg_sg_scanner.js', 'pg_sg_config.js', 'pg_sg_host.js', 'pg_sg_reanchor.js', 'pg_sg_anir.js',
+      'pg_sg_scanner.js', 'pg_sg_config.js', 'pg_sg_host.js', 'pg_sg_reanchor.js', 'pg_anir_directives.js', 'pg_sg_anir.js',
       'pg_runtime_manifest.js', 'pg_install_v7_migrate.js', 'pg_install_runtime.js',
       'pg_state_constants.js', 'pg_state_bridges.js', 'pg_state_workspace_paths.js', 'pg_state_workspace_store.js',
       'pg_state_hash_cache.js', 'pg_state_backups.js', 'pg_state_vcs_audit.js', 'pg_state_companions.js',
@@ -191,7 +191,7 @@ const FLEET_MANIFEST = {
       'pg_db_fts.js', 'pg_db_timings.js', 'pg_db_hash_cache.js', 'pg_db_defects_read.js',
       'pg_db_manifests.js', 'pg_db_audit_chain.js', 'pg_db_archives_crud.js', 'pg_db_archives_mutate.js',
       'pg_db_archives_export.js', 'pg_db_archives.js', 'pg_db.js',
-      'pg_sg_health_core.js', 'pg_sg_health.js', 'pg_sg_handoff.js', 'pg_sg_resume.js',
+      'pg_sg_health_core.js', 'pg_sg_health.js', 'pg_sg_handoff.js', 'pg_sg_resume_helpers.js', 'pg_sg_resume.js',
       'pg_sg_cockpit_plans.js', 'pg_sg_cockpit.js', 'pg_sg_resources.js',
       'pg_structured_plan_norm.js', 'pg_structured_plan_dryrun.js', 'pg_structured_plan.js',
       'pg_compiler_tokens.js', 'pg_compiler_anchors.js', 'pg_compiler_delegation.js', 'pg_compiler_preload.js',
@@ -200,7 +200,7 @@ const FLEET_MANIFEST = {
       'pg_compiler_ir_dryrun.js', 'pg_compiler_plan_steps.js', 'pg_compiler_plan_compile.js', 'pg_compiler_lint_helpers.js',
       'pg_compiler_linter.js', 'pg_compiler_preflight.js', 'pg_compiler.js',
       'pg_cplan_norm.js', 'pg_cplan_patch_validate.js', 'pg_cplan_guards.js', 'pg_cplan_locked_patch.js',
-      'pg_cplan_drafts.js', 'pg_cplan_compile.js', 'pg_cplan_preflight.js', 'pg_cplan_state_prep.js',
+      'pg_cplan_drafts.js', 'pg_cplan_compile.js', 'pg_cplan_preflight_checks.js', 'pg_cplan_preflight.js', 'pg_cplan_state_prep.js',
       'pg_cplan_wave_state.js', 'pg_cplan_sqlite_sync.js', 'pg_cplan_response.js', 'pg_handler_cplan.js',
       'pg_step_helpers.js', 'pg_step_output.js', 'pg_step_verify_cmd.js', 'pg_step_catch_py.js',
       'pg_step_entry_gates.js', 'pg_step_telemetry_gates.js', 'pg_step_scope_gates.js', 'pg_step_shift_left.js',

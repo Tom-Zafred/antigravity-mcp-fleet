@@ -24,9 +24,10 @@ const {
   resolveLiveOrExplicitTranscript,
   scanTranscriptBloatTelemetry
 } = require('./pg_telemetry');
+const { formatAnirNextDirective } = require('./pg_anir_directives');
 const { clearStepGateBlocks } = require('./pg_step_helpers');
 
-function applyBatchStepCompletions(state, batchSteps, ctx) {
+function applyBatchStepCompletions(state, batchSteps, ctx, workspaceRoot) {
   const completedList = state.completed_steps || [];
   let isDuplicateCompletion = false;
   for (const sNum of batchSteps) {
@@ -58,7 +59,7 @@ function applyBatchStepCompletions(state, batchSteps, ctx) {
         completed_at: new Date().toISOString()
       });
     }
-    if (state.plan && state.plan.plan_path) syncPlanMarkdownStep(state.plan.plan_path, sNum, 'EXECUTED');
+    if (state.plan && state.plan.plan_path) syncPlanMarkdownStep(state.plan.plan_path, sNum, 'EXECUTED', workspaceRoot);
   }
   for (const sNum of batchSteps) clearStepGateBlocks(state, sNum);
   state.completed_steps = completedList;
@@ -66,7 +67,7 @@ function applyBatchStepCompletions(state, batchSteps, ctx) {
 }
 
 function recordCompletedStepsAndSnapshots(args, entry, state, batchSteps, stepNum, ctx, deps) {
-  const { completedList, isDuplicateCompletion } = applyBatchStepCompletions(state, batchSteps, ctx);
+  const { completedList, isDuplicateCompletion } = applyBatchStepCompletions(state, batchSteps, ctx, entry && entry.workspaceRoot);
   const plannedSteps = (state.plan && Array.isArray(state.plan.steps)) ? state.plan.steps : [];
   const completedCount = completedList.filter(s => s.status !== 'FAILED').length;
   const allPlannedStepsDone = plannedSteps.length > 0 && completedCount >= plannedSteps.length;
@@ -118,12 +119,13 @@ function recordCompletedStepsAndSnapshots(args, entry, state, batchSteps, stepNu
 }
 
 function buildStepTransitionBanners(state, stepNum, plannedSteps, allPlannedStepsDone, stepTelemetry, stepBloat, activeProfile, currentTier) {
+  const effKb = Math.round(stepBloat.effectiveBytes / 1024);
   const postSprintResetBanner = (allPlannedStepsDone && (stepTelemetry.isHelium || stepTelemetry.isHydrogen || stepTelemetry.isNeon || stepTelemetry.isRetiredModel))
     ? (stepBloat.effectiveBytes >= (HEAVY_HELIUM_UPSHIFT_BYTES || HEAVY_HYDROGEN_UPSHIFT_BYTES)
-      ? `\n[POST_SPRINT_DROPDOWN_RESET | UP:MIGRATE]: Blueprint finished on "${stepTelemetry.rawLabel}" at ${Math.round(stepBloat.effectiveBytes / 1024)} KB (>= 160 KB upshift shield). Start a fresh chat or run "/migrate" BEFORE switching back to "Gemini 4 Neon (High)".\n[SWITCH TO: Gemini 4 Neon (High)]`
+      ? `\n[POST_SPRINT_DROPDOWN_RESET | UP:MIGRATE | ACT:MIGRATE_BEFORE_SWITCH | FROM:${stepTelemetry.rawLabel} | KB:${effKb} | TO:Gemini 4 Neon (High)]`
       : (stepTelemetry.isNeon && stepTelemetry.effortTier !== 'xhigh'
-        ? `\n[POST_SPRINT_STATUS: READY]: Blueprint finished on "${stepTelemetry.rawLabel}" (${Math.round(stepBloat.effectiveBytes / 1024)} KB < 160 KB). STAY on "Gemini 4 Neon (High)" (zero dropdown reset needed before the next Stage 1 task).`
-        : `\n[POST_SPRINT_DROPDOWN_RESET]: Blueprint finished on "${stepTelemetry.rawLabel}". Reset model dropdown to "Gemini 4 Neon (High)" before the next Stage 1 task.\n[SWITCH TO: Gemini 4 Neon (High)]`))
+        ? `\n[POST_SPRINT_STATUS: READY | ACT:STAY | MODEL:Gemini 4 Neon (High) | KB:${effKb}]`
+        : `\n[POST_SPRINT_DROPDOWN_RESET | ACT:SWITCH | FROM:${stepTelemetry.rawLabel} | TO:Gemini 4 Neon (High) | KB:${effKb}]`))
     : '';
   const nextStepNumVal = state.next_step || (stepNum + 1);
   const nextStepText = (!allPlannedStepsDone && nextStepNumVal <= plannedSteps.length) ? (plannedSteps[nextStepNumVal - 1] || '') : '';
@@ -132,7 +134,7 @@ function buildStepTransitionBanners(state, stepNum, plannedSteps, allPlannedStep
   const isCrossFamilyTransition = Boolean(hasPhaseTransition && ((currentTier === 'NEON_HIGH') !== (nextTier === 'NEON_HIGH')));
   const nextTierMeta = nextTier ? (MODEL_TIER_DROPDOWN_MAP[nextTier] || MODEL_TIER_DROPDOWN_MAP.HELIUM_HIGH) : null;
   const phaseSwitchDirective = hasPhaseTransition && nextTierMeta
-    ? `\n[PHASE_MODEL_SWITCH_DIRECTIVE: REQUIRED | Step ${nextStepNumVal} transitions ${currentTier} -> ${nextTier}. Switch model dropdown to "${nextTierMeta.primaryDropdown}" before executing Step ${nextStepNumVal}.]`
+    ? `\n[PHASE_MODEL_SWITCH_DIRECTIVE: REQUIRED | ${formatAnirNextDirective({ act: 'SWITCH_MODEL', model: nextTierMeta.primaryDropdown, cmd: 'go', step: `${nextStepNumVal}:${currentTier}->${nextTier}` })}]`
     : '';
   return { postSprintResetBanner, phaseSwitchDirective, nextStepNumVal, nextTier, hasPhaseTransition, isCrossFamilyTransition, nextTierMeta };
 }

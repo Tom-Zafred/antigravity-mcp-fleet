@@ -173,6 +173,7 @@ function handleResetDiscussion(args, entry, state) {
   state.last_approval_transcript_path = null;
   state.last_approval_tail_fingerprint = null;
   state.stage2_unlocked_at = null;
+  delete state.lease_expired_at;
   state.bypass_compaction_barrier = false;
   state.approved_executor_model = null;
   state.auto_applied_patches = {};

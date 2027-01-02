@@ -240,6 +240,32 @@ function scanSingleShiftLeftTarget(rel, entry, ctx, deps) {
   return { quality, emptyCatch, pyTarget };
 }
 
+function buildShiftLeftRemediationText(violations) {
+  const joinedViolations = violations.join('\n');
+  const remediationHints = [];
+  if (/em-?dash|U\+2014/i.test(joinedViolations)) {
+    remediationHints.push('replace U+2014 em-dashes with ASCII hyphens');
+  }
+  if (/non-ASCII/i.test(joinedViolations)) {
+    remediationHints.push('escape non-ASCII chars in code/minified bundles on non-BOM workspaces');
+  }
+  if (/>80L\s+limit|\bspans\s+\d+\s+lines\b/i.test(joinedViolations)) {
+    remediationHints.push('extract cohesive helper functions to keep functions <=80 lines');
+  }
+  if (/>400L\s+limit/i.test(joinedViolations)) {
+    remediationHints.push('split large modules into cohesive helper files to stay <=400 lines');
+  }
+  if (/unused\s+(?:python\s+)?import|python.*import|\bimported\b.*unused/i.test(joinedViolations)) {
+    remediationHints.push('remove unused Python imports (or add `# noqa` / `__all__` for intentional re-exports)');
+  }
+  if (/jquery|\$\(/i.test(joinedViolations)) {
+    remediationHints.push('remove jQuery / $(...) calls in favour of Pure Vanilla JS');
+  }
+  return remediationHints.length > 0
+    ? remediationHints.join('; ')
+    : 'resolve the reported shift-left quality findings above before completing this step';
+}
+
 function runShiftLeftQualityGate(args, entry, state, stepNum, ctx, deps) {
   const wsDefForStep = (pgDb && typeof pgDb.getWorkspaceDefaultsInSqlite === 'function')
     ? (pgDb.getWorkspaceDefaultsInSqlite(entry.workspaceRoot).defaults || null)
@@ -288,12 +314,13 @@ function runShiftLeftQualityGate(args, entry, state, stepNum, ctx, deps) {
     };
   }
   if (shiftLeftQualityViolations.length > 0) {
+    const remediationText = buildShiftLeftRemediationText(shiftLeftQualityViolations);
     return {
       block: {
         isError: true,
         content: [{
           type: 'text',
-          text: `[BLOCKED] **BLOCKED_BY_SHIFT_LEFT_QUALITY_GATE**: Step ${stepNum} failed shift-left quality check(s):\n- ${shiftLeftQualityViolations.join('\n- ')}\n\n*Remediation*: Replace U+2014 em-dashes with ASCII hyphens, escape non-ASCII chars in code/minified bundles on non-BOM workspaces, remove unused Python imports, and remove jQuery / $(...) calls in favour of Pure Vanilla JS.`
+          text: `[BLOCKED] **BLOCKED_BY_SHIFT_LEFT_QUALITY_GATE**: Step ${stepNum} failed shift-left quality check(s):\n- ${shiftLeftQualityViolations.join('\n- ')}\n\n*Remediation*: ${remediationText}.`
         }]
       }
     };

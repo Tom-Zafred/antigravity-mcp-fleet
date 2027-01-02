@@ -289,6 +289,26 @@ runGate('1.13 Execution Receipts & ANIR Intelligence Default Parity', () => {
     assert.strictEqual(rResolved.status, 'VERIFIED_PASS', 'Fixing command A must restore VERIFIED_PASS');
     assert.ok(Array.isArray(rVac.overrides_used) && rVac.overrides_used.includes('reset_baseline'), 'Receipt must record overrides_used metadata');
 
+    // Test lane-scoped receipt isolation (wsKey::lane-b vs default wsKey)
+    const rLaneBFail = srv.writeExecutionReceipt(mockWs, { command: 'node lane_b_fail.js', exit_code: 1, passed_count: 0, failed_count: 1, exact_key: true, reset_baseline: true, lane_id: 'lane-b' });
+    assert.strictEqual(rLaneBFail.status, 'VERIFIED_FAIL', 'lane-b failure must be recorded as VERIFIED_FAIL');
+    const rDefaultOk = srv.writeExecutionReceipt(mockWs, { command: 'node default_ok.js', exit_code: 0, passed_count: 3, failed_count: 0, exact_key: true });
+    assert.strictEqual(rDefaultOk.status, 'VERIFIED_PASS', 'default lane must not be washed out by unresolved failure on lane-b');
+    assert.ok(!rDefaultOk.falsification_flags.some(f => f.includes('CROSS_SUITE_FAILURE_WASHOUT_BLOCKED')), 'No cross-lane CROSS_SUITE_FAILURE_WASHOUT_BLOCKED expected');
+    const rLaneBCross = srv.writeExecutionReceipt(mockWs, { command: 'node lane_b_other.js', exit_code: 0, passed_count: 2, failed_count: 0, exact_key: true, lane_id: 'lane-b' });
+    assert.strictEqual(rLaneBCross.status, 'PARTIAL', 'Same-lane unresolved failure on lane-b must prevent washout');
+    assert.ok(rLaneBCross.falsification_flags.some(f => f.includes('CROSS_SUITE_FAILURE_WASHOUT_BLOCKED')), 'Same-lane washout protection must remain intact');
+    const rLaneBFixed = srv.writeExecutionReceipt(mockWs, { command: 'node lane_b_fail.js', exit_code: 0, passed_count: 1, failed_count: 0, exact_key: true, lane_id: 'lane-b' });
+    assert.strictEqual(rLaneBFixed.status, 'VERIFIED_PASS', 'Resolving lane-b failure must restore VERIFIED_PASS for lane-b');
+    const rLaneBNorm = srv.writeExecutionReceipt(mockWs, { command: 'node lane_b_norm.js', exit_code: 0, passed_count: 1, failed_count: 0, exact_key: true, lane_id: '  ___Lane-B___  ' });
+    assert.strictEqual(rLaneBNorm.status, 'VERIFIED_PASS', 'Mixed-case/underscore lane ID must normalise to lane-b');
+    const longRawLane = `__${'a'.repeat(63)}_overflow__`;
+    srv.writeExecutionReceipt(mockWs, { command: 'node lane_long.js', exit_code: 0, passed_count: 1, failed_count: 0, exact_key: true, lane_id: longRawLane });
+    const normStore = JSON.parse(fs.readFileSync(srv.RECEIPTS_FILE, 'utf8'));
+    const mockKeyNorm = mockWs.toLowerCase().replace(/\\/g, '/');
+    assert.strictEqual(normStore[`${mockKeyNorm}::lane-b`].command, 'node lane_b_norm.js', 'Mixed-case/underscore lane must reuse wsKey::lane-b store slot');
+    assert.ok(normStore[`${mockKeyNorm}::${'a'.repeat(63)}`], 'Overlong lane ID must slice to 64 chars and re-strip trailing _/-');
+
     // Test auditTestSuiteMutations against assertion weakening & tautological assertions
     const fakeDiff = [
       'Index: tests/test_sample.js',
@@ -319,7 +339,10 @@ runGate('1.13 Execution Receipts & ANIR Intelligence Default Parity', () => {
       if (srv.RECEIPTS_FILE && fs.existsSync(srv.RECEIPTS_FILE)) {
         const store = JSON.parse(fs.readFileSync(srv.RECEIPTS_FILE, 'utf8'));
         const mockKey = mockWs.toLowerCase().replace(/\\/g, '/');
-        delete store[mockKey];
+        const lanePrefix = `${mockKey}::`;
+        for (const k of Object.keys(store)) {
+          if (k === mockKey || k.startsWith(lanePrefix)) delete store[k];
+        }
         fs.writeFileSync(srv.RECEIPTS_FILE, JSON.stringify(store, null, 2), 'utf8');
       }
     } catch (_) { /* cleanup */ }
@@ -727,6 +750,80 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
     assert.strictEqual(fs.existsSync(realCrash), true, 'Non-zero crash log must never be removed');
     assert.strictEqual(fs.existsSync(path.join(convDir, `${idTabGuarded}.db`)), true, 'Annotation last_user_view_time must protect active tab DB');
     assert.strictEqual(fs.existsSync(path.join(brainDir, idTabGuarded)), true, 'Annotation last_user_view_time must protect active tab brain dir');
+
+    // OS-level presence lock active-session shield (0-byte .lock held open by live process)
+    assert.strictEqual(typeof srv.detectActivePresenceLocks, 'function', 'detectActivePresenceLocks must be exported');
+    const idPresenceLocked = '44444444-4444-4444-8444-444444444444';
+    const idUnlockedCompanion = '55555555-5555-4555-8555-555555555555';
+    const lockedDbPath = path.join(convDir, `${idPresenceLocked}.db`);
+    const lockedBrainDir = path.join(brainDir, idPresenceLocked);
+    const lockedAnnPath = path.join(annDir, `${idPresenceLocked}.pbtxt`);
+    const lockedPresPath = path.join(presDir, `${idPresenceLocked}.lock`);
+    const unlockedDbPath = path.join(convDir, `${idUnlockedCompanion}.db`);
+    fs.writeFileSync(lockedDbPath, 'presence-locked-db', 'utf8');
+    fs.utimesSync(lockedDbPath, oldSec, oldSec);
+    fs.mkdirSync(lockedBrainDir, { recursive: true });
+    fs.writeFileSync(path.join(lockedBrainDir, 'notes.md'), 'active notes', 'utf8');
+    fs.utimesSync(lockedBrainDir, oldSec, oldSec);
+    fs.writeFileSync(lockedAnnPath, `title:"Locked" last_user_view_time:{seconds:${Math.floor(oldSec)} nanos:0}`, 'utf8');
+    fs.utimesSync(lockedAnnPath, oldSec, oldSec);
+    fs.writeFileSync(lockedPresPath, '', 'utf8');
+    fs.utimesSync(lockedPresPath, oldSec, oldSec);
+    fs.writeFileSync(unlockedDbPath, 'unlocked-expired-db', 'utf8');
+    fs.utimesSync(unlockedDbPath, oldSec, oldSec);
+
+    let lockFd = null;
+    try {
+      lockFd = fs.openSync(lockedPresPath, 'r+');
+      const heldLocks = srv.detectActivePresenceLocks(presDir);
+      assert.strictEqual(heldLocks.has(idPresenceLocked), true, 'detectActivePresenceLocks must detect live OS-held .lock handle');
+
+      let lockPurgeOut = '';
+      srv.runPruneConversations({
+        retention_days: 1,
+        dry_run: false,
+        purge: true,
+        include_brain: true,
+        _conversationsDir: convDir,
+        _brainDir: brainDir,
+        _annotationsDir: annDir,
+        _presenceDir: presDir,
+        _crashesDir: crashDir,
+        _latestFile: ''
+      }, res => { lockPurgeOut = res.content[0].text; });
+
+      assert.ok(lockPurgeOut.includes('Direct Purge Complete'), 'Mixed locked/unlocked sweep must execute Direct Purge Complete');
+      assert.ok(lockPurgeOut.includes('Active Presence Locks Shielded'), 'Purge output must report Active Presence Locks Shielded');
+      assert.strictEqual(fs.existsSync(unlockedDbPath), false, 'Unlocked expired DB must still be purged alongside shielded session');
+      assert.strictEqual(fs.existsSync(lockedDbPath), true, 'OS-locked presence must shield DB');
+      assert.strictEqual(fs.existsSync(lockedBrainDir), true, 'OS-locked presence must shield brain dir');
+      assert.strictEqual(fs.existsSync(lockedAnnPath), true, 'OS-locked presence must shield annotation');
+      assert.strictEqual(fs.existsSync(lockedPresPath), true, 'OS-locked presence must shield .lock file');
+
+      let cleanShieldOut = '';
+      srv.runPruneConversations({
+        retention_days: 1,
+        dry_run: false,
+        purge: true,
+        include_brain: true,
+        _conversationsDir: convDir,
+        _brainDir: brainDir,
+        _annotationsDir: annDir,
+        _presenceDir: presDir,
+        _crashesDir: crashDir,
+        _latestFile: ''
+      }, res => { cleanShieldOut = res.content[0].text; });
+      assert.ok(cleanShieldOut.includes('Active Presence Locks Shielded'), 'Clean-0 output must also report Active Presence Locks Shielded');
+
+      fs.closeSync(lockFd);
+      lockFd = null;
+      const releasedLocks = srv.detectActivePresenceLocks(presDir);
+      assert.strictEqual(releasedLocks.has(idPresenceLocked), false, 'Released .lock handle must no longer report as locked');
+    } finally {
+      if (lockFd !== null) {
+        try { fs.closeSync(lockFd); } catch (closeErr) { void closeErr; }
+      }
+    }
 
     // Rotating prune.log (cap at 100) + XML toast escaping + LS crash telemetry
     for (let i = 1; i <= 105; i++) {
@@ -2219,6 +2316,160 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
       let goodReceiptGateTxt = '';
       srv.runPreCommitGate({ files: [fS1], project_path: wsWal, diff_only: false }, res => { goodReceiptGateTxt = res.content[0].text; });
       assert.ok(!goodReceiptGateTxt.includes('invalid HMAC signature'), `runPreCommitGate must accept authentic SQLite HMAC receipt, got: ${goodReceiptGateTxt}`);
+
+      // Adversarial AUD-01/02/03 regressions: isolated USERPROFILE so live spine/mcp-servers are untouched
+      const fakeHome24 = path.join(tmp24, 'fake_home_24');
+      const fakeSpine24 = path.join(fakeHome24, '.gemini', 'antigravity', 'spine');
+      const fakeLivePg24 = path.join(fakeHome24, '.gemini', 'mcp-servers', 'planning-guard');
+      const fakeRepo24 = path.join(tmp24, 'fake_mcp_repo_24');
+      const fakeRepoPg24 = path.join(fakeRepo24, 'mcps', 'planning-guard');
+      fs.mkdirSync(fakeSpine24, { recursive: true });
+      fs.mkdirSync(fakeLivePg24, { recursive: true });
+      fs.mkdirSync(fakeRepoPg24, { recursive: true });
+      const fakeReceipts24 = path.join(fakeSpine24, 'execution_receipts.json');
+      const repoPgHelper = path.join(fakeRepoPg24, 'pg_helper_24.js');
+      const livePgHelper = path.join(fakeLivePg24, 'pg_helper_24.js');
+      fs.writeFileSync(repoPgHelper, 'module.exports = { v: 1 };\n', 'utf8');
+      fs.writeFileSync(livePgHelper, 'module.exports = { v: 1 };\r\n', 'utf8');
+      fs.writeFileSync(path.join(fakeRepoPg24, 'checksums.json'), '{"a":1}\n', 'utf8');
+      fs.writeFileSync(path.join(fakeLivePg24, 'checksums.json'), '{"a":2}\n', 'utf8');
+
+      const prevUserProfile24 = process.env.USERPROFILE;
+      const prevHome24 = process.env.HOME;
+      const resolvedSrv24 = require.resolve(SERVER_PATH);
+      const cachedSrv24 = require.cache[resolvedSrv24];
+      try {
+        process.env.USERPROFILE = fakeHome24;
+        process.env.HOME = fakeHome24;
+        delete require.cache[resolvedSrv24];
+        const isoSrv24 = require(SERVER_PATH);
+
+        // 1) Corrupt execution_receipts.json must fail closed AND still run modular parity checks
+        fs.writeFileSync(fakeReceipts24, '{corrupt-json', 'utf8');
+        fs.writeFileSync(livePgHelper, 'module.exports = { v: 2 };\n', 'utf8');
+        let corruptAndDriftTxt = '';
+        isoSrv24.runPreCommitGate({ files: [repoPgHelper], diff_only: false }, res => { corruptAndDriftTxt = res.content[0].text; });
+        assert.ok(
+          corruptAndDriftTxt.includes('PRE-COMMIT GATE: BLOCKED') &&
+          corruptAndDriftTxt.includes('Execution Receipt Verification Error:') &&
+          corruptAndDriftTxt.includes('Workstation Split-Brain Detected: mcps/planning-guard/pg_helper_24.js'),
+          `runPreCommitGate must fail closed on corrupt receipts while still detecting non-server.js drift, got: ${corruptAndDriftTxt}`
+        );
+
+        // 2) CRLF-only difference passes and checksums.json mismatch is ignored
+        fs.writeFileSync(fakeReceipts24, '{}', 'utf8');
+        fs.writeFileSync(livePgHelper, 'module.exports = { v: 1 };\r\n', 'utf8');
+        let crlfParityTxt = '';
+        isoSrv24.runPreCommitGate({ files: [repoPgHelper], diff_only: false }, res => { crlfParityTxt = res.content[0].text; });
+        assert.ok(
+          !crlfParityTxt.includes('Workstation Split-Brain Detected'),
+          `CRLF-only difference and checksums.json mismatch must not trigger split-brain, got: ${crlfParityTxt}`
+        );
+
+        // 2b) Falsy or non-object receipt entry (null / array) must fail closed (DEF-a44fa9ea)
+        for (const badVal of [null, []]) {
+          const badEntryStore = {};
+          badEntryStore[wsKey24] = badVal;
+          fs.writeFileSync(fakeReceipts24, JSON.stringify(badEntryStore), 'utf8');
+          let badEntryTxt = '';
+          isoSrv24.runPreCommitGate({ files: [fS1], project_path: wsWal, diff_only: false }, res => { badEntryTxt = res.content[0].text; });
+          assert.ok(
+            badEntryTxt.includes('PRE-COMMIT GATE: BLOCKED') &&
+            badEntryTxt.includes('Execution Receipt Verification Error:') &&
+            badEntryTxt.includes('Invalid receipt entry'),
+            `Non-object receipt entry (${JSON.stringify(badVal)}) must fail closed, got: ${badEntryTxt}`
+          );
+        }
+
+        // 2c) Multi-checkout parity must scope pairKey by baseRoot so a clean first checkout cannot shadow a drifted second checkout (DEF-208b2d0c)
+        fs.writeFileSync(fakeReceipts24, '{}', 'utf8');
+        const fakeRepo24B = path.join(tmp24, 'fake_mcp_repo_24_b');
+        const fakeRepoPg24B = path.join(fakeRepo24B, 'mcps', 'planning-guard');
+        fs.mkdirSync(fakeRepoPg24B, { recursive: true });
+        const repoPgHelperB = path.join(fakeRepoPg24B, 'pg_helper_24.js');
+        fs.writeFileSync(repoPgHelperB, 'module.exports = { v: 99 };\n', 'utf8');
+        let multiRootParityTxt = '';
+        isoSrv24.runPreCommitGate({ files: [repoPgHelper, repoPgHelperB], diff_only: false }, res => { multiRootParityTxt = res.content[0].text; });
+        assert.ok(
+          multiRootParityTxt.includes('PRE-COMMIT GATE: BLOCKED') &&
+          multiRootParityTxt.includes('Workstation Split-Brain Detected: mcps/planning-guard/pg_helper_24.js'),
+          `Second checkout drift must not be shadowed by clean first checkout, got: ${multiRootParityTxt}`
+        );
+
+        // 3) Files-only invocation (project_path omitted) must block tampered HMAC receipt via ancestor lookup
+        const filesOnlyTs = new Date(Date.now() + 2000).toISOString();
+        const tamperedStore = {};
+        tamperedStore[wsKey24] = {
+          status: 'VERIFIED_PASS',
+          exit_code: 0,
+          passed_count: 3,
+          failed_count: 0,
+          command: 'node test.js',
+          working_tree_hash: 'tree24',
+          receipt_sig: 'a'.repeat(64),
+          overrides_used: [],
+          timestamp: filesOnlyTs
+        };
+        fs.writeFileSync(fakeReceipts24, JSON.stringify(tamperedStore), 'utf8');
+        let filesOnlyTamperTxt = '';
+        isoSrv24.runPreCommitGate({ files: [fS1], diff_only: false }, res => { filesOnlyTamperTxt = res.content[0].text; });
+        assert.ok(
+          filesOnlyTamperTxt.includes('PRE-COMMIT GATE: BLOCKED') &&
+          filesOnlyTamperTxt.includes('invalid HMAC signature'),
+          `Files-only runPreCommitGate must reject tampered HMAC receipt, got: ${filesOnlyTamperTxt}`
+        );
+
+        // 4) Named lane_id receipt must not be shadowed by valid default-lane or SQLite receipts
+        const laneTs = new Date(Date.now() + 3000).toISOString();
+        const validDefaultSig = isoSrv24.computeReceiptSignature(wsKey24, 'tree24', 'VERIFIED_PASS', 0, 5, 0, 'node test.js', [], laneTs);
+        const laneStore = {};
+        laneStore[wsKey24] = {
+          status: 'VERIFIED_PASS',
+          exit_code: 0,
+          passed_count: 5,
+          failed_count: 0,
+          command: 'node test.js',
+          working_tree_hash: 'tree24',
+          receipt_sig: validDefaultSig,
+          overrides_used: [],
+          timestamp: laneTs
+        };
+        laneStore[`${wsKey24}::feat-lane`] = {
+          status: 'VERIFIED_PASS',
+          exit_code: 0,
+          passed_count: 2,
+          failed_count: 0,
+          command: 'node test.js',
+          working_tree_hash: 'tree24',
+          receipt_sig: 'b'.repeat(64),
+          overrides_used: [],
+          timestamp: laneTs
+        };
+        fs.writeFileSync(fakeReceipts24, JSON.stringify(laneStore), 'utf8');
+        let badLaneTxt = '';
+        isoSrv24.runPreCommitGate({ files: [fS1], project_path: wsWal, lane_id: 'feat-lane', diff_only: false }, res => { badLaneTxt = res.content[0].text; });
+        assert.ok(
+          badLaneTxt.includes('invalid HMAC signature'),
+          `Named lane_id must reject tampered lane receipt even when default/SQLite receipt is valid, got: ${badLaneTxt}`
+        );
+
+        laneStore[`${wsKey24}::feat-lane`].receipt_sig = isoSrv24.computeReceiptSignature(wsKey24, 'tree24', 'VERIFIED_PASS', 0, 2, 0, 'node test.js', [], laneTs);
+        fs.writeFileSync(fakeReceipts24, JSON.stringify(laneStore), 'utf8');
+        let goodLaneTxt = '';
+        isoSrv24.runPreCommitGate({ files: [fS1], project_path: wsWal, lane_id: 'feat-lane', diff_only: false }, res => { goodLaneTxt = res.content[0].text; });
+        assert.ok(
+          !goodLaneTxt.includes('invalid HMAC signature') &&
+          !goodLaneTxt.includes('Execution Receipt Verification Error'),
+          `Named lane_id must accept authentic lane-scoped HMAC receipt, got: ${goodLaneTxt}`
+        );
+      } finally {
+        if (prevUserProfile24 === undefined) delete process.env.USERPROFILE;
+        else process.env.USERPROFILE = prevUserProfile24;
+        if (prevHome24 === undefined) delete process.env.HOME;
+        else process.env.HOME = prevHome24;
+        if (cachedSrv24) require.cache[resolvedSrv24] = cachedSrv24;
+        else delete require.cache[resolvedSrv24];
+      }
 
       // Pure SQLite-only PLAN_PARITY (zero .md files on disk, zero WAL mutation)
       const wsSq = path.join(tmp24, 'ws_sqlite_parity');
@@ -4079,7 +4330,8 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
       'code_hygiene.js': [],
       'policy_predicates.js': [],
       'wg_encyclopedia.js': [],
-      'wg_xplan_audit.js': ['./plans_db_contract', './code_hygiene'],
+      'wg_xplan_affected.js': [],
+      'wg_xplan_audit.js': ['./plans_db_contract', './code_hygiene', './wg_xplan_affected'],
       'server.js': ['./receipt_hmac', './plans_db_contract', './context_telemetry.js', './policy_predicates', './wg_encyclopedia', './wg_xplan_audit']
     };
     const normMod = (spec) => spec.replace(/^\.\//, '').replace(/\.js$/, '') + '.js';
@@ -4132,22 +4384,39 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
     const srvSrc32 = fs.readFileSync(SERVER_PATH, 'utf8');
     assert.ok(srvSrc32.includes('WG_ENCYCLOPEDIA_PATH'), 'server.js must define WG_ENCYCLOPEDIA_PATH');
     assert.ok(srvSrc32.includes('WG_XPLAN_AUDIT_PATH'), 'server.js must define WG_XPLAN_AUDIT_PATH');
+    assert.ok(srvSrc32.includes('WG_XPLAN_AFFECTED_PATH'), 'server.js must define WG_XPLAN_AFFECTED_PATH');
     assert.ok(
-      /const\s+WATCHED_ENGINE_PATHS\s*=\s*Object\.freeze\(\[[\s\S]*?WG_ENCYCLOPEDIA_PATH[\s\S]*?WG_XPLAN_AUDIT_PATH[\s\S]*?\]\)/.test(srvSrc32),
-      'WATCHED_ENGINE_PATHS must include WG_ENCYCLOPEDIA_PATH and WG_XPLAN_AUDIT_PATH'
+      /const\s+WATCHED_ENGINE_PATHS\s*=\s*Object\.freeze\(\[[\s\S]*?WG_ENCYCLOPEDIA_PATH[\s\S]*?WG_XPLAN_AUDIT_PATH[\s\S]*?WG_XPLAN_AFFECTED_PATH[\s\S]*?\]\)/.test(srvSrc32),
+      'WATCHED_ENGINE_PATHS must include WG_ENCYCLOPEDIA_PATH, WG_XPLAN_AUDIT_PATH, and WG_XPLAN_AFFECTED_PATH'
     );
     assert.ok(
-      /for\s*\(\s*const\s+depPath\s+of\s*\[[^\]]*WG_ENCYCLOPEDIA_PATH[^\]]*WG_XPLAN_AUDIT_PATH[^\]]*\]/.test(srvSrc32),
-      'getActiveEngine() cache eviction loop must include WG_ENCYCLOPEDIA_PATH and WG_XPLAN_AUDIT_PATH'
+      /for\s*\(\s*const\s+depPath\s+of\s*\[[^\]]*WG_ENCYCLOPEDIA_PATH[^\]]*WG_XPLAN_AUDIT_PATH[^\]]*WG_XPLAN_AFFECTED_PATH[^\]]*\]/.test(srvSrc32),
+      'getActiveEngine() cache eviction loop must include WG_ENCYCLOPEDIA_PATH, WG_XPLAN_AUDIT_PATH, and WG_XPLAN_AFFECTED_PATH'
     );
 
     const encMod32 = require(path.join(__dirname, 'wg_encyclopedia.js'));
+    const xplanAffectedMod32 = require(path.join(__dirname, 'wg_xplan_affected.js'));
     const xplanMod32 = require(path.join(__dirname, 'wg_xplan_audit.js'));
     assert.strictEqual(typeof encMod32.createEncyclopediaEngine, 'function', 'wg_encyclopedia.js must export createEncyclopediaEngine');
+    assert.strictEqual(typeof xplanAffectedMod32.resolveAffectedTestSuites, 'function', 'wg_xplan_affected.js must export resolveAffectedTestSuites');
+    assert.strictEqual(typeof xplanAffectedMod32.enforceAllWavesTestReceipts, 'function', 'wg_xplan_affected.js must export enforceAllWavesTestReceipts');
     assert.strictEqual(typeof xplanMod32.createXplanAuditEngine, 'function', 'wg_xplan_audit.js must export createXplanAuditEngine');
     const srv32 = require(SERVER_PATH);
     assert.strictEqual(typeof srv32.runEncyclopediaQuery, 'function', 'server.js must preserve runEncyclopediaQuery export');
     assert.strictEqual(typeof srv32.runXplanAudit, 'function', 'server.js must preserve runXplanAudit export');
+    const missingReceipt32 = xplanAffectedMod32.enforceAllWavesTestReceipts({
+      allWaves: true,
+      declaredWaveSuites: ['tests/test_missing_gate32.js'],
+      receipts: []
+    });
+    assert.strictEqual(missingReceipt32.ok, false, 'enforceAllWavesTestReceipts must fail when declared suite receipt is missing');
+    assert.deepStrictEqual(missingReceipt32.missingSuites, ['tests/test_missing_gate32.js'], 'missingSuites must include missing suite');
+    const emptyImports32 = xplanAffectedMod32.resolveAffectedTestSuites(
+      ['nonexistent_gate32_module.js'],
+      path.join(__dirname, '__missing_gate32_ws__'),
+      []
+    );
+    assert.deepStrictEqual(emptyImports32.reverseImportSuites, [], 'resolveAffectedTestSuites must return empty reverseImportSuites for missing workspace');
 
     const gate32Elapsed = Date.now() - gate32Start;
     results.push({ name: gate32Name, status: 'PASSED', elapsed: gate32Elapsed, error: null });
@@ -6558,6 +6827,52 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
     assert.strictEqual(Object.prototype.hasOwnProperty.call(uf45, 'python -m unittest -v tests.sample_pkg.test_a.BadClass.test_x'), false, 'Covered child unittest selector must clear');
     assert.strictEqual(Object.prototype.hasOwnProperty.call(uf45, 'python -m unittest tests.other_suite'), true, 'Unrelated unittest suite must remain unresolved');
     assert.strictEqual(Object.prototype.hasOwnProperty.call(uf45, 'compiler_gate:node'), true, 'compiler_gate failure must remain unresolved');
+
+    // W1: Verify workbench_run_tests timeout telemetry emits TIMED_OUT/EXECUTION_TIMEOUT and unbuffered Python output
+    const tmp45 = fs.mkdtempSync(path.join(os.tmpdir(), 'wbg_gate45_to_'));
+    const wsKey45 = path.resolve(tmp45).toLowerCase().replace(/\\/g, '/');
+    try {
+      let hasPython45 = false;
+      try {
+        cp.execFileSync('python', ['--version'], { stdio: 'ignore', timeout: 3000, windowsHide: true });
+        hasPython45 = true;
+      } catch (pyCheckErr) { void pyCheckErr; }
+      const marker45 = hasPython45 ? 'ACTIVE_PY_TEST_45' : 'ACTIVE_NODE_TEST_45';
+      let timeoutCmd45;
+      if (hasPython45) {
+        const pyScript45 = path.join(tmp45, 'slow_test.py');
+        fs.writeFileSync(pyScript45, `import time\nprint("${marker45}")\ntime.sleep(8)\n`, 'utf8');
+        timeoutCmd45 = `python "${pyScript45}"`;
+      } else {
+        const jsScript45 = path.join(tmp45, 'slow_test.js');
+        fs.writeFileSync(jsScript45, `console.log("${marker45}");\nsetTimeout(() => {}, 8000);\n`, 'utf8');
+        timeoutCmd45 = `node "${jsScript45}"`;
+      }
+      const toRes45 = await new Promise((resolve) => {
+        srv45.runRunTests({ cwd: tmp45, command: timeoutCmd45, timeout_seconds: 2 }, resolve);
+      });
+      assert.strictEqual(toRes45.isError, true, 'Timed-out test run must return isError: true');
+      const toText45 = toRes45.content[0].text;
+      assert.ok(toText45.includes('TIMED_OUT'), `Expected TIMED_OUT scorecard label, got: ${toText45}`);
+      assert.ok(toText45.includes('EXECUTION_TIMEOUT'), `Expected EXECUTION_TIMEOUT receipt flag, got: ${toText45}`);
+      assert.ok(toText45.includes(marker45), `Expected unbuffered tail marker "${marker45}" on timeout, got: ${toText45}`);
+      if (fs.existsSync(srv45.RECEIPTS_FILE)) {
+        const recStore45 = JSON.parse(fs.readFileSync(srv45.RECEIPTS_FILE, 'utf8'));
+        const recEntry45 = recStore45[wsKey45];
+        assert.ok(recEntry45 && Array.isArray(recEntry45.falsification_flags) && recEntry45.falsification_flags.some(f => String(f).includes('EXECUTION_TIMEOUT')), 'Receipt must persist EXECUTION_TIMEOUT flag');
+      }
+    } finally {
+      try {
+        if (fs.existsSync(srv45.RECEIPTS_FILE)) {
+          const recStore45 = JSON.parse(fs.readFileSync(srv45.RECEIPTS_FILE, 'utf8'));
+          if (Object.prototype.hasOwnProperty.call(recStore45, wsKey45)) {
+            delete recStore45[wsKey45];
+            fs.writeFileSync(srv45.RECEIPTS_FILE, JSON.stringify(recStore45, null, 2), 'utf8');
+          }
+        }
+      } catch (recCleanErr) { void recCleanErr; }
+      try { fs.rmSync(tmp45, { recursive: true, force: true }); } catch (cleanErr45) { void cleanErr45; }
+    }
     const gate45Elapsed = Date.now() - gate45Start;
     results.push({ name: gate45Name, status: 'PASSED', elapsed: gate45Elapsed, error: null });
     console.log(`  [Gate ${total}] ${gate45Name}... PASSED [OK] (${gate45Elapsed}ms)`);
@@ -6566,6 +6881,516 @@ runGate('1.14 Built-In node:sqlite 3-Zoom Encyclopaedia & Private-Asset Air-Gap'
     const gate45Elapsed = Date.now() - gate45Start;
     results.push({ name: gate45Name, status: 'FAILED', elapsed: gate45Elapsed, error: err.message });
     console.error(`  [Gate ${total}] ${gate45Name}... FAILED [ERR] (${gate45Elapsed}ms): ${err.message}`);
+  }
+
+  // Gate 46: auditDiffIntegrityAndTestOracles (silent deletions, happy-path-only, mock-only)
+  total++;
+  const gate46Start = Date.now();
+  const gate46Name = 'Gate 46: auditDiffIntegrityAndTestOracles silent deletion & test oracle audit';
+  try {
+    const { createXplanAuditEngine } = require('./wg_xplan_audit.js');
+    const engine46 = createXplanAuditEngine({ workspaceRoot: __dirname });
+    assert.strictEqual(typeof engine46.auditDiffIntegrityAndTestOracles, 'function', 'auditDiffIntegrityAndTestOracles must be exported');
+
+    const badRes46 = engine46.auditDiffIntegrityAndTestOracles(__dirname, {
+      diffs: [
+        {
+          file: 'src/api.js',
+          removedLines: ['export function droppedHelper() { return 1; }', ...Array(24).fill('const x = 1;')],
+          addedLines: ['export function keptHelper() { return 2; }'],
+          totalLines: 50
+        },
+        {
+          file: 'tests/test_api.js',
+          removedLines: ['assert.strictEqual(a, 1);', 'assert.strictEqual(b, 2);'],
+          addedLines: ['assert.strictEqual(c, 3);'],
+          totalLines: 20
+        },
+        {
+          file: 'tests/test_happy.js',
+          removedLines: [],
+          addedLines: [
+            'assert.strictEqual(res.status, 200);',
+            'assert.strictEqual(res.body, "ok");',
+            'assert.strictEqual(res.count, 3);'
+          ],
+          totalLines: 20
+        },
+        {
+          file: 'tests/test_mock_only.js',
+          removedLines: [],
+          addedLines: [
+            'const fn = sinon.stub().returns(true);',
+            'assert.strictEqual(fn(), true);'
+          ],
+          totalLines: 20
+        }
+      ]
+    });
+    assert.strictEqual(badRes46.ok, false, 'Violation fixture must fail auditDiffIntegrityAndTestOracles');
+    const codes46 = new Set(badRes46.findings.map((f) => f.code));
+    assert.ok(codes46.has('SILENT_EXPORT_DELETION'), `Missing SILENT_EXPORT_DELETION: ${JSON.stringify(badRes46.findings)}`);
+    assert.ok(codes46.has('UNDECLARED_BULK_DELETION'), `Missing UNDECLARED_BULK_DELETION: ${JSON.stringify(badRes46.findings)}`);
+    assert.ok(codes46.has('SILENT_ASSERTION_DELETION'), `Missing SILENT_ASSERTION_DELETION: ${JSON.stringify(badRes46.findings)}`);
+    assert.ok(codes46.has('TEST_ORACLE_HAPPY_PATH_ONLY'), `Missing TEST_ORACLE_HAPPY_PATH_ONLY: ${JSON.stringify(badRes46.findings)}`);
+    assert.ok(codes46.has('TEST_ORACLE_MOCK_ONLY'), `Missing TEST_ORACLE_MOCK_ONLY: ${JSON.stringify(badRes46.findings)}`);
+
+    const goodRes46 = engine46.auditDiffIntegrityAndTestOracles(__dirname, {
+      diffs: [
+        {
+          file: 'src/refactor.js',
+          removedLines: ['export function oldFn() {}', ...Array(24).fill('const z = 1;')],
+          addedLines: ['export function newFn() {}'],
+          totalLines: 50,
+          isDeclaredRefactor: true
+        },
+        {
+          file: 'tests/test_real.js',
+          removedLines: [],
+          addedLines: [
+            "const mod = require('./refactor.js');",
+            'assert.strictEqual(mod.newFn(), 1);',
+            'assert.strictEqual(mod.newFn(null), false);',
+            "assert.throws(() => mod.newFn('invalid'));"
+          ],
+          totalLines: 30
+        }
+      ]
+    });
+    assert.strictEqual(goodRes46.ok, true, `Valid declared refactor and negative-assertion test must pass: ${JSON.stringify(goodRes46.findings)}`);
+
+    // Unified diffText + absolute targetFiles path normalisation (DEF-8324fb82)
+    const sampleDiff46 = [
+      'Index: src/live_drop.js',
+      '===================================================================',
+      '--- src/live_drop.js\t(revision 10)',
+      '+++ src/live_drop.js\t(working copy)',
+      '@@ -1,3 +1,1 @@',
+      '-export function removedFn() { return 1; }',
+      '-const a = 1;',
+      '+const b = 2;'
+    ].join('\n');
+    const absDropTarget46 = path.resolve(__dirname, 'src', 'live_drop.js');
+    const absRes46 = engine46.auditDiffIntegrityAndTestOracles(__dirname, {
+      diffText: sampleDiff46,
+      targetFiles: [absDropTarget46]
+    });
+    assert.strictEqual(absRes46.ok, false, 'Absolute targetFiles must match relative diffText entry and catch SILENT_EXPORT_DELETION');
+    assert.ok(absRes46.findings.some((f) => f.code === 'SILENT_EXPORT_DELETION'), `Missing SILENT_EXPORT_DELETION for abs targetFiles: ${JSON.stringify(absRes46.findings)}`);
+
+    // declaredFiles override (with absolute path) suppresses SILENT_EXPORT_DELETION
+    const declaredAbsRes46 = engine46.auditDiffIntegrityAndTestOracles(__dirname, {
+      diffText: sampleDiff46,
+      targetFiles: [absDropTarget46],
+      declaredFiles: [absDropTarget46]
+    });
+    assert.strictEqual(declaredAbsRes46.ok, true, `declaredFiles override must suppress deletion findings: ${JSON.stringify(declaredAbsRes46.findings)}`);
+
+    // ES named and namespace local imports count as real invocations; external mock pkg imports do not (DEF-28762ddf)
+    const esNamedOk46 = engine46.auditDiffIntegrityAndTestOracles(__dirname, {
+      diffs: [
+        {
+          file: 'tests/test_es_named.js',
+          removedLines: [],
+          addedLines: [
+            "import { fn } from './mod.js';",
+            'const stub = sinon.stub();',
+            'assert.strictEqual(fn(stub), true);',
+            'assert.strictEqual(fn(null), false);'
+          ],
+          totalLines: 20
+        },
+        {
+          file: 'tests/test_es_ns.js',
+          removedLines: [],
+          addedLines: [
+            "import * as mod from '../src/mod.js';",
+            'const stub = sinon.stub();',
+            'assert.strictEqual(mod.run(stub), true);',
+            'assert.strictEqual(mod.run(null), false);'
+          ],
+          totalLines: 20
+        }
+      ]
+    });
+    assert.strictEqual(esNamedOk46.ok, true, `ES named/namespace local imports must satisfy realInvokeRx: ${JSON.stringify(esNamedOk46.findings)}`);
+
+    const esExtMockFail46 = engine46.auditDiffIntegrityAndTestOracles(__dirname, {
+      diffs: [
+        {
+          file: 'tests/test_ext_mock.js',
+          removedLines: [],
+          addedLines: [
+            "import { vi } from 'vitest';",
+            'const fn = vi.fn().mockReturnValue(true);',
+            'assert.strictEqual(fn(), true);',
+            'assert.strictEqual(fn(), false);'
+          ],
+          totalLines: 20
+        }
+      ]
+    });
+    assert.strictEqual(esExtMockFail46.ok, false, 'External mock import without local module invocation must flag TEST_ORACLE_MOCK_ONLY');
+    assert.ok(esExtMockFail46.findings.some((f) => f.code === 'TEST_ORACLE_MOCK_ONLY'), `Missing TEST_ORACLE_MOCK_ONLY for external import: ${JSON.stringify(esExtMockFail46.findings)}`);
+
+    const gate46Elapsed = Date.now() - gate46Start;
+    results.push({ name: gate46Name, status: 'PASSED', elapsed: gate46Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${gate46Name}... PASSED [OK] (${gate46Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const gate46Elapsed = Date.now() - gate46Start;
+    results.push({ name: gate46Name, status: 'FAILED', elapsed: gate46Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${gate46Name}... FAILED [ERR] (${gate46Elapsed}ms): ${err.message}`);
+  }
+
+  // Gate 47: Referenced-path grounding & live runtime parity audit
+  total++;
+  const gate47Name = 'Xplan Audit: Referenced-path grounding & live runtime parity (Gate 47)';
+  const gate47Start = Date.now();
+  try {
+    const xplanMod47 = require('./wg_xplan_audit.js');
+    const eng47 = xplanMod47.createXplanAuditEngine({
+      serverDir: __dirname,
+      runCmd: () => ({ status: 0, stdout: '', stderr: '' }),
+      detectVcsRoot: (p) => ({ vcsRoot: p, vcsType: 'NONE' })
+    });
+    const tmp47 = fs.mkdtempSync(path.join(os.tmpdir(), 'wg_gate47_'));
+    try {
+      fs.mkdirSync(path.join(tmp47, 'scripts'), { recursive: true });
+      fs.mkdirSync(path.join(tmp47, 'tests'), { recursive: true });
+      fs.mkdirSync(path.join(tmp47, 'live_hooks'), { recursive: true });
+      fs.mkdirSync(path.join(tmp47, 'mcps', 'demo'), { recursive: true });
+      fs.mkdirSync(path.join(tmp47, 'live_mcps', 'demo'), { recursive: true });
+      fs.writeFileSync(path.join(tmp47, 'scripts', 'context_radar_hook.js'), '// hook v1\n', 'utf8');
+      fs.writeFileSync(path.join(tmp47, 'live_hooks', 'context_radar_hook.js'), '// hook v1\n', 'utf8');
+      fs.writeFileSync(path.join(tmp47, 'mcps', 'demo', 'index.js'), '// mcp v1\n', 'utf8');
+      fs.writeFileSync(path.join(tmp47, 'live_mcps', 'demo', 'index.js'), '// mcp v1\n', 'utf8');
+      fs.writeFileSync(path.join(tmp47, 'scripts', 'doc.md'), 'See `scripts/context_radar_hook.js`.\n', 'utf8');
+      fs.writeFileSync(path.join(tmp47, 'tests', 'test_fake.js'), 'const p = `scripts/does_not_exist.js`;\n', 'utf8');
+      const goodHooks47 = path.join(tmp47, 'hooks_good.json');
+      fs.writeFileSync(goodHooks47, JSON.stringify({
+        g: {
+          enabled: true,
+          PreToolUse: ['run_command', 'edit_file', 'write_file', 'invoke_subagent', 'swarm'].map((m) => ({
+            matcher: m,
+            hooks: [{ type: 'command', command: 'node ./live_hooks/context_radar_hook.js', timeout: 5 }]
+          }))
+        }
+      }), 'utf8');
+
+      // 47a. Clean parity + test-file exemption + tutorial placeholder exemption
+      fs.writeFileSync(path.join(tmp47, 'README.md'), 'Example: `mcps/my-server/server.js` and `scripts/context_radar_hook.js`.\n', 'utf8');
+      const pass47 = eng47.auditReferencedPathsAndRuntimeParity(tmp47, {
+        targetFiles: ['scripts/doc.md', 'tests/test_fake.js', 'README.md'],
+        hooksDir: path.join(tmp47, 'live_hooks'),
+        mcpServersDir: path.join(tmp47, 'live_mcps'),
+        hooksJsonPath: goodHooks47
+      });
+      assert.strictEqual(pass47.ok, true, `Expected clean Gate 47 pass: ${JSON.stringify(pass47.findings)}`);
+
+      // 47b. DANGLING_REFERENCED_PATH on non-test file (real missing path still flagged)
+      fs.writeFileSync(path.join(tmp47, 'scripts', 'bad_doc.md'), 'Missing `scripts/ghost_file.js` and tutorial `mcps/my-server/server.js`.\n', 'utf8');
+      const dang47 = eng47.auditReferencedPathsAndRuntimeParity(tmp47, { targetFiles: ['scripts/bad_doc.md'] });
+      assert.ok(dang47.findings.some((f) => f.code === 'DANGLING_REFERENCED_PATH' && f.severity === 'P2' && f.ref === 'scripts/ghost_file.js'), `Missing DANGLING_REFERENCED_PATH: ${JSON.stringify(dang47.findings)}`);
+      assert.ok(!dang47.findings.some((f) => f.ref === 'mcps/my-server/server.js'), `Tutorial placeholder should be ignored: ${JSON.stringify(dang47.findings)}`);
+
+      // 47c. LIVE_RUNTIME_PARITY_DRIFT on hook & MCP
+      fs.writeFileSync(path.join(tmp47, 'live_hooks', 'context_radar_hook.js'), '// hook DRIFT\n', 'utf8');
+      const drift47 = eng47.auditReferencedPathsAndRuntimeParity(tmp47, { hooksDir: path.join(tmp47, 'live_hooks') });
+      assert.strictEqual(drift47.hasP1, true);
+      assert.ok(drift47.findings.some((f) => f.code === 'LIVE_RUNTIME_PARITY_DRIFT' && f.severity === 'P1'), `Missing LIVE_RUNTIME_PARITY_DRIFT: ${JSON.stringify(drift47.findings)}`);
+
+      // 47d. HOOKS_CONFIG_AUDIT_FAIL on wildcard/missing matcher, missing target, empty hooks, and PreInvocation wildcard
+      const badHooks47 = path.join(tmp47, 'hooks_bad.json');
+      fs.writeFileSync(badHooks47, JSON.stringify({
+        b: {
+          enabled: true,
+          PreToolUse: [
+            { matcher: 'run_*', hooks: [{ type: 'command', command: 'node ./live_hooks/missing.js', timeout: 5 }] },
+            { matcher: 'edit_file', hooks: [] }
+          ],
+          PreInvocation: [{ matcher: '*', command: 'node ./live_hooks/context_radar_hook.js' }]
+        }
+      }), 'utf8');
+      const hk47 = eng47.auditReferencedPathsAndRuntimeParity(tmp47, { hooksJsonPath: badHooks47 });
+      assert.strictEqual(hk47.hasP1, true);
+      const hk47Finding = hk47.findings.find((f) => f.code === 'HOOKS_CONFIG_AUDIT_FAIL' && f.severity === 'P1');
+      assert.ok(hk47Finding, `Missing HOOKS_CONFIG_AUDIT_FAIL: ${JSON.stringify(hk47.findings)}`);
+      assert.ok(hk47Finding.detail.includes('edit_file'), `Expected empty hooks matcher to be missing: ${hk47Finding.detail}`);
+      assert.ok(hk47Finding.detail.includes('PreInvocation:*'), `Expected PreInvocation wildcard: ${hk47Finding.detail}`);
+      assert.ok(hk47Finding.detail.includes('missing.js'), `Expected missing target script: ${hk47Finding.detail}`);
+    } finally {
+      fs.rmSync(tmp47, { recursive: true, force: true });
+    }
+    const gate47Elapsed = Date.now() - gate47Start;
+    results.push({ name: gate47Name, status: 'PASSED', elapsed: gate47Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${gate47Name}... PASSED [OK] (${gate47Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const gate47Elapsed = Date.now() - gate47Start;
+    results.push({ name: gate47Name, status: 'FAILED', elapsed: gate47Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${gate47Name}... FAILED [ERR] (${gate47Elapsed}ms): ${err.message}`);
+  }
+
+  // Gate 48: Adversarial path containment, stdio overrides, encyclopedia fence, and VCS argument safety
+  total++;
+  const gate48Name = 'Security: Canonical containment, stdio guard, encyclopedia fence & VCS arg safety (Gate 48)';
+  const gate48Start = Date.now();
+  try {
+    const srv48 = require(SERVER_PATH);
+    const encMod48 = require('./wg_encyclopedia.js');
+    const tmp48 = fs.mkdtempSync(path.join(os.tmpdir(), 'wg_gate48_'));
+    const prevStdio48 = global.__WORKBENCH_GUARD_STDIO_ACTIVE__;
+    const prevEncEnv48 = process.env.AGY_ENCYCLOPEDIA_DB;
+    try {
+      const outsideFile48 = path.join(tmp48, 'outside.js');
+      const outsideMin48 = path.join(tmp48, 'outside.min.js');
+      const outsideZip48 = path.join(tmp48, 'outside.zip');
+      const outsideDb48 = path.join(tmp48, 'outside.db');
+      const fakeConv48 = path.join(tmp48, 'conv48');
+      const fakeBrain48 = path.join(tmp48, 'brain48');
+      const fakeSpine48 = path.join(tmp48, 'spine48');
+      fs.mkdirSync(fakeConv48, { recursive: true });
+      fs.mkdirSync(fakeBrain48, { recursive: true });
+      fs.mkdirSync(fakeSpine48, { recursive: true });
+      fs.writeFileSync(outsideFile48, 'function demo48() { return 1; }\nmodule.exports = { demo48 };\n', 'utf8');
+
+      // 48a. Stdio mode blocks outside-workspace minimiser, archive, replace_symbol_body, and refactor_symbol
+      global.__WORKBENCH_GUARD_STDIO_ACTIVE__ = true;
+      const minOut48 = await new Promise((resolve) => {
+        srv48.runAssetMinimiser({ source_path: outsideFile48, output_path: outsideMin48 }, resolve);
+      });
+      assert.strictEqual(minOut48.isError, true, 'Stdio minimiser must block outside-workspace path');
+      assert.ok(minOut48.content[0].text.includes('PATH_TRAVERSAL_BLOCKED'));
+      assert.strictEqual(fs.existsSync(outsideMin48), false, 'Blocked minimiser must not write output');
+
+      const archOut48 = await new Promise((resolve) => {
+        srv48.runArchivePacker({ source_path: outsideFile48, output_archive: outsideZip48 }, resolve);
+      });
+      assert.strictEqual(archOut48.isError, true, 'Stdio archive_packer must block outside-workspace path');
+      assert.ok(archOut48.content[0].text.includes('PATH_TRAVERSAL_BLOCKED'));
+      assert.strictEqual(fs.existsSync(outsideZip48), false, 'Blocked archive_packer must not write archive');
+
+      const repOut48 = await new Promise((resolve) => {
+        srv48.runReplaceSymbolBody({ file_path: outsideFile48, symbol_name: 'demo48', new_body: 'function demo48() { return 2; }' }, resolve);
+      });
+      assert.strictEqual(repOut48.isError, true, 'Stdio replace_symbol_body must block outside-workspace path');
+      assert.ok(repOut48.content[0].text.includes('PATH_TRAVERSAL_BLOCKED'));
+
+      const refOut48 = await new Promise((resolve) => {
+        srv48.runRefactorSymbol({ target_symbol: 'demo48', new_name: 'demo48Renamed', target_dir: tmp48 }, resolve);
+      });
+      assert.strictEqual(refOut48.isError, true, 'Stdio refactor_symbol must block outside-workspace directory');
+      assert.ok(refOut48.content[0].text.includes('PATH_TRAVERSAL_BLOCKED'));
+
+      // 48b. Stdio mode blocks _conversationsDir / _brainDir overrides
+      const pruneOut48 = await new Promise((resolve) => {
+        srv48.executePruneConversations({ _conversationsDir: fakeConv48, _brainDir: fakeBrain48, dry_run: true }, resolve);
+      });
+      assert.strictEqual(pruneOut48.isError, true, 'Stdio prune must block _conversationsDir/_brainDir overrides');
+      assert.ok(pruneOut48.content[0].text.includes('BLOCKED_BY_STDIO_GUARD'));
+
+      // 48c. Stdio encyclopedia db_path fence allows inside SPINE_DIR (.db) and AGY_ENCYCLOPEDIA_DB, blocks outside/non-.db/null-byte/symlink
+      delete process.env.AGY_ENCYCLOPEDIA_DB;
+      const enc48 = encMod48.createEncyclopediaEngine({ USER_HOME: tmp48, SPINE_DIR: fakeSpine48 });
+      assert.throws(() => enc48.resolveEncyclopediaDbPath(outsideDb48), /PATH_TRAVERSAL_BLOCKED/);
+      assert.throws(() => enc48.resolveEncyclopediaDbPath(path.join(fakeSpine48, 'bad.txt')), /PATH_TRAVERSAL_BLOCKED/);
+      assert.throws(() => enc48.resolveEncyclopediaDbPath(path.join(fakeSpine48, 'bad\0.db')), /PATH_TRAVERSAL_BLOCKED/);
+      const canonTmp48 = fs.realpathSync(tmp48);
+      const canonSpine48 = fs.realpathSync(fakeSpine48);
+      const okSpineDb48 = path.join(fakeSpine48, 'valid.db');
+      assert.strictEqual(enc48.resolveEncyclopediaDbPath(okSpineDb48), path.join(canonSpine48, 'valid.db'));
+      process.env.AGY_ENCYCLOPEDIA_DB = outsideDb48;
+      assert.strictEqual(enc48.resolveEncyclopediaDbPath(outsideDb48), path.join(canonTmp48, 'outside.db'));
+      assert.throws(() => enc48.resolveEncyclopediaDbPath(path.join(tmp48, 'other.db')), /PATH_TRAVERSAL_BLOCKED/);
+
+      // 48d. Symlink escape inside SPINE_DIR blocked (skipped gracefully on non-privileged Windows)
+      delete process.env.AGY_ENCYCLOPEDIA_DB;
+      const linkDb48 = path.join(fakeSpine48, 'escape.db');
+      let symlinkCreated48 = false;
+      try {
+        fs.writeFileSync(outsideDb48, '', 'utf8');
+        fs.symlinkSync(outsideDb48, linkDb48);
+        symlinkCreated48 = true;
+      } catch (symErr) {
+        void symErr;
+        symlinkCreated48 = false;
+      }
+      if (symlinkCreated48) {
+        assert.throws(() => enc48.resolveEncyclopediaDbPath(linkDb48), /PATH_TRAVERSAL_BLOCKED/);
+      }
+
+      // 48e. Protected governance basename & VCS arg escaping
+      const govCheck48 = srv48.assertSafeWorkspaceMutationPath(path.join(__dirname, 'AGENTS.md'), { blockGovernanceBasename: true });
+      assert.strictEqual(govCheck48.ok, false, 'AGENTS.md must be blocked by mutation path guard');
+      for (const badGovFile48 of ['.gemini-instructions.md', 'rules.anir']) {
+        const res48 = srv48.assertSafeWorkspaceMutationPath(path.join(tmp48, badGovFile48), { blockGovernanceBasename: true });
+        assert.strictEqual(res48.ok, false, `${badGovFile48} must be blocked by mutation path guard`);
+        assert.ok(String(res48.error || '').includes('PATH_TRAVERSAL_BLOCKED'), `${badGovFile48} must return PATH_TRAVERSAL_BLOCKED`);
+      }
+      assert.strictEqual(srv48.escapeSvnPathArg('C:\\repo\\logo@2x_v1'), 'C:\\repo\\logo@2x_v1@');
+      assert.strictEqual(srv48.escapeSvnPathArg('C:\\repo\\plain.js'), 'C:\\repo\\plain.js');
+
+      // 48f. Chained directory-alias (a/b/alias -> ../..) + dangling relative escape symlink blocked over live stdio
+      const wsChain48 = path.join(tmp48, 'ws_chain48');
+      const aliasDir48 = path.join(wsChain48, 'a', 'b');
+      const aliasLink48 = path.join(aliasDir48, 'alias');
+      const escapeLink48 = path.join(wsChain48, 'escape');
+      const outsideNew48 = path.join(tmp48, 'outside_new.md');
+      fs.mkdirSync(aliasDir48, { recursive: true });
+      let chainOk48 = false;
+      try {
+        fs.symlinkSync(path.join('..', '..'), aliasLink48, process.platform === 'win32' ? 'dir' : undefined);
+        fs.symlinkSync(path.join('..', 'outside_new.md'), escapeLink48, process.platform === 'win32' ? 'file' : undefined);
+        chainOk48 = true;
+      } catch (chainErr48) {
+        void chainErr48;
+        chainOk48 = false;
+      }
+      if (chainOk48) {
+        const mutRes48 = srv48.assertSafeWorkspaceMutationPath(path.join(aliasLink48, 'escape'), { allowedRoots: [wsChain48] });
+        assert.strictEqual(mutRes48.ok, false, 'Chained directory-alias + dangling escape must be blocked by assertSafeWorkspaceMutationPath');
+        assert.ok(String(mutRes48.error || '').includes('PATH_TRAVERSAL_BLOCKED'), 'Blocked mutation must return PATH_TRAVERSAL_BLOCKED');
+        assert.strictEqual(fs.existsSync(outsideNew48), false, 'Blocked chained escape must not create outside_new.md');
+      }
+      const spineChainDir48 = path.join(fakeSpine48, 'a', 'b');
+      const spineAlias48 = path.join(spineChainDir48, 'alias');
+      const spineEscapeDb48 = path.join(fakeSpine48, 'escape.db');
+      fs.mkdirSync(spineChainDir48, { recursive: true });
+      let spineChainOk48 = false;
+      try {
+        fs.symlinkSync(path.join('..', '..'), spineAlias48, process.platform === 'win32' ? 'dir' : undefined);
+        fs.symlinkSync(path.join('..', 'outside_new.db'), spineEscapeDb48, process.platform === 'win32' ? 'file' : undefined);
+        spineChainOk48 = true;
+      } catch (spChainErr48) {
+        void spChainErr48;
+        spineChainOk48 = false;
+      }
+      if (spineChainOk48) {
+        assert.throws(() => enc48.resolveEncyclopediaDbPath(path.join(spineAlias48, 'escape.db')), /PATH_TRAVERSAL_BLOCKED/);
+      }
+
+      // 48g. Verified function-lift deduplication passes while unlifted bulk deletion remains UNDECLARED_BULK_DELETION
+      const { createXplanAuditEngine: createXplan48 } = require('./wg_xplan_audit.js');
+      const audit48 = createXplan48({ workspaceRoot: tmp48 });
+      const liftOk48 = audit48.auditDiffIntegrityAndTestOracles(tmp48, {
+        diffs: [
+          {
+            file: 'src/caller.js',
+            removedLines: ['function sharedLift48() {', ...Array(23).fill('  const lifted = 1;'), '}'],
+            addedLines: ["const { sharedLift48 } = require('./shared_lib');"],
+            totalLines: 40
+          },
+          {
+            file: 'src/shared_lib.js',
+            removedLines: [],
+            addedLines: ['function sharedLift48() {', ...Array(20).fill('  const lifted = 1;'), '}'],
+            totalLines: 60
+          }
+        ]
+      });
+      assert.strictEqual(liftOk48.ok, true, 'Verified function-lift dedup into modified sibling module must pass');
+      assert.strictEqual(liftOk48.findings.length, 0, 'Verified function-lift dedup must emit 0 findings');
+
+      const unlifted48 = audit48.auditDiffIntegrityAndTestOracles(tmp48, {
+        diffs: [
+          {
+            file: 'src/unlifted.js',
+            removedLines: ['function deadFn48() {', ...Array(23).fill('  const dead = 1;'), '}'],
+            addedLines: ["const { unrelated } = require('./shared_lib');"],
+            totalLines: 40
+          },
+          {
+            file: 'src/shared_lib.js',
+            removedLines: [],
+            addedLines: ['function sharedLift48() {', ...Array(20).fill('  const lifted = 1;'), '}'],
+            totalLines: 60
+          }
+        ]
+      });
+      assert.strictEqual(unlifted48.ok, false, 'Unlifted bulk deletion must fail diff integrity audit');
+      assert.ok(unlifted48.findings.some((f) => f.code === 'UNDECLARED_BULK_DELETION'), 'Unlifted bulk deletion must flag UNDECLARED_BULK_DELETION');
+
+      const barrelLiftOk48 = audit48.auditDiffIntegrityAndTestOracles(tmp48, {
+        diffs: [
+          {
+            file: 'src/caller.js',
+            removedLines: ['function sharedLift48() {', ...Array(23).fill('  const lifted = 1;'), '}'],
+            addedLines: ["const { sharedLift48 } = require('./barrel');"],
+            totalLines: 40
+          },
+          {
+            file: 'src/barrel.js',
+            removedLines: [],
+            addedLines: [
+              "const { sharedLift48 } = require('./constants');",
+              'module.exports = {',
+              '  sharedLift48',
+              '};'
+            ],
+            totalLines: 20
+          },
+          {
+            file: 'src/constants.js',
+            removedLines: [],
+            addedLines: ['function sharedLift48() {', ...Array(20).fill('  const lifted = 1;'), '}'],
+            totalLines: 60
+          }
+        ]
+      });
+      assert.strictEqual(barrelLiftOk48.ok, true, 'Barrel-re-exported sibling function lift must pass');
+      assert.strictEqual(barrelLiftOk48.findings.length, 0, 'Barrel-re-exported sibling function lift must emit 0 findings');
+
+      const barrelUnlifted48 = audit48.auditDiffIntegrityAndTestOracles(tmp48, {
+        diffs: [
+          {
+            file: 'src/caller_neg.js',
+            removedLines: ['function deadFn48() {', ...Array(23).fill('  const dead = 1;'), '}'],
+            addedLines: ["const { deadFn48 } = require('./barrel');"],
+            totalLines: 40
+          },
+          {
+            file: 'src/barrel.js',
+            removedLines: [],
+            addedLines: [
+              "const { deadFn48 } = require('./constants');",
+              'module.exports = {',
+              '  deadFn48',
+              '};'
+            ],
+            totalLines: 20
+          },
+          {
+            file: 'src/constants.js',
+            removedLines: [],
+            addedLines: ['function sharedLift48() {', ...Array(20).fill('  const lifted = 1;'), '}'],
+            totalLines: 60
+          }
+        ]
+      });
+      assert.strictEqual(barrelUnlifted48.ok, false, 'Barrel re-export without defining sibling function must fail');
+      assert.ok(barrelUnlifted48.findings.some((f) => f.code === 'UNDECLARED_BULK_DELETION'), 'Barrel re-export without defining sibling function must flag UNDECLARED_BULK_DELETION');
+    } finally {
+      if (prevStdio48 === undefined) {
+        delete global.__WORKBENCH_GUARD_STDIO_ACTIVE__;
+      } else {
+        global.__WORKBENCH_GUARD_STDIO_ACTIVE__ = prevStdio48;
+      }
+      if (prevEncEnv48 === undefined) {
+        delete process.env.AGY_ENCYCLOPEDIA_DB;
+      } else {
+        process.env.AGY_ENCYCLOPEDIA_DB = prevEncEnv48;
+      }
+      fs.rmSync(tmp48, { recursive: true, force: true });
+    }
+    const gate48Elapsed = Date.now() - gate48Start;
+    results.push({ name: gate48Name, status: 'PASSED', elapsed: gate48Elapsed, error: null });
+    console.log(`  [Gate ${total}] ${gate48Name}... PASSED [OK] (${gate48Elapsed}ms)`);
+    passed++;
+  } catch (err) {
+    const gate48Elapsed = Date.now() - gate48Start;
+    results.push({ name: gate48Name, status: 'FAILED', elapsed: gate48Elapsed, error: err.message });
+    console.error(`  [Gate ${total}] ${gate48Name}... FAILED [ERR] (${gate48Elapsed}ms): ${err.message}`);
   }
 
   console.log('\n================================================================================');

@@ -31,7 +31,33 @@ const {
   formatTargetFileConflictError
 } = require('./pg_handler_lanes');
 
-function evaluateXplanAutoRemediateGate(state, activeProfile, plannedSteps) {
+function resolveWorkspaceAutonomyTierForGate(state, workspaceRoot) {
+  const readTierVal = (obj) => {
+    if (!obj || typeof obj !== 'object') return undefined;
+    const raw = obj.autonomy_tier !== undefined
+      ? obj.autonomy_tier
+      : (obj.extras && typeof obj.extras === 'object' ? obj.extras.autonomy_tier : undefined);
+    const num = (typeof raw === 'number' || (typeof raw === 'string' && raw.trim() !== '')) ? Number(raw) : NaN;
+    return (Number.isInteger(num) && num >= 0 && num <= 3) ? num : undefined;
+  };
+  const planTier = readTierVal(state && state.plan && state.plan.workspace_defaults);
+  if (planTier !== undefined) return planTier;
+  const stateTier = readTierVal(state && state.workspace_defaults);
+  if (stateTier !== undefined) return stateTier;
+  const wsRoot = workspaceRoot || (state && (state.workspace_root || state.workspaceRoot)) || '';
+  if (wsRoot && pgDb && typeof pgDb.getWorkspaceDefaultsInSqlite === 'function') {
+    try {
+      const res = pgDb.getWorkspaceDefaultsInSqlite(wsRoot);
+      const dbTier = readTierVal(res && res.found ? res.defaults : null);
+      if (dbTier !== undefined) return dbTier;
+    } catch (err) {
+      void err;
+    }
+  }
+  return 2;
+}
+
+function evaluateXplanAutoRemediateGate(state, activeProfile, plannedSteps, workspaceRoot = '') {
   const wp = state.wave_program;
   const activeWn = wp && Number(wp.active_wave) ? Number(wp.active_wave) : 1;
   const activeWaveObj = wp && Array.isArray(wp.waves) ? wp.waves.find((w) => Number(w.wave_num) === activeWn) : null;
@@ -39,16 +65,18 @@ function evaluateXplanAutoRemediateGate(state, activeProfile, plannedSteps) {
     ? (activeWaveObj.remediation_pass_count ?? activeWaveObj.xplan_pass ?? activeWaveObj.pass ?? 0)
     : 0;
   const wavePass = Number.isFinite(Number(rawPass)) ? Number(rawPass) : 0;
+  const autonomyTier = resolveWorkspaceAutonomyTierForGate(state, workspaceRoot);
+  const maxRemSteps = autonomyTier >= 3 ? 3 : 2;
   const isRemPlan = Boolean(state.plan && state.plan.xplan_remediation === true);
   const isCcplanOk = state.workflow_phase === 'CCPLAN_PASSED';
-  const isBoundedSteps = plannedSteps.length > 0 && plannedSteps.length <= 2;
+  const isBoundedSteps = plannedSteps.length > 0 && plannedSteps.length <= maxRemSteps;
   const isNeonProfile = String(activeProfile || '').toLowerCase() === 'neon_high';
-  if (!isRemPlan || !isCcplanOk || !isBoundedSteps || !isNeonProfile || wavePass >= 3) {
+  if (autonomyTier < 2 || !isRemPlan || !isCcplanOk || !isBoundedSteps || !isNeonProfile || wavePass >= 3) {
     return {
       isError: true,
       content: [{
         type: 'text',
-        text: `[BLOCKED] **BLOCKED_BY_XPLAN_AUTO_REMEDIATE_SCOPE**: "xplan auto-remediate" is strictly restricted to CCPLAN_PASSED NEON_HIGH <=2-step pass<3 xplan_remediation blueprints (xplan_remediation=${isRemPlan}, phase=${state.workflow_phase}, steps=${plannedSteps.length}, profile=${activeProfile}, pass=${wavePass}).\n*Remediation*: Wait for explicit human approval ("go" / "sprint") or escalate on pass >= 3.`
+        text: `[BLOCKED] **BLOCKED_BY_XPLAN_AUTO_REMEDIATE_SCOPE**: "xplan auto-remediate" is strictly restricted to autonomy_tier>=2 CCPLAN_PASSED NEON_HIGH <=${maxRemSteps}-step pass<3 xplan_remediation blueprints (autonomy_tier=${autonomyTier}, xplan_remediation=${isRemPlan}, phase=${state.workflow_phase}, steps=${plannedSteps.length}, profile=${activeProfile}, pass=${wavePass}).\n*Remediation*: Wait for explicit human approval ("go" / "sprint") or escalate on pass >= 3.`
       }]
     };
   }
@@ -115,7 +143,7 @@ function validateApproveEntryAndTripwire(args, state) {
     };
   }
   if (isXplanAutoRem) {
-    const remGateErr = evaluateXplanAutoRemediateGate(state, activeProfile, plannedSteps);
+    const remGateErr = evaluateXplanAutoRemediateGate(state, activeProfile, plannedSteps, (args && args.workspace_path) || '');
     if (remGateErr) return { errorResult: remGateErr };
     confirmation = 'sprint';
   }
@@ -169,8 +197,11 @@ function validateApproveModelAndLeaseGates(args, entry, state, tPath, ctx) {
       return { errorResult: formatTargetFileConflictError(approveConflicts.hardConflicts) };
     }
   }
+  const hasActiveLockedPlan = Array.isArray(ctx.plannedSteps) && ctx.plannedSteps.length > 0 &&
+    Boolean(state.plan && (state.plan.plan_path || state.plan.feature));
+  const isLeaseExpiredRenewal = state.stage === 'STAGE_1_DISCUSSION' && Boolean(state.lease_expired_at) && hasActiveLockedPlan;
   let refreshedStage2TreeHash = null;
-  if (state.stage === 'STAGE_2_EXECUTION') {
+  if (state.stage === 'STAGE_2_EXECUTION' || isLeaseExpiredRenewal) {
     invalidateTreeHashCache(entry.workspaceRoot);
     refreshedStage2TreeHash = computeLaneAwareTreeHash(entry.workspaceRoot, approveLaneTargets).currHash;
   } else if (state.working_tree_hash && state.working_tree_hash !== 'untracked') {
@@ -187,7 +218,7 @@ function validateApproveModelAndLeaseGates(args, entry, state, tPath, ctx) {
       };
     }
   }
-  return { telemetry, approveTargetTier, approveBloat, eofEscapeHatchAllowed, approveLaneTargets, refreshedStage2TreeHash };
+  return { telemetry, approveTargetTier, approveBloat, eofEscapeHatchAllowed, approveLaneTargets, refreshedStage2TreeHash, isLeaseExpiredRenewal };
 }
 
 function parseApproveExecutionMode(rawConfirmation, confirmation, plannedSteps, completedCount) {
@@ -249,8 +280,12 @@ function validateApproveBatchModelsAndNonce(args, state, tPath, ctx) {
       const stepReqTier = (escBatchInfo && escBatchInfo.escalated_tier) || rawBatchTier;
       const bCompat = evaluateStepModelCompatibility(stepReqTier, telemetry, { recentEofCount: approveBloat.recentEofCount });
       if (!bCompat.ok) {
-        const isEffortBoundary = bCompat.code === 'BLOCKED_BY_STEP_EFFORT_UNDERPROVISION' || bCompat.code === 'BLOCKED_BY_STEP_EFFORT_OVERPROVISION';
-        if (mode === 'BATCH_EXECUTION' && /^sprint$/i.test(confirmation) && bi > 0 && isEffortBoundary) {
+        const isEffortOrTierBoundary =
+          bCompat.code === 'BLOCKED_BY_STEP_EFFORT_UNDERPROVISION' ||
+          bCompat.code === 'BLOCKED_BY_STEP_EFFORT_OVERPROVISION' ||
+          bCompat.code === 'BLOCKED_BY_PLANNER_IN_EXECUTION_SENTRY' ||
+          bCompat.code === 'BLOCKED_BY_STEP_MODEL_SENTRY';
+        if (mode === 'BATCH_EXECUTION' && /^sprint$/i.test(confirmation) && bi > 0 && isEffortOrTierBoundary) {
           clampedMode = 'BOUNDED_SPRINT';
           clampedAllowedSteps = bi;
           clampedSprintBanner = `\n[AUTO_CLAMPED_SPRINT: S${batchWindow[0]}${bi > 1 ? `..S${batchWindow[bi - 1]}` : ''} | pause before S${sn} (${bCompat.expectedPrimary})]`;

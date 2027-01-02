@@ -26,6 +26,11 @@ const {
 } = require('./pg_sg_reanchor');
 const { computeSessionHealth } = require('./pg_sg_health');
 
+const TEST_BASE_MS = Date.now();
+function isoOffset(minOffset) {
+  return new Date(TEST_BASE_MS + minOffset * 60000).toISOString();
+}
+
 const WAVE1_MODULES = [
   'pg_db_migrations_v8.js', 'pg_db_session.js', 'pg_sg_scanner.js', 'pg_sg_config.js',
   'pg_sg_host.js', 'pg_sg_reanchor.js', 'pg_sg_health_core.js', 'pg_sg_health.js', 'test_session_v8.js'
@@ -67,15 +72,15 @@ function testV8MigrationAndLegacyImport(tmpHome, dbPath) {
     const wsPath = path.join(tmpHome, 'ws_alpha');
     fs.writeFileSync(path.join(cfgDir, 'latest.json'), JSON.stringify({
       workspace_path: wsPath, module_name: 'MOD_A', parent_conversation_id: 'parent-1',
-      timestamp: '2026-12-26T10:00:00.000Z', status: 'PENDING_RESUMPTION'
+      timestamp: isoOffset(-60), status: 'PENDING_RESUMPTION'
     }) + '\n', 'utf8');
     fs.writeFileSync(path.join(chanDir, 'alpha-chan.json'), JSON.stringify({
       workspace_path: wsPath, module_name: 'MOD_CHAN', lane_id: 'lane-a', parent_conversation_id: 'parent-2',
-      timestamp: '2026-12-26T10:05:00.000Z', status: 'PENDING_RESUMPTION'
+      timestamp: isoOffset(-55), status: 'PENDING_RESUMPTION'
     }) + '\n', 'utf8');
     fs.writeFileSync(path.join(cfgDir, 'lineage_ledger.jsonl'), JSON.stringify({
       workspace_path: wsPath, event: 'HANDOFF', parent_conversation_id: 'parent-1',
-      child_conversation_id: 'child-1', timestamp: '2026-12-26T10:06:00.000Z'
+      child_conversation_id: 'child-1', timestamp: isoOffset(-54)
     }) + '\n', 'utf8');
     fs.writeFileSync(path.join(healthDir, 'reanchor_watermarks.json'), JSON.stringify({ 'conv-wm': 42 }) + '\n', 'utf8');
 
@@ -90,8 +95,8 @@ function testV8MigrationAndLegacyImport(tmpHome, dbPath) {
 
 function testPgDbSessionCrud(tmpHome, dbPath) {
   const ws = path.join(tmpHome, 'ws_crud');
-  const s1 = pgDb.saveSessionHandoffInSqlite(ws, { module_name: 'FIRST', parent_conversation_id: 'p1', timestamp: '2026-12-26T11:00:00.000Z' }, { dbPath, channel_name: 'sprint' });
-  const s2 = pgDb.saveSessionHandoffInSqlite(ws, { module_name: 'SECOND', parent_conversation_id: 'p2', timestamp: '2026-12-26T11:05:00.000Z' }, { dbPath, channel_name: 'sprint' });
+  const s1 = pgDb.saveSessionHandoffInSqlite(ws, { module_name: 'FIRST', parent_conversation_id: 'p1', timestamp: isoOffset(-45) }, { dbPath, channel_name: 'sprint' });
+  const s2 = pgDb.saveSessionHandoffInSqlite(ws, { module_name: 'SECOND', parent_conversation_id: 'p2', timestamp: isoOffset(-40) }, { dbPath, channel_name: 'sprint' });
   assert.strictEqual(s1.ok && s2.ok, true);
   const list = pgDb.listPendingSessionHandoffsInSqlite(ws, { dbPath });
   assert.strictEqual(list.ok && list.handoffs.length === 1 && list.handoffs[0].module_name === 'SECOND', true, 'Same-channel save must supersede');
@@ -100,7 +105,7 @@ function testPgDbSessionCrud(tmpHome, dbPath) {
   assert.strictEqual(pgDb.listPendingSessionHandoffsInSqlite(ws, { dbPath }).handoffs.length, 0, 'Consumed handoff must not remain pending');
 
   const lin = pgDb.appendSessionLineageInSqlite({
-    workspace_path: ws, event: 'RESUME', parent_conversation_id: 'p2', child_conversation_id: 'child-2', timestamp: '2026-12-26T11:06:00.000Z'
+    workspace_path: ws, event: 'RESUME', parent_conversation_id: 'p2', child_conversation_id: 'child-2', timestamp: isoOffset(-39)
   }, { dbPath });
   assert.strictEqual(lin.ok && lin.inserted, true);
   assert.strictEqual(pgDb.querySessionLineageFromSqlite({ dbPath, workspaceRoot: ws, maxEntries: 5 }).entries.length, 1);
@@ -111,12 +116,12 @@ function testPgDbSessionCrud(tmpHome, dbPath) {
 
 function testMultiChannelIsolation(tmpHome, dbPath) {
   const ws = path.join(tmpHome, 'ws_multichan');
-  const c1 = pgDb.saveSessionHandoffInSqlite(ws, { module_name: 'COMM_1', parent_conversation_id: 'pm', timestamp: '2026-12-26T11:10:00.000Z' }, { dbPath, channel_name: 'comm' });
-  const d1 = pgDb.saveSessionHandoffInSqlite(ws, { module_name: 'DEV_1', parent_conversation_id: 'pm', timestamp: '2026-12-26T11:10:00.000Z' }, { dbPath, channel_name: 'dev' });
+  const c1 = pgDb.saveSessionHandoffInSqlite(ws, { module_name: 'COMM_1', parent_conversation_id: 'pm', timestamp: isoOffset(-30) }, { dbPath, channel_name: 'comm' });
+  const d1 = pgDb.saveSessionHandoffInSqlite(ws, { module_name: 'DEV_1', parent_conversation_id: 'pm', timestamp: isoOffset(-30) }, { dbPath, channel_name: 'dev' });
   assert.strictEqual(c1.ok && d1.ok && c1.handoffId !== d1.handoffId, true, 'Distinct channels must not share handoffId');
   const both = pgDb.listPendingSessionHandoffsInSqlite(ws, { dbPath });
   assert.strictEqual(both.handoffs.length, 2, 'Distinct named channels on default lane must both remain pending');
-  const c2 = pgDb.saveSessionHandoffInSqlite(ws, { module_name: 'COMM_2', parent_conversation_id: 'pm', timestamp: '2026-12-26T11:12:00.000Z' }, { dbPath, channel_name: 'comm' });
+  const c2 = pgDb.saveSessionHandoffInSqlite(ws, { module_name: 'COMM_2', parent_conversation_id: 'pm', timestamp: isoOffset(-28) }, { dbPath, channel_name: 'comm' });
   assert.strictEqual(c2.ok, true);
   const afterSup = pgDb.listPendingSessionHandoffsInSqlite(ws, { dbPath });
   assert.deepStrictEqual(afterSup.handoffs.map((h) => h.module_name).sort(), ['COMM_2', 'DEV_1'], 'Supersede must isolate per channel');
@@ -136,9 +141,9 @@ function testScannerAndBloatParity(tmpHome) {
   const tPath = path.join(tmpHome, 'transcript.jsonl');
   const lines = [
     JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'The user changed setting `Model Selection` from None to Gemini Helium (High). No need to comment.' }),
-    JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium', input_tokens: 1000, cache_read_tokens: 40000, output_tokens: 300, created_at: '2026-12-26T12:00:00.000Z', tool_calls: [{ name: 'read_file' }] }),
+    JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium', input_tokens: 1000, cache_read_tokens: 40000, output_tokens: 300, created_at: isoOffset(-20), tool_calls: [{ name: 'read_file' }] }),
     JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'next' }),
-    JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium', input_tokens: 30000, cache_read_tokens: 0, output_tokens: 200, created_at: '2026-12-26T12:01:00.000Z' }),
+    JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium', input_tokens: 30000, cache_read_tokens: 0, output_tokens: 200, created_at: isoOffset(-19) }),
     JSON.stringify({ step_index: 4, source: 'SYSTEM', type: 'ERROR_MESSAGE', content: 'stream reading error: unexpected EOF' })
   ];
   fs.writeFileSync(tPath, lines.join('\n') + '\n', 'utf8');
@@ -149,9 +154,9 @@ function testScannerAndBloatParity(tmpHome) {
   assert.strictEqual(scanTranscriptIncremental(tPath).cacheHit, true, 'Identical scan must hit cursor cache');
 
   const extra = [
-    JSON.stringify({ step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium', input_tokens: 1000, cache_read_tokens: 42000, output_tokens: 100, created_at: '2026-12-26T12:10:00.000Z' }),
-    JSON.stringify({ step_index: 6, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium', input_tokens: 1000, cache_read_tokens: 43000, output_tokens: 100, created_at: '2026-12-26T12:11:00.000Z' }),
-    JSON.stringify({ step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium', input_tokens: 1000, cache_read_tokens: 44000, output_tokens: 100, created_at: '2026-12-26T12:12:00.000Z' })
+    JSON.stringify({ step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium', input_tokens: 1000, cache_read_tokens: 42000, output_tokens: 100, created_at: isoOffset(-15) }),
+    JSON.stringify({ step_index: 6, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium', input_tokens: 1000, cache_read_tokens: 43000, output_tokens: 100, created_at: isoOffset(-14) }),
+    JSON.stringify({ step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium', input_tokens: 1000, cache_read_tokens: 44000, output_tokens: 100, created_at: isoOffset(-13) })
   ];
   fs.appendFileSync(tPath, extra.join('\n') + '\n', 'utf8');
   const s3 = scanTranscriptIncremental(tPath);
@@ -168,7 +173,7 @@ function testScannerAndBloatParity(tmpHome) {
 function testScannerEofNoTrailingNewline(tmpHome) {
   const eofPath = path.join(tmpHome, 'eof_no_nl.jsonl');
   const l0 = JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'first' });
-  const l1 = JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium', input_tokens: 1200, cache_read_tokens: 9000, output_tokens: 150, created_at: '2026-12-26T12:30:00.000Z' });
+  const l1 = JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium', input_tokens: 1200, cache_read_tokens: 9000, output_tokens: 150, created_at: isoOffset(-10) });
   fs.writeFileSync(eofPath, `${l0}\n${l1}`, 'utf8');
   resetScannerCache(eofPath);
   const r1 = scanTranscriptIncremental(eofPath);
@@ -219,12 +224,12 @@ async function testHostReaperAndReanchor(tmpHome, dbPath) {
 function testPgSgHealthAndReanchorSync(tmpHome, dbPath) {
   const ws = path.join(tmpHome, 'ws_health');
   fs.mkdirSync(ws, { recursive: true });
-  pgDb.saveSessionHandoffInSqlite(ws, { module_name: 'HEALTH_TEST', parent_conversation_id: 'p-h', timestamp: '2026-12-26T12:20:00.000Z' }, { dbPath, channel_name: 'adv' });
+  pgDb.saveSessionHandoffInSqlite(ws, { module_name: 'HEALTH_TEST', parent_conversation_id: 'p-h', timestamp: isoOffset(-5) }, { dbPath, channel_name: 'adv' });
   const convId = '11111111-2222-3333-4444-555555555555';
   const tPath = path.join(tmpHome, 'health_t.jsonl');
   fs.writeFileSync(tPath, [
     JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'changed setting `Model Selection` from None to Gemini Helium (High). No need.' }),
-    JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium', input_tokens: 1500, cache_read_tokens: 12000, output_tokens: 200, created_at: '2026-12-26T12:21:00.000Z' })
+    JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium', input_tokens: 1500, cache_read_tokens: 12000, output_tokens: 200, created_at: isoOffset(-2) })
   ].join('\n') + '\n', 'utf8');
   const fast = computeSessionHealth({ conversation_id: convId, workspace_path: ws, channel_name: 'adv', desk_mode: 'advisory', health_only: true }, { homeDir: tmpHome, dbPath, transcriptPath: tPath });
   assert.strictEqual(fast.ok && fast.advisory && fast.healthOnly && fast.pendingHandoffs.skipped && fast.sg2.startsWith('[SG2|'), true);

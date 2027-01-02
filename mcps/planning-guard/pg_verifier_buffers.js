@@ -191,8 +191,15 @@ function checkBufferSyntaxByExt(normRel, ext, text, errors, pyBatch) {
   }
 }
 
-function validatePythonBatchSyntax(pyBatch, workspaceRoot, errors) {
+function formatPyVerifierErr(err) {
+  const raw = err && (err.stderr || err.message) ? (err.stderr || err.message) : err;
+  const text = Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw || 'unknown error');
+  return text.replace(/[\r\n]+/g, ' ').trim().slice(0, 200);
+}
+
+function validatePythonBatchSyntax(pyBatch, workspaceRoot, errors, opts = {}) {
   if (pyBatch.length === 0) return;
+  const execFn = opts && typeof opts.exec === 'function' ? opts.exec : execFileSync;
   const pyScript = [
     'import ast, json, sys',
     'items = json.loads(sys.stdin.read())',
@@ -204,49 +211,56 @@ function validatePythonBatchSyntax(pyBatch, workspaceRoot, errors) {
     '        errs.append(f\'{it["file"]}:L{e.lineno}: {e.msg}\')',
     'sys.stdout.write(json.dumps(errs))'
   ].join('\n');
-  try {
-    const pyExecOpts = {
-      input: JSON.stringify(pyBatch),
-      cwd: workspaceRoot || process.cwd(),
-      encoding: 'utf8',
-      timeout: 30000,
-      windowsHide: true
-    };
-    const pyCandidates = [
-      ['python', ['-S', '-c', pyScript]],
-      ['python3', ['-S', '-c', pyScript]],
-      ['py', ['-3', '-S', '-c', pyScript]]
-    ];
+  const pyExecOpts = {
+    input: JSON.stringify(pyBatch),
+    cwd: workspaceRoot || process.cwd(),
+    encoding: 'utf8',
+    timeout: 30000,
+    windowsHide: true
+  };
+  const pyCandidates = [
+    ['python', ['-S', '-c', pyScript]],
+    ['python3', ['-S', '-c', pyScript]],
+    ['py', ['-3', '-S', '-c', pyScript]]
+  ];
+  let firstVerifierErr = null;
+  for (const [pyBin, pyArgs] of pyCandidates) {
     let out = '';
-    let lastPyErr = null;
-    for (const [pyBin, pyArgs] of pyCandidates) {
-      try {
-        out = execFileSync(pyBin, pyArgs, pyExecOpts);
-        lastPyErr = null;
-        break;
-      } catch (candErr) {
-        lastPyErr = candErr;
-        if (!candErr || candErr.code !== 'ENOENT') throw candErr;
-      }
+    try {
+      out = execFn(pyBin, pyArgs, pyExecOpts);
+    } catch (candErr) {
+      if (candErr && candErr.code === 'ENOENT') continue;
+      if (!firstVerifierErr) firstVerifierErr = { bin: pyBin, err: candErr };
+      if (candErr && candErr.code === 'ETIMEDOUT') break;
+      continue;
     }
-    if (!lastPyErr) {
-      const pyErrs = JSON.parse(String(out || '[]').trim() || '[]');
+    try {
+      const trimmed = String(out == null ? '' : out).trim();
+      if (!trimmed) throw new Error('empty stdout from Python AST verifier');
+      const pyErrs = JSON.parse(trimmed);
+      if (!Array.isArray(pyErrs)) throw new Error('non-array JSON output from Python AST verifier');
       for (const pe of pyErrs) {
         errors.push(`BLOCKED_BY_PATCH_SYNTAX_ERROR [${pe}]`);
       }
+      return;
+    } catch (parseErr) {
+      if (!firstVerifierErr) firstVerifierErr = { bin: pyBin, err: parseErr, parseFailure: true };
     }
-  } catch (pyExecErr) {
-    const errCode = pyExecErr && pyExecErr.code ? String(pyExecErr.code) : '';
-    const stderr = pyExecErr && pyExecErr.stderr ? String(pyExecErr.stderr) : '';
-    if (errCode === 'ETIMEDOUT') {
-      errors.push('BLOCKED_BY_PATCH_SYNTAX_ERROR [python_timeout]: Python AST syntax verifier timed out after 30000ms');
-    } else if (stderr && /SyntaxError/i.test(stderr)) {
-      errors.push(`BLOCKED_BY_PATCH_SYNTAX_ERROR [python]: ${stderr.trim().slice(0, 200)}`);
-    }
+  }
+  if (!firstVerifierErr) return;
+  const pyExecErr = firstVerifierErr.err;
+  const errCode = pyExecErr && pyExecErr.code ? String(pyExecErr.code) : '';
+  const stderr = pyExecErr && pyExecErr.stderr ? (Buffer.isBuffer(pyExecErr.stderr) ? pyExecErr.stderr.toString('utf8') : String(pyExecErr.stderr)) : '';
+  if (errCode === 'ETIMEDOUT') {
+    errors.push('BLOCKED_BY_PATCH_SYNTAX_ERROR [python_timeout]: Python AST syntax verifier timed out after 30000ms');
+  } else if (!firstVerifierErr.parseFailure && stderr && /SyntaxError/i.test(stderr)) {
+    errors.push(`BLOCKED_BY_PATCH_SYNTAX_ERROR [python]: ${stderr.replace(/[\r\n]+/g, ' ').trim().slice(0, 200)}`);
+  } else {
+    errors.push(`BLOCKED_BY_PATCH_SYNTAX_ERROR [python_verifier_error]: ${firstVerifierErr.bin} failed (${formatPyVerifierErr(pyExecErr)})`);
   }
 }
 
-function validatePatchedBuffersSyntax(memFiles, workspaceRoot = '') {
+function validatePatchedBuffersSyntax(memFiles, workspaceRoot = '', opts = {}) {
   const errors = [];
   const { entries } = normalizeBufferEntries(memFiles);
   const pyBatch = [];
@@ -258,7 +272,7 @@ function validatePatchedBuffersSyntax(memFiles, workspaceRoot = '') {
   }
   const contractErrs = validatePatchedBuffersContracts(memFiles, workspaceRoot);
   if (contractErrs.length > 0) errors.push(...contractErrs);
-  validatePythonBatchSyntax(pyBatch, workspaceRoot, errors);
+  validatePythonBatchSyntax(pyBatch, workspaceRoot, errors, opts);
   return { ok: errors.length === 0, errors };
 }
 

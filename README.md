@@ -58,7 +58,7 @@ Set `AGY_SKIP_MCP_REFRESH=1` in headless or CI environments to skip the local ID
 
 ## Local 3-OS Verification Commands
 
-Every commit and pull request executes the exact verification matrix below on `ubuntu-latest`, `macos-latest`, and `windows-latest` via [.github/workflows/ci.yml](.github/workflows/ci.yml):
+Every commit and pull request executes the exact verification matrix below on `ubuntu-latest`, `macos-15`, and `windows-latest` via [.github/workflows/ci.yml](.github/workflows/ci.yml):
 
 ```bash
 # 1. Public honesty gate, live stdio tool counts, core profile & 4/4 SHA-256 checksums

@@ -49,6 +49,8 @@ function buildSg2Line(m) {
     m.kvCollapse ? '|KV:COLLAPSE' : (m.kvTtlPause ? '|KV:TTL_PAUSE' : ''),
     m.apiEofStorm ? `|API:EOF_STORM(${m.eofStreak}/${m.eofErrorCount})` : (m.neonEofRisk ? '|API:EOF_RISK' : ''),
     m.highVerbosity ? `|V_OUT:${Math.round((m.totalOutputTokens || 0) / 1000)}K` : '',
+    (Number(m.cumulativeTokens) > 0) ? `|BURN:${Math.max(1, Math.round(Number(m.cumulativeTokens) / 1000))}K` : '',
+    m.detourCostGuard ? '|DETOUR:120KB' : '',
     m.staleMcp ? '|STALE_MCP' : ''
   ].join('');
   return `[SG2|ST:${m.sgSt}|M:${m.modelTier}|T:${m.userTurns}/${m.tier2Threshold}|KB:${m.activeKb}/${m.ceilKb}|TOK:${m.livePromptTokens}/${m.ceilTokens}|PCT:${m.budgetPct}|V:${m.burnKbPerTurn}K|ETR:${m.etr}|CMP:${m.compactionRisk}|UP:${m.upMigrate ? 'MIGRATE' : 'OK'}|EST:$${m.estCostUsd.toFixed(2)}${hostTags}|ACT:${m.sgAct}]`;
@@ -192,10 +194,15 @@ function evaluateSessionMetrics(snap, options = {}) {
     latestCheckpointStep, deltaBytes, deltaSteps, deltaToolBytes, deltaTurns
   });
 
+  const totalInputTokens = Number(snap.totalInputTokens) || 0;
+  const totalCacheReadTokens = Number(snap.totalCacheReadTokens) || 0;
+  const cumulativeTokens = totalInputTokens + totalCacheReadTokens + sig.totalOutputTokens;
+  const detourCostGuard = Boolean(!isAdvisory && (activeBytes >= 122880 || livePromptTokens >= 120000));
+
   const metrics = {
     isAdvisory, modelTier: tierCode, modelLabel: modelInfo.rawLabel || 'Unknown', retiredModel: sig.retiredModel, userTurns, linesCount,
     tier1Threshold, tier2Threshold, activeBytes, activeKb, ceilKb: econ.ceilKb, livePromptTokens, ceilTokens: econ.ceilTokens,
-    totalInputTokens: Number(snap.totalInputTokens) || 0, totalCacheReadTokens: Number(snap.totalCacheReadTokens) || 0,
+    totalInputTokens, totalCacheReadTokens, cumulativeTokens, detourCostGuard,
     totalOutputTokens: sig.totalOutputTokens, lastTurnOutputTokens: sig.lastTurnOutputTokens, maxTurnOutputTokens: Number(snap.maxTurnOutputTokens) || 0,
     estCostUsd: sig.estCostUsd, tokenSource, budgetPct, burnKbPerTurn, medianBurnTokensPerTurn, medianTokensPerStep, etr, upMigrate,
     compactionRisk: sig.compactionRisk, reanchorRequired, latestCheckpointStep, deltaBytes, deltaBytesFormatted: formatBytes(deltaBytes),
@@ -219,7 +226,8 @@ function buildFunctionalDigest(convId, m) {
     m.lowCacheStreak, m.brokenCacheAlarm ? 1 : 0, m.cacheAttribution, m.cacheHitRatePct, m.highVerbosity ? 1 : 0,
     m.eofErrorCount, m.eofStreak, m.cleanTurnsSinceEof, m.apiEofStorm ? 1 : 0, m.neonEofRisk ? 1 : 0, m.lastTurnOutputTokens,
     m.latestCheckpointStep, m.deltaSteps, m.deltaBytes, m.userTurns, m.toolCallBytes, m.deltaToolBytes, m.livePromptTokens,
-    m.totalOutputTokens, m.estCostUsd.toFixed(2), m.tokenSource, (m.memory && m.memory.totalFormatted) || '0 B',
+    m.totalOutputTokens, m.cumulativeTokens || 0, m.detourCostGuard ? 1 : 0, m.estCostUsd.toFixed(2), m.tokenSource,
+    (m.memory && m.memory.totalFormatted) || '0 B',
     m.modelTier, m.retiredModel ? 1 : 0, m.etr, m.medianBurnTokensPerTurn, m.medianTokensPerStep, m.upMigrate ? 1 : 0
   ].join('|');
 }
@@ -236,9 +244,13 @@ function buildHealthSnapshot(convId, m, nowMs = Date.now()) {
     deltaSteps: m.deltaSteps, deltaBytes: m.deltaBytes, deltaBytesFormatted: m.deltaBytesFormatted,
     userTurns: m.userTurns, linesCount: m.linesCount, toolCallBytes: m.toolCallBytes, deltaToolBytes: m.deltaToolBytes,
     livePromptTokens: m.livePromptTokens, totalInputTokens: m.totalInputTokens, totalCacheReadTokens: m.totalCacheReadTokens,
-    totalOutputTokens: m.totalOutputTokens, estCostUsd: Number(m.estCostUsd.toFixed(4)), tokenSource: m.tokenSource,
+    totalOutputTokens: m.totalOutputTokens, cumulativeTokens: m.cumulativeTokens, detourCostGuard: m.detourCostGuard,
+    estCostUsd: Number(m.estCostUsd.toFixed(4)), tokenSource: m.tokenSource,
     medianBurnTokensPerTurn: m.medianBurnTokensPerTurn, medianTokensPerStep: m.medianTokensPerStep,
-    economic: { modelTier: m.modelTier, sg2: m.sg2, etr: m.etr, budgetPct: m.budgetPct, upMigrate: m.upMigrate }
+    economic: {
+      modelTier: m.modelTier, sg2: m.sg2, etr: m.etr, budgetPct: m.budgetPct, upMigrate: m.upMigrate,
+      cumulativeTokens: m.cumulativeTokens, detourCostGuard: m.detourCostGuard
+    }
   };
 }
 
@@ -253,12 +265,18 @@ function formatHealthOutput(metrics, opts = {}) {
       `- **Compaction Risk:** \`${metrics.compactionRisk}\` | **KV Cache:** ${metrics.cacheHitRatePct}% (\`${metrics.cacheAttribution}\`) | **Est. Cost:** $${metrics.estCostUsd.toFixed(2)}`,
       `- **Banner:** ${metrics.alertBanner}`, `- **Action:** ${metrics.actionRecommendation}`
     ];
+    if (metrics.detourCostGuard) {
+      lines.push(`[SG2_DETOUR_GUARD: Active context >=120KB (${metrics.activeKb}KB / ${metrics.livePromptTokens} tok); avoid exploratory detours or /migrate before branching]`);
+    }
     if (opts.overheadReport) lines.push('', formatContextOverheadReport(opts.overheadReport));
     return lines.join('\n');
   }
   const anirLines = [metrics.sg2];
   if (metrics.status !== 'HEALTHY' || metrics.kvCollapse || metrics.apiEofStorm || metrics.highVerbosity) {
     anirLines.push(`[SG2_ALERT: ${metrics.alertBanner}]`, `[SG2_ACTION: ${metrics.actionRecommendation}]`);
+  }
+  if (metrics.detourCostGuard) {
+    anirLines.push(`[SG2_DETOUR_GUARD: Active context >=120KB (${metrics.activeKb}KB / ${metrics.livePromptTokens} tok); avoid exploratory detours or /migrate before branching]`);
   }
   return anirLines.join('\n');
 }

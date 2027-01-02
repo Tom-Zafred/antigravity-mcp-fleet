@@ -32,20 +32,29 @@ function resolveUserHome(opts) {
 function isProtectedHookConfigPath(normTargetLower, userHome) {
   if (!userHome || !normTargetLower) return false;
   const h = normalisePath(userHome).toLowerCase();
+  const hooksDir = `${h}/.gemini/config/hooks`;
   return (
     normTargetLower === `${h}/.gemini/config/hooks.json` ||
-    normTargetLower === `${h}/.gemini/config/hooks/${HOOK_FILENAME}`
+    normTargetLower === hooksDir ||
+    normTargetLower.startsWith(`${hooksDir}/`)
   );
 }
 
-function isAlwaysAllowedPath(normTargetLower, userHome) {
+function isProtectedGlobalGeminiMd(normTargetLower, userHome) {
+  if (!userHome || !normTargetLower) return false;
+  const h = normalisePath(userHome).toLowerCase();
+  return normTargetLower === `${h}/.gemini/gemini.md`;
+}
+
+function isAlwaysAllowedPath(normTargetLower, userHome, opts) {
   const prefixes = [];
   if (userHome) {
     const h = normalisePath(userHome).toLowerCase();
     prefixes.push(`${h}/.gemini/antigravity/brain`);
     prefixes.push(`${h}/.gemini/config/skills`);
   }
-  const tmp = normalisePath(os.tmpdir()).toLowerCase();
+  const tmpRaw = (opts && opts.tmpDir !== undefined) ? opts.tmpDir : os.tmpdir();
+  const tmp = tmpRaw ? normalisePath(tmpRaw).toLowerCase() : '';
   if (tmp) prefixes.push(tmp);
   for (const pfx of prefixes) {
     if (normTargetLower === pfx || normTargetLower.startsWith(`${pfx}/`)) {
@@ -78,7 +87,13 @@ function findMatchedWorkspaceStages(dbPath, normTargetLower) {
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
     try { db.exec('PRAGMA busy_timeout = 500; PRAGMA query_only = ON;'); } catch (pragErr) { void pragErr; }
-    const rows = db.prepare('SELECT workspace_root, stage FROM workspace_state').all();
+    let rows;
+    try {
+      rows = db.prepare('SELECT workspace_hash, workspace_root, stage FROM workspace_state').all();
+    } catch (colErr) {
+      void colErr;
+      rows = db.prepare('SELECT workspace_root, stage FROM workspace_state').all();
+    }
     let bestLen = -1;
     let matchedRows = [];
     for (const r of rows) {
@@ -143,58 +158,128 @@ function hasLockedWorkspaceWithoutUnlockedLane(dbPath, baseDir) {
   }
 }
 
-function evaluateToolCall(payload, opts = {}) {
-  if (process.env.PLANNING_GUARD_STAGE1_HOOK_DISABLED === '1') {
-    return { decision: 'allow' };
+function isTruthyFlag(v) {
+  return v === true || (typeof v === 'string' && v.trim().toLowerCase() === 'true');
+}
+
+function hasExplicitFullRewriteOp(dbPath, matchedRows, normTargetLower) {
+  if (!dbPath || !normTargetLower || !Array.isArray(matchedRows) || matchedRows.length === 0) return false;
+  const unlocked = matchedRows.filter(r => r && String(r.stage || '').trim() === 'STAGE_2_EXECUTION');
+  if (unlocked.length === 0) return false;
+  const wsHashes = new Set(unlocked.map(r => String(r.workspace_hash || '').trim()).filter(Boolean));
+  const wsRoots = new Set(unlocked.map(r => normalisePath(r.workspace_root).toLowerCase()).filter(Boolean));
+  let DatabaseSync = null;
+  try {
+    const mod = require('node:sqlite');
+    DatabaseSync = (mod && typeof mod.DatabaseSync === 'function') ? mod.DatabaseSync : null;
+  } catch (modErr) { void modErr; DatabaseSync = null; }
+  if (!DatabaseSync) return false;
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    try { db.exec('PRAGMA busy_timeout = 500; PRAGMA query_only = ON;'); } catch (pragErr) { void pragErr; }
+    const opsCols = new Set(db.prepare('PRAGMA table_info(ops)').all().map(c => String(c.name || '').toLowerCase()));
+    const progCols = new Set(db.prepare('PRAGMA table_info(programs)').all().map(c => String(c.name || '').toLowerCase()));
+    const whereClauses = [
+      opsCols.has('status') && "UPPER(TRIM(COALESCE(o.status, ''))) NOT IN ('DONE','COMPLETED','SKIPPED','ARCHIVED')",
+      progCols.has('workflow_phase') && "UPPER(TRIM(COALESCE(p.workflow_phase, ''))) NOT IN ('COMPLETED','ARCHIVED','XPLAN_PASSED')",
+      progCols.has('status') && "UPPER(TRIM(COALESCE(p.status, ''))) NOT IN ('COMPLETED','ARCHIVED','DONE','XPLAN_PASSED')"
+    ].filter(Boolean);
+    const sql = 'SELECT o.verb, o.target_file, o.spec_text, p.workspace_root, p.workspace_hash FROM ops o JOIN programs p ON p.program_id = o.program_id' + (whereClauses.length ? ` WHERE ${whereClauses.join(' AND ')}` : '');
+    const rows = db.prepare(sql).all();
+    for (const row of rows) {
+      if (!row || !row.target_file) continue;
+      const rowHash = String(row.workspace_hash || '').trim();
+      const rowRoot = normalisePath(row.workspace_root).toLowerCase();
+      const matchesLane = (wsHashes.size > 0 && rowHash)
+        ? wsHashes.has(rowHash)
+        : Boolean(rowRoot && wsRoots.has(rowRoot));
+      if (!matchesLane) continue;
+      if (normalisePath(row.target_file, row.workspace_root).toLowerCase() !== normTargetLower) continue;
+      if (String(row.verb || '').trim().toUpperCase() === 'WRITE' || /\bFULL_REWRITE\b/i.test(String(row.spec_text || ''))) return true;
+    }
+    return false;
+  } catch (dbErr) {
+    void dbErr;
+    return false;
+  } finally {
+    if (db) {
+      try { db.close(); } catch (closeErr) { void closeErr; }
+    }
   }
+}
+
+function checkBlindOverwriteGuard(toolName, args, rawTarget, baseDir, dbPath, matchedRows, normTargetLower) {
+  if (toolName !== 'write_file') return null;
+  if (!isTruthyFlag(args && (args.Overwrite !== undefined ? args.Overwrite : args.overwrite))) return null;
+  if (isTruthyFlag(args && (args.Append !== undefined ? args.Append : args.append))) return null;
+  if (process.env.PLANNING_GUARD_ALLOW_BLIND_OVERWRITE === '1') return null;
+  const resolvedTarget = (baseDir && !path.isAbsolute(rawTarget))
+    ? path.resolve(String(baseDir), rawTarget)
+    : path.resolve(rawTarget);
+  let targetExists = false;
+  try { targetExists = fs.existsSync(resolvedTarget); } catch (statErr) { void statErr; }
+  if (!targetExists) return null;
+  if (hasExplicitFullRewriteOp(dbPath, matchedRows, normTargetLower)) return null;
+  return { decision: 'deny', reason: `[DENY|CODE:BLOCKED_BY_BLIND_OVERWRITE_GUARD|FILE:${normTargetLower}|FIX:EDIT_FILE_OR_WRITE_OP_OR_ALLOW_ENV]` };
+}
+
+function checkPlaneLanguageFirewall(toolName, args, rawTarget, baseDir, normTargetLower, userHome) {
+  if (process.env.PLANNING_GUARD_DISABLE_PLANE_FIREWALL === '1') return null;
+  let pp = null; for (const p of ['./policy_predicates.js', path.join(userHome, '.gemini', 'mcp-servers', 'planning-guard', 'policy_predicates.js'), path.join(userHome, '.gemini', 'mcp-servers', 'governance-guard', 'policy_predicates.js'), path.join(userHome, '.gemini', 'antigravity', 'planning-guard', 'policy_predicates.js'), path.join(userHome, '.gemini', 'antigravity', 'governance-guard', 'policy_predicates.js')]) { try { pp = require(p); break; } catch (e) { void e; } }
+  if (!pp || typeof pp.auditPlaneLanguageCompliance !== 'function') return null;
+  const lf = (s) => String(s ?? '').replace(/\r\n?/g, '\n'), abs = (baseDir && !path.isAbsolute(rawTarget)) ? path.resolve(String(baseDir), rawTarget) : path.resolve(rawTarget);
+  let disk = ''; try { if (fs.existsSync(abs)) disk = lf(fs.readFileSync(abs, 'utf8')); } catch (e) { void e; }
+  let content = lf(args.Content ?? args.content ?? '');
+  if (toolName === 'write_file' && isTruthyFlag(args.Append ?? args.append) && disk) content = `${disk}${content}`;
+  if (!content && toolName === 'edit_file') {
+    const edits = Array.isArray(args.Edits) ? args.Edits : (args.Target !== undefined ? [{ Target: args.Target, Replacement: args.Replacement }] : []);
+    const missed = []; content = disk;
+    for (const ed of edits) { if (!ed || ed.Target === undefined) continue; const t = lf(ed.Target), r = lf(ed.Replacement); if (t && content && content.includes(t)) content = content.split(t).join(r); else missed.push(r); }
+    if (missed.length) content = content ? `${content}\n${missed.join('\n')}` : missed.join('\n');
+  }
+  const res = pp.auditPlaneLanguageCompliance(normTargetLower, content, { isWrite: true, userHome });
+  if (res.ok || !res.violations || !res.violations[0]) return null;
+  const vCode = res.violations[0].code, code = vCode === 'BLOCKED_BY_VENDOR_READONLY_PLANE' ? vCode : (vCode === 'ANIR_LEAK_IN_HUMAN_PLANE' ? 'BLOCKED_BY_ANIR_LEAK_IN_HUMAN_PLANE' : 'BLOCKED_BY_PROSE_IN_CONTROL_PLANE');
+  return { decision: 'deny', reason: `[DENY|CODE:${code}|FILE:${normTargetLower}|FIX:RESPECT_3PLANE_BOUNDARY]` };
+}
+
+function evaluateToolCall(payload, opts = {}) {
+  if (process.env.PLANNING_GUARD_STAGE1_HOOK_DISABLED === '1') return { decision: 'allow' };
   const obj = (payload && typeof payload === 'object') ? payload : {};
   const tc = (obj.toolCall && typeof obj.toolCall === 'object') ? obj.toolCall : obj;
   const toolName = String(tc.name || tc.toolName || tc.tool_name || '').trim();
-  if (!MATCHER_TOOLS.includes(toolName)) {
-    return { decision: 'allow' };
-  }
+  if (!MATCHER_TOOLS.includes(toolName)) return { decision: 'allow' };
   let args = tc.args || tc.arguments || obj.tool_input || {};
-  if (typeof args === 'string') {
-    try { args = JSON.parse(args); } catch (parseErr) { void parseErr; args = {}; }
-  }
+  if (typeof args === 'string') { try { args = JSON.parse(args); } catch (parseErr) { void parseErr; args = {}; } }
   const rawTarget = (args && (args.Path || args.path || args.file_path || args.filePath)) || '';
-  if (!rawTarget || typeof rawTarget !== 'string') {
-    return { decision: 'allow' };
-  }
+  if (!rawTarget || typeof rawTarget !== 'string') return { decision: 'allow' };
   const userHome = resolveUserHome(opts);
   const baseDir = (typeof obj.cwd === 'string' && obj.cwd) || (typeof obj.workspace_path === 'string' && obj.workspace_path) || '';
   const normTargetLower = normalisePath(rawTarget, baseDir).toLowerCase();
-  if (!normTargetLower) {
-    return { decision: 'allow' };
+  if (!normTargetLower) return { decision: 'allow' };
+  if (isProtectedGlobalGeminiMd(normTargetLower, userHome)) {
+    if (process.env.PLANNING_GUARD_ALLOW_RAW_GEMINI_MD === '1') return { decision: 'allow' };
+    return { decision: 'deny', reason: `[DENY|CODE:BLOCKED_BY_GLOBAL_RULES_PROTECTION|FILE:${normTargetLower}|FIX:USE_GOVERNANCE_GUARD_OR_ALLOW_ENV]` };
   }
   const dbPath = resolvePlansDbPath(opts, userHome);
   if (isProtectedHookConfigPath(normTargetLower, userHome)) {
     if (dbPath && fs.existsSync(dbPath) && hasLockedWorkspaceWithoutUnlockedLane(dbPath, baseDir)) {
-      return {
-        decision: 'deny',
-        reason: 'BLOCKED_BY_STAGE1_HOOK_SELF_PROTECTION: Cannot modify hooks.json or planning_guard_stage1_hook.js while a workspace is locked in STAGE_1_DISCUSSION with no unlocked STAGE_2_EXECUTION lane.'
-      };
+      return { decision: 'deny', reason: `[DENY|CODE:BLOCKED_BY_STAGE1_HOOK_SELF_PROTECTION|FILE:${normTargetLower}|FIX:UNLOCK_STAGE2_BEFORE_HOOK_EDIT]` };
     }
     return { decision: 'allow' };
   }
-  if (isAlwaysAllowedPath(normTargetLower, userHome)) {
-    return { decision: 'allow' };
-  }
-  if (!dbPath || !fs.existsSync(dbPath)) {
-    return { decision: 'allow' };
-  }
+  const planeDeny = checkPlaneLanguageFirewall(toolName, args, rawTarget, baseDir, normTargetLower, userHome);
+  if (planeDeny) return planeDeny;
+  if (isAlwaysAllowedPath(normTargetLower, userHome, opts)) return { decision: 'allow' };
+  if (!dbPath || !fs.existsSync(dbPath)) return { decision: 'allow' };
   const matchedRows = findMatchedWorkspaceStages(dbPath, normTargetLower);
-  if (!matchedRows || matchedRows.length === 0) {
-    return { decision: 'allow' };
+  if (!matchedRows || matchedRows.length === 0) return { decision: 'allow' };
+  if (matchedRows.some(r => String(r.stage || '').trim() === 'STAGE_2_EXECUTION')) {
+    const overwriteDeny = checkBlindOverwriteGuard(toolName, args, rawTarget, baseDir, dbPath, matchedRows, normTargetLower);
+    return overwriteDeny || { decision: 'allow' };
   }
-  const hasUnlockedLane = matchedRows.some(r => String(r.stage || '').trim() === 'STAGE_2_EXECUTION');
-  if (hasUnlockedLane) {
-    return { decision: 'allow' };
-  }
-  return {
-    decision: 'deny',
-    reason: 'BLOCKED_BY_STAGE1_LOCK: Workspace is tracked in STAGE_1_DISCUSSION (all lanes locked). Lock a blueprint via planning_cplan and await operator approval (sprint / go all / go <N>) before mutating workspace files.'
-  };
+  return { decision: 'deny', reason: `[DENY|CODE:BLOCKED_BY_STAGE1_LOCK|FILE:${normTargetLower}|FIX:CPLAN_THEN_APPROVE_STAGE2]` };
 }
 
 function installStage1Hook(configDir, opts = {}) {
@@ -300,6 +385,7 @@ if (require.main === module) {
 
 module.exports = {
   evaluateToolCall,
+  hasExplicitFullRewriteOp,
   installStage1Hook,
   uninstallStage1Hook
 };

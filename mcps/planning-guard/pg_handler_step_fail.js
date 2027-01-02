@@ -117,7 +117,7 @@ function demoteStageAfterStepFail(entry, state, stepNum, failInfo, reasonInfo) {
   });
 
   if (state.plan && state.plan.plan_path) {
-    syncPlanMarkdownStep(state.plan.plan_path, stepNum, 'FAILED');
+    syncPlanMarkdownStep(state.plan.plan_path, stepNum, 'FAILED', entry && entry.workspaceRoot);
   }
   invalidateTreeHashCache(entry.workspaceRoot);
   const { currHash: refreshedHash } = computeLaneAwareTreeHash(entry.workspaceRoot, collectStateTargetFiles(state, entry.workspaceRoot));
@@ -199,8 +199,10 @@ function handleStepFail(args, entry, state) {
   };
 }
 
-function buildGetStepSliceBlock(args, entry, state, stepNum, micro) {
-  if (args.include_slices !== true || micro.sqliteNonceMismatch) return '';
+function buildGetStepSliceBlock(args, entry, state, stepNum, micro, baseBytes = 0) {
+  if (micro.sqliteNonceMismatch) return '';
+  const wantFullSlices = args.include_slices === true;
+  if (!wantFullSlices && (args.include_slices === false || args.include_anchors === false)) return '';
   const stateOps = (state && state.plan && state.plan.anir_ops_by_step && Array.isArray(state.plan.anir_ops_by_step[stepNum]))
     ? state.plan.anir_ops_by_step[stepNum]
     : [];
@@ -222,13 +224,26 @@ function buildGetStepSliceBlock(args, entry, state, stepNum, micro) {
     }
   }
   if (opsForSlices.length === 0) return '';
-  if (!(entry.sentSliceHashes instanceof Set)) entry.sentSliceHashes = new Set();
   const sliceProfile = (state && state.plan && state.plan.executor_profile) || 'helium';
   const opLineRanges = buildDeclaredStepOpLineRanges(state && state.plan, stepNum, []);
+  if (wantFullSlices) {
+    if (!(entry.sentSliceHashes instanceof Set)) entry.sentSliceHashes = new Set();
+    return preLoadDiskTargets(opsForSlices, entry.workspaceRoot, sliceProfile, {
+      includeNextContext: true,
+      sentSliceHashes: entry.sentSliceHashes,
+      sliceCacheAdapter: createSliceCacheAdapter(entry.workspaceRoot, state),
+      opLineRanges
+    });
+  }
+  const anchorBudget = args.include_anchors === true ? 2048 : Math.max(0, 990 - baseBytes);
+  if (anchorBudget < 64) return '';
   return preLoadDiskTargets(opsForSlices, entry.workspaceRoot, sliceProfile, {
     includeNextContext: true,
-    sentSliceHashes: entry.sentSliceHashes,
-    sliceCacheAdapter: createSliceCacheAdapter(entry.workspaceRoot, state),
+    compactAnchorMode: true,
+    maxBytes: anchorBudget,
+    maxLines: 8,
+    windowBefore: 2,
+    windowAfter: 5,
     opLineRanges
   });
 }
@@ -283,11 +298,12 @@ function handleGetStep(args, entry, state) {
       }
     } catch (err) { void err; }
   }
-  const slicesBlock = buildGetStepSliceBlock(args, entry, state, stepNum, micro);
+  const baseText = `${micro.anirText}${readyDagLine}`;
+  const slicesBlock = buildGetStepSliceBlock(args, entry, state, stepNum, micro, Buffer.byteLength(baseText, 'utf8'));
   return {
     content: [{
       type: 'text',
-      text: `${micro.anirText}${readyDagLine}${slicesBlock}`
+      text: `${baseText}${slicesBlock}`
     }]
   };
 }

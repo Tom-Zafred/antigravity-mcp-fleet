@@ -239,5 +239,6 @@ module.exports = {
   normaliseStepDepsInput,
   mergeStepDepsObjects,
   normaliseGuardList,
-  expandDefaultHygieneForStep
+  expandDefaultHygieneForStep,
+  assertPlanArtifactPathAllowed: pgState.assertPlanArtifactPathAllowed
 };

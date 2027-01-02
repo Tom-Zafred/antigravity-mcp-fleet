@@ -128,6 +128,9 @@ function commitStage2UnlockState(args, entry, state, tPath, ctx) {
     try { pgDb.bindConversationToLaneInSqlite(approveIncomingConvId, entry.workspaceRoot, entry.laneId); } catch (err) { void err; }
   }
   state.stage = 'STAGE_2_EXECUTION';
+  if (ctx.isLeaseExpiredRenewal || state.lease_expired_at) {
+    delete state.lease_expired_at;
+  }
   setWorkflowPhase(state, 'EXECUTING');
   state.execution_mode = ctx.mode;
   state.allowed_steps = ctx.allowedSteps;

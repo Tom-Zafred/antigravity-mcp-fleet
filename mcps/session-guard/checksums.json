@@ -8,7 +8,7 @@
     "NOTICE": "e4a443a997d410d32a9d7f326b85006832c6f2fd9e3ea7ae6cb073be1244767f",
     "README.md": "02bd9c7b12d44b65fbed423c8a4ab1af8c4daffeb879768341d7a17601ecc92f",
     "cockpit.html": "7bca3dcfd21aae4492ac83a6628cf2fbcacd0ce832b6ef9a51f787d1daeed5d7",
-    "context_telemetry.js": "b4537bfe4bf74b2bdb68db5337b850a623941ca644693139cd11ce343c1cef27",
+    "context_telemetry.js": "642dd073dbe3d0bc06a4894e08bcd3e2cfaa7a80e6deecdc14c7d475abc5dfbe",
     "install.js": "170795a7268350cb1d72499e58f574d2958848c5c0e1bfc9f2dee0f7684acf1d",
     "instructions.md": "08d950a3ba8901e25a00a8c8b6b1d2466843b1ab5db33be31d2bf726c0f296d8",
     "package.json": "d473f4f484398dcec331bd069daa0a60bad5cafc0b84576d3f12ec62f1b41eae",
@@ -16,6 +16,6 @@
     "server.js": "15a5378d4fd26e6467f64747f2d5685594c1dda6e36d966d420952718a4bad43",
     "sg_plans_reader.js": "f7b022e90aec7216fdf8a88254ae9fff282e4c0ff2a9340216b00e516f544a37",
     "uninstall.js": "85ed933e5ee1105cc5a57c5af8679d3cbdc021820fe1dbecfd62fe9a66aef71f",
-    "verify.js": "d3a5a4a8df537e5b8a97c72301ba7038c1aa7df51daf9442fc563111ec48f8d8"
+    "verify.js": "ca500933663c9ed66c345e69d491b0ee36f38ac053682046aec4b1d135c651bc"
   }
 }

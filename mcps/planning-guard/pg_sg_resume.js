@@ -12,6 +12,7 @@ const {
 } = require('./pg_sg_anir');
 const { SERVER_VERSION, resetDiscoveryCache } = require('./pg_sg_config');
 const { computeSessionHealth } = require('./pg_sg_health');
+const { selectActivePendingHandoff, buildResumeMachineDirective } = require('./pg_sg_resume_helpers');
 const pgDb = require('./pg_db');
 
 function readHydratedSqliteSnapshot(wsPath, laneId, opts) {
@@ -122,6 +123,8 @@ function buildResumeLines(ctx) {
     buildPgGateLine(pgState, hud, nextDropdown)
   ];
   if (packet.sprint_ready) lines.push(buildSprintReadyTag(packet.sprint_ready));
+  const directiveLine = buildResumeMachineDirective({ pgState, hud, packet, handoff, nextDropdown });
+  if (directiveLine) lines.push(directiveLine);
   const waveTag = formatWaveQueueSummary(waveProgram || packet.wave_program);
   if (waveTag) lines.push(waveTag);
   const progTag = formatProgramRehydrateTag(waveProgram || packet.wave_program);
@@ -140,7 +143,7 @@ function buildResumeLines(ctx) {
   const pending = Array.isArray(packet.pending_tasks) ? packet.pending_tasks : [];
   if (pending.length > 0) {
     lines.push('IMMEDIATE SPRINT ROADMAP:');
-    pending.slice(0, 6).forEach((t, idx) => lines.push(`  ${idx + 1}. [ ] ${String(t).slice(0, 140)}`));
+    pending.slice(0, 16).forEach((t, idx) => lines.push(`  ${idx + 1}. [ ] ${String(t).slice(0, 240)}`));
   }
   return lines;
 }
@@ -156,6 +159,10 @@ function recordResumeLineageSafe(handoff, packet, wsPath, laneId, resumingId, no
         workspace_path: wsPath, workspace_hash: handoff.workspace_hash || '',
         lane_id: laneId, module_name: handoff.module_name || packet.module_name || 'GENERAL'
       }, { db: opts.db, dbPath: opts.dbPath, workspaceRoot: wsPath, laneId, nowMs });
+    }
+    const cleanResumingId = resumingId ? String(resumingId).trim() : '';
+    if (laneId && laneId !== 'default' && cleanResumingId && cleanResumingId !== 'active-successor-session' && wsPath && typeof pgDb.bindConversationToLaneInSqlite === 'function') {
+      pgDb.bindConversationToLaneInSqlite(cleanResumingId, wsPath, laneId, { db: opts.db, dbPath: opts.dbPath });
     }
   } catch (err) { void err; }
 }
@@ -196,9 +203,27 @@ function resumeSessionStateWithOpts(args = {}, opts = {}) {
   const resumingId = String(safeArgs.resuming_conversation_id || safeArgs.conversation_id || '').trim();
   const nowMs = Number.isFinite(Number(opts.nowMs)) ? Math.floor(Number(opts.nowMs)) : Date.now();
   const wantConsume = opts.consume !== false && !opts.readOnly;
+  let targetLane = reqLane;
+  let targetChan = reqChan;
+  if (!reqLane && !reqChan && typeof pgDb.listPendingSessionHandoffsInSqlite === 'function') {
+    const listed = pgDb.listPendingSessionHandoffsInSqlite(wsPath, { db: opts.db, dbPath: opts.dbPath });
+    if (listed && listed.ok && Array.isArray(listed.handoffs) && listed.handoffs.length > 1) {
+      const picked = selectActivePendingHandoff(listed.handoffs, {
+        getLaneState: (lId) => {
+          if (!wsPath || typeof pgDb.loadWorkspaceStateFromSqlite !== 'function') return null;
+          const sRes = pgDb.loadWorkspaceStateFromSqlite(wsPath, { db: opts.db, dbPath: opts.dbPath, laneId: lId });
+          return sRes && sRes.state ? sRes.state : (sRes && sRes.stage ? sRes : null);
+        }
+      });
+      if (picked && picked.handoff) {
+        targetLane = picked.handoff.lane_id || '';
+        targetChan = picked.handoff.channel_name || '';
+      }
+    }
+  }
   const loadRes = pgDb.loadPendingSessionHandoffFromSqlite(wsPath, {
-    db: opts.db, dbPath: opts.dbPath, lane: reqLane || undefined,
-    channel_name: reqChan || undefined, consume: wantConsume,
+    db: opts.db, dbPath: opts.dbPath, lane: targetLane || undefined,
+    channel_name: targetChan || undefined, consume: wantConsume,
     resumingConversationId: resumingId || undefined, nowMs
   });
   const laneId = (loadRes && loadRes.handoff && loadRes.handoff.lane_id) || reqLane || 'default';

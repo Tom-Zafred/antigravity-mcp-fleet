@@ -11,6 +11,7 @@ const { spawnSync } = require('node:child_process');
 const { redactBeforeTruncate, enforceHandoffBudget, buildSprintReadyTag, resolveNextDropdown } = require('./pg_sg_anir');
 const { SERVER_VERSION, getSessionConfigPaths, resetDiscoveryCache, atomicWriteFileSync } = require('./pg_sg_config');
 const pgDb = require('./pg_db');
+const { formatAnirNextDirective } = require('./pg_anir_directives');
 
 const EXPORT_IDEMPOTENCY_WINDOW_MS = 60000;
 const EXPORT_IDEMPOTENCY_CACHE_MAX = 64;
@@ -168,24 +169,20 @@ function formatActionCard(packet, bytes, elapsedMs, wsHash, laneId, format, conf
   const resumeCmd = laneId !== 'default' ? `${baseCmd} (lane: ${laneId})` : baseCmd;
   const sprintLine = packet.sprint_ready ? `\n${buildSprintReadyTag(packet.sprint_ready)}` : '';
   const unclosedLine = packet.unclosed_step_warning ? `\n[UNCLOSED_STEP_WARNING: ${packet.unclosed_step_warning}]` : '';
-  const coPilot = `[CO-PILOT NEXT STEP]: New chat -> Select '${nextDropdown}' -> run \`${resumeCmd}\``;
-  const promptBlock = `RESUME_PROMPT:\n\`\`\`text\n${resumeCmd}\n\`\`\``;
+  const nextDir = formatAnirNextDirective({ act: 'RESUME', model: nextDropdown, cmd: resumeCmd });
+  const header = `**NEXT MODEL DROPDOWN: ${nextDropdown}**`;
   if (format === 'json') {
     return [
-      `**NEXT MODEL DROPDOWN: ${nextDropdown}**`,
-      `SESSION HAND-OFF PACKET EXPORTED (v${SERVER_VERSION})`,
-      `Stored: ${targetDesc} | Workspace: ${wsHash || 'global'} | [LANE: ${laneId}]`,
-      `Payload Size: ${bytes} bytes (${elapsedMs}ms) | Pending: ${packet.pending_tasks.length}`,
-      `Recommended Next Dropdown: ${nextDropdown} (From: ${packet.model_routing.active_tier})${conflictWarning}${sprintLine}${unclosedLine}`,
-      coPilot, promptBlock
+      header,
+      `[HANDOFF_EXPORT|V:${SERVER_VERSION}|DEST:${targetDesc}|WS:${wsHash || 'global'}|LANE:${laneId}|B:${bytes}|MS:${elapsedMs}|PEND:${packet.pending_tasks.length}]${conflictWarning}${sprintLine}${unclosedLine}`,
+      nextDir
     ].join('\n');
   }
   return [
-    `**NEXT MODEL DROPDOWN: ${nextDropdown}**`,
-    `SESSION HAND-OFF PACKET EXPORTED (v${SERVER_VERSION} ANIR)`,
-    `Stored: ${targetDesc} (${bytes}B | ${elapsedMs}ms | ws:${wsHash || 'global'} | lane:${laneId})`,
-    `Next Dropdown: ${nextDropdown} | State: PENDING_RESUMPTION${conflictWarning}`,
-    `${packet.anir_state}`, coPilot, `Next: New tab -> Select '${nextDropdown}' -> ${resumeCmd}`, promptBlock
+    header,
+    `[HANDOFF_EXPORT|V:${SERVER_VERSION}|ANIR|WS:${wsHash || 'global'}|LANE:${laneId}|B:${bytes}|MS:${elapsedMs}|STATE:PENDING_RESUMPTION]${conflictWarning}`,
+    `${packet.anir_state}`,
+    nextDir
   ].join('\n');
 }
 

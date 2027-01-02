@@ -8,17 +8,18 @@
     "NOTICE": "e4a443a997d410d32a9d7f326b85006832c6f2fd9e3ea7ae6cb073be1244767f",
     "README.md": "22dbc2b3b7285261a4293ee63720e4600cf21e4b0ed8379d7c3b79b271ecd9bb",
     "code_hygiene.js": "75c0e65caa322f3ceda4ad3ee370fc365921202604cefed2d2fb0253f0883578",
-    "context_telemetry.js": "b4537bfe4bf74b2bdb68db5337b850a623941ca644693139cd11ce343c1cef27",
-    "install.js": "a45a1df9585ce1690014947deb6b70de0c933e6caa7fa4562a1bb86777331a3b",
+    "context_telemetry.js": "642dd073dbe3d0bc06a4894e08bcd3e2cfaa7a80e6deecdc14c7d475abc5dfbe",
+    "install.js": "453a45490a2f040a185096cf33117955ecf4f134f369609ab94cd03ae1ee4a47",
     "instructions.md": "7eb7c65adaacb03678647b5bea4b12fc53e71bea87c6d8b3889c5e20b7d6433f",
     "package.json": "f4cd844c5356b44557212083af59a02d642ea5747d4e17c4ff897c5ed7597ce8",
     "plans_db_contract.js": "5702d9628a431b221598f2ecde483d7d6cc3fccab5890c2cf1075769e154c96f",
-    "policy_predicates.js": "69c34e7fd725fc0070e5293841e4345dc45449e0fd79cae613940a32e36e3bac",
+    "policy_predicates.js": "2c897e763203480db22472a439704b359ae9631d3f2d1883a0416957b6918116",
     "receipt_hmac.js": "4a164a2b9be8457cf750da56053cbb917ecfe36171ae8e072908d1c580beca59",
-    "server.js": "1d64a05db37955205d50870b492b6162ba0a13e7d6b56c04a5b270bc134e77fd",
+    "server.js": "3fe6c6edd9c848e8feb8d4e44146c53774a36c54b3c72c171339a473b14b5f3f",
     "uninstall.js": "656f69eca8c635119976e0d2c10abca17a2a04ed7ac81ac0edd6a5e9504b180c",
-    "verify.js": "70fabe8cdb9a3973b3638df8c9e7ff396d034abd66d24c7ef23018a90e82968e",
-    "wg_encyclopedia.js": "9806aef98db0b57e59d76e09fba6e020e2b6ac583b0c1bb0ef727036e63bade8",
-    "wg_xplan_audit.js": "5d5edc0e9ec72ef4a91fa7a15f96dad1c80323f4856acc21b062a1a12176170d"
+    "verify.js": "5b662372b041615a621c2832495eb3ff4c517005d90042c8a0c7fa476c4cd1f8",
+    "wg_encyclopedia.js": "149cc0c39a88cc42365e1dd9295e1dea129fce2c92362ae7ad3d2e856e860de1",
+    "wg_xplan_affected.js": "492d658a2026d50cb73b6c803c94f0e92a0b7a0a2c17676282b5a7d66b6835dd",
+    "wg_xplan_audit.js": "82d096bb9d412b830a64d38bcb0c13185a4a7d2c133a6b693f54eef469fa7705"
   }
 }

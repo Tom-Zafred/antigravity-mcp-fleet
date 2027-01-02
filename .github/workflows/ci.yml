@@ -27,7 +27,7 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          - macos-latest
+          - macos-15
           - windows-latest
         node:
           - "24"
@@ -53,7 +53,9 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y -qq subversion
           elif [[ "$RUNNER_OS" == "macOS" ]]; then
-            brew install subversion
+            if ! command -v svn >/dev/null 2>&1 || ! command -v svnadmin >/dev/null 2>&1; then
+              HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1 brew install subversion
+            fi
           elif [[ "$RUNNER_OS" == "Windows" ]]; then
             choco install -y --no-progress svn || (sleep 5 && choco install -y --no-progress svn)
             SVN_BIN_DIR=""

@@ -291,6 +291,17 @@ function loadStepBaselinesFromSqlite(db, wsHash) {
 }
 
 function runFkOffTransaction(db, fn) {
+  if (db && db.isTransaction) {
+    db.exec('SAVEPOINT sp_fk_off;');
+    try {
+      const result = fn();
+      db.exec('RELEASE SAVEPOINT sp_fk_off;');
+      return result;
+    } catch (err) {
+      try { db.exec('ROLLBACK TO SAVEPOINT sp_fk_off; RELEASE SAVEPOINT sp_fk_off;'); } catch (rbErr) { void rbErr; }
+      throw err;
+    }
+  }
   const fkRow = db.prepare('PRAGMA foreign_keys').get();
   const prevFk = fkRow ? Number(fkRow.foreign_keys) : 1;
   db.exec('PRAGMA foreign_keys = OFF;');

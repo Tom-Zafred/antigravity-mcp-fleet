@@ -20,6 +20,7 @@ const {
   closePlansDb,
   normalizeLaneId,
   purgeExcludedFileRiskStats,
+  runFkOffTransaction,
   getPart2Hook
 } = require('./pg_db_core');
 const {
@@ -145,29 +146,41 @@ function runPostBaseMigrations(db) {
   ensureV8SessionTables(db);
 }
 
+function runCurrentSchemaMaintenance(db) {
+  runPostBaseMigrations(db);
+  purgeExcludedFileRiskStats(db);
+  ensureWaveScopedSnapshotsAndTriggers(db);
+  const kpiMig = pgKpi.ensureKpiSchema(db);
+  if (kpiMig && kpiMig.addedColumns && kpiMig.addedColumns.length > 0) clearStmtCache(db);
+}
+
 function ensureSchema(db) {
   db.exec('PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;');
   const verRow = db.prepare('PRAGMA user_version').get();
-  const currentVersion = verRow ? Number(verRow.user_version) : 0;
-  if (currentVersion >= PLANS_DB_SCHEMA_VERSION) {
-    runPostBaseMigrations(db);
-    purgeExcludedFileRiskStats(db);
-    ensureWaveScopedSnapshotsAndTriggers(db);
-    const kpiMig = pgKpi.ensureKpiSchema(db);
-    if (kpiMig && kpiMig.addedColumns && kpiMig.addedColumns.length > 0) clearStmtCache(db);
+  if ((verRow ? Number(verRow.user_version) : 0) >= PLANS_DB_SCHEMA_VERSION) {
+    runCurrentSchemaMaintenance(db);
     return;
   }
-  ensureCoreBaseTablesDdl(db);
-  runPostBaseMigrations(db);
-  pgKpi.ensureKpiSchema(db);
-  db.exec(`
-    CREATE INDEX IF NOT EXISTS idx_step_deps_dep ON step_deps(depends_on_step_id);
-    CREATE INDEX IF NOT EXISTS idx_defect_history_ws ON defect_history(workspace_hash, status);
-    PRAGMA user_version = ${PLANS_DB_SCHEMA_VERSION};
-    PRAGMA temp_store = MEMORY;
-  `);
-  ensureWaveScopedSnapshotsAndTriggers(db);
-  db.exec('CREATE INDEX IF NOT EXISTS idx_snapshots_step ON op_snapshots(program_id, wave_num, step_num);');
+  const alreadyCurrent = runFkOffTransaction(db, () => {
+    const innerRow = db.prepare('PRAGMA user_version').get();
+    if ((innerRow ? Number(innerRow.user_version) : 0) >= PLANS_DB_SCHEMA_VERSION) return true;
+    ensureCoreBaseTablesDdl(db);
+    runPostBaseMigrations(db);
+    pgKpi.ensureKpiSchema(db);
+    ensureWaveScopedSnapshotsAndTriggers(db);
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_step_deps_dep ON step_deps(depends_on_step_id);
+      CREATE INDEX IF NOT EXISTS idx_defect_history_ws ON defect_history(workspace_hash, status);
+      CREATE INDEX IF NOT EXISTS idx_snapshots_step ON op_snapshots(program_id, wave_num, step_num);
+      PRAGMA user_version = ${PLANS_DB_SCHEMA_VERSION};
+      PRAGMA temp_store = MEMORY;
+    `);
+    return false;
+  });
+  if (alreadyCurrent) {
+    runCurrentSchemaMaintenance(db);
+    return;
+  }
   clearStmtCache(db);
 }
 

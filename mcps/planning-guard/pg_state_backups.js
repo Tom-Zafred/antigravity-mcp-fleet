@@ -7,13 +7,27 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { PLANNING_GUARD_HOME_DIR } = require('./pg_state_constants');
+const {
+  PLANNING_GUARD_HOME_DIR,
+  tryResolveCanonicalPath,
+  isPathStrictlyInsideRoot
+} = require('./pg_state_constants');
 const {
   getSqliteBridges,
   isSqliteOnlyMode,
   computeLanePartitionKey,
   resolveLaneOptLocal
 } = require('./pg_state_bridges');
+
+function resolveInsideWorkspaceCanonical(rawPath, workspaceRoot) {
+  if (!rawPath || typeof rawPath !== 'string' || rawPath.includes('\0') || !workspaceRoot) return null;
+  const canonWs = tryResolveCanonicalPath(workspaceRoot);
+  if (!canonWs.ok) return null;
+  const rawAbs = path.isAbsolute(rawPath) ? path.resolve(rawPath) : path.resolve(workspaceRoot, rawPath);
+  const canonTarget = tryResolveCanonicalPath(rawAbs);
+  if (!canonTarget.ok) return null;
+  return isPathStrictlyInsideRoot(canonTarget.value, canonWs.value) ? canonTarget.value : null;
+}
 
 function getStepBackupDir(workspaceRoot, stepNum, laneIdOrOpts) {
   if (!PLANNING_GUARD_HOME_DIR || !workspaceRoot) return '';
@@ -92,13 +106,14 @@ function backupStepTargetFiles(workspaceRoot, stepNum, stepOpsOrFiles = [], comp
     const entries = [];
     for (let i = 0; i < relFiles.length; i++) {
       const relFile = relFiles[i];
-      const fullPath = path.isAbsolute(relFile) ? path.resolve(relFile) : path.resolve(workspaceRoot, relFile);
-      if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
+      const canonTarget = resolveInsideWorkspaceCanonical(relFile, workspaceRoot);
+      if (!canonTarget) continue;
+      if (fs.existsSync(canonTarget) && fs.statSync(canonTarget).isFile()) {
         const bakName = `file_${i}.bak`;
-        fs.copyFileSync(fullPath, path.join(filesDir, bakName));
-        entries.push({ relFile, fullPath, existed: true, backupName: bakName });
+        fs.copyFileSync(canonTarget, path.join(filesDir, bakName));
+        entries.push({ relFile, fullPath: canonTarget, existed: true, backupName: bakName });
       } else {
-        entries.push({ relFile, fullPath, existed: false, backupName: null });
+        entries.push({ relFile, fullPath: canonTarget, existed: false, backupName: null });
       }
     }
     const manifest = { stepNum, workspaceRoot: path.resolve(workspaceRoot), createdAt: new Date().toISOString(), entries };
@@ -145,22 +160,24 @@ function restoreStepTargetFiles(workspaceRoot, stepNum, opts = {}) {
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
     const restored = [];
     const removed = [];
+    const canonBackupDir = tryResolveCanonicalPath(backupDir);
     for (const item of (manifest.entries || [])) {
-      const targetPath = item.relFile
-        ? (path.isAbsolute(item.relFile) ? path.resolve(item.relFile) : path.resolve(workspaceRoot, item.relFile))
-        : item.fullPath;
-      if (!targetPath) continue;
+      const rawTarget = item && (item.relFile || item.fullPath);
+      const canonTarget = resolveInsideWorkspaceCanonical(rawTarget, workspaceRoot);
+      if (!canonTarget) continue;
       if (item.existed && item.backupName) {
-        const srcBak = path.join(backupDir, 'files', item.backupName);
-        if (fs.existsSync(srcBak)) {
-          fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-          fs.copyFileSync(srcBak, targetPath);
-          restored.push(item.relFile || targetPath);
+        if (typeof item.backupName !== 'string' || !/^[A-Za-z0-9_.-]+$/.test(item.backupName) || item.backupName.includes('..')) continue;
+        const srcBakRes = tryResolveCanonicalPath(path.join(backupDir, 'files', item.backupName));
+        if (!srcBakRes.ok || !canonBackupDir.ok || !isPathStrictlyInsideRoot(srcBakRes.value, canonBackupDir.value)) continue;
+        if (fs.existsSync(srcBakRes.value)) {
+          fs.mkdirSync(path.dirname(canonTarget), { recursive: true });
+          fs.copyFileSync(srcBakRes.value, canonTarget);
+          restored.push(item.relFile || canonTarget);
         }
-      } else if (!item.existed && fs.existsSync(targetPath)) {
+      } else if (!item.existed && fs.existsSync(canonTarget)) {
         try {
-          fs.unlinkSync(targetPath);
-          removed.push(item.relFile || targetPath);
+          fs.unlinkSync(canonTarget);
+          removed.push(item.relFile || canonTarget);
         } catch (unlinkErr) {
           void unlinkErr;
         }
@@ -186,10 +203,11 @@ function snapshotStepTargetFiles(workspaceRoot, stepOps = []) {
     const rawTarget = m[2].replace(/\s+#L\d+(?:-L?\d+)?.*$/i, '').trim().replace(/^['"`]+|['"`]+$/g, '').trim();
     if (!rawTarget) continue;
     const isAbsTarget = path.isAbsolute(rawTarget) || /^[A-Za-z]:(?:[\\/]|$)/.test(rawTarget);
-    const fullPath = isAbsTarget ? path.resolve(rawTarget) : path.resolve(wsAbs, rawTarget);
-    const relFromWs = path.relative(wsAbs, fullPath);
-    const isInsideWs = Boolean(relFromWs) && relFromWs !== '..' && !relFromWs.startsWith('..' + path.sep) && !relFromWs.startsWith('../') && !path.isAbsolute(relFromWs);
-    if (!isInsideWs) continue;
+    const fullPath = resolveInsideWorkspaceCanonical(rawTarget, wsAbs);
+    if (!fullPath) continue;
+    const canonWs = tryResolveCanonicalPath(wsAbs);
+    if (!canonWs.ok) continue;
+    const relFromWs = path.relative(canonWs.value, fullPath);
     const snapKey = isAbsTarget ? relFromWs.replace(/\\/g, '/') : rawTarget;
     try {
       if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {

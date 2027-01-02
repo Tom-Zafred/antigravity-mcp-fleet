@@ -200,6 +200,30 @@ function purgeCompletedJobRows(db, ctx) {
 }
 
 function enforceWorkspaceRetentionCaps(db, existingTables, ctx, opts) {
+  if (existingTables.has('session_handoffs')) {
+    const nowMs = (opts && Number.isFinite(Number(opts.nowMs))) ? Math.floor(Number(opts.nowMs)) : Date.now();
+    const nowIso = (opts && typeof opts.nowIso === 'string' && opts.nowIso.trim()) ? opts.nowIso.trim() : new Date(nowMs).toISOString();
+    const rawTtl = opts && opts.stalePendingTtlMs !== undefined ? Number(opts.stalePendingTtlMs) : (7 * 24 * 60 * 60 * 1000);
+    const ttlMs = (Number.isFinite(rawTtl) && rawTtl > 0) ? Math.floor(rawTtl) : (7 * 24 * 60 * 60 * 1000);
+    const cutoffMs = nowMs - ttlMs;
+    prep(db, `
+      UPDATE session_handoffs
+      SET status = 'SUPERSEDED', updated_at = ?
+      WHERE workspace_hash = ?
+        AND status = 'PENDING_RESUMPTION'
+        AND (
+          (ts_ms >= 1000000000000 AND ts_ms < ?)
+          OR EXISTS (
+            SELECT 1 FROM session_handoffs c
+            WHERE c.workspace_hash = session_handoffs.workspace_hash
+              AND c.lane_id = session_handoffs.lane_id
+              AND COALESCE(c.channel_name, '') = COALESCE(session_handoffs.channel_name, '')
+              AND c.status = 'CONSUMED'
+              AND c.ts_ms > session_handoffs.ts_ms
+          )
+        )
+    `).run(nowIso, ctx.baseWsHash, cutoffMs);
+  }
   const resolveCap = (val, fallback) => (
     val != null && Number.isFinite(Number(val)) && Number(val) >= 0
       ? Math.floor(Number(val))

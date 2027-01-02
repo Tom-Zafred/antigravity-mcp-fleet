@@ -136,7 +136,7 @@ function getWorkspaceEntry(argsOrPath) {
   if (entry && entry.state && entry.state.stage === 'STAGE_2_EXECUTION') {
     const approvedAt = entry.state.approval && entry.state.approval.approved_at ? new Date(entry.state.approval.approved_at).getTime() : 0;
     const lastUpdated = entry.state.updated_at ? new Date(entry.state.updated_at).getTime() : 0;
-    const refTime = approvedAt || lastUpdated;
+    const refTime = Math.max(approvedAt || 0, lastUpdated || 0);
     const LEASE_MS = 2 * 60 * 60 * 1000; // 2-hour execution lease
     if (refTime && (Date.now() - refTime > LEASE_MS)) {
       entry.state.stage = 'STAGE_1_DISCUSSION';

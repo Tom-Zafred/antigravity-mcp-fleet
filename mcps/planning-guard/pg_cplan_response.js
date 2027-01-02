@@ -25,6 +25,7 @@ const {
 } = require('./pg_telemetry');
 const { queryEncyclopediaKnownTraps, queryEncyclopediaPreFlight } = require('./pg_compiler');
 const { readWsDefaultOpt } = require('./pg_cplan_norm');
+const { formatAnirNextDirective } = require('./pg_anir_directives');
 
 function buildModelSwitchDirective(modelPhases, autoVer, cplanTelemetry) {
   if (!Array.isArray(modelPhases) || modelPhases.length === 0) return '';
@@ -34,12 +35,14 @@ function buildModelSwitchDirective(modelPhases, autoVer, cplanTelemetry) {
     const stayModel = (modelPhases[0].tier === 'NEON_HIGH' && cplanTelemetry.isNeon && cplanTelemetry.effortTier !== 'xhigh')
       ? modelPhases[0].primaryDropdown
       : (cplanTelemetry.rawLabel || 'Gemini 4 Neon (High)');
-    return `\n[MODEL_SWITCH_DIRECTIVE: STAY on "${stayModel}" | AUTO_CCPLAN FAILED deterministic verification (${blockerCount}) | FIX_AND_REPLAN]`;
+    return `\n[MODEL_SWITCH_DIRECTIVE: STAY "${stayModel}" | AUTO_CCPLAN FAILED deterministic verification (${blockerCount}) | FIX_AND_REPLAN]`;
   }
-  if (modelPhases[0].tier === 'NEON_HIGH' && cplanTelemetry.isNeon && cplanTelemetry.effortTier !== 'xhigh') {
-    return `\n[MODEL_SWITCH_DIRECTIVE: STAY on "${modelPhases[0].primaryDropdown}" | P1=${phase1Range} | CMD="go"/"go all"]`;
+  const sameNeon = modelPhases[0].tier === 'NEON_HIGH' && cplanTelemetry.isNeon && cplanTelemetry.effortTier !== 'xhigh';
+  const dir = formatAnirNextDirective({ act: sameNeon ? 'STAY' : 'SWITCH', model: modelPhases[0].primaryDropdown, cmd: 'go/go all', step: phase1Range });
+  if (sameNeon) {
+    return `\n[MODEL_SWITCH_DIRECTIVE: STAY on "${modelPhases[0].primaryDropdown}" | P1=${phase1Range} | CMD="go"/"go all" | ${dir}]`;
   }
-  return `\n[MODEL_SWITCH_DIRECTIVE: SWITCH "${cplanTelemetry.rawLabel || 'Gemini 4 Neon (High)'}" -> "${modelPhases[0].primaryDropdown}" | P1=${phase1Range} | CMD="go"/"go all"]`;
+  return `\n[MODEL_SWITCH_DIRECTIVE: SWITCH "${cplanTelemetry.rawLabel || 'Gemini 4 Neon (High)'}" -> "${modelPhases[0].primaryDropdown}" | P1=${phase1Range} | CMD="go"/"go all" | ${dir}]`;
 }
 
 function buildNeonAntiEofAdvisory(steps, profile, preflight) {
@@ -71,21 +74,21 @@ function buildNeonAntiEofAdvisory(steps, profile, preflight) {
     if (reasons.length > 0) heavySteps.push(`S${stepNum}(${reasons.join('/')})`);
   }
   if (heavySteps.length === 0) return '';
-  return `\n[NEON_ANTI_EOF_ADVISORY: Heavy NEON_HIGH step(s) ${heavySteps.join(', ')}. Pace edits to <=2 edit_file calls/turn or use compiled <<<REPLACE patches to stay under the 60s Neon TTFB cutoff.]`;
+  return `\n[NEON_ANTI_EOF_ADVISORY: STEPS=${heavySteps.join(',')} | PACE<=2_EDITS_PER_TURN | USE_REPLACE_PATCH]`;
 }
 
 function buildNeonPlanAdvisories(steps, profile, modelPhases, preflight) {
   const firstNonNeonIdx = modelPhases.findIndex(p => p.tier !== 'NEON_HIGH');
   const lateNeonPhases = firstNonNeonIdx === -1 ? [] : modelPhases.slice(firstNonNeonIdx + 1).filter(p => p.tier === 'NEON_HIGH');
   const neonOrderingAdvisory = lateNeonPhases.length > 0
-    ? '\n[NEON_HIGH_ORDERING_ADVISORY: NEON_HIGH phase(s) appear after HELIUM phase(s). Place NEON_HIGH steps in Phase 1 first to stay on Gemini 4 Neon (High) from Stage 1 with fewer dropdown switches.]'
+    ? '\n[NEON_HIGH_ORDERING_ADVISORY: MOVE_NEON_HIGH_TO_PHASE1]'
     : '';
   let neonRatioAdvisory = '';
   if (profile !== 'neon_high' && Array.isArray(steps) && steps.length > 0) {
     const neonStepCount = steps.filter(s => classifyStepModelTier(s, profile) === 'NEON_HIGH').length;
     if (neonStepCount / steps.length > 0.5) {
       const pct = Math.round((neonStepCount / steps.length) * 100);
-      neonRatioAdvisory = `\n[NEON_HIGH_RATIO_ADVISORY: ${neonStepCount}/${steps.length} steps (${pct}%) tagged NEON_HIGH (>50%). Reserve NEON_HIGH for hard cross-layer steps and route standard steps to HELIUM_HIGH / HELIUM_XHIGH to minimise cost.]`;
+      neonRatioAdvisory = `\n[NEON_HIGH_RATIO_ADVISORY: ${neonStepCount}/${steps.length} (${pct}%)>50% | ROUTE_STD_TO_HELIUM]`;
     }
   }
   const neonAntiEofAdvisory = buildNeonAntiEofAdvisory(steps, profile, preflight);
@@ -223,6 +226,47 @@ function buildWave2ExecutionAdvisories(steps, preflight, effectiveAffectedFiles 
   return lines.length > 0 ? '\n' + lines.join('\n') : '';
 }
 
+const TIER1_SQL_SCHEMA_RX = /(?:\.(?:sql|dacpac|sqlproj|edmx|ddl|dml)$|(?:^|\/)(?:sql|schema|schemas|migrations?|sprocs?|stored[_-]?procs?|database|db)(?:\/|$)|schema|stored[_-]?proc|migration)/i;
+const TIER1_UI_WEBFORMS_RX = /(?:\.(?:aspx|ascx|master|cshtml|vbhtml|razor|xaml|htm|html|css|scss)$|(?:^|\/)(?:pages|views|controls|webforms|ui|wwwroot|app_code)(?:\/|$)|webforms|aspx|ascx|masterpage)/i;
+
+function parseAutonomyTier(effectiveWsDefaults) {
+  const raw = readWsDefaultOpt(effectiveWsDefaults, null, ['autonomy_tier', 'autonomyTier']);
+  if (raw === undefined || raw === null || typeof raw === 'boolean') return null;
+  if (typeof raw === 'number') return Number.isInteger(raw) && raw >= 0 ? (raw === 0 ? 0 : raw) : null;
+  const trimmed = String(raw).trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+function buildTier1GroundingHooksBanner(effectiveWsDefaults, effectiveAffectedFiles, preflight) {
+  const tier = parseAutonomyTier(effectiveWsDefaults);
+  if (tier === null || tier > 1) return '';
+  const targets = [];
+  if (Array.isArray(effectiveAffectedFiles)) {
+    for (const f of effectiveAffectedFiles) {
+      const norm = String(f || '').trim().replace(/\\/g, '/');
+      if (norm) targets.push(norm);
+    }
+  }
+  if (preflight && Array.isArray(preflight.affectedFiles)) {
+    for (const f of preflight.affectedFiles) {
+      const norm = String(f || '').trim().replace(/\\/g, '/');
+      if (norm) targets.push(norm);
+    }
+  }
+  const hasSql = targets.some((t) => TIER1_SQL_SCHEMA_RX.test(t));
+  const hasUi = targets.some((t) => TIER1_UI_WEBFORMS_RX.test(t));
+  const lines = [`[AUTONOMY_TIER: ${tier} | GUARDED_APPROVAL]`];
+  if (hasSql) {
+    lines.push('[TIER1_SCHEMA_HOOK: Verify live SQL/schema definitions, collation, and rollback plan before mutating database targets]');
+  }
+  if (hasUi) {
+    lines.push('[TIER1_UI_HOOK: Verify WebForms/UI control IDs, DOM bindings, and regression checks before mutating view targets]');
+  }
+  return '\n' + lines.join('\n');
+}
+
 function buildCplanResponseText(ctx) {
   const {
     entry, state, modelPhases, autoVer, cplanTelemetry, preflight, steps, profile,
@@ -244,6 +288,7 @@ function buildCplanResponseText(ctx) {
   const wsBuildHintLine = (wsBuildCmd && String(wsBuildCmd).trim()) ? `\n[WORKSPACE_BUILD_CMD: ${String(wsBuildCmd).trim()}]` : '';
   const wsUatHintLine = (wsUatProfile !== undefined && wsUatProfile !== null && String(wsUatProfile).trim() !== '')
     ? `\n[WORKSPACE_UAT_PROFILE: ${typeof wsUatProfile === 'string' ? wsUatProfile.trim() : JSON.stringify(wsUatProfile)}]` : '';
+  const tier1HooksLine = buildTier1GroundingHooksBanner(effectiveWsDefaults, effectiveAffectedFiles, preflight);
   const v41AdvLines = (preflight.anir && Array.isArray(preflight.anir.v41Advisories) && preflight.anir.v41Advisories.length > 0)
     ? '\n' + preflight.anir.v41Advisories.join('\n') : '';
   const encBanner = queryEncyclopediaPreFlight(featureTitle, steps, entry.workspaceRoot);
@@ -289,11 +334,12 @@ function buildCplanResponseText(ctx) {
       type: 'text',
       text: `### [PLAN] CPLAN BLUEPRINT RECORDED
 
-  [ANIR_STATE: AWAITING_APPROVAL | v${SERVER_VERSION} | ANIR_PLAN: v${effectivePlanVer}${profile ? ` (${profile.toUpperCase()})` : ''} | FEATURE: ${featureTitle} | NONCE: ${planNonce} | TREE: ${laneInitialTreeHash} | AUDIT: ${topAuditDisplay} | LOCKED: !EXEC_ON_CPLAN | CMD=go/go <N>/sprint]${cplanLaneLine}${targetOverlapWarning}${supersededArchiveBanner}${autoCcplanBanner}${hud.fastLaneBanner}${sqlitePlanBanner}${waveQueueLine}${programMetaLine}${switchBanner}${wsBuildHintLine}${wsUatHintLine}${effortMapLine}${effortUnifiedBanner}${mixedEffortAdvisory}${patchCoverageLine}${wave2AdvLine}${hud.handoffDirectiveLine}${blueprintSizeWarn}${waveSizeAdvisory}${hud.cplanTokHud}${diskFirstHint}${v41AdvLines}${neonOrderingAdvisory}${neonRatioAdvisory}${neonAntiEofAdvisory}${hud.hudBanner}${encBanner}${knownTrapsBanner}${cloneBanner}${rootHygieneBanner}${concurrentTakeoverBanner}${operatorFooter}`
+  [ANIR_STATE: AWAITING_APPROVAL | v${SERVER_VERSION} | ANIR_PLAN: v${effectivePlanVer}${profile ? ` (${profile.toUpperCase()})` : ''} | FEATURE: ${featureTitle} | NONCE: ${planNonce} | TREE: ${laneInitialTreeHash} | AUDIT: ${topAuditDisplay} | LOCKED: !EXEC_ON_CPLAN | CMD=go/go <N>/sprint]${cplanLaneLine}${targetOverlapWarning}${supersededArchiveBanner}${autoCcplanBanner}${hud.fastLaneBanner}${sqlitePlanBanner}${waveQueueLine}${programMetaLine}${switchBanner}${wsBuildHintLine}${wsUatHintLine}${tier1HooksLine}${effortMapLine}${effortUnifiedBanner}${mixedEffortAdvisory}${patchCoverageLine}${wave2AdvLine}${hud.handoffDirectiveLine}${blueprintSizeWarn}${waveSizeAdvisory}${hud.cplanTokHud}${diskFirstHint}${v41AdvLines}${neonOrderingAdvisory}${neonRatioAdvisory}${neonAntiEofAdvisory}${hud.hudBanner}${encBanner}${knownTrapsBanner}${cloneBanner}${rootHygieneBanner}${concurrentTakeoverBanner}${operatorFooter}`
     }]
   };
 }
 
 module.exports = {
+  buildTier1GroundingHooksBanner,
   buildCplanResponseText
 };

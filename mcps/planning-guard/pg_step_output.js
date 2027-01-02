@@ -10,6 +10,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { execFileSync } = require('node:child_process');
+const { STEP_RECEIPT_MAX_LINES } = require('./pg_state_constants');
 
 function toDiagString(val) {
   if (val === null || val === undefined) return '';
@@ -104,6 +105,21 @@ function formatCompactVerifySummary(rawStdout, passedCount = 0, maxChars = 160) 
   }
   if (joined.length <= cap) return joined;
   return `${joined.slice(0, Math.max(1, cap - 3))}...`;
+}
+
+function formatBoundedStepReceipt(input, maxLines = STEP_RECEIPT_MAX_LINES) {
+  if (input === null || input === undefined) return '';
+  const hardMax = Number.isInteger(STEP_RECEIPT_MAX_LINES) && STEP_RECEIPT_MAX_LINES > 0 ? STEP_RECEIPT_MAX_LINES : 5;
+  const req = Math.floor(Number(maxLines));
+  const limit = Number.isFinite(req) && req >= 1 ? Math.min(req, hardMax) : hardMax;
+  const rawLines = Array.isArray(input) ? input : String(input).replace(/\r\n/g, '\n').split('\n');
+  const cleaned = rawLines
+    .map(l => String(l === null || l === undefined ? '' : l).replace(/[\u001b]\[[0-9;]*[A-Za-z]/g, '').replace(/[^\x20-\x7E]/g, ' ').replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+  if (cleaned.length === 0) return '';
+  if (cleaned.length <= limit) return cleaned.join('\n');
+  const keep = Math.max(0, limit - 1);
+  return cleaned.slice(0, keep).concat(`[TRUNCATED:${cleaned.length - keep}_LINES]`).join('\n');
 }
 
 function truncateUtf8ToBytes(str, maxBytes) {
@@ -326,6 +342,7 @@ function collectStepFunctionBloatWarnings(stepRelTargets, verifyCwd, maxFnLoc = 
 module.exports = {
   formatAutoVerifyFailureDiagnostic,
   formatCompactVerifySummary,
+  formatBoundedStepReceipt,
   truncateUtf8ToBytes,
   capStepCompleteOutput,
   validateStepTargetSyntax,

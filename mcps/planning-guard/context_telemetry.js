@@ -790,6 +790,7 @@ function auditConfigTokenDiet(opts = {}) {
 
   return {
     pluginsCount: pluginsList.length,
+    plugins: pluginsList,
     skillsCount: skillsList.length,
     mcpServersCount: mcpServers.length,
     mcpToolsCount,
@@ -855,6 +856,63 @@ function redactBeforeTruncate(text, maxChars = 160) {
   return s.slice(0, cut).trimEnd();
 }
 
+function loadFirstPartyIdsForTelemetry(opts = {}) {
+  let pp = null;
+  for (const rel of ['./policy_predicates.js', '../governance-guard/policy_predicates.js', '../../shared/policy_predicates.js']) {
+    try { pp = require(rel); break; } catch (err) { void err; }
+  }
+  if (pp && typeof pp.resolveFirstPartyPluginIds === 'function') {
+    return pp.resolveFirstPartyPluginIds(opts);
+  }
+  const envRaw = String(process.env.AGY_FIRST_PARTY_PLUGINS || '').trim();
+  const base = ['dotnet-licensing'];
+  if (envRaw) {
+    for (const part of envRaw.split(',')) {
+      const clean = part.trim().toLowerCase();
+      if (clean) base.push(clean);
+    }
+  }
+  return Array.from(new Set(base));
+}
+
+function summarizePluginProvenanceDiet(diet = {}, opts = {}) {
+  const firstPartySet = new Set(loadFirstPartyIdsForTelemetry(opts).map((s) => String(s).toLowerCase()));
+  let pluginNames = [];
+  if (Array.isArray(opts.plugins)) {
+    pluginNames = opts.plugins.map((p) => (typeof p === 'string' ? p : String((p && p.name) || ''))).filter(Boolean);
+  } else if (diet && Array.isArray(diet.plugins)) {
+    pluginNames = diet.plugins.map((p) => (typeof p === 'string' ? p : String((p && p.name) || ''))).filter(Boolean);
+  } else {
+    const home = opts.userHome || process.env.USERPROFILE || process.env.HOME || os.homedir();
+    const pluginsDir = path.join(home, '.gemini', 'config', 'plugins');
+    try {
+      if (fs.existsSync(pluginsDir)) {
+        pluginNames = fs.readdirSync(pluginsDir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
+      }
+    } catch (err) { void err; }
+  }
+  const firstParty = [];
+  const themes = [];
+  const vendorPacks = [];
+  for (const name of pluginNames) {
+    const low = name.toLowerCase();
+    if (firstPartySet.has(low)) firstParty.push(name);
+    else if (low.endsWith('-theme') || low.includes('theme')) themes.push(name);
+    else vendorPacks.push(name);
+  }
+  const totalCount = Math.max(1, pluginNames.length);
+  const perPluginTok = (diet && diet.pluginsTokens > 0) ? Math.round(diet.pluginsTokens / totalCount) : 300;
+  const vendorSavingsTokens = vendorPacks.length * perPluginTok;
+  return {
+    firstParty,
+    themes,
+    vendorPacks,
+    perPluginTok,
+    vendorSavingsTokens,
+    summaryLine: `- **Section 5b Plugin Provenance Diet:** first-party=${firstParty.length} [${firstParty.join(', ') || 'none'}] | themes=${themes.length} | vendor_packs=${vendorPacks.length} [${vendorPacks.join(', ') || 'none'}] (est. ~${vendorSavingsTokens.toLocaleString('en-GB')} tok/turn savings if unused vendor packs disabled)`
+  };
+}
+
 /**
  * Formats a concise British English Markdown report combining exact closed-DB
  * TopLevelTokenGroup + Dual-Cap metrics with config-aware Token-Diet findings.
@@ -899,6 +957,8 @@ function formatContextOverheadReport(baseline, diet) {
         lines.push(`  - *Diet Tip:* ${rec}`);
       }
     }
+    const prov = summarizePluginProvenanceDiet(diet);
+    lines.push(prov.summaryLine);
   }
   return lines.join('\n');
 }
@@ -912,6 +972,7 @@ module.exports = {
   decodeExecutorMetadataBlob,
   decodeClosedDbContextBaseline,
   auditConfigTokenDiet,
+  summarizePluginProvenanceDiet,
   redactBeforeTruncate,
   formatContextOverheadReport,
 };

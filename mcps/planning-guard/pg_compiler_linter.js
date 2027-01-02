@@ -29,20 +29,30 @@ const CANONICAL_ANIR_HINT = [
 
 function lintPlanHeaderAndProse(mdLines, issues) {
   let consecutiveProse = 0;
-  for (const ln of mdLines) {
+  let proseStartLine = 0;
+  let prosePreview = [];
+  for (let i = 0; i < mdLines.length; i++) {
+    const ln = mdLines[i];
+    const lineNo = i + 1;
     const trimmed = ln.trim();
-    if (!trimmed) { consecutiveProse = 0; continue; }
+    if (!trimmed) { consecutiveProse = 0; proseStartLine = 0; prosePreview = []; continue; }
     if (/^\s*#{1,6}\s+(?:Architectural|Overview|Summary)\b/i.test(ln)) {
-      issues.push(`- **Prose Plan Forbidden Heading (\`BLOCKED_BY_PROSE_PLAN_VIOLATION\`)**: Rejecting prose heading \`${trimmed}\`. Use pure ANIR-Plan v4.1 opcode tags.${CANONICAL_ANIR_HINT}`);
+      const safeHeading = trimmed.replace(/`/g, "'");
+      issues.push(`- **Prose Plan Forbidden Heading (\`BLOCKED_BY_PROSE_PLAN_VIOLATION\`)**: Rejecting prose heading \`${safeHeading}\` at line ${lineNo}. Use pure ANIR-Plan v4.1 opcode tags.${CANONICAL_ANIR_HINT}`);
       break;
     }
     if (/^\s*(?:\[|`?\[?(?:POST_CHECK|DEPS|DEPENDS_ON|DEPENDS)(?:_\d+(?:\.\d+)?)?\s*:|TARGET_START:|TARGET_END:|`?TARGET_ANCHOR`?:|<<<REPLACE|REPLACE>>>|```|#{1,6}\s*(?:Blind[- ]?Spot|Edge[- ]?Case)\b)/i.test(ln)) {
       consecutiveProse = 0;
+      proseStartLine = 0;
+      prosePreview = [];
       continue;
     }
+    if (consecutiveProse === 0) proseStartLine = lineNo;
     consecutiveProse++;
+    if (prosePreview.length < 3) prosePreview.push(trimmed.slice(0, 80).replace(/`/g, "'"));
     if (consecutiveProse > 2) {
-      issues.push(`- **Prose Plan Violation (\`BLOCKED_BY_PROSE_PLAN_VIOLATION\`)**: Detected ${consecutiveProse} consecutive non-tag prose lines outside \`<<<REPLACE\` blocks. Encode all instructions in \`[STEP_k]\`, \`[OP_k.m]\`, \`[CONTRACT_k]\`, \`[VERIFY_k]\`, and \`[COMPLETE_k]\` tags.${CANONICAL_ANIR_HINT}`);
+      const preview = prosePreview.join(' | ');
+      issues.push(`- **Prose Plan Violation (\`BLOCKED_BY_PROSE_PLAN_VIOLATION\`)**: Detected ${consecutiveProse} consecutive non-tag prose lines (lines ${proseStartLine}-${lineNo}: \`${preview}\`) outside \`<<<REPLACE\` blocks. Encode all instructions in \`[STEP_k]\`, \`[OP_k.m]\`, \`[CONTRACT_k]\`, \`[VERIFY_k]\`, and \`[COMPLETE_k]\` tags.${CANONICAL_ANIR_HINT}`);
       break;
     }
   }
@@ -174,17 +184,30 @@ function lintStepDirectivesAndScope(steps, anir, resolvedProfile, isV41, options
     if (coalescePairs.length > 0) advisories.push(`[STEP_COALESCING_ADVISORY: Adjacent same-file/same-tier steps can be merged to cut round-trips: ${coalescePairs.join(', ')}]`);
   }
   if (anir && Array.isArray(anir.opMetaList)) {
+    const SYNTAX_ONLY_VERIFY_PART_RE = /^(?:node\s+(?:--check|-c)\s+|(?:python3?|py)\s+-m\s+py_compile\s+)/i;
+    const stepVerifyMap = (anir && anir.stepVerifyCmds) || {};
+    const hasDownstreamBehaviouralVerify = (stepNum) => {
+      for (const [k, rawLaterCmd] of Object.entries(stepVerifyMap)) {
+        const laterNum = parseInt(k, 10);
+        if (!Number.isFinite(laterNum) || laterNum <= stepNum) continue;
+        const laterCmd = String(rawLaterCmd || '').trim();
+        if (!laterCmd) continue;
+        const laterParts = laterCmd.split(/\s*(?:&&|;)\s*/).map(p => p.trim()).filter(Boolean);
+        if (laterParts.some(p => !SYNTAX_ONLY_VERIFY_PART_RE.test(p))) return true;
+      }
+      return false;
+    };
     const execCodeSteps = new Set();
     for (const om of anir.opMetaList) {
       if (om && !om.executed && /\.(?:js|mjs|cjs|ts|cs|py|ps1)$/i.test(String(om.relFile || '')) && !/\.min\.(?:js|css)$/i.test(String(om.relFile || ''))) execCodeSteps.add(om.stepNum);
     }
     for (const sNum of execCodeSteps) {
-      const vCmd = String((anir.stepVerifyCmds && anir.stepVerifyCmds[sNum]) || '').trim();
+      const vCmd = String(stepVerifyMap[sNum] || '').trim();
       const parts = vCmd ? vCmd.split(/\s*(?:&&|;)\s*/).map(p => p.trim()).filter(Boolean) : [];
-      if (!parts.length || !parts.every(p => /^(?:node\s+(?:--check|-c)\s+|(?:python3?|py)\s+-m\s+py_compile\s+)/i.test(p))) continue;
+      if (!parts.length || !parts.every(p => SYNTAX_ONLY_VERIFY_PART_RE.test(p))) continue;
       const hasAssert = Boolean((anir.stepAsserts && anir.stepAsserts[sNum]) || (anir.stepMachineAsserts && Array.isArray(anir.stepMachineAsserts[sNum]) && anir.stepMachineAsserts[sNum].length > 0));
       const hasSweep = Boolean(anir.stepSweeps && Array.isArray(anir.stepSweeps[sNum]) && anir.stepSweeps[sNum].length > 0);
-      if (!hasAssert && !hasSweep) {
+      if (!hasAssert && !hasSweep && !hasDownstreamBehaviouralVerify(sNum)) {
         if (isV41 && options && options.enforcePreflightAudit === true) issues.push(`- **Syntax-Only Verification Gate (\`BLOCKED_BY_SYNTAX_ONLY_VERIFY\`)**: Step ${sNum} modifies executable code with syntax-only \`[VERIFY_${sNum}: ${vCmd}]\` and no \`[ASSERT_${sNum}]\` or \`[SWEEP_${sNum}]\`. Add a behavioural assertion, smoke test, or \`[ASSERT_${sNum}]\` / \`[SWEEP_${sNum}]\`.`);
         else advisories.push(`[SYNTAX_ONLY_VERIFY_ADVISORY: Step ${sNum} uses syntax-only VERIFY (${vCmd}) without [ASSERT_${sNum}] or [SWEEP_${sNum}]; consider adding a behavioural assertion or smoke check.]`);
       }
@@ -195,9 +218,13 @@ function lintStepDirectivesAndScope(steps, anir, resolvedProfile, isV41, options
 function runAnirV4CcplanLinter(md, steps, anir, workspaceRoot, effectiveProfile = 'helium', options = {}) {
   const issues = [];
   const advisories = [];
-  const strippedMd = String(md || '').replace(/^[ \t]*<<<REPLACE[ \t]*\r?\n[\s\S]*?\r?\n[ \t]*REPLACE>>>[ \t]*$/gm, '');
+  const rawMd = String(md || '');
+  const strippedMd = rawMd.replace(/^[ \t]*<<<REPLACE[ \t]*\r?\n[\s\S]*?\r?\n[ \t]*REPLACE>>>[ \t]*$/gm, '');
   const mdLines = strippedMd.split(/\r?\n/);
-  lintPlanHeaderAndProse(mdLines, issues);
+  const proseLines = rawMd
+    .replace(/^[ \t]*<<<REPLACE[ \t]*\r?\n(?:[\s\S]*?\r?\n)?[ \t]*REPLACE>>>[ \t]*$/gm, (m) => m.replace(/[^\r\n]/g, ''))
+    .split(/\r?\n/);
+  lintPlanHeaderAndProse(proseLines, issues);
   lintStepOpBlocksAndGuards(strippedMd, steps, anir, issues);
   const syncScriptFull = workspaceRoot ? path.join(workspaceRoot, 'tests', 'sync_all_gists.js') : '';
   const syncIsFailClosed = Boolean(syncScriptFull && fs.existsSync(syncScriptFull) && /--apply\b/.test(fs.readFileSync(syncScriptFull, 'utf8')));

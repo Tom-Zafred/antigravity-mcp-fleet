@@ -8,7 +8,17 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { WORKSPACE_STATES_DIR, RESOLVED_BRAIN_DIR } = require('./pg_state_constants');
+const {
+  WORKSPACE_STATES_DIR,
+  RESOLVED_BRAIN_DIR,
+  normFsKey,
+  resolveCanonicalPath,
+  tryResolveCanonicalPath,
+  isPathStrictlyInsideRoot,
+  isProtectedGovernancePath,
+  getAllowedPlanArtifactRoots,
+  assertPlanArtifactPathAllowed
+} = require('./pg_state_constants');
 const { getSqliteBridges, normalizeLaneId, isIdeBinaryDirectory } = require('./pg_state_bridges');
 
 let cachedTranscriptPath = null;
@@ -170,6 +180,10 @@ function resolveWorkspaceStateFile(argsOrPath) {
       const uuidMatch = args.transcript_path.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
       if (uuidMatch) convId = uuidMatch[1];
     }
+    if (!convId && typeof args.plan_path === 'string' && args.plan_path.trim()) {
+      const planUuidMatch = args.plan_path.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+      if (planUuidMatch) convId = planUuidMatch[1];
+    }
     if (convId) {
       try {
         const res = laneResolver(convId, root);
@@ -256,42 +270,28 @@ function harvestBlastRadiusFiles(steps, planPath, explicitFiles, workspaceRoot) 
   return Array.from(harvested);
 }
 
-function syncPlanMarkdownStep(planPath, stepNum, newStatusTag) {
-  if (!planPath || typeof planPath !== 'string') return false;
+function syncPlanMarkdownStep(planPath, stepNum, newStatusTag, workspaceRoot) {
+  if (!planPath || typeof planPath !== 'string' || /^sqlite:\/\//i.test(planPath.trim())) return false;
   try {
-    const cleanPath = planPath.replace(/^file:\/\/\//i, '');
-    if (!fs.existsSync(cleanPath)) return false;
-    const original = fs.readFileSync(cleanPath, 'utf-8');
-    const stepHeaderRegex = new RegExp(
-      `((?:^|\\n)\\s*(?:[-*+]|\\d+\\.|#{1,6})\\s*(?:\\*\\*)?Step\\s+${stepNum}\\b[^\\n]*?)(?:\\[` + `(?:WAITING[ _]APPROVAL|IN[ _]PROGRESS|PENDING|EXECUTED|COMPLETED|FAILED)` + `\\])`,
-      'gi'
-    );
+    const check = assertPlanArtifactPathAllowed(planPath, workspaceRoot);
+    if (!check.ok || !fs.existsSync(check.canonicalPath)) return false;
+    const original = fs.readFileSync(check.canonicalPath, 'utf-8');
+    const stepHeaderRegex = new RegExp(`((?:^|\\n)\\s*(?:[-*+]|\\d+\\.|#{1,6})\\s*(?:\\*\\*)?Step\\s+${stepNum}\\b[^\\n]*?)(?:\\[(?:WAITING[ _]APPROVAL|IN[ _]PROGRESS|PENDING|EXECUTED|COMPLETED|FAILED)\\])`, 'gi');
     const updated = original.replace(stepHeaderRegex, `$1[${newStatusTag}]`);
-    if (updated !== original) {
-      fs.writeFileSync(cleanPath, updated, 'utf-8');
-      return true;
-    }
+    if (updated !== original) { fs.writeFileSync(check.canonicalPath, updated, 'utf-8'); return true; }
   } catch (err) { void err; }
   return false;
 }
 
 function resolvePlanDiskPath(planPath, workspaceRoot) {
-  if (!planPath || typeof planPath !== 'string') return '';
-  const clean = planPath.trim().replace(/^file:\/\/\//i, '');
-  if (path.isAbsolute(clean) && fs.existsSync(clean)) return clean;
-  if (workspaceRoot) {
-    const rel = path.resolve(workspaceRoot, clean);
-    if (fs.existsSync(rel)) return rel;
-  }
-  return fs.existsSync(clean) ? clean : '';
+  if (!planPath || typeof planPath !== 'string' || /^sqlite:\/\//i.test(planPath.trim())) return '';
+  const check = assertPlanArtifactPathAllowed(planPath, workspaceRoot);
+  return (check.ok && fs.existsSync(check.canonicalPath)) ? check.canonicalPath : '';
 }
 
 module.exports = {
-  resolveActiveTranscriptPath,
-  findVcsRootUpwards,
-  resolveDefaultWorkspaceRoot,
-  resolveWorkspaceStateFile,
-  harvestBlastRadiusFiles,
-  syncPlanMarkdownStep,
-  resolvePlanDiskPath
+  resolveActiveTranscriptPath, findVcsRootUpwards, resolveDefaultWorkspaceRoot, resolveWorkspaceStateFile,
+  harvestBlastRadiusFiles, syncPlanMarkdownStep, resolvePlanDiskPath,
+  normFsKey, resolveCanonicalPath, tryResolveCanonicalPath, isPathStrictlyInsideRoot,
+  isProtectedGovernancePath, getAllowedPlanArtifactRoots, assertPlanArtifactPathAllowed
 };

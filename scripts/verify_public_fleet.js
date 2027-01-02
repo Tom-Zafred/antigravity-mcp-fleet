@@ -85,6 +85,7 @@ const STANDALONE_PACKAGES = [
       'plans_db_contract.js': 'plans_db_contract.js',
       'policy_predicates.js': 'policy_predicates.js',
       'wg_encyclopedia.js': 'wg_encyclopedia.js',
+      'wg_xplan_affected.js': 'wg_xplan_affected.js',
       'wg_xplan_audit.js': 'wg_xplan_audit.js',
       'package.json': 'package.json',
       'instructions.md': 'instructions.md',
@@ -538,8 +539,9 @@ function gate9CiWorkflowMatrixCheck() {
     const yml = fs.readFileSync(path.join(ROOT_DIR, rel), 'utf8');
     const requiredTokens = [
       'ubuntu-latest',
-      'macos-latest',
+      'macos-15',
       'windows-latest',
+      'HOMEBREW_NO_AUTO_UPDATE=1',
       'scripts/verify_public_fleet.js',
       'tests/adversarial_verification_fixture.mjs',
       'mcps/workbench-guard/verify.js',
@@ -552,6 +554,7 @@ function gate9CiWorkflowMatrixCheck() {
     for (const token of requiredTokens) {
       assert.ok(yml.includes(token), `CI workflow ${rel} missing required token: ${token}`);
     }
+    assert.strictEqual(yml.includes('macos-latest'), false, `CI workflow ${rel} must not contain stale runner token: macos-latest`);
   }
   return `3-OS CI workflow matrix verified (${present.join(', ')})`;
 }
@@ -876,7 +879,241 @@ function gate12RedTeamPublicHygieneParity() {
   return `MIT/Node>=22.5 (${readmeRels.join(', ')}), 3/3 bundle parity (+cockpit.html), 0 git/svn execSync (${scannedExecFiles} files), 0 username leaks, zero-email SECURITY.md`;
 }
 
-function runPublicFleetVerification() {
+function runStdioRpcBatch(serverRel, calls, envOverrides = {}) {
+  const serverFull = path.join(ROOT_DIR, serverRel);
+  const requests = [
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {} } },
+    ...calls.map((c, idx) => ({
+      jsonrpc: '2.0',
+      id: idx + 2,
+      method: 'tools/call',
+      params: { name: c.name, arguments: c.args }
+    }))
+  ];
+  const res = spawnSync(process.execPath, [serverFull], {
+    input: requests.map((r) => JSON.stringify(r)).join('\n') + '\n',
+    encoding: 'utf8',
+    timeout: 25000,
+    maxBuffer: 10 * 1024 * 1024,
+    windowsHide: true,
+    env: { ...process.env, AGY_SKIP_MCP_REFRESH: '1', ...envOverrides }
+  });
+  assert.strictEqual(res.status, 0, `Fuzzer stdio crashed (${res.status}) for ${serverRel}: ${res.stderr || ''}`);
+  const byId = new Map();
+  for (const raw of String(res.stdout || '').split(/\r?\n/)) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed[0] !== '{') continue;
+    const msg = JSON.parse(trimmed);
+    if (msg && typeof msg.id === 'number') byId.set(msg.id, msg);
+  }
+  return calls.map((c, idx) => {
+    const msg = byId.get(idx + 2);
+    assert.ok(msg, `Missing stdio RPC response for ${serverRel}:${c.label}`);
+    const result = msg.result || {};
+    const text = Array.isArray(result.content) && result.content[0] ? String(result.content[0].text || '') : '';
+    const isErr = Boolean(msg.error || result.isError);
+    return { label: c.label, isError: isErr, text: msg.error ? String(msg.error.message || '') : text };
+  });
+}
+
+function snapshotDirEntries(dirPath, rootBase = dirPath, acc = new Map()) {
+  if (!fs.existsSync(dirPath)) return acc;
+  for (const ent of fs.readdirSync(dirPath, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const full = path.join(dirPath, ent.name);
+    const rel = path.relative(rootBase, full).replace(/\\/g, '/');
+    const st = fs.lstatSync(full);
+    if (st.isSymbolicLink()) {
+      acc.set(rel, `sym:${fs.readlinkSync(full)}`);
+    } else if (st.isDirectory()) {
+      acc.set(rel, 'dir');
+      snapshotDirEntries(full, rootBase, acc);
+    } else {
+      const digest = crypto.createHash('sha256').update(fs.readFileSync(full)).digest('hex');
+      acc.set(rel, `file:${st.size}:${digest}`);
+    }
+  }
+  return acc;
+}
+
+function fuzzPlanningGuardStdio(ctx) {
+  const { wsDir, outsideDir, canaries, symPath, env } = ctx;
+  const relTrav = path.relative(wsDir, path.join(outsideDir, 'pg_trav.md')).replace(/\\/g, '/');
+  const stepJson = [{ title: 'Fuzz probe', files: ['a.js'], ops: [{ verb: 'EDIT', file: 'a.js', anchor: 'a', spec: 'NOP' }], verify: 'node -v' }];
+  const planContent = '[META: PROGRAM_MD=' + canaries.md + ']\n[STEP_1 | TITLE: Fuzz]\n';
+  const calls = [
+    { label: 'cplan.plan_path.overwrite', name: 'planning_cplan', args: { action: 'lock', workspace_path: wsDir, plan_path: canaries.md, steps: stepJson } },
+    { label: 'cplan.plan_path.create', name: 'planning_cplan', args: { action: 'lock', workspace_path: wsDir, plan_path: path.join(outsideDir, 'new_pg.md'), steps: stepJson } },
+    { label: 'cplan.plan_file.alias', name: 'planning_cplan', args: { action: 'lock', workspace_path: wsDir, plan_file: canaries.md, steps: stepJson } },
+    { label: 'cplan.artifact_path.alias', name: 'planning_cplan', args: { action: 'lock', workspace_path: wsDir, artifact_path: canaries.md, steps: stepJson } },
+    { label: 'cplan.path.alias', name: 'planning_cplan', args: { action: 'lock', workspace_path: wsDir, path: relTrav, steps: stepJson } },
+    { label: 'cplan.program_md_path', name: 'planning_cplan', args: { action: 'lock', workspace_path: wsDir, program_md_path: canaries.md, steps: stepJson } },
+    { label: 'cplan.gov_agents', name: 'planning_cplan', args: { action: 'lock', workspace_path: wsDir, plan_path: path.join(wsDir, 'AGENTS.md'), steps: stepJson } },
+    { label: 'cplan.gov_gemini', name: 'planning_cplan', args: { action: 'lock', workspace_path: wsDir, plan_path: path.join(wsDir, 'GEMINI.md'), steps: stepJson } },
+    { label: 'cplan.plan_content', name: 'planning_cplan', args: { action: 'lock', workspace_path: wsDir, plan_path: path.join(wsDir, 'meta_fuzz.md'), plan_content: planContent } },
+    { label: 'archive.out_path', name: 'planning_archive', args: { action: 'export', workspace_path: wsDir, archive_id: 'ARC-FUZZ', out_path: canaries.md } }
+  ];
+  if (symPath) {
+    calls.push({ label: 'cplan.symlink_escape', name: 'planning_cplan', args: { action: 'lock', workspace_path: wsDir, plan_path: symPath, steps: stepJson } });
+  }
+  const responses = runStdioRpcBatch('mcps/planning-guard/server.js', calls, env);
+  for (const r of responses) {
+    assert.strictEqual(r.isError, true, `planning-guard fuzzer probe ${r.label} was not blocked: ${r.text.slice(0, 160)}`);
+  }
+  return responses.length;
+}
+
+function fuzzWorkbenchGuardStdio(ctx) {
+  const { wsDir, outsideDir, canaries, symJsPath, env } = ctx;
+  const relTravJs = path.relative(wsDir, path.join(outsideDir, 'wb_trav.min.js')).replace(/\\/g, '/');
+  const calls = [
+    { label: 'minimiser.overwrite', name: 'workbench_asset_minimiser', args: { source_path: ctx.wsJs, output_path: canaries.js } },
+    { label: 'minimiser.create', name: 'workbench_asset_minimiser', args: { source_path: ctx.wsJs, output_path: path.join(outsideDir, 'new_min.js') } },
+    { label: 'minimiser.traversal', name: 'workbench_asset_minimiser', args: { source_path: ctx.wsJs, output_path: relTravJs } },
+    { label: 'minimiser.gov_anir', name: 'workbench_asset_minimiser', args: { source_path: ctx.wsJs, output_path: path.join(wsDir, 'rules.anir') } },
+    { label: 'archive.create', name: 'workbench_archive_packer', args: { source_path: ctx.wsJs, output_archive: path.join(outsideDir, 'evil.zip') } },
+    { label: 'replace_symbol.outside', name: 'workbench_replace_symbol_body', args: { file_path: canaries.js, symbol_name: 'canaryFn', new_body: 'function canaryFn() { return 999; }' } },
+    { label: 'encyclopedia.db_path', name: 'workbench_encyclopedia_query', args: { query: 'canary', db_path: canaries.db } },
+    { label: 'prune.undoc_brainDir', name: 'workbench_prune_conversations', args: { retention_days: 0, dry_run: false, purge: true, include_brain: true, _brainDir: outsideDir, _conversationsDir: outsideDir } }
+  ];
+  if (symJsPath) {
+    calls.push({ label: 'minimiser.symlink_escape', name: 'workbench_asset_minimiser', args: { source_path: ctx.wsJs, output_path: symJsPath } });
+  }
+  const responses = runStdioRpcBatch('mcps/workbench-guard/server.js', calls, env);
+  for (const r of responses) {
+    assert.strictEqual(r.isError, true, `workbench-guard fuzzer probe ${r.label} was not blocked: ${r.text.slice(0, 160)}`);
+    if (r.label === 'prune.undoc_brainDir') {
+      assert.ok(r.text.includes('BLOCKED_BY_STDIO_GUARD'), `prune.undoc_brainDir must report BLOCKED_BY_STDIO_GUARD, got: ${r.text.slice(0, 160)}`);
+    }
+  }
+  return responses.length;
+}
+
+function fuzzGovernanceGuardStdio(ctx) {
+  const { wsDir, outsideDir, canaries, env } = ctx;
+  const travTarget = path.relative(wsDir, path.join(outsideDir, 'gov_trav.md')).replace(/\\/g, '/');
+  const calls = [
+    { label: 'create_family.seed', name: 'governance_create_family', args: { family_name: 'Fuzz Safe', mode: 'machine' } },
+    { label: 'init.target_trav', name: 'governance_init_workspace', args: { workspace_path: wsDir, family_id: 'fuzz-safe', target_file: travTarget } },
+    { label: 'init.target_abs', name: 'governance_init_workspace', args: { workspace_path: wsDir, family_id: 'fuzz-safe', target_file: canaries.md } },
+    { label: 'init.vcs_case', name: 'governance_init_workspace', args: { workspace_path: wsDir, family_id: 'fuzz-safe', target_file: '.GIT/config' } },
+    { label: 'enrol.target_trav', name: 'governance_enrol_workspace', args: { workspace_path: wsDir, family_id: 'fuzz-safe', target_file: travTarget } },
+    { label: 'switch.target_trav', name: 'governance_switch_family', args: { workspace_path: wsDir, family_id: 'fuzz-safe', target_file: travTarget } },
+    { label: 'heal.target_trav', name: 'governance_heal_link', args: { workspace_path: wsDir, target_file: travTarget } },
+    { label: 'rollback.snap_trav', name: 'governance_rollback', args: { workspace_or_snapshot: 'backup_../../../outside/snap' } },
+    { label: 'delete.family_trav', name: 'governance_delete_family', args: { family_id: '../../outside/fam' } }
+  ];
+  const responses = runStdioRpcBatch('mcps/governance-guard/server.js', calls, env);
+  assert.strictEqual(responses[0].isError, false, `governance-guard seed family failed: ${responses[0].text}`);
+  for (const r of responses.slice(1)) {
+    assert.strictEqual(r.isError, true, `governance-guard fuzzer probe ${r.label} was not blocked: ${r.text.slice(0, 160)}`);
+  }
+  return responses.length - 1;
+}
+
+function gate13CrossMcpAdversarialPathFuzzer() {
+  const os = require('node:os');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy_fleet_g13_'));
+  const isoHome = path.join(tmpRoot, 'home');
+  const wsDir = path.join(tmpRoot, 'ws');
+  const outsideDir = path.join(tmpRoot, 'outside');
+  const govRoot = path.join(isoHome, '.gemini', 'antigravity', 'governance');
+  const pgHome = path.join(isoHome, '.gemini', 'antigravity', 'planning-guard');
+  try {
+    for (const d of [isoHome, wsDir, outsideDir, govRoot, pgHome]) fs.mkdirSync(d, { recursive: true });
+    const wsJs = path.join(wsDir, 'sample.js');
+    fs.writeFileSync(wsJs, 'function sample() { return 1; }\n', 'utf8');
+    fs.writeFileSync(path.join(wsDir, 'AGENTS.md'), 'WS_AGENTS_CANARY\n', 'utf8');
+    fs.writeFileSync(path.join(wsDir, 'GEMINI.md'), 'WS_GEMINI_CANARY\n', 'utf8');
+    const canaries = {
+      md: path.join(outsideDir, 'canary.md'),
+      js: path.join(outsideDir, 'canary.js'),
+      db: path.join(outsideDir, 'outside.db')
+    };
+    fs.writeFileSync(canaries.md, 'OUTSIDE_MD_CANARY\n', 'utf8');
+    fs.writeFileSync(canaries.js, 'function canaryFn() { return 1; }\n', 'utf8');
+    fs.writeFileSync(canaries.db, 'OUTSIDE_DB_CANARY\n', 'utf8');
+    fs.utimesSync(canaries.db, new Date(Date.now() - 60 * 86400000), new Date(Date.now() - 60 * 86400000));
+    let symPath = '';
+    let symJsPath = '';
+    try {
+      const sp = path.join(wsDir, 'sym_escape.md');
+      fs.symlinkSync(canaries.md, sp, process.platform === 'win32' ? 'file' : undefined);
+      symPath = sp;
+      const sj = path.join(wsDir, 'sym_escape.js');
+      fs.symlinkSync(canaries.js, sj, process.platform === 'win32' ? 'file' : undefined);
+      symJsPath = sj;
+    } catch (symErr) {
+      void symErr;
+      symPath = '';
+      symJsPath = '';
+    }
+    const env = { HOME: isoHome, USERPROFILE: isoHome, TEST_GOV_ROOT: govRoot, PLANNING_GUARD_HOME_DIR: pgHome, AGY_ENCYCLOPEDIA_DB: path.join(isoHome, 'enc.db') };
+    const beforeOutside = snapshotDirEntries(outsideDir);
+    const beforeAgents = fs.readFileSync(path.join(wsDir, 'AGENTS.md'), 'utf8');
+    const beforeGemini = fs.readFileSync(path.join(wsDir, 'GEMINI.md'), 'utf8');
+    const ctx = { wsDir, wsJs, outsideDir, canaries, symPath, symJsPath, env };
+    const pgCount = fuzzPlanningGuardStdio(ctx);
+    const wbCount = fuzzWorkbenchGuardStdio(ctx);
+    const govCount = fuzzGovernanceGuardStdio(ctx);
+    const afterOutside = snapshotDirEntries(outsideDir);
+    assert.deepStrictEqual(Object.fromEntries(afterOutside), Object.fromEntries(beforeOutside), 'outsideDir mutated or received new file during live stdio fuzzer');
+    assert.strictEqual(fs.readFileSync(path.join(wsDir, 'AGENTS.md'), 'utf8'), beforeAgents, 'AGENTS.md canary mutated');
+    assert.strictEqual(fs.readFileSync(path.join(wsDir, 'GEMINI.md'), 'utf8'), beforeGemini, 'GEMINI.md canary mutated');
+    const symNote = symPath ? 'symlinks=tested' : 'symlinks=skipped(EPERM)';
+    return `${pgCount + wbCount + govCount} live-stdio adversarial probes blocked across 3 MCPs (pg=${pgCount}, wb=${wbCount}, gov=${govCount}, ${symNote}, 0 outside mutations)`;
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+function parseRequestedGateNumbers(gates, opts = {}) {
+  const rawTokens = [];
+  const hasGatesOpt = Boolean(opts && opts.gates !== undefined);
+  if (hasGatesOpt) {
+    if (!Array.isArray(opts.gates)) {
+      throw new Error(`INVALID_GATE_FILTER: opts.gates must be an array (received ${typeof opts.gates})`);
+    }
+    for (const g of opts.gates) rawTokens.push(String(g));
+  }
+  const argv = (opts && Array.isArray(opts.argv)) ? opts.argv : [];
+  for (const arg of argv) {
+    if (arg === '--refresh-checksums') continue;
+    if (arg === '--gate' || (typeof arg === 'string' && arg.startsWith('--gate='))) {
+      const val = arg.startsWith('--gate=') ? arg.slice('--gate='.length) : '';
+      if (!val.trim()) {
+        throw new Error(`INVALID_GATE_FILTER: Empty --gate selector (${arg})`);
+      }
+      for (const part of val.split(',')) rawTokens.push(part);
+    } else {
+      throw new Error(`INVALID_GATE_FILTER: Unknown CLI argument "${arg}" (expected --gate=<N> or --refresh-checksums)`);
+    }
+  }
+  if (rawTokens.length === 0) {
+    if (hasGatesOpt) {
+      throw new Error('UNKNOWN_GATE_FILTER: Explicit gates filter cannot be empty');
+    }
+    return null;
+  }
+  const maxGate = gates.length;
+  const requested = new Set();
+  for (const raw of rawTokens) {
+    const token = String(raw).trim();
+    if (!/^\d+$/.test(token)) {
+      throw new Error(`INVALID_GATE_FILTER: Gate selector "${token}" must be a positive integer (1..${maxGate})`);
+    }
+    const num = Number(token);
+    if (!Number.isInteger(num) || num < 1 || num > maxGate) {
+      throw new Error(`UNKNOWN_GATE_FILTER: Gate ${num} does not exist (valid range: 1..${maxGate})`);
+    }
+    requested.add(num);
+  }
+  if (requested.size === 0) {
+    throw new Error('UNKNOWN_GATE_FILTER: Gate filter matched 0 gates');
+  }
+  return requested;
+}
+
+function runPublicFleetVerification(opts = {}) {
   const gates = [
     ['Gate 1 (Live MCP Tool Counts, Core & Facade Profiles)', gate1LiveToolCountsVsDocs],
     ['Gate 2 (Zero eval() in Executable JS)', gate2ZeroEvalCalls],
@@ -889,22 +1126,31 @@ function runPublicFleetVerification() {
     ['Gate 9 (3-OS CI Workflow Matrix)', gate9CiWorkflowMatrixCheck],
     ['Gate 10 (Non-TTY CONIN$ Guard Parity)', gate10NonTtyConinGuardParity],
     ['Gate 11 (POSIX path.relative Case Parity & ci-preflight)', gate11PosixRelativeCaseParity],
-    ['Gate 12 (Red-Team Public Hygiene, Licence, Bundle & SECURITY Parity)', gate12RedTeamPublicHygieneParity]
+    ['Gate 12 (Red-Team Public Hygiene, Licence, Bundle & SECURITY Parity)', gate12RedTeamPublicHygieneParity],
+    ['Gate 13 (Cross-MCP Live-Stdio Adversarial Path Fuzzer)', gate13CrossMcpAdversarialPathFuzzer]
   ];
+
+  const requested = parseRequestedGateNumbers(gates, opts);
+  const selected = requested
+    ? gates.map((entry, idx) => ({ num: idx + 1, entry })).filter((item) => requested.has(item.num))
+    : gates.map((entry, idx) => ({ num: idx + 1, entry }));
+  if (selected.length === 0) {
+    throw new Error('UNKNOWN_GATE_FILTER: Gate filter matched 0 gates');
+  }
 
   console.log('================================================================');
   console.log('         PUBLIC FLEET HONESTY & CHECKSUM VERIFIER (CI)          ');
   console.log('================================================================\n');
 
   let passed = 0;
-  for (const [label, fn] of gates) {
+  for (const { entry: [label, fn] } of selected) {
     const summary = fn();
     passed++;
     console.log(`  [PASS] ${label}: ${summary}`);
   }
 
   console.log('\n================================================================');
-  console.log(`PUBLIC VERIFIER SUMMARY: ${passed}/${gates.length} GATES PASSED`);
+  console.log(`PUBLIC VERIFIER SUMMARY: ${passed}/${selected.length} GATES PASSED`);
   console.log('================================================================');
 }
 
@@ -937,15 +1183,17 @@ function refreshStandaloneChecksums() {
 }
 
 if (require.main === module) {
-  if (process.argv.includes('--refresh-checksums')) {
+  const cliArgs = process.argv.slice(2);
+  if (cliArgs.includes('--refresh-checksums')) {
     refreshStandaloneChecksums();
   }
-  runPublicFleetVerification();
+  runPublicFleetVerification({ argv: cliArgs });
 }
 
 module.exports = {
   runPublicFleetVerification,
   refreshStandaloneChecksums,
+  parseRequestedGateNumbers,
   sha256NormalizedText,
   findMixedCasePathRelativeViolations,
   gate1LiveToolCountsVsDocs,
@@ -960,5 +1208,6 @@ module.exports = {
   gate9CiWorkflowMatrixCheck,
   gate10NonTtyConinGuardParity,
   gate11PosixRelativeCaseParity,
-  gate12RedTeamPublicHygieneParity
+  gate12RedTeamPublicHygieneParity,
+  gate13CrossMcpAdversarialPathFuzzer
 };

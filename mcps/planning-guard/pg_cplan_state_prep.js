@@ -97,7 +97,7 @@ function resetOrPreserveCplanProgress(state, entry, isSameFeatureRefinement, pla
         .map(cs => String(Number(cs.step)))
     );
     if (Array.isArray(state.completed_steps)) {
-      for (const cs of state.completed_steps) syncPlanMarkdownStep(planPath, cs.step, cs.status === 'FAILED' ? 'FAILED' : 'EXECUTED');
+      for (const cs of state.completed_steps) syncPlanMarkdownStep(planPath, cs.step, cs.status === 'FAILED' ? 'FAILED' : 'EXECUTED', entry && entry.workspaceRoot);
     }
     if (state.step_file_baselines && typeof state.step_file_baselines === 'object') {
       for (const sKey of Object.keys(state.step_file_baselines)) {

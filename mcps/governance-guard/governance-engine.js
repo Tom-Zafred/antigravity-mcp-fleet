@@ -23,6 +23,168 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const readline = require('node:readline');
 
+function normFsKey(p) {
+  const s = String(p || '').replace(/\\/g, '/');
+  return (process.platform === 'win32' || process.platform === 'darwin') ? s.toLowerCase() : s;
+}
+
+function resolveCanonicalPath(targetPath, depth = 0) {
+  if (depth > 32) {
+    throw new Error(`PATH_TRAVERSAL_BLOCKED: Symlink resolution exceeded maximum depth (32): "${targetPath}".`);
+  }
+  if (typeof targetPath !== 'string' || !targetPath.trim() || targetPath.includes('\0')) {
+    throw new Error('PATH_TRAVERSAL_BLOCKED: Invalid or null-byte path.');
+  }
+  let cursor = path.resolve(targetPath.trim());
+  const trailing = [];
+  let hops = depth;
+  while (true) {
+    try {
+      const real = fs.realpathSync(cursor);
+      return trailing.length > 0 ? path.join(real, ...trailing.reverse()) : real;
+    } catch (err) {
+      if (err && err.code === 'ELOOP') {
+        throw new Error(`PATH_TRAVERSAL_BLOCKED: Symlink loop detected at "${cursor}".`);
+      }
+    }
+    let lstat = null;
+    try {
+      lstat = fs.lstatSync(cursor);
+    } catch (err) {
+      void err;
+      lstat = null;
+    }
+    if (lstat && lstat.isSymbolicLink()) {
+      if (hops >= 32) {
+        throw new Error(`PATH_TRAVERSAL_BLOCKED: Symlink resolution exceeded maximum depth (32): "${targetPath}".`);
+      }
+      const linkTarget = fs.readlinkSync(cursor);
+      let nextTarget;
+      if (path.isAbsolute(linkTarget)) {
+        nextTarget = linkTarget;
+      } else {
+        const linkDir = path.dirname(cursor);
+        let canonDir;
+        try {
+          canonDir = fs.realpathSync(linkDir);
+        } catch (dirErr) {
+          if (dirErr && dirErr.code === 'ELOOP') {
+            throw new Error(`PATH_TRAVERSAL_BLOCKED: Symlink loop detected at "${linkDir}".`);
+          }
+          canonDir = resolveCanonicalPath(linkDir, hops + 1);
+        }
+        nextTarget = path.resolve(canonDir, linkTarget);
+      }
+      cursor = trailing.length > 0 ? path.join(nextTarget, ...trailing.reverse()) : nextTarget;
+      trailing.length = 0;
+      hops += 1;
+      continue;
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) {
+      return trailing.length > 0 ? path.join(cursor, ...trailing.reverse()) : cursor;
+    }
+    trailing.push(path.basename(cursor));
+    cursor = parent;
+  }
+}
+
+function isPathStrictlyInsideRoot(candidatePath, rootDir) {
+  if (!candidatePath || !rootDir) return false;
+  let canonCand;
+  let canonRoot;
+  try {
+    canonCand = resolveCanonicalPath(candidatePath);
+    canonRoot = resolveCanonicalPath(rootDir);
+  } catch (err) {
+    void err;
+    return false;
+  }
+  const normCand = normFsKey(canonCand).replace(/\/+$/, '');
+  const normRoot = normFsKey(canonRoot).replace(/\/+$/, '');
+  if (!normCand || !normRoot) return false;
+  return normCand.startsWith(normRoot + '/');
+}
+
+function assertSafeWorkspaceTargetFile(workspacePath, targetFile) {
+  if (typeof targetFile !== 'string' || !targetFile.trim() || targetFile.includes('\0')) {
+    throw new Error('PATH_TRAVERSAL_BLOCKED: Invalid or null-byte targetFile.');
+  }
+  const clean = targetFile.trim();
+  if (path.isAbsolute(clean) || /^[a-zA-Z]:/.test(clean)) {
+    throw new Error(`PATH_TRAVERSAL_BLOCKED: Absolute targetFile is forbidden ('${clean}').`);
+  }
+  const cleanPosix = clean.replace(/\\/g, '/');
+  const segs = cleanPosix.split('/').filter(Boolean);
+  if (segs.length === 0 || segs.some(s => s === '..' || s.toLowerCase() === '.svn' || s.toLowerCase() === '.git')) {
+    throw new Error(`PATH_TRAVERSAL_BLOCKED: Traversal or VCS segment forbidden in targetFile ('${clean}').`);
+  }
+  const canonWs = resolveCanonicalPath(workspacePath);
+  const rawCandidate = path.resolve(canonWs, cleanPosix);
+  const canonParentDir = resolveCanonicalPath(path.dirname(rawCandidate));
+  const normParent = normFsKey(canonParentDir).replace(/\/+$/, '');
+  const normWs = normFsKey(canonWs).replace(/\/+$/, '');
+  if (normParent !== normWs && !normParent.startsWith(normWs + '/')) {
+    throw new Error(`PATH_TRAVERSAL_BLOCKED: targetFile '${clean}' parent resolves outside workspace '${canonWs}'.`);
+  }
+  const leafName = path.basename(cleanPosix);
+  if (!leafName || leafName === '.' || leafName === '..') {
+    throw new Error(`PATH_TRAVERSAL_BLOCKED: Invalid leaf name in targetFile ('${clean}').`);
+  }
+  const workspaceLeafPath = path.join(canonParentDir, leafName);
+  let leafLstat = null;
+  try {
+    leafLstat = fs.lstatSync(workspaceLeafPath);
+  } catch (err) {
+    if (err && err.code !== 'ENOENT' && err.code !== 'ENOTDIR') {
+      throw new Error(`PATH_TRAVERSAL_BLOCKED: Unable to inspect targetFile '${clean}': ${err.message}`);
+    }
+  }
+  if (leafLstat && leafLstat.isDirectory()) {
+    throw new Error(`PATH_TRAVERSAL_BLOCKED: targetFile '${clean}' is a directory.`);
+  }
+  if (leafLstat && leafLstat.isSymbolicLink()) {
+    const canonTarget = resolveCanonicalPath(workspaceLeafPath);
+    const familiesRoot = path.join(getGovernanceRoot(), 'families');
+    if (!isPathStrictlyInsideRoot(canonTarget, canonWs) && !isPathStrictlyInsideRoot(canonTarget, familiesRoot)) {
+      throw new Error(`PATH_TRAVERSAL_BLOCKED: targetFile '${clean}' resolves outside workspace '${canonWs}'.`);
+    }
+  }
+  return { targetFile: clean, canonicalPath: workspaceLeafPath, canonicalWorkspace: canonWs };
+}
+
+function assertSafeBackupSnapshotId(snapshotId, backupsDir) {
+  if (typeof snapshotId !== 'string' || !snapshotId.trim() || snapshotId.includes('\0')) {
+    throw new Error('PATH_TRAVERSAL_BLOCKED: Invalid or null-byte backup snapshotId.');
+  }
+  const clean = snapshotId.trim();
+  if (clean.includes('/') || clean.includes('\\') || clean.includes('..') || !/^backup_[A-Za-z0-9_.\-]+$/.test(clean)) {
+    throw new Error(`PATH_TRAVERSAL_BLOCKED: Invalid backup snapshotId ('${clean}').`);
+  }
+  const canonRoot = resolveCanonicalPath(backupsDir);
+  const canonSnap = resolveCanonicalPath(path.join(canonRoot, clean));
+  if (!isPathStrictlyInsideRoot(canonSnap, canonRoot)) {
+    throw new Error(`PATH_TRAVERSAL_BLOCKED: Backup snapshotId '${clean}' escapes backups directory.`);
+  }
+  return canonSnap;
+}
+
+function assertSafeFamilyIdDir(familyId, familiesDir) {
+  if (typeof familyId !== 'string' || !familyId.trim() || familyId.includes('\0')) {
+    throw new Error('PATH_TRAVERSAL_BLOCKED: Invalid or null-byte familyId.');
+  }
+  const clean = familyId.trim();
+  if (clean.includes('/') || clean.includes('\\') || clean.includes('..') || !/^[a-zA-Z0-9][a-zA-Z0-9_\-]*$/.test(clean)) {
+    throw new Error(`PATH_TRAVERSAL_BLOCKED: Invalid familyId ('${clean}').`);
+  }
+  const canonRoot = resolveCanonicalPath(familiesDir);
+  const canonFamily = resolveCanonicalPath(path.join(canonRoot, clean));
+  if (!isPathStrictlyInsideRoot(canonFamily, canonRoot)) {
+    throw new Error(`PATH_TRAVERSAL_BLOCKED: familyId '${clean}' escapes families directory.`);
+  }
+  return canonFamily;
+}
+
 let policyPredicates = null;
 for (const predRel of ['./policy_predicates.js', '../shared/policy_predicates.js', '../../shared/policy_predicates.js']) {
   const predCandidate = path.join(__dirname, predRel);
@@ -1408,6 +1570,30 @@ function validateRule(candidateText, familyId, phase = 'DURING', excludeText = n
     throw new Error(`Family '${familyId}' does not exist in registry.${suggestion}`);
   }
 
+  // PASS -1.5: RFC-004 Verifier Binding Gate (opt-in strict mode on MCP entrypoints)
+  if (options && options.enforceVerifierBinding === true && policyPredicates && typeof policyPredicates.evaluateRuleVerifierBinding === 'function') {
+    const binding = policyPredicates.evaluateRuleVerifierBinding(candidateText, {
+      predicate: options.predicate,
+      predicates: options.predicates,
+      verifier: options.verifier,
+      allowAdvisoryOverride: options.allowAdvisoryOverride === true || options.allow_advisory_override === true
+    });
+    if (!binding.ok) {
+      return {
+        isValid: false,
+        valid: false,
+        isRedundant: false,
+        hasConflict: false,
+        isVerifierBindingRejection: true,
+        verifierBinding: binding,
+        error: `[${binding.code}] ${binding.reason}`,
+        candidateText,
+        familyId,
+        mode: family.mode
+      };
+    }
+  }
+
   // PASS -1: Pedagogical Atomicity & Polarity Diagnostic Gate
   if (options.checkPedagogical !== false) {
     const structuralAudit = auditRuleStructure(candidateText, familyId, phase);
@@ -2077,7 +2263,14 @@ function healWorkspaceLink(workspacePath, targetFile = 'AGENTS.md') {
   if (!fs.existsSync(resolvedWs)) {
     throw new Error(`Cannot heal link: Workspace directory does not exist on disk: '${resolvedWs}'. Directory was moved or deleted.`);
   }
-  const integrity = checkLinkIntegrity(resolvedWs, targetFile);
+  const preHealRegistry = loadRegistry();
+  const normalizedWs = resolvedWs.toLowerCase();
+  const existingEntry = preHealRegistry.workspaces ? preHealRegistry.workspaces[normalizedWs] : null;
+  const effectiveTargetFile = (targetFile && targetFile !== 'AGENTS.md')
+    ? targetFile
+    : ((existingEntry && existingEntry.targetFile) || targetFile || 'AGENTS.md');
+  const safeTarget = assertSafeWorkspaceTargetFile(resolvedWs, effectiveTargetFile);
+  const integrity = checkLinkIntegrity(resolvedWs, safeTarget.targetFile);
 
   if (!integrity.isEnrolled) {
     throw new Error(`Cannot heal link: Workspace '${resolvedWs}' is not enrolled in a governance family.`);
@@ -2093,18 +2286,18 @@ function healWorkspaceLink(workspacePath, targetFile = 'AGENTS.md') {
   }
 
   // 1. Create pre-healing backup snapshot
-  const backupResult = createBackup(resolvedWs, [targetFile, '.gemini-instructions.md', 'GEMINI.md']);
+  const backupTargets = safeTarget.targetFile !== 'AGENTS.md'
+    ? ['AGENTS.md', safeTarget.targetFile, '.gemini-instructions.md', 'GEMINI.md']
+    : [safeTarget.targetFile, '.gemini-instructions.md', 'GEMINI.md'];
+  const backupResult = createBackup(resolvedWs, backupTargets);
 
   // Preserve existing copy-hash sync mode when healing
-  const preHealRegistry = loadRegistry();
-  const normalizedWs = resolvedWs.toLowerCase();
-  const existingEntry = preHealRegistry.workspaces ? preHealRegistry.workspaces[normalizedWs] : null;
   const preservedSyncMode = resolveSyncMode(
     existingEntry && (existingEntry.syncMode || (existingEntry.linkType === 'copy-hash' ? 'copy-hash' : undefined))
   );
 
   // 2. Re-establish physical link or verified copy via linkFiles
-  const linkResult = linkFiles(integrity.sourceRules, integrity.targetPath, { syncMode: preservedSyncMode });
+  const linkResult = linkFiles(integrity.sourceRules, safeTarget.canonicalPath, { syncMode: preservedSyncMode });
 
   // 3. Update registry lastHealedAt, linkType, syncMode & contentSha256
   const registry = loadRegistry();
@@ -2113,15 +2306,15 @@ function healWorkspaceLink(workspacePath, targetFile = 'AGENTS.md') {
     registry.workspaces[normalizedWs].lastBackupId = backupResult.snapshotId;
     registry.workspaces[normalizedWs].linkType = linkResult.type;
     registry.workspaces[normalizedWs].syncMode = preservedSyncMode;
-    registry.workspaces[normalizedWs].contentSha256 = linkResult.contentSha256 || computeFileSha256(integrity.targetPath);
+    registry.workspaces[normalizedWs].contentSha256 = linkResult.contentSha256 || computeFileSha256(safeTarget.canonicalPath);
     saveRegistry(registry);
   }
 
   // Synchronise .gemini-instructions.md if present
   try {
     const legacyPath = path.join(resolvedWs, '.gemini-instructions.md');
-    if (fs.existsSync(legacyPath) && fs.existsSync(integrity.targetPath)) {
-      const sourceData = fs.readFileSync(integrity.targetPath, 'utf8');
+    if (fs.existsSync(legacyPath) && fs.existsSync(safeTarget.canonicalPath)) {
+      const sourceData = fs.readFileSync(safeTarget.canonicalPath, 'utf8');
       safeGovernanceWrite(legacyPath, sourceData, false);
     }
   } catch (_) {}
@@ -2353,17 +2546,43 @@ function createBackup(workspacePath, fileNames = ['AGENTS.md', '.gemini-instruct
     files: []
   };
 
+  const usedBackupNames = new Set();
+  const seenCanonicalPaths = new Set();
   for (const fileName of fileNames) {
-    const filePath = path.join(workspacePath, fileName);
+    const safeTarget = assertSafeWorkspaceTargetFile(workspacePath, fileName);
+    const filePath = safeTarget.canonicalPath;
+    const canonKey = normFsKey(filePath);
+    if (seenCanonicalPaths.has(canonKey)) continue;
     if (fs.existsSync(filePath)) {
+      seenCanonicalPaths.add(canonKey);
       const content = fs.readFileSync(filePath);
       const hash = crypto.createHash('sha256').update(content).digest('hex');
-      const backupTarget = path.join(snapshotDir, fileName);
+      let safeBackupName = path.basename(fileName);
+      if (usedBackupNames.has(safeBackupName.toLowerCase())) {
+        const normRel = String(safeTarget.targetFile || fileName)
+          .replace(/\\/g, '/')
+          .replace(/^\/+/, '');
+        const flatToken = normRel
+          .replace(/\//g, '__')
+          .replace(/\.{2,}/g, '_')
+          .replace(/[^a-zA-Z0-9._-]/g, '_') || path.basename(fileName);
+        safeBackupName = flatToken;
+        let suffix = 2;
+        while (usedBackupNames.has(safeBackupName.toLowerCase())) {
+          safeBackupName = `${flatToken}_${suffix}`;
+          suffix++;
+        }
+      }
+      usedBackupNames.add(safeBackupName.toLowerCase());
+      const backupTarget = resolveCanonicalPath(path.join(snapshotDir, safeBackupName));
+      if (!isPathStrictlyInsideRoot(backupTarget, snapshotDir)) {
+        throw new Error(`PATH_TRAVERSAL_BLOCKED: Backup target '${fileName}' escapes snapshot directory.`);
+      }
 
       fs.writeFileSync(backupTarget, content);
 
       manifest.files.push({
-        fileName,
+        fileName: safeBackupName,
         originalPath: filePath,
         sha256: hash,
         sizeBytes: content.length
@@ -2407,10 +2626,15 @@ function createFamily(familyName, options = {}) {
     opts = { name: options, mode: arguments[2] || 'machine' };
   }
 
+  const requestedMode = String(opts.mode || 'machine').trim().toLowerCase();
+  const allowLegacyProse = opts.allowLegacyProseMode === true || opts.allow_legacy_prose_mode === true;
+  if (opts.enforceMachineMode === true && (requestedMode === 'human' || requestedMode === 'prose') && !allowLegacyProse) {
+    throw new Error('[RFC004_MACHINE_MODE_REQUIRED] Families must use mode="machine" (ANIR). Pass allow_legacy_prose_mode=true only for legacy migration.');
+  }
   const mode = opts.mode === 'human' ? 'human' : 'machine';
   const displayName = opts.name || familyName.trim();
   const rulesFile = `families/${slug}/rules.${mode === 'machine' ? 'anir' : 'md'}`;
-  const familyDir = path.join(getGovernanceRoot(), 'families', slug);
+  const familyDir = assertSafeFamilyIdDir(slug, path.join(getGovernanceRoot(), 'families'));
 
   if (!fs.existsSync(familyDir)) {
     fs.mkdirSync(familyDir, { recursive: true });
@@ -2446,6 +2670,7 @@ function createFamily(familyName, options = {}) {
 }
 
 function deleteFamily(familyId) {
+  const familyDir = assertSafeFamilyIdDir(familyId, path.join(getGovernanceRoot(), 'families'));
   const registry = loadRegistry();
   if (!registry.families || !registry.families[familyId]) {
     throw new Error(`Family '${familyId}' does not exist in registry.`);
@@ -2469,7 +2694,6 @@ function deleteFamily(familyId) {
   }
 
   // Delete family directory under families/
-  const familyDir = path.join(getGovernanceRoot(), 'families', familyId);
   if (fs.existsSync(familyDir)) {
     try {
       const files = fs.readdirSync(familyDir);
@@ -2534,7 +2758,18 @@ function rollback(target) {
 
   // Handle pristine clean-start origin rollback
   if (target && (target.toLowerCase() === 'clean-start' || target.toLowerCase() === 'origin' || target.toLowerCase() === 'clean_start' || target.startsWith('clean_start_'))) {
-    const snapDir = target.startsWith('clean_start_') ? path.join(governanceRoot, 'snapshots', target) : null;
+    let snapDir = null;
+    if (target.startsWith('clean_start_')) {
+      const snapsRoot = path.join(governanceRoot, 'snapshots');
+      if (target.includes('/') || target.includes('\\') || target.includes('..') || target.includes('\0')) {
+        throw new Error(`PATH_TRAVERSAL_BLOCKED: Invalid snapshot target ('${target}').`);
+      }
+      const candSnap = resolveCanonicalPath(path.join(snapsRoot, target));
+      if (!isPathStrictlyInsideRoot(candSnap, snapsRoot)) {
+        throw new Error(`PATH_TRAVERSAL_BLOCKED: Snapshot target '${target}' escapes snapshots directory.`);
+      }
+      snapDir = candSnap;
+    }
     const snapRes = restorePristineSnapshot(snapDir);
     return {
       success: true,
@@ -2590,7 +2825,7 @@ function rollback(target) {
     }
   }
 
-  const snapshotDir = path.join(governanceRoot, 'backups', snapshotId);
+  const snapshotDir = assertSafeBackupSnapshotId(snapshotId, path.join(governanceRoot, 'backups'));
 
   if (!fs.existsSync(snapshotDir)) {
     throw new Error(`Backup snapshot '${snapshotId}' not found at: ${snapshotDir}`);
@@ -2603,28 +2838,51 @@ function rollback(target) {
 
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   const restoredFiles = [];
+  const restoredTargetKeys = new Set();
+  const canonManifestWs = resolveCanonicalPath(manifest.workspacePath);
   const normalizedWs = path.normalize(manifest.workspacePath).toLowerCase();
   const enrolledTargetFile = (registry.workspaces && registry.workspaces[normalizedWs]?.targetFile) || 'AGENTS.md';
+  const safeEnrolledTarget = assertSafeWorkspaceTargetFile(canonManifestWs, enrolledTargetFile);
 
   for (const fileInfo of manifest.files) {
-    const backupSource = path.join(snapshotDir, fileInfo.fileName);
+    if (!fileInfo || typeof fileInfo.fileName !== 'string' || fileInfo.fileName.includes('/') || fileInfo.fileName.includes('\\') || fileInfo.fileName.includes('..') || fileInfo.fileName.includes('\0')) {
+      throw new Error(`PATH_TRAVERSAL_BLOCKED: Invalid backup manifest fileName ('${fileInfo && fileInfo.fileName}').`);
+    }
+    if (!fileInfo.originalPath || typeof fileInfo.originalPath !== 'string' || fileInfo.originalPath.includes('\0')) {
+      throw new Error(`PATH_TRAVERSAL_BLOCKED: Backup manifest originalPath escapes workspace ('${fileInfo && fileInfo.originalPath}').`);
+    }
+    const rawWsResolved = path.resolve(manifest.workspacePath);
+    const rawOrigResolved = path.resolve(fileInfo.originalPath);
+    let relOriginal = path.relative(canonManifestWs, rawOrigResolved);
+    if ((relOriginal.startsWith('..') || path.isAbsolute(relOriginal)) && normFsKey(rawWsResolved) !== normFsKey(canonManifestWs)) {
+      const canonOrigParent = resolveCanonicalPath(path.dirname(rawOrigResolved));
+      relOriginal = path.relative(canonManifestWs, path.join(canonOrigParent, path.basename(rawOrigResolved)));
+    }
+    const safeOriginal = assertSafeWorkspaceTargetFile(canonManifestWs, relOriginal);
+    const backupSource = resolveCanonicalPath(path.join(snapshotDir, fileInfo.fileName));
+    if (!isPathStrictlyInsideRoot(backupSource, snapshotDir)) {
+      throw new Error(`PATH_TRAVERSAL_BLOCKED: Backup source '${fileInfo.fileName}' escapes snapshot directory.`);
+    }
+    const restoreTarget = safeOriginal.canonicalPath;
     if (fs.existsSync(backupSource)) {
+      fs.mkdirSync(path.dirname(restoreTarget), { recursive: true });
       try {
-        fs.rmSync(fileInfo.originalPath, { force: true, recursive: true });
+        fs.rmSync(restoreTarget, { force: true, recursive: true });
       } catch (_) {
         try {
-          fs.unlinkSync(fileInfo.originalPath);
+          fs.unlinkSync(restoreTarget);
         } catch (_) {}
       }
-      fs.copyFileSync(backupSource, fileInfo.originalPath);
-      restoredFiles.push(fileInfo.originalPath);
+      fs.copyFileSync(backupSource, restoreTarget);
+      restoredFiles.push(restoreTarget);
+      restoredTargetKeys.add(normFsKey(restoreTarget));
     }
   }
 
   // If the enrolled target file did not exist before enrolment, remove it cleanly
-  const hadTargetBefore = manifest.files.some(f => f.fileName === enrolledTargetFile);
+  const hadTargetBefore = restoredTargetKeys.has(normFsKey(safeEnrolledTarget.canonicalPath)) || manifest.files.some(f => f.fileName === enrolledTargetFile);
   if (!hadTargetBefore) {
-    const targetFilePath = path.join(manifest.workspacePath, enrolledTargetFile);
+    const targetFilePath = safeEnrolledTarget.canonicalPath;
     try {
       fs.rmSync(targetFilePath, { force: true, recursive: true });
     } catch (_) {
@@ -2924,6 +3182,7 @@ function initWorkspace(workspacePath, familyId, targetFile = 'AGENTS.md', option
   if (path.parse(resolvedWs).root === resolvedWs) {
     throw new Error(`Drive-root protection barrier: cannot initialise workspace at filesystem root '${resolvedWs}'.`);
   }
+  assertSafeWorkspaceTargetFile(resolvedWs, targetFile);
   const normalizedWs = path.normalize(resolvedWs).toLowerCase();
   const registry = (options && options.registry) || loadRegistry();
 
@@ -2962,6 +3221,7 @@ function enrolWorkspace(workspacePath, familyId, targetFile = 'AGENTS.md', optio
     throw new Error('Workspace path is required.');
   }
   const resolvedWs = normaliseWorkspacePath(workspacePath);
+  const safeTargetInfo = assertSafeWorkspaceTargetFile(resolvedWs, targetFile);
   if (!fs.existsSync(resolvedWs)) {
     if (options && options.createIfMissing === true) {
       fs.mkdirSync(resolvedWs, { recursive: true });
@@ -2986,7 +3246,7 @@ function enrolWorkspace(workspacePath, familyId, targetFile = 'AGENTS.md', optio
     safeGovernanceWrite(familyRulesSource, initialRules, false);
   }
 
-  const targetFilePath = path.join(resolvedWs, targetFile);
+  const targetFilePath = safeTargetInfo.canonicalPath;
 
   // Link files
   const linkResult = linkFiles(familyRulesSource, targetFilePath, { syncMode });
@@ -3053,6 +3313,7 @@ function switchWorkspaceFamily(workspacePath, newFamilyId, targetFile = 'AGENTS.
   if (!fs.existsSync(resolvedWs)) {
     throw new Error(`Workspace path does not exist: ${resolvedWs}`);
   }
+  const safeTargetInfo = assertSafeWorkspaceTargetFile(resolvedWs, targetFile);
 
   const targetFamily = registry.families ? registry.families[newFamilyId] : null;
   if (!targetFamily) {
@@ -3089,7 +3350,7 @@ function switchWorkspaceFamily(workspacePath, newFamilyId, targetFile = 'AGENTS.
   }
 
   // 3. Unlink / remove old target file (including dangling symlinks)
-  const targetFilePath = path.join(resolvedWs, targetFile);
+  const targetFilePath = safeTargetInfo.canonicalPath;
   try {
     fs.rmSync(targetFilePath, { force: true, recursive: true });
   } catch (rmErr) {
@@ -3225,6 +3486,18 @@ function commitRule(familyId, ruleText, phase = 'DURING', options = {}) {
         predicateStorePath: savedPred.storePath,
         committedRule: null
       };
+    }
+  }
+
+  if (options && options.enforceVerifierBinding === true && policyPredicates && typeof policyPredicates.evaluateRuleVerifierBinding === 'function') {
+    const binding = policyPredicates.evaluateRuleVerifierBinding(ruleText, {
+      predicate: options.predicate,
+      predicates: options.predicates,
+      verifier: options.verifier,
+      allowAdvisoryOverride: options.allowAdvisoryOverride === true || options.allow_advisory_override === true
+    });
+    if (!binding.ok) {
+      throw new Error(`[${binding.code}] ${binding.reason}`);
     }
   }
 

@@ -60,20 +60,26 @@ function verifySqlRecSig(rec, entry, candKeys, ctx) {
   return null;
 }
 
-function lookupReusableFileReceipt(candKeys, cmdToVerify, normVerifyCmd, ctx) {
+function lookupReusableFileReceipt(candKeys, cmdToVerify, normVerifyCmd, ctx, laneId = 'default') {
   let reusedDuplicateReceipt = null;
   if (!cmdToVerify || !RECEIPTS_FILE || !fs.existsSync(RECEIPTS_FILE)) return null;
+  const normLane = (pgDb && typeof pgDb.normalizeLaneId === 'function')
+    ? pgDb.normalizeLaneId(laneId)
+    : (laneId ? String(laneId).trim() : 'default');
   try {
     const rStore = JSON.parse(fs.readFileSync(RECEIPTS_FILE, 'utf8')) || {};
     for (const candKey of candKeys) {
-      const candRec = rStore[candKey];
-      if (!isReusableValidReceipt(candRec, ctx.acceptedReceiptHashes, ctx.isMockWs, ctx.planCreatedTsEarly)) continue;
-      if (!verifyReceiptSignature(candKey, candRec)) continue;
-      registerVerifiedReceiptSubs(candRec, ctx.verifiedSubCmdReceipts);
-      const recRaw = String(candRec.command || '').trim();
-      const recNorm = normalizeVerifyCmdForShell(recRaw) || recRaw;
-      if (!reusedDuplicateReceipt && (recRaw === cmdToVerify.trim() || recNorm === normVerifyCmd)) {
-        reusedDuplicateReceipt = { rec: candRec, key: candKey };
+      const storeKeys = (normLane && normLane !== 'default') ? [`${candKey}::${normLane}`, candKey] : [candKey];
+      for (const storeKey of storeKeys) {
+        const candRec = rStore[storeKey];
+        if (!isReusableValidReceipt(candRec, ctx.acceptedReceiptHashes, ctx.isMockWs, ctx.planCreatedTsEarly)) continue;
+        if (!verifyReceiptSignature(candKey, candRec)) continue;
+        registerVerifiedReceiptSubs(candRec, ctx.verifiedSubCmdReceipts);
+        const recRaw = String(candRec.command || '').trim();
+        const recNorm = normalizeVerifyCmdForShell(recRaw) || recRaw;
+        if (!reusedDuplicateReceipt && (recRaw === cmdToVerify.trim() || recNorm === normVerifyCmd)) {
+          reusedDuplicateReceipt = { rec: candRec, key: candKey };
+        }
       }
     }
   } catch (recErr) { void recErr; }
@@ -170,7 +176,7 @@ function findReusableAutoVerifyReceipts(entry, vcsRoot, state, cmdToVerify, norm
     planCreatedTsEarly: state.plan && state.plan.created_at ? Date.parse(state.plan.created_at) : 0,
     verifiedSubCmdReceipts: new Map()
   };
-  let reusedDuplicateReceipt = lookupReusableFileReceipt(candKeys, cmdToVerify, normVerifyCmd, ctx);
+  let reusedDuplicateReceipt = lookupReusableFileReceipt(candKeys, cmdToVerify, normVerifyCmd, ctx, entry.laneId);
   const sqlReused = lookupReusableSqliteReceipt(entry, vcsRoot, candKeys, cmdToVerify, normVerifyCmd, ctx);
   if (!reusedDuplicateReceipt && sqlReused) reusedDuplicateReceipt = sqlReused;
   return { wsKey, candKeys, reusedDuplicateReceipt, verifiedSubCmdReceipts: ctx.verifiedSubCmdReceipts };
@@ -252,6 +258,25 @@ function resolveActiveStepReceipt(entry, isMockWs, acceptedReceiptHashes, autoVe
   return { activeReceipt: null, receiptKey: exactKey };
 }
 
+function loadLocalForbiddenPublicPatterns(entryRoot, vcsRoot) {
+  const syncLocal = path.join(entryRoot, 'tests', 'sync_public_repo.js');
+  const syncVcs = path.join(vcsRoot, 'tests', 'sync_public_repo.js');
+  const syncPath = fs.existsSync(syncLocal)
+    ? syncLocal
+    : (!isSyntheticTestWorkspace(entryRoot) && fs.existsSync(syncVcs) ? syncVcs : '');
+  if (!syncPath) return [];
+  try {
+    try { delete require.cache[require.resolve(syncPath)]; } catch (cacheErr) { void cacheErr; }
+    const syncMod = require(syncPath);
+    if (syncMod && Array.isArray(syncMod.FORBIDDEN_PUBLIC_PATH_PATTERNS)) {
+      return syncMod.FORBIDDEN_PUBLIC_PATH_PATTERNS.filter((rx) => rx instanceof RegExp);
+    }
+  } catch (syncErr) {
+    void syncErr;
+  }
+  return [];
+}
+
 function runAutoVerifyFirewallAndDiffAudit(entry, stepNum, stepRelTargets, verifyCwd, ctx) {
   const vcsRoot = (ctx.isMockWs || isSyntheticTestWorkspace(entry.workspaceRoot))
     ? entry.workspaceRoot
@@ -260,10 +285,13 @@ function runAutoVerifyFirewallAndDiffAudit(entry, stepNum, stepRelTargets, verif
   const fwVcs = path.join(vcsRoot, 'tests', 'lib', 'private_asset_firewall.js');
   const fwPath = fs.existsSync(fwLocal) ? fwLocal : (!isSyntheticTestWorkspace(entry.workspaceRoot) && fs.existsSync(fwVcs) ? fwVcs : '');
   if (fwPath && stepRelTargets.length > 0) {
+    const forbiddenPatterns = loadLocalForbiddenPublicPatterns(entry.workspaceRoot, vcsRoot);
     const pubPayload = {};
     for (const relTarget of stepRelTargets) {
       const n = String(relTarget || '').replace(/\\/g, '/').replace(/^\.\//, '');
-      const isPub = /^(?:mcps|bundle|rfcs|scripts)\//i.test(n) || /^docs\/(?:GitHub_Profile_README\.md|Antigravity_Gists_Master_Catalog\.md)$/i.test(n);
+      const isPubDoc = /^docs\/(?:GitHub_Profile_README\.md|Antigravity_Gists_Master_Catalog\.md)$/i.test(n);
+      const isPrivateLocalScript = /^scripts\/verify_private\.js$/i.test(n) || (!isPubDoc && forbiddenPatterns.some((rx) => rx.test(n)));
+      const isPub = isPubDoc || (!isPrivateLocalScript && /^(?:mcps|bundle|rfcs|scripts)\//i.test(n));
       if (!isPub) continue;
       const fullTarget = path.isAbsolute(relTarget) ? path.resolve(relTarget) : path.resolve(verifyCwd, relTarget);
       if (fs.existsSync(fullTarget) && fs.statSync(fullTarget).isFile()) {

@@ -220,6 +220,20 @@ function buildStatusRoadmapAndManifestLines(args, entry, state, effectivePhase, 
   return { waveProgramLine, programRoadmapLine, phaseGuideBlock, activeLanesBlock, activeManifestLine };
 }
 
+function resolveFleetLockBanner(entry, liveLanesSummary) {
+  if (!liveLanesSummary || liveLanesSummary.activeCount < 2 || typeof pgDb.buildFleetLockMap !== 'function') return '';
+  try {
+    const lockOpts = (Array.isArray(liveLanesSummary.lanes) && liveLanesSummary.lanes.length >= liveLanesSummary.activeCount)
+      ? { lanes: liveLanesSummary.lanes }
+      : {};
+    const lockMap = pgDb.buildFleetLockMap(entry.workspaceRoot, entry.laneId, lockOpts);
+    return (lockMap && lockMap.anirBanner) ? lockMap.anirBanner : '';
+  } catch (flErr) {
+    void flErr;
+    return '';
+  }
+}
+
 function renderStatusResponse(args, entry, state, ctx) {
   const { isVerbose, statusExtras, telemetryAlerts, staleBanner, composedReadOnlyError } = ctx;
   const gate = checkStatusTurn1DedupAndMemo(args, entry, state, ctx);
@@ -234,6 +248,7 @@ function renderStatusResponse(args, entry, state, ctx) {
     ...ctx,
     liveLanesSummary: gate.liveLanesSummary
   });
+  const fleetLockBanner = resolveFleetLockBanner(entry, gate.liveLanesSummary);
   const wantAnirCompact = !isVerbose && (Boolean(ctx.xplanVerdictArg) || args.compact === true || args.format === 'anir' || args.format === 'compact');
   if (wantAnirCompact) {
     const completedCount = completedList.filter(s => s && s.status !== 'FAILED').length;
@@ -243,6 +258,7 @@ function renderStatusResponse(args, entry, state, ctx) {
     const anirLines = [
       `[PG_STATUS | STAGE=${state.stage} | PHASE=${effectivePhase} | LANE=${entry.laneId} (${activeCnt}/${maxCnt} active) | STEPS=${completedCount}/${totalSteps} | FEATURE=${state.active_feature || 'None'}]`,
       gate.liveLaneBanner,
+      fleetLockBanner,
       metaParts.waveProgramLine,
       metaParts.programRoadmapLine,
       metaParts.activeManifestLine,
@@ -253,6 +269,7 @@ function renderStatusResponse(args, entry, state, ctx) {
   const compactLines = [
     `### Planning Gate Status: ${state.stage}`,
     gate.liveLaneBanner,
+    fleetLockBanner,
     `- **Project**: ${projectName}`,
     `- **Lane**: \`${entry.laneId}\` (${gate.liveLanesSummary.activeCount}/${gate.liveLanesSummary.maxLanes || 12} active)`,
     `- **Workflow Phase**: ${effectivePhase}`,

@@ -110,10 +110,123 @@ function createEncyclopediaEngine(deps = {}) {
 
   const bootstrappedEncPaths = new Set();
 
+  function normFsKey(p) {
+    const s = String(p || '').replace(/\\/g, '/');
+    return (process.platform === 'win32' || process.platform === 'darwin') ? s.toLowerCase() : s;
+  }
+
+  function resolveCanonicalPath(targetPath, depth = 0) {
+    if (depth > 32) {
+      throw new Error(`PATH_TRAVERSAL_BLOCKED: Symlink resolution exceeded maximum depth (32): "${targetPath}".`);
+    }
+    if (typeof targetPath !== 'string' || !targetPath.trim() || targetPath.includes('\0')) {
+      throw new Error('PATH_TRAVERSAL_BLOCKED: Invalid or null-byte path.');
+    }
+    let cursor = path.resolve(targetPath.trim());
+    const trailing = [];
+    let hops = depth;
+    while (true) {
+      try {
+        const real = fs.realpathSync(cursor);
+        return trailing.length > 0 ? path.join(real, ...trailing.reverse()) : real;
+      } catch (err) {
+        if (err && err.code === 'ELOOP') {
+          throw new Error(`PATH_TRAVERSAL_BLOCKED: Symlink loop detected at "${cursor}".`);
+        }
+      }
+      let lstat = null;
+      try {
+        lstat = fs.lstatSync(cursor);
+      } catch (err) {
+        void err;
+        lstat = null;
+      }
+      if (lstat && lstat.isSymbolicLink()) {
+        if (hops >= 32) {
+          throw new Error(`PATH_TRAVERSAL_BLOCKED: Symlink resolution exceeded maximum depth (32): "${targetPath}".`);
+        }
+        const linkTarget = fs.readlinkSync(cursor);
+        let nextTarget;
+        if (path.isAbsolute(linkTarget)) {
+          nextTarget = linkTarget;
+        } else {
+          const linkDir = path.dirname(cursor);
+          let canonDir;
+          try {
+            canonDir = fs.realpathSync(linkDir);
+          } catch (dirErr) {
+            if (dirErr && dirErr.code === 'ELOOP') {
+              throw new Error(`PATH_TRAVERSAL_BLOCKED: Symlink loop detected at "${linkDir}".`);
+            }
+            canonDir = resolveCanonicalPath(linkDir, hops + 1);
+          }
+          nextTarget = path.resolve(canonDir, linkTarget);
+        }
+        cursor = trailing.length > 0 ? path.join(nextTarget, ...trailing.reverse()) : nextTarget;
+        trailing.length = 0;
+        hops += 1;
+        continue;
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        return trailing.length > 0 ? path.join(cursor, ...trailing.reverse()) : cursor;
+      }
+      trailing.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+
+  function isPathInsideRoot(candidatePath, rootDir) {
+    if (!candidatePath || !rootDir) return false;
+    let canonCand;
+    let canonRoot;
+    try {
+      canonCand = resolveCanonicalPath(candidatePath);
+      canonRoot = resolveCanonicalPath(rootDir);
+    } catch (err) {
+      void err;
+      return false;
+    }
+    const normCand = normFsKey(canonCand).replace(/\/+$/, '');
+    const normRoot = normFsKey(canonRoot).replace(/\/+$/, '');
+    if (!normCand || !normRoot) return false;
+    return normCand.startsWith(normRoot + '/');
+  }
+
   function resolveEncyclopediaDbPath(overridePath) {
-    if (overridePath && String(overridePath).trim()) return path.resolve(String(overridePath).trim());
-    const envPath = (process.env.AGY_ENCYCLOPEDIA_DB || '').trim();
-    return envPath ? path.resolve(envPath) : path.join(SPINE_DIR, 'encyclopedia.db');
+    const rawEnv = process.env.AGY_ENCYCLOPEDIA_DB;
+    if (typeof rawEnv === 'string' && rawEnv.includes('\0')) {
+      throw new Error('PATH_TRAVERSAL_BLOCKED: Null byte in AGY_ENCYCLOPEDIA_DB.');
+    }
+    const envPath = (typeof rawEnv === 'string' && rawEnv.trim()) ? path.resolve(rawEnv.trim()) : '';
+    const defaultPath = envPath || path.join(SPINE_DIR, 'encyclopedia.db');
+    if (overridePath === undefined || overridePath === null || (typeof overridePath === 'string' && !overridePath.trim())) {
+      return resolveCanonicalPath(defaultPath);
+    }
+    if (typeof overridePath !== 'string' || overridePath.includes('\0')) {
+      throw new Error('PATH_TRAVERSAL_BLOCKED: Invalid or null-byte encyclopedia db_path.');
+    }
+    const rawResolved = path.resolve(overridePath.trim());
+    const canonPath = resolveCanonicalPath(rawResolved);
+    if (global.__WORKBENCH_GUARD_STDIO_ACTIVE__ === true) {
+      if (path.extname(rawResolved).toLowerCase() !== '.db' || path.extname(canonPath).toLowerCase() !== '.db') {
+        throw new Error(`PATH_TRAVERSAL_BLOCKED: Encyclopedia db_path must be a .db file ("${overridePath}").`);
+      }
+      const insideSpine = isPathInsideRoot(canonPath, SPINE_DIR);
+      let matchesEnv = false;
+      if (envPath) {
+        try {
+          matchesEnv = normFsKey(canonPath) === normFsKey(resolveCanonicalPath(envPath));
+        } catch (err) {
+          void err;
+          matchesEnv = false;
+        }
+      }
+      if (!insideSpine && !matchesEnv) {
+        throw new Error(`PATH_TRAVERSAL_BLOCKED: Encyclopedia db_path resolves outside SPINE_DIR ("${overridePath}").`);
+      }
+    }
+    return canonPath;
   }
 
   function withEncyclopediaDb(overridePath, fn) {

@@ -301,6 +301,22 @@ function checkV7RemediationRegressions(tmpDb, tmpHome, lockedWs, hookCfg) {
     pgDb.saveWorkspaceStateToSqlite(otherRealWs, { stage: 'STAGE_2_EXECUTION', workflow_phase: 'EXECUTION', plan: null }, { dbPath: tmpDb });
     const hLockedCwd = evaluateToolCall({ cwd: lockedWs, toolCall: { name: 'edit_file', args: { Path: hookCfg } } }, { userHome: tmpHome, plansDbPath: tmpDb });
     assert.ok(hLockedCwd.decision === 'deny' && hLockedCwd.reason.includes('BLOCKED_BY_STAGE1_HOOK_SELF_PROTECTION'), 'Locked cwd must deny hooks.json even when another real workspace and synthetic Temp workspace are STAGE_2_EXECUTION');
+    const siblingHook = path.join(tmpHome, '.gemini', 'config', 'hooks', 'windows_shell_guard_hook.js');
+    const hSibling = evaluateToolCall({ cwd: lockedWs, toolCall: { name: 'edit_file', args: { Path: siblingHook } } }, { userHome: tmpHome, plansDbPath: tmpDb });
+    assert.ok(hSibling.decision === 'deny' && hSibling.reason.includes('BLOCKED_BY_STAGE1_HOOK_SELF_PROTECTION'), 'Locked cwd must deny sibling hook scripts under .gemini/config/hooks/');
+    const geminiMd = path.join(tmpHome, '.gemini', 'GEMINI.md');
+    const prevAllowGemini = process.env.PLANNING_GUARD_ALLOW_RAW_GEMINI_MD;
+    try {
+      delete process.env.PLANNING_GUARD_ALLOW_RAW_GEMINI_MD;
+      const gDeny = evaluateToolCall({ cwd: otherRealWs, toolCall: { name: 'edit_file', args: { Path: geminiMd } } }, { userHome: tmpHome, plansDbPath: tmpDb });
+      assert.ok(gDeny.decision === 'deny' && gDeny.reason.includes('BLOCKED_BY_GLOBAL_RULES_PROTECTION'), 'Global GEMINI.md must be denied even when cwd is in STAGE_2_EXECUTION');
+      process.env.PLANNING_GUARD_ALLOW_RAW_GEMINI_MD = '1';
+      const gAllow = evaluateToolCall({ cwd: otherRealWs, toolCall: { name: 'edit_file', args: { Path: geminiMd } } }, { userHome: tmpHome, plansDbPath: tmpDb });
+      assert.strictEqual(gAllow.decision, 'allow', 'Global GEMINI.md must be allowed with PLANNING_GUARD_ALLOW_RAW_GEMINI_MD=1');
+    } finally {
+      if (prevAllowGemini === undefined) delete process.env.PLANNING_GUARD_ALLOW_RAW_GEMINI_MD;
+      else process.env.PLANNING_GUARD_ALLOW_RAW_GEMINI_MD = prevAllowGemini;
+    }
   } finally {
     db.prepare('DELETE FROM workspace_state WHERE workspace_hash IN (?, ?)').run(pgDb.computeWorkspaceHash(synthWs), pgDb.computeWorkspaceHash(otherRealWs));
   }
@@ -479,8 +495,17 @@ function checkWorkflowFrictionOptimisations(tmpWs, tmpHome) {
   assert.ok(blocked.errorResult && blocked.errorResult.content[0].text.includes('BLOCKED_BY_STEP_EFFORT_UNDERPROVISION'), 'go all must stay strictly blocked');
   const neonHighTel = { modelFamily: 'neon', isHelium: false, isNeon: true, isCarbon: false, isRetiredModel: false, isLowEffort: false, effortTier: 'high', rawLabel: 'Gemini 4 Neon (High)' };
   const crossSteps = ['[STEP_1 | MODEL: NEON_HIGH | TITLE: Design]', '[STEP_2 | MODEL: HELIUM_XHIGH | TITLE: Build]'];
-  const crossBlocked = validateApproveBatchModelsAndNonce({}, {}, '', { ...baseCtx, activeProfile: 'neon_high', plannedSteps: crossSteps, telemetry: neonHighTel, confirmation: 'sprint' });
-  assert.ok(crossBlocked.errorResult && crossBlocked.errorResult.content[0].text.includes('go 1'), 'Cross-family NEON_HIGH->HELIUM_XHIGH sprint must stay blocked recommending go 1');
+  const crossGoAllBlocked = validateApproveBatchModelsAndNonce({}, {}, '', { ...baseCtx, activeProfile: 'neon_high', plannedSteps: crossSteps, telemetry: neonHighTel, confirmation: 'go all' });
+  assert.ok(crossGoAllBlocked.errorResult && crossGoAllBlocked.errorResult.content[0].text.includes('go 1'), 'Cross-family NEON_HIGH->HELIUM_XHIGH go all must stay blocked recommending go 1');
+  const crossClamped = validateApproveBatchModelsAndNonce({}, {}, '', { ...baseCtx, activeProfile: 'neon_high', plannedSteps: crossSteps, telemetry: neonHighTel, confirmation: 'sprint' });
+  assert.ok(!crossClamped.errorResult && crossClamped.mode === 'BOUNDED_SPRINT' && crossClamped.allowedSteps === 1, `Cross-family sprint must auto-clamp at bi > 0: ${JSON.stringify(crossClamped)}`);
+  assert.ok(String(crossClamped.clampedSprintBanner || '').includes('[AUTO_CLAMPED_SPRINT: S1 | pause before S2'), `Missing cross-family clamp banner: ${crossClamped.clampedSprintBanner}`);
+  const revCrossSteps = ['[STEP_1 | MODEL: HELIUM_HIGH | TITLE: Build]', '[STEP_2 | MODEL: NEON_HIGH | TITLE: Design]'];
+  const revCrossGoAllBlocked = validateApproveBatchModelsAndNonce({}, {}, '', { ...baseCtx, activeProfile: 'helium_high', plannedSteps: revCrossSteps, telemetry: heliumHighTel, confirmation: 'go all' });
+  assert.ok(revCrossGoAllBlocked.errorResult && revCrossGoAllBlocked.errorResult.content[0].text.includes('BLOCKED_BY_STEP_MODEL_SENTRY'), 'Reverse cross-family HELIUM_HIGH->NEON_HIGH go all must stay blocked');
+  const revCrossClamped = validateApproveBatchModelsAndNonce({}, {}, '', { ...baseCtx, activeProfile: 'helium_high', plannedSteps: revCrossSteps, telemetry: heliumHighTel, confirmation: 'sprint' });
+  assert.ok(!revCrossClamped.errorResult && revCrossClamped.mode === 'BOUNDED_SPRINT' && revCrossClamped.allowedSteps === 1, `Reverse cross-family sprint must auto-clamp at bi > 0: ${JSON.stringify(revCrossClamped)}`);
+  assert.ok(String(revCrossClamped.clampedSprintBanner || '').includes('[AUTO_CLAMPED_SPRINT: S1 | pause before S2'), `Missing reverse cross-family clamp banner: ${revCrossClamped.clampedSprintBanner}`);
   const unified = unifyOrAdviseMixedEffort(mixedSteps, 'helium_high', [{ step: 2, files: ['b.js'] }]);
   assert.strictEqual(unified.profile, 'helium_xhigh', '<=4-step risk escalation must unify profile to helium_xhigh');
   assert.ok(unified.steps[0].includes('MODEL: HELIUM_XHIGH') && unified.effortUnifiedBanner.includes('[EFFORT_UNIFIED:'), `Expected S1 upgraded: ${JSON.stringify(unified)}`);
@@ -691,6 +716,203 @@ function checkWave4FrictionKillerRegressions(tmpWs, tmpHome) {
   const badPass3 = validateApproveEntryAndTripwire({ developer_confirmation: 'xplan auto-remediate' }, pass3State);
   assert.ok(badPass3.errorResult && badPass3.errorResult.content[0].text.includes('BLOCKED_BY_XPLAN_AUTO_REMEDIATE_SCOPE'), 'remediation_pass_count>=3 must block xplan auto-remediate');
 
+  // 4b. Wave 2 autonomy_tier 0..3 normalisation and gating
+  const { normaliseWorkspaceDefaultsPayload } = require('./pg_db_defaults');
+  assert.strictEqual(normaliseWorkspaceDefaultsPayload({ autonomy_tier: 0 }).extras.autonomy_tier, 0);
+  assert.strictEqual(normaliseWorkspaceDefaultsPayload({ autonomyTier: 3 }).extras.autonomy_tier, 3);
+  for (const badTierVal of [-1, 4, 1.5, 'abc', null, '', '   ', '\t\n', [], [0], [2], true]) {
+    const normBad = normaliseWorkspaceDefaultsPayload({ autonomy_tier: badTierVal });
+    assert.strictEqual(normBad.extras.autonomy_tier, undefined, `Invalid autonomy_tier=${String(badTierVal)} must be stripped`);
+    const wsBadTier = { ...remStateOk, plan: { ...remStateOk.plan, workspace_defaults: { autonomy_tier: badTierVal } } };
+    const okWsBadTier = validateApproveEntryAndTripwire({ developer_confirmation: 'xplan auto-remediate' }, wsBadTier);
+    assert.ok(!okWsBadTier.errorResult && okWsBadTier.confirmation === 'sprint', `Invalid autonomy_tier=${String(badTierVal)} must not coerce to tier 0`);
+  }
+  const tier1Rem = { ...remStateOk, plan: { ...remStateOk.plan, workspace_defaults: { autonomy_tier: 1 } } };
+  const badTier1 = validateApproveEntryAndTripwire({ developer_confirmation: 'xplan auto-remediate' }, tier1Rem);
+  assert.ok(badTier1.errorResult && badTier1.errorResult.content[0].text.includes('BLOCKED_BY_XPLAN_AUTO_REMEDIATE_SCOPE'), 'autonomy_tier=1 must block xplan auto-remediate');
+  const tier2ThreeSteps = { ...remStateOk, plan: { ...remStateOk.plan, workspace_defaults: { autonomy_tier: 2 }, steps: ['S1', 'S2', 'S3'] } };
+  const badTier2Steps = validateApproveEntryAndTripwire({ developer_confirmation: 'xplan auto-remediate' }, tier2ThreeSteps);
+  assert.ok(badTier2Steps.errorResult && badTier2Steps.errorResult.content[0].text.includes('BLOCKED_BY_XPLAN_AUTO_REMEDIATE_SCOPE'), 'autonomy_tier=2 must reject 3-step xplan auto-remediate');
+  const tier3ThreeSteps = { ...remStateOk, plan: { ...remStateOk.plan, workspace_defaults: { autonomy_tier: 3 }, steps: ['S1', 'S2', 'S3'] } };
+  const okTier3Steps = validateApproveEntryAndTripwire({ developer_confirmation: 'xplan auto-remediate' }, tier3ThreeSteps);
+  assert.ok(!okTier3Steps.errorResult && okTier3Steps.confirmation === 'sprint', 'autonomy_tier=3 must allow 3-step xplan auto-remediate');
+
+  // 4c. quoted_go_quick_fix intent + autonomy_tier & <=3 source-file ceiling
+  const { verifyQuickFixOperatorIntent } = require('./pg_telemetry_intent');
+  const { tryHandleApproveFastPath } = require('./pg_handler_approve_fastpath');
+  const qfTranscript = path.join(tmpWs, 'w2_quoted_go.jsonl');
+  fs.writeFileSync(qfTranscript, [
+    JSON.stringify({ type: 'PLANNER_RESPONSE', content: 'Found a small DEFERRED_P2 issue; shall we fix via quick_fix?' }),
+    JSON.stringify({ type: 'USER_INPUT', content: '"go"' })
+  ].join('\n') + '\n', 'utf8');
+  const qfIntentOk = verifyQuickFixOperatorIntent(qfTranscript, 'Fix P2 typo');
+  assert.ok(qfIntentOk.ok && qfIntentOk.matchedIntent === 'quoted_go_quick_fix', `Expected quoted_go_quick_fix, got: ${JSON.stringify(qfIntentOk)}`);
+  const qfNoPropTranscript = path.join(tmpWs, 'w2_quoted_go_noprop.jsonl');
+  fs.writeFileSync(qfNoPropTranscript, [
+    JSON.stringify({ type: 'PLANNER_RESPONSE', content: 'General status note with no proposal.' }),
+    JSON.stringify({ type: 'USER_INPUT', content: '"go"' })
+  ].join('\n') + '\n', 'utf8');
+  assert.strictEqual(verifyQuickFixOperatorIntent(qfNoPropTranscript, 'Fix typo').ok, false, 'Bare quoted go without proposal signal must reject');
+  const qfTooMany = tryHandleApproveFastPath(
+    { fast_path: 'quick_fix', target_files: ['a.js', 'b.js', 'c.js', 'd.js'], action_summary: 'Fix 4 files' },
+    { workspaceRoot: tmpWs, laneId: 'default' },
+    {},
+    qfTranscript,
+    { validateFastPathModelGate: () => ({ ok: true, telemetry: { isNeon: false } }) }
+  );
+  assert.ok(qfTooMany.handled && qfTooMany.result.isError && qfTooMany.result.content[0].text.includes('BLOCKED_BY_QUICK_FIX_SCOPE'), 'quoted_go_quick_fix must reject >3 source files');
+  const origGetDefaults = pgDb.getWorkspaceDefaultsInSqlite;
+  try {
+    pgDb.getWorkspaceDefaultsInSqlite = () => ({ found: true, defaults: { extras: { autonomy_tier: 1 } } });
+    const qfTier1 = tryHandleApproveFastPath(
+      { fast_path: 'quick_fix', target_files: ['a.js'], action_summary: 'Fix typo' },
+      { workspaceRoot: tmpWs, laneId: 'default' },
+      {},
+      qfTranscript,
+      { validateFastPathModelGate: () => ({ ok: true, telemetry: { isNeon: false } }) }
+    );
+    assert.ok(qfTier1.handled && qfTier1.result.isError && qfTier1.result.content[0].text.includes('BLOCKED_BY_AUTONOMY_TIER'), 'quoted_go_quick_fix must block autonomy_tier=1');
+    for (const badQfTier of ['   ', []]) {
+      pgDb.getWorkspaceDefaultsInSqlite = () => ({ found: true, defaults: { extras: { autonomy_tier: badQfTier } } });
+      const qfBadTier = tryHandleApproveFastPath(
+        { fast_path: 'quick_fix', target_files: ['a.js', 'b.js', 'c.js'], action_summary: 'Fix typo' },
+        { workspaceRoot: tmpWs, laneId: 'default', stateFile: path.join(tmpWs, 'w2_qf_bad_state.json') },
+        {},
+        qfTranscript,
+        { validateFastPathModelGate: () => ({ ok: true, telemetry: { isNeon: false } }) }
+      );
+      assert.ok(!qfBadTier.result || !qfBadTier.result.content[0].text.includes('BLOCKED_BY_AUTONOMY_TIER'), `quoted_go_quick_fix must not coerce ${JSON.stringify(badQfTier)} to tier 0`);
+    }
+    pgDb.getWorkspaceDefaultsInSqlite = () => ({ found: true, defaults: { extras: { autonomy_tier: 2 } } });
+    const qfTier2State = { lane_id: 'default', completed_steps: [] };
+    const qfTier2Ok = tryHandleApproveFastPath(
+      { fast_path: 'quick_fix', target_files: ['a.js', 'b.js', 'c.js'], action_summary: 'Fix 3 files' },
+      { workspaceRoot: tmpWs, laneId: 'default', stateFile: path.join(tmpWs, 'w2_qf_ok_state.json') },
+      qfTier2State,
+      qfTranscript,
+      { validateFastPathModelGate: () => ({ ok: true, telemetry: { isNeon: false } }) }
+    );
+    assert.ok(qfTier2Ok.handled && (!qfTier2Ok.result || !qfTier2Ok.result.isError), `quoted_go_quick_fix must allow <=3 source files at autonomy_tier=2: ${JSON.stringify(qfTier2Ok)}`);
+  } finally {
+    pgDb.getWorkspaceDefaultsInSqlite = origGetDefaults;
+  }
+
+  // 4d. Conversation-to-lane affinity: plan_path UUID fallback and non-default resume lane bind
+  const pgStateMod = require('./pg_state');
+  const { resolveWorkspaceStateFile } = require('./pg_state_workspace_paths');
+  const affDbPath = path.join(tmpHome, 'w2_affinity.db');
+  const affUuid = '11111111-2222-3333-4444-555555555555';
+  const affResumeUuid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  const affDb = pgDb.openPlansDb(affDbPath);
+  try {
+    pgDb.bindConversationToLaneInSqlite(affUuid, tmpWs, 'lane-aff', { db: affDb });
+    const prevResolver = (argsConv, argsWs) => pgDb.resolveConversationLaneInSqlite(argsConv, argsWs, { db: affDb });
+    pgStateMod.registerSqliteLaneResolver(prevResolver);
+    const resolvedByPlanPath = resolveWorkspaceStateFile({
+      workspace_path: tmpWs,
+      plan_path: path.join(tmpWs, 'brain', affUuid, 'plan.md')
+    });
+    assert.strictEqual(resolvedByPlanPath.laneId, 'lane-aff', `Expected plan_path UUID fallback to resolve lane-aff, got: ${resolvedByPlanPath.laneId}`);
+    const { saveSessionHandoffInSqlite, gcStalePendingHandoffsInSqlite } = require('./pg_db_session');
+    const { resumeSessionState } = require('./pg_sg_resume');
+    const oldEpoch = Date.now() - (10 * 24 * 60 * 60 * 1000);
+    saveSessionHandoffInSqlite(tmpWs, { module_name: 'SYNTH_KEEP', timestamp: '' }, { db: affDb, laneId: 'default', status: 'PENDING_RESUMPTION', handoffId: 'hnd-synth-2000', runGc: false, nowMs: 2000 });
+    affDb.prepare('UPDATE session_handoffs SET ts_ms = 2000 WHERE handoff_id = ?').run('hnd-synth-2000');
+    saveSessionHandoffInSqlite(tmpWs, { module_name: 'OLD_REAL', timestamp: '' }, { db: affDb, laneId: 'lane-gc', status: 'PENDING_RESUMPTION', handoffId: 'hnd-old-real', runGc: false, nowMs: oldEpoch });
+    affDb.prepare('UPDATE session_handoffs SET ts_ms = ? WHERE handoff_id = ?').run(oldEpoch, 'hnd-old-real');
+    saveSessionHandoffInSqlite(tmpWs, { module_name: 'SUP_PEND', timestamp: '' }, { db: affDb, laneId: 'lane-sup', status: 'PENDING_RESUMPTION', handoffId: 'hnd-sup-pend', runGc: false, nowMs: 1700000000000 });
+    affDb.prepare('UPDATE session_handoffs SET ts_ms = ? WHERE handoff_id = ?').run(1700000000000, 'hnd-sup-pend');
+    saveSessionHandoffInSqlite(tmpWs, { module_name: 'SUP_DONE', timestamp: '' }, { db: affDb, laneId: 'lane-sup', status: 'CONSUMED', handoffId: 'hnd-sup-done', runGc: false, nowMs: 1700000005000 });
+    affDb.prepare('UPDATE session_handoffs SET ts_ms = ? WHERE handoff_id = ?').run(1700000005000, 'hnd-sup-done');
+    const gcRes = gcStalePendingHandoffsInSqlite(tmpWs, { db: affDb, nowMs: Date.now() });
+    assert.ok(gcRes.ok && gcRes.supersededCount >= 1 && gcRes.expiredCount >= 1, `Expected GC transitions, got: ${JSON.stringify(gcRes)}`);
+    const rowStatus = (id) => affDb.prepare('SELECT status FROM session_handoffs WHERE handoff_id = ?').get(id).status;
+    assert.strictEqual(rowStatus('hnd-synth-2000'), 'PENDING_RESUMPTION', 'Synthetic ts_ms=2000 row must be preserved by TTL GC');
+    assert.strictEqual(rowStatus('hnd-old-real'), 'SUPERSEDED', 'Old real-epoch PENDING_RESUMPTION row must be superseded');
+    assert.strictEqual(rowStatus('hnd-sup-pend'), 'SUPERSEDED', 'PENDING_RESUMPTION superseded by newer CONSUMED row must be superseded');
+    saveSessionHandoffInSqlite(tmpWs, { module_name: 'RESUME_BIND', parent_conversation_id: 'parent-1' }, { db: affDb, laneId: 'lane-res', status: 'PENDING_RESUMPTION', handoffId: 'hnd-resume-bind', runGc: false });
+    resumeSessionState({ workspace_path: tmpWs, lane: 'lane-res', conversation_id: affResumeUuid }, { db: affDb, dbPath: affDbPath });
+    const boundLane = pgDb.resolveConversationLaneInSqlite(affResumeUuid, tmpWs, { db: affDb });
+    assert.strictEqual(boundLane.laneId, 'lane-res', `Resuming non-default lane must bind resumingId, got: ${JSON.stringify(boundLane)}`);
+
+    // Hash-only saveSessionHandoffInSqlite must not double-hash workspace_hash during GC
+    const hashOnlyKey = 'deadbeef12345678';
+    saveSessionHandoffInSqlite(null, { workspace_hash: hashOnlyKey, module_name: 'HASH_OLD', timestamp: '' }, { db: affDb, laneId: 'lane-h1', status: 'PENDING_RESUMPTION', handoffId: 'hnd-hash-old', runGc: false, nowMs: oldEpoch });
+    affDb.prepare('UPDATE session_handoffs SET ts_ms = ? WHERE handoff_id = ?').run(oldEpoch, 'hnd-hash-old');
+    saveSessionHandoffInSqlite(null, { workspace_hash: hashOnlyKey, module_name: 'HASH_NEW', timestamp: '' }, { db: affDb, laneId: 'lane-h2', status: 'PENDING_RESUMPTION', handoffId: 'hnd-hash-new', runGc: true, nowMs: Date.now() });
+    assert.strictEqual(rowStatus('hnd-hash-old'), 'SUPERSEDED', 'Hash-only handoff GC must not double-hash workspace_hash');
+  } finally {
+    pgStateMod.registerSqliteLaneResolver((c, w) => pgDb.resolveConversationLaneInSqlite(c, w));
+    pgDb.closePlansDb(affDb, { force: true });
+  }
+
+  // 4e. node --check downstream verify exemption in pg_compiler_linter.js
+  const { runAnirV4CcplanLinter } = require('./pg_compiler_linter');
+  const synAnirWithDownstream = {
+    planVersion: '4.1',
+    profile: 'helium',
+    opMetaList: [{ opId: 'OP_1.1', stepNum: 1, verb: 'EDIT', relFile: 'src/a.js', executed: false, lineSpan: 5, hasAnchor: true, hasReplace: true }],
+    stepVerifyCmds: { 1: 'node --check src/a.js', 2: 'node mcps/planning-guard/verify.js' },
+    stepAsserts: {},
+    stepMachineAsserts: {},
+    stepSweeps: {}
+  };
+  const exemptIssues = runAnirV4CcplanLinter('[ANIR_PLAN | VER: 4.1 | PROFILE: HELIUM]', ['Step 1', 'Step 2'], synAnirWithDownstream, tmpWs, 'helium', { enforcePreflightAudit: true });
+  assert.ok(!exemptIssues.some((s) => s.includes('BLOCKED_BY_SYNTAX_ONLY_VERIFY')), `Downstream behavioural verify must exempt Step 1 syntax-only check: ${exemptIssues.join('; ')}`);
+  const synAnirNoDownstream = {
+    planVersion: '4.1',
+    profile: 'helium',
+    opMetaList: [{ opId: 'OP_1.1', stepNum: 1, verb: 'EDIT', relFile: 'src/a.js', executed: false, lineSpan: 5, hasAnchor: true, hasReplace: true }],
+    stepVerifyCmds: { 1: 'node --check src/a.js' },
+    stepAsserts: {},
+    stepMachineAsserts: {},
+    stepSweeps: {}
+  };
+  const hardBlockIssues = runAnirV4CcplanLinter('[ANIR_PLAN | VER: 4.1 | PROFILE: HELIUM]', ['Step 1'], synAnirNoDownstream, tmpWs, 'helium', { enforcePreflightAudit: true });
+  assert.ok(hardBlockIssues.some((s) => s.includes('BLOCKED_BY_SYNTAX_ONLY_VERIFY')), 'Syntax-only step without downstream behavioural verify must still block');
+  const exemptBypassIssues = runAnirV4CcplanLinter('[ANIR_PLAN | VER: 4.1 | PROFILE: HELIUM]\n[TIERED_VERIFY_EXEMPT: true]', ['Step 1'], synAnirNoDownstream, tmpWs, 'helium', { enforcePreflightAudit: true });
+  assert.ok(exemptBypassIssues.some((s) => s.includes('BLOCKED_BY_SYNTAX_ONLY_VERIFY')), 'TIERED_VERIFY_EXEMPT must not bypass BLOCKED_BY_SYNTAX_ONLY_VERIFY without downstream behavioural verify');
+
+  // 4f. findReusableAutoVerifyReceipts canonicalises mixed-case/underscore lane IDs
+  const { findReusableAutoVerifyReceipts } = require('./pg_step_receipt_lookup');
+  const mixKey = path.resolve(tmpWs).toLowerCase().replace(/\\/g, '/');
+  const mixStoreKey = `${mixKey}::lane-mix`;
+  const mixCmd = 'node tests/sample_mix.js';
+  const mixTree = 'tree-mix-1234';
+  const mixTs = new Date().toISOString();
+  const mixSig = pgStateMod.computeReceiptSignature(mixKey, mixTree, 'VERIFIED_PASS', 0, 1, 0, mixCmd, [], mixTs);
+  const recPath = pgStateMod.RECEIPTS_FILE;
+  const hadRecFile = recPath && fs.existsSync(recPath);
+  const prevRecText = hadRecFile ? fs.readFileSync(recPath, 'utf8') : null;
+  try {
+    fs.mkdirSync(path.dirname(recPath), { recursive: true });
+    const rStore = hadRecFile ? JSON.parse(prevRecText) : {};
+    rStore[mixStoreKey] = {
+      status: 'VERIFIED_PASS',
+      working_tree_hash: mixTree,
+      exit_code: 0,
+      passed_count: 1,
+      failed_count: 0,
+      command: mixCmd,
+      overrides_used: [],
+      timestamp: mixTs,
+      receipt_sig: mixSig
+    };
+    fs.writeFileSync(recPath, JSON.stringify(rStore, null, 2), 'utf8');
+    const foundMix = findReusableAutoVerifyReceipts(
+      { workspaceRoot: tmpWs, laneId: '  ___Lane-Mix___  ' },
+      tmpWs,
+      { plan: {} },
+      mixCmd,
+      mixCmd,
+      { acceptedReceiptHashes: new Set([mixTree]), isMockWs: true, currHash: mixTree }
+    );
+    assert.ok(foundMix && foundMix.reusedDuplicateReceipt && foundMix.reusedDuplicateReceipt.rec.working_tree_hash === mixTree, 'Mixed-case/underscore lane ID must match canonicalised wsKey::lane-mix receipt');
+  } finally {
+    if (hadRecFile) fs.writeFileSync(recPath, prevRecText, 'utf8');
+    else if (recPath && fs.existsSync(recPath)) fs.unlinkSync(recPath);
+  }
+
   // 5. xplan skill template carries smart resume & bounded auto-remediate
   const skills = buildV7SkillsMap();
   assert.ok(skills.xplan.includes('xplan auto-remediate') && skills.xplan.includes('SMART_RESUME'), 'xplan skill missing auto-remediate directives');
@@ -795,6 +1017,34 @@ function checkWave5PolishRegressions(tmpWs) {
   const goodPy = [{ stepNum: 1, opId: 'OP_1.1', relFile: 'w5_py_target.py', targetSlice: 'return 1', replacement: 'return "\u03b1"' }];
   const pyOk = applyCompiledPatches(goodPy, tmpWs, null, { dryRun: true });
   assert.strictEqual(pyOk.ok, true, `Valid UTF-8 Python patch must pass dryRun: ${pyOk.error}`);
+
+  const { validatePatchedBuffersSyntax } = require('./pg_verifier_buffers');
+  const pyBuf = { 'w5_py_target.py': 'def ok():\n    return 1\n' };
+  const enoent = () => Object.assign(new Error('not found'), { code: 'ENOENT' });
+
+  const pollutedRes = validatePatchedBuffersSyntax(pyBuf, tmpWs, { exec: () => 'Downloading Python...\n[]' });
+  assert.strictEqual(pollutedRes.ok, false, 'Polluted stdout banner must fail closed');
+  assert.ok(pollutedRes.errors.some((e) => e.includes('BLOCKED_BY_PATCH_SYNTAX_ERROR') && e.includes('python_verifier_error')), `Expected python_verifier_error for polluted stdout: ${pollutedRes.errors.join(';')}`);
+
+  const nzThenEnoent = validatePatchedBuffersSyntax(pyBuf, tmpWs, {
+    exec: (bin) => { if (bin === 'python') throw Object.assign(new Error('exit 1'), { status: 1, stderr: 'boom' }); throw enoent(); }
+  });
+  assert.strictEqual(nzThenEnoent.ok, false, 'Non-zero exit followed by ENOENT must fail closed');
+  assert.ok(nzThenEnoent.errors.some((e) => e.includes('BLOCKED_BY_PATCH_SYNTAX_ERROR') && e.includes('python_verifier_error')), `Expected python_verifier_error for non-zero exit: ${nzThenEnoent.errors.join(';')}`);
+
+  const fbOk = validatePatchedBuffersSyntax(pyBuf, tmpWs, {
+    exec: (bin) => (bin === 'python' ? 'banner garbage' : '[]')
+  });
+  assert.strictEqual(fbOk.ok, true, `Fallback valid candidate must pass: ${fbOk.errors.join(';')}`);
+
+  const fbSynErr = validatePatchedBuffersSyntax(pyBuf, tmpWs, {
+    exec: (bin) => { if (bin === 'python') throw Object.assign(new Error('fail'), { status: 1 }); return JSON.stringify(['w5_py_target.py:L1: bad']); }
+  });
+  assert.strictEqual(fbSynErr.ok, false, 'Fallback candidate syntax errors must block');
+  assert.ok(fbSynErr.errors.some((e) => e.includes('BLOCKED_BY_PATCH_SYNTAX_ERROR [w5_py_target.py:L1: bad]')), `Unexpected fallback error: ${fbSynErr.errors.join(';')}`);
+
+  const allEnoent = validatePatchedBuffersSyntax(pyBuf, tmpWs, { exec: () => { throw enoent(); } });
+  assert.strictEqual(allEnoent.ok, true, `All-ENOENT must preserve graceful skip: ${allEnoent.errors.join(';')}`);
 }
 
 function checkAlignFleetApplyScopeFenceAllowance(tmpWs) {
@@ -846,7 +1096,7 @@ function checkAlignFleetApplyScopeFenceAllowance(tmpWs) {
   assert.ok(!blockedUnmanaged.offenders.some((o) => o.toLowerCase().includes('pg_state_constants.js')), 'Managed fleet target must remain allowed');
 }
 
-function checkXplanW2PolishRegressions() {
+function checkXplanW2PolishRegressions(tmpWs) {
   const serverSrc = fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8');
   const serverLines = serverSrc.replace(/\r?\n$/, '').split(/\r?\n/).length;
   assert.ok(serverLines <= 400, `server.js must stay <= 400 lines (got ${serverLines})`);
@@ -855,6 +1105,237 @@ function checkXplanW2PolishRegressions() {
   const diag = checkUnsafePwshCmd('node -e \'console.log("hi")\'');
   assert.ok(typeof diag === 'string' && diag.includes('node -e/--eval; PowerShell 5.1 strips them'), `Expected clean grammar diagnostic, got: ${diag}`);
   assert.ok(!diag.includes('with ('), `Diagnostic must not contain broken "with (" grammar, got: ${diag}`);
+
+  const receiptLookupSrc = fs.readFileSync(path.join(__dirname, 'pg_step_receipt_lookup.js'), 'utf8');
+  assert.ok(receiptLookupSrc.includes('loadLocalForbiddenPublicPatterns'), 'pg_step_receipt_lookup.js must dynamically load local forbidden public patterns');
+  const hardcodedScriptRegexes = receiptLookupSrc.match(/\/\^scripts\\\/(?:\\.|[^/\r\n])+\/[a-z]*/g) || [];
+  assert.deepStrictEqual(
+    hardcodedScriptRegexes,
+    ['/^scripts\\/verify_private\\.js$/i'],
+    `pg_step_receipt_lookup.js must not hardcode local script exemptions beyond verify_private.js (got: ${hardcodedScriptRegexes.join(', ')})`
+  );
+
+  const { runAutoVerifyFirewallAndDiffAudit } = require(path.join(__dirname, 'pg_step_receipt_lookup.js'));
+  const fwWs = path.join(tmpWs, 'fw_dynamic_patterns_ws');
+  fs.mkdirSync(path.join(fwWs, 'tests', 'lib'), { recursive: true });
+  fs.mkdirSync(path.join(fwWs, 'scripts'), { recursive: true });
+  fs.mkdirSync(path.join(fwWs, 'docs'), { recursive: true });
+  fs.writeFileSync(
+    path.join(fwWs, 'tests', 'lib', 'private_asset_firewall.js'),
+    "module.exports = { scanPayload(p) { const h = []; for (const [f, t] of Object.entries(p || {})) { if (String(t).includes('SYNTHETIC_LEAK_MARKER')) h.push({ file: f, label: 'synthetic', match: 'SYNTHETIC_LEAK_MARKER' }); } return h; } };\n",
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(fwWs, 'tests', 'sync_public_repo.js'),
+    'module.exports = { FORBIDDEN_PUBLIC_PATH_PATTERNS: [/^scripts\\/local_only_helper\\.py$/i, /^docs\\//i] };\n',
+    'utf8'
+  );
+  fs.writeFileSync(path.join(fwWs, 'scripts', 'local_only_helper.py'), '# SYNTHETIC_LEAK_MARKER\n', 'utf8');
+  fs.writeFileSync(path.join(fwWs, 'scripts', 'public_helper.js'), '// SYNTHETIC_LEAK_MARKER\n', 'utf8');
+  fs.writeFileSync(path.join(fwWs, 'docs', 'GitHub_Profile_README.md'), 'SYNTHETIC_LEAK_MARKER\n', 'utf8');
+
+  const fwEntry = { workspaceRoot: fwWs, laneId: 'default' };
+  const fwCtx = { isMockWs: true, sharedVcsStatus: '', isSiblingLeasedPath: () => false };
+  const exemptRes = runAutoVerifyFirewallAndDiffAudit(fwEntry, 1, ['scripts/local_only_helper.py'], fwWs, fwCtx);
+  assert.strictEqual(exemptRes.block, null, 'Dynamic FORBIDDEN_PUBLIC_PATH_PATTERNS entry must exempt private local script');
+
+  const publicLeakRes = runAutoVerifyFirewallAndDiffAudit(fwEntry, 1, ['scripts/public_helper.js'], fwWs, fwCtx);
+  assert.ok(publicLeakRes.block && publicLeakRes.block.isError, 'Public script leak must still be blocked by firewall');
+  assert.ok(publicLeakRes.block.content[0].text.includes('BLOCKED_BY_PRIVATE_ASSET_FIREWALL'), 'Expected BLOCKED_BY_PRIVATE_ASSET_FIREWALL for public script');
+
+  const publicDocLeakRes = runAutoVerifyFirewallAndDiffAudit(fwEntry, 1, ['docs/GitHub_Profile_README.md'], fwWs, fwCtx);
+  assert.ok(publicDocLeakRes.block && publicDocLeakRes.block.isError, 'Public profile doc leak must remain blocked even when FORBIDDEN_PUBLIC_PATH_PATTERNS contains /^docs\\//i');
+}
+
+function checkWave3AnchorAndSg2(tmpWs) {
+  const { handleGetStep } = require(path.join(__dirname, 'pg_handler_step_fail.js'));
+  const { evaluateSessionMetrics, formatHealthOutput } = require(path.join(__dirname, 'pg_sg_health_core.js'));
+
+  const gsWs = path.join(tmpWs, 'w3_get_step_ws');
+  fs.mkdirSync(gsWs, { recursive: true });
+  const sampleLines = [];
+  for (let i = 1; i <= 25; i++) {
+    sampleLines.push(i === 10 ? 'function targetAnchorFn(x) {' : `const line_${i} = ${i};`);
+  }
+  fs.writeFileSync(path.join(gsWs, 'mod.js'), sampleLines.join('\n') + '\n', 'utf8');
+  const gsEntry = { workspaceRoot: gsWs, laneId: 'default' };
+  const gsState = {
+    next_step: 1,
+    plan_nonce: 'w3nonce123',
+    plan: {
+      plan_nonce: 'w3nonce123',
+      executor_profile: 'helium',
+      steps: [{ step_num: 1, title: 'Edit mod', status: 'PENDING' }],
+      anir_ops_by_step: { 1: ['[ANCHOR: mod.js | "function targetAnchorFn(x) {"]'] }
+    }
+  };
+  const gsDefault = handleGetStep({ step_number: 1 }, gsEntry, gsState);
+  const gsDefaultText = gsDefault.content[0].text;
+  assert.ok(Buffer.byteLength(gsDefaultText, 'utf8') < 1024, `Default get_step must stay <1024B (got ${Buffer.byteLength(gsDefaultText, 'utf8')})`);
+  assert.ok(gsDefaultText.includes('[ANCHOR_WINDOW:'), 'Default get_step must emit [ANCHOR_WINDOW:]');
+  assert.ok(!gsDefaultText.includes('[TARGET_SLICE:'), 'Default get_step must omit [TARGET_SLICE:]');
+  assert.ok(gsDefaultText.includes('function targetAnchorFn(x) {'), 'Anchor window must include anchor line');
+  assert.ok(!handleGetStep({ step_number: 1, include_anchors: false }, gsEntry, gsState).content[0].text.includes('[ANCHOR_WINDOW:'), 'include_anchors:false must suppress anchor window');
+  assert.ok(handleGetStep({ step_number: 1, include_anchors: true }, gsEntry, gsState).content[0].text.includes('[ANCHOR_WINDOW:'), 'include_anchors:true must emit [ANCHOR_WINDOW:]');
+  assert.ok(handleGetStep({ step_number: 1, include_slices: true }, gsEntry, gsState).content[0].text.includes('[TARGET_SLICE:'), 'include_slices:true must preserve full [TARGET_SLICE:]');
+
+  const sgMetrics = evaluateSessionMetrics({
+    modelInfo: { tierCode: 'HE4H', rawLabel: 'Gemini Helium (High)', source: 'test' },
+    userTurns: 4, linesCount: 20, effectiveBytes: 130000, latestPromptTokens: 121000,
+    totalInputTokens: 40000, totalCacheReadTokens: 80000, totalOutputTokens: 5000
+  });
+  assert.strictEqual(sgMetrics.cumulativeTokens, 125000);
+  assert.strictEqual(sgMetrics.detourCostGuard, true);
+  assert.ok(sgMetrics.sg2.includes('|BURN:125K'), `Expected |BURN:125K in ${sgMetrics.sg2}`);
+  assert.ok(sgMetrics.sg2.includes('|DETOUR:120KB'), `Expected |DETOUR:120KB in ${sgMetrics.sg2}`);
+  assert.ok(formatHealthOutput(sgMetrics, { format: 'anir' }).includes('[SG2_DETOUR_GUARD:'), 'Expected [SG2_DETOUR_GUARD:] in ANIR health output');
+  const advMetrics = evaluateSessionMetrics({
+    modelInfo: { tierCode: 'HE4H', rawLabel: 'Gemini Helium (High)', source: 'test' },
+    userTurns: 4, effectiveBytes: 130000, latestPromptTokens: 121000
+  }, { advisory: true });
+  assert.strictEqual(advMetrics.detourCostGuard, false, 'Advisory desk mode must suppress detourCostGuard');
+  return gsWs;
+}
+
+function checkWave3AutonomyFeatures(tmpWs) {
+  const gsWs = checkWave3AnchorAndSg2(tmpWs);
+  const pgDb = require(path.join(__dirname, 'pg_db.js'));
+  const { buildTier1GroundingHooksBanner } = require(path.join(__dirname, 'pg_cplan_response.js'));
+
+  assert.strictEqual(typeof pgDb.buildFleetLockMap, 'function', 'pg_db.js must re-export buildFleetLockMap');
+  const lockCollision = pgDb.buildFleetLockMap(gsWs, 'lane_a', {
+    lanes: [
+      { lane_id: 'lane_a', stage: 'STAGE_2_EXECUTION', leased_files: ['src/shared.js', 'src/a.js'] },
+      { lane_id: 'lane_b', stage: 'STAGE_2_EXECUTION', leased_files: ['src/shared.js', 'src/b.js'] }
+    ]
+  });
+  assert.strictEqual(lockCollision.ok, false);
+  assert.strictEqual(lockCollision.hasCollisions, true);
+  assert.strictEqual(lockCollision.collisionCount, 1);
+  assert.ok(lockCollision.anirBanner.includes('[FLEET_LOCK_MAP | LANES=2 | FILES=3 | COLLISIONS=1'), `Unexpected banner: ${lockCollision.anirBanner}`);
+
+  const lockClean = pgDb.buildFleetLockMap(gsWs, 'lane_a', {
+    lanes: [
+      { lane_id: 'lane_a', stage: 'STAGE_2_EXECUTION', leased_files: ['src/a.js'] },
+      { lane_id: 'lane_b', stage: 'STAGE_2_EXECUTION', leased_files: ['src/b.js'] }
+    ]
+  });
+  assert.strictEqual(lockClean.ok, true);
+  assert.strictEqual(lockClean.collisionCount, 0);
+  assert.ok(lockClean.anirBanner.includes('COLLISIONS=0'), `Unexpected clean banner: ${lockClean.anirBanner}`);
+
+  const lockSingle = pgDb.buildFleetLockMap(gsWs, 'lane_a', {
+    lanes: [{ lane_id: 'lane_a', stage: 'STAGE_2_EXECUTION', leased_files: ['src/a.js'] }]
+  });
+  assert.strictEqual(lockSingle.anirBanner, '', 'Single lane without collisions must emit empty banner');
+
+  const t1Banner = buildTier1GroundingHooksBanner({ autonomy_tier: 1 }, ['db/migration_01.sql', 'Pages/Dashboard.aspx'], {});
+  assert.ok(t1Banner.includes('[AUTONOMY_TIER: 1 | GUARDED_APPROVAL]'), `Missing autonomy tier tag: ${t1Banner}`);
+  assert.ok(t1Banner.includes('[TIER1_SCHEMA_HOOK:'), `Missing SQL schema hook: ${t1Banner}`);
+  assert.ok(t1Banner.includes('[TIER1_UI_HOOK:'), `Missing WebForms/UI hook: ${t1Banner}`);
+
+  const t0Banner = buildTier1GroundingHooksBanner({ autonomyTier: '0' }, ['src/plain.js'], {});
+  assert.ok(t0Banner.includes('[AUTONOMY_TIER: 0 | GUARDED_APPROVAL]'), 'autonomyTier="0" must emit guarded approval');
+  assert.ok(!t0Banner.includes('[TIER1_SCHEMA_HOOK:'), 'Plain JS target must not emit schema hook');
+  assert.ok(!t0Banner.includes('[TIER1_UI_HOOK:'), 'Plain JS target must not emit UI hook');
+
+  assert.strictEqual(buildTier1GroundingHooksBanner({ autonomy_tier: 2 }, ['db/migration_01.sql', 'Pages/Dashboard.aspx'], {}), '', 'Tier-2 must stay silent');
+  assert.strictEqual(buildTier1GroundingHooksBanner({}, ['db/migration_01.sql'], {}), '', 'Missing autonomy_tier must stay silent');
+  assert.strictEqual(buildTier1GroundingHooksBanner({ autonomy_tier: -1 }, ['db/migration_01.sql', 'Pages/Dashboard.aspx'], {}), '', 'Negative numeric autonomy_tier must stay silent');
+  assert.strictEqual(buildTier1GroundingHooksBanner({ autonomyTier: '-1' }, ['db/migration_01.sql', 'Pages/Dashboard.aspx'], {}), '', 'Negative string autonomyTier must stay silent');
+}
+
+function checkBlindOverwriteGuardTests(tmpWs, tmpHome) {
+  const pgDb = require('./pg_db');
+  const { evaluateToolCall } = require('./planning_guard_stage1_hook');
+  const tmpDb = path.join(tmpWs, 'blind_overwrite_plans.db');
+  const realWs = __dirname;
+  const existingEditFile = path.join(realWs, 'planning_guard_stage1_hook.js');
+  const existingWriteFile = path.join(realWs, 'test_wave2_quality_gates.js');
+  const existingFullRewriteFile = path.join(realWs, 'pg_db.js');
+  const existingUnlistedFile = path.join(realWs, 'pg_db_core.js');
+  const newFile = path.join(realWs, '__nonexistent_blind_overwrite_probe__.js');
+  const brainFile = path.join(tmpHome, '.gemini', 'antigravity', 'brain', 'conv-1', 'plan.md');
+  const fakeTmpDir = path.join(tmpWs, '__fake_tmp__');
+  const tmpFile = path.join(fakeTmpDir, 'scratch_overwrite.txt');
+  fs.mkdirSync(path.dirname(brainFile), { recursive: true });
+  fs.mkdirSync(fakeTmpDir, { recursive: true });
+  fs.writeFileSync(brainFile, '# existing brain\n', 'utf8');
+  fs.writeFileSync(tmpFile, 'existing tmp\n', 'utf8');
+
+  const db = pgDb.openPlansDb(tmpDb);
+  const now = new Date().toISOString();
+  const wsHash = pgDb.computeWorkspaceHash(realWs);
+  pgDb.saveWorkspaceStateToSqlite(realWs, { stage: 'STAGE_2_EXECUTION', workflow_phase: 'EXECUTING', plan: null }, { dbPath: tmpDb });
+  db.prepare('INSERT INTO programs (program_id, workspace_hash, workspace_root, feature, workflow_phase, active_wave, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run('prog-bo', wsHash, realWs, 'BLIND_OW', 'EXECUTING', 1, now, now);
+  db.prepare('INSERT INTO waves (wave_id, program_id, wave_num, label, status, updated_at) VALUES (?, ?, ?, ?, ?, ?)').run('wave-bo-1', 'prog-bo', 1, 'W1', 'ACTIVE', now);
+  db.prepare('INSERT INTO steps (step_id, wave_id, program_id, step_num, title, status) VALUES (?, ?, ?, ?, ?, ?)').run('step-bo-1', 'wave-bo-1', 'prog-bo', 1, 'S1', 'IN_PROGRESS');
+  const insOp = db.prepare('INSERT INTO ops (op_id, step_id, program_id, op_code, verb, target_file, spec_text, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+  insOp.run('op-bo-1', 'step-bo-1', 'prog-bo', 'OP_1.1', 'EDIT', 'planning_guard_stage1_hook.js', 'surgical update', 'PENDING');
+  insOp.run('op-bo-2', 'step-bo-1', 'prog-bo', 'OP_1.2', 'WRITE', 'test_wave2_quality_gates.js', 'explicit write', 'PENDING');
+  insOp.run('op-bo-3', 'step-bo-1', 'prog-bo', 'OP_1.3', 'EDIT', 'pg_db.js', 'FULL_REWRITE justified', 'PENDING');
+
+  const opts = { userHome: tmpHome, plansDbPath: tmpDb, tmpDir: fakeTmpDir };
+  const callWrite = (p, extra) => evaluateToolCall({ cwd: realWs, toolCall: { name: 'write_file', args: { Path: p, Overwrite: true, ...(extra || {}) } } }, opts);
+
+  const rEditDeny = callWrite(existingEditFile);
+  assert.ok(rEditDeny.decision === 'deny' && rEditDeny.reason.includes('BLOCKED_BY_BLIND_OVERWRITE_GUARD'), `Expected deny for existing EDIT file, got: ${JSON.stringify(rEditDeny)}`);
+  const rUnlistedDeny = callWrite(existingUnlistedFile);
+  assert.ok(rUnlistedDeny.decision === 'deny' && rUnlistedDeny.reason.includes('BLOCKED_BY_BLIND_OVERWRITE_GUARD'), `Expected deny for existing unlisted file, got: ${JSON.stringify(rUnlistedDeny)}`);
+  assert.strictEqual(callWrite(existingWriteFile).decision, 'allow', 'verb=WRITE op must allow write_file(Overwrite:true)');
+  assert.strictEqual(callWrite(existingFullRewriteFile).decision, 'allow', 'FULL_REWRITE in spec_text must allow write_file(Overwrite:true)');
+  assert.strictEqual(callWrite(newFile).decision, 'allow', 'New non-existent file must remain allowed');
+  assert.strictEqual(callWrite(existingEditFile, { Append: true }).decision, 'allow', 'Append=true must remain allowed');
+  assert.strictEqual(callWrite(brainFile).decision, 'allow', 'brain/ path must remain allowed');
+  assert.strictEqual(callWrite(tmpFile).decision, 'allow', 'os.tmpdir() path must remain allowed');
+
+  const prevAllow = process.env.PLANNING_GUARD_ALLOW_BLIND_OVERWRITE;
+  try {
+    process.env.PLANNING_GUARD_ALLOW_BLIND_OVERWRITE = '1';
+    assert.strictEqual(callWrite(existingEditFile).decision, 'allow', 'PLANNING_GUARD_ALLOW_BLIND_OVERWRITE=1 must allow');
+  } finally {
+    if (prevAllow === undefined) delete process.env.PLANNING_GUARD_ALLOW_BLIND_OVERWRITE;
+    else process.env.PLANNING_GUARD_ALLOW_BLIND_OVERWRITE = prevAllow;
+  }
+
+  pgDb.saveWorkspaceStateToSqlite(realWs, { stage: 'STAGE_1_DISCUSSION', workflow_phase: 'DISCUSSION', plan: null }, { dbPath: tmpDb });
+  const rStage1 = callWrite(existingWriteFile);
+  assert.ok(rStage1.decision === 'deny' && rStage1.reason.includes('BLOCKED_BY_STAGE1_LOCK'), `STAGE_1_LOCK must be preserved, got: ${JSON.stringify(rStage1)}`);
+
+  // Historical COMPLETED ops and XPLAN_PASSED/COMPLETED/ARCHIVED programs must NOT authorise blind overwrite
+  const tmpHistDb = path.join(tmpWs, 'blind_overwrite_hist.db');
+  const { DatabaseSync } = require('node:sqlite');
+  const histDb = new DatabaseSync(tmpHistDb);
+  try {
+    histDb.exec('CREATE TABLE workspace_state (workspace_root TEXT, workspace_hash TEXT, lane TEXT, stage TEXT);');
+    histDb.exec('CREATE TABLE programs (program_id TEXT PRIMARY KEY, workspace_hash TEXT, workspace_root TEXT, workflow_phase TEXT);');
+    histDb.exec('CREATE TABLE ops (op_id TEXT PRIMARY KEY, program_id TEXT, verb TEXT, target_file TEXT, spec_text TEXT, status TEXT);');
+    histDb.prepare('INSERT INTO workspace_state (workspace_root, workspace_hash, lane, stage) VALUES (?, ?, ?, ?)').run(realWs, wsHash, 'default', 'STAGE_2_EXECUTION');
+    histDb.prepare('INSERT INTO programs (program_id, workspace_hash, workspace_root, workflow_phase) VALUES (?, ?, ?, ?)').run('p-active', wsHash, realWs, 'EXECUTING');
+    histDb.prepare('INSERT INTO programs (program_id, workspace_hash, workspace_root, workflow_phase) VALUES (?, ?, ?, ?)').run('p-done', wsHash, realWs, 'COMPLETED');
+    histDb.prepare('INSERT INTO programs (program_id, workspace_hash, workspace_root, workflow_phase) VALUES (?, ?, ?, ?)').run('p-arch', wsHash, realWs, 'ARCHIVED');
+    histDb.prepare('INSERT INTO programs (program_id, workspace_hash, workspace_root, workflow_phase) VALUES (?, ?, ?, ?)').run('p-xpass', wsHash, realWs, 'XPLAN_PASSED');
+    histDb.prepare('INSERT INTO programs (program_id, workspace_hash, workspace_root, workflow_phase) VALUES (?, ?, ?, ?)').run('p-sibling', `${wsHash}--sibling-lane`, realWs, 'EXECUTING');
+    const insH = histDb.prepare('INSERT INTO ops (op_id, program_id, verb, target_file, spec_text, status) VALUES (?, ?, ?, ?, ?, ?)');
+    insH.run('oh-done', 'p-active', 'WRITE', 'planning_guard_stage1_hook.js', 'done write', 'DONE');
+    insH.run('oh-sib', 'p-sibling', 'WRITE', 'planning_guard_stage1_hook.js', 'sibling lane pending write', 'PENDING');
+    insH.run('oh-comp', 'p-done', 'WRITE', 'pg_db.js', 'completed prog write', 'PENDING');
+    insH.run('oh-arch', 'p-arch', 'WRITE', 'pg_db_core.js', 'archived prog write', 'PENDING');
+    insH.run('oh-xp', 'p-xpass', 'EDIT', 'test_wave2_quality_gates.js', 'FULL_REWRITE old', 'PENDING');
+  } finally {
+    histDb.close();
+  }
+  const histOpts = { userHome: tmpHome, plansDbPath: tmpHistDb, tmpDir: fakeTmpDir };
+  const callHist = (p) => evaluateToolCall({ cwd: realWs, toolCall: { name: 'write_file', args: { Path: p, Overwrite: true } } }, histOpts);
+  for (const [label, target] of [
+    ['DONE op', existingEditFile],
+    ['COMPLETED program', existingFullRewriteFile],
+    ['ARCHIVED program', existingUnlistedFile],
+    ['XPLAN_PASSED program', existingWriteFile]
+  ]) {
+    const r = callHist(target);
+    assert.ok(r.decision === 'deny' && r.reason.includes('BLOCKED_BY_BLIND_OVERWRITE_GUARD'), `${label} must NOT authorise blind overwrite, got: ${JSON.stringify(r)}`);
+  }
 }
 
 function runWave2QualityGatesChecks() {
@@ -879,7 +1360,9 @@ function runWave2QualityGatesChecks() {
     checkWave4XplanRemediationFixes(tmpWs);
     checkWave5PolishRegressions(tmpWs);
     checkAlignFleetApplyScopeFenceAllowance(tmpWs);
-    checkXplanW2PolishRegressions();
+    checkXplanW2PolishRegressions(tmpWs);
+    checkWave3AutonomyFeatures(tmpWs);
+    checkBlindOverwriteGuardTests(tmpWs, tmpHome);
     return { ok: true };
   } finally {
     try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch (rmErr) { void rmErr; }

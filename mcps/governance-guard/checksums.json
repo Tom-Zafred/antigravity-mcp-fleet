@@ -8,14 +8,14 @@
     "NOTICE": "e4a443a997d410d32a9d7f326b85006832c6f2fd9e3ea7ae6cb073be1244767f",
     "README.md": "9f2325798e66ee220fab9950224b9fa965c09e09b39483c089f72f658d7e9737",
     "governance-cli.js": "7307f77b890a7ebeff2b69a17dca9c7069ca0c51a42122d5e66e7fbe62a27d4b",
-    "governance-engine.js": "a2f55c5867a2880a81675d37a952abdf78a74edaa14f78c5d8bf7f9bd1b831cd",
-    "governance-guard.js": "a34e19becdb28e23c2e3e245341f298f839b5781aa7c3404418f8ebe5dd8a498",
-    "install.js": "48f0fe19c5f90bc3a9e8339114a3f2186d10d34c7bfe96f77313ca00815b2ca4",
+    "governance-engine.js": "970e6351c8523fb8aed1e74cf06bb9e6d00057709bdb3bcf59a9a2fad6b7ab9e",
+    "governance-guard.js": "ca0e8a873ee254df612d2b3abc80800423ba5f87768884e1797a0f47949c24ca",
+    "install.js": "2cac24775395852294ee68688827d33c2c46bb99c33e410f9aa496d41225bbe3",
     "instructions.md": "fb2cda567dfb41f7de3a53d5479aae74326b462c52f22020ddbfe1abb9211902",
     "package.json": "23d39362c82731677b1ceca4ff3567852983c4b92f2263a78e3c42e12cef0e39",
-    "policy_predicates.js": "69c34e7fd725fc0070e5293841e4345dc45449e0fd79cae613940a32e36e3bac",
+    "policy_predicates.js": "2c897e763203480db22472a439704b359ae9631d3f2d1883a0416957b6918116",
     "uninstall.js": "25776734057810f74d1651a516c78b4ca5b51b7ac34b92f73dcbd0eb5a662ca6",
-    "verify.js": "df773f4a16b0452340a26db9fd4afa06d6ecefdae62cbb1f07b71127e5ba1dd5",
+    "verify.js": "680b46584834329a3882a90ce426de1e2b9f85e0cf4252bcc77830a51c0c6db1",
     "verify_all.js": "325eb760dd05e526bc3bf3bdcd85c901d7be1fef1ea8c566938b7cc21e02afaf"
   }
 }

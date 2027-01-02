@@ -1664,6 +1664,191 @@ try {
     }
   }
 
+  // Test 30: Adversarial Path Containment & Symlink Negative Controls (Step 7)
+  testsTotal++;
+  process.stdout.write('  [Test 30] Canonical Path Containment & Traversal Blocks... ');
+  const sandbox30 = fs.mkdtempSync(path.join(os.tmpdir(), 'gov_t30_'));
+  const prevTestGovRoot30 = process.env.TEST_GOV_ROOT;
+  try {
+    const govRoot30 = path.join(sandbox30, 'gov');
+    const ws30 = path.join(sandbox30, 'ws');
+    const outside30 = path.join(sandbox30, 'outside.txt');
+    const outsideDir30 = path.join(sandbox30, 'outside_dir');
+    fs.mkdirSync(govRoot30, { recursive: true });
+    fs.mkdirSync(ws30, { recursive: true });
+    fs.mkdirSync(outsideDir30, { recursive: true });
+    fs.writeFileSync(outside30, 'keep-safe', 'utf8');
+
+    process.env.TEST_GOV_ROOT = govRoot30;
+    engine.invalidateAllCaches();
+    engine.createFamily('sec-fam-a', { name: 'Sec Fam A', mode: 'machine' });
+    engine.createFamily('sec-fam-b', { name: 'Sec Fam B', mode: 'machine' });
+
+    // (a) targetFile traversal & absolute paths blocked on enrol/init/switch
+    assert.throws(() => engine.enrolWorkspace(ws30, 'sec-fam-a', '../../outside.txt'), /PATH_TRAVERSAL_BLOCKED/);
+    assert.throws(() => engine.enrolWorkspace(ws30, 'sec-fam-a', outside30), /PATH_TRAVERSAL_BLOCKED/);
+    assert.throws(() => engine.initWorkspace(path.join(sandbox30, 'ws_new'), 'sec-fam-a', '../../outside.txt'), /PATH_TRAVERSAL_BLOCKED/);
+    assert.throws(() => engine.initWorkspace(path.join(sandbox30, 'ws_new2'), 'sec-fam-a', outside30), /PATH_TRAVERSAL_BLOCKED/);
+    engine.enrolWorkspace(ws30, 'sec-fam-a', 'AGENTS.md');
+    assert.throws(() => engine.switchWorkspaceFamily(ws30, 'sec-fam-b', '../../outside.txt'), /PATH_TRAVERSAL_BLOCKED/);
+    assert.throws(() => engine.switchWorkspaceFamily(ws30, 'sec-fam-b', outside30), /PATH_TRAVERSAL_BLOCKED/);
+
+    // (b) rollback rejects traversal snapshotId and out-of-workspace manifest.originalPath
+    assert.throws(() => engine.rollback('backup_../../../outside'), /PATH_TRAVERSAL_BLOCKED/);
+    const evilSnapId30 = 'backup_2027-01-01_evil30';
+    const evilSnapDir30 = path.join(govRoot30, 'backups', evilSnapId30);
+    fs.mkdirSync(evilSnapDir30, { recursive: true });
+    fs.writeFileSync(path.join(evilSnapDir30, 'AGENTS.md'), 'overwritten', 'utf8');
+    fs.writeFileSync(path.join(evilSnapDir30, 'manifest.json'), JSON.stringify({
+      snapshotId: evilSnapId30,
+      workspacePath: ws30,
+      files: [{ fileName: 'AGENTS.md', originalPath: outside30, sha256: '00' }]
+    }), 'utf8');
+    assert.throws(() => engine.rollback(evilSnapId30), /PATH_TRAVERSAL_BLOCKED/);
+    assert.strictEqual(fs.readFileSync(outside30, 'utf8'), 'keep-safe', 'Blocked rollback must not overwrite outside file');
+
+    // (c) deleteFamily rejects traversal familyId
+    assert.throws(() => engine.deleteFamily('../outside_dir'), /PATH_TRAVERSAL_BLOCKED/);
+    assert.throws(() => engine.deleteFamily('..\\outside_dir'), /PATH_TRAVERSAL_BLOCKED/);
+    assert.strictEqual(fs.existsSync(outsideDir30), true, 'Blocked deleteFamily must not remove outside dir');
+
+    // (d) Symlink escape targetFile inside workspace blocked (if OS permits symlinks)
+    const linkTarget30 = path.join(ws30, 'symlink_escape.md');
+    let symOk30 = false;
+    try {
+      fs.symlinkSync(outside30, linkTarget30);
+      symOk30 = true;
+    } catch (symErr30) {
+      void symErr30;
+      symOk30 = false;
+    }
+    if (symOk30) {
+      assert.throws(() => engine.switchWorkspaceFamily(ws30, 'sec-fam-b', 'symlink_escape.md'), /PATH_TRAVERSAL_BLOCKED/);
+    }
+
+    // (e) Bundle governance-engine.js parity check (identical helper presence when bundle checkout includes it)
+    const liveSrc30 = fs.readFileSync(path.join(__dirname, 'governance-engine.js'), 'utf8');
+    const bundleEnginePath30 = path.join(__dirname, '..', '..', 'bundle', 'governance-engine.js');
+    const bundleSrc30 = fs.existsSync(bundleEnginePath30) ? fs.readFileSync(bundleEnginePath30, 'utf8') : null;
+    for (const sym30 of ['assertSafeWorkspaceTargetFile', 'assertSafeBackupSnapshotId', 'assertSafeFamilyIdDir', 'isPathStrictlyInsideRoot']) {
+      assert.ok(liveSrc30.includes(`function ${sym30}`), `Live engine missing ${sym30}`);
+      if (bundleSrc30 !== null) {
+        assert.ok(bundleSrc30.includes(`function ${sym30}`), `Bundle engine missing ${sym30}`);
+      }
+    }
+
+    // (f) Cross-volume simulated symlink enrolment (<ws>/AGENTS.md -> <govRoot>/families/sec-fam-a/rules.anir)
+    const wsCross30 = path.join(sandbox30, 'ws_cross');
+    const crossAgents30 = path.join(wsCross30, 'AGENTS.md');
+    const famARules30 = path.join(govRoot30, 'families', 'sec-fam-a', 'rules.anir');
+    const famBRules30 = path.join(govRoot30, 'families', 'sec-fam-b', 'rules.anir');
+    const famABefore30 = fs.readFileSync(famARules30, 'utf8');
+    const famBBefore30 = fs.readFileSync(famBRules30, 'utf8');
+    fs.mkdirSync(wsCross30, { recursive: true });
+    let crossSymOk30 = false;
+    try {
+      fs.symlinkSync(famARules30, crossAgents30, process.platform === 'win32' ? 'file' : undefined);
+      crossSymOk30 = true;
+    } catch (crossSymErr30) {
+      void crossSymErr30;
+      crossSymOk30 = false;
+    }
+    if (crossSymOk30) {
+      const enrolCross30 = engine.enrolWorkspace(wsCross30, 'sec-fam-a', 'AGENTS.md');
+      assert.strictEqual(fs.readFileSync(famARules30, 'utf8'), famABefore30, 'enrolWorkspace must preserve fam-a vault master');
+      try { fs.unlinkSync(crossAgents30); } catch (unlinkErr30) { void unlinkErr30; }
+      fs.symlinkSync(famARules30, crossAgents30, process.platform === 'win32' ? 'file' : undefined);
+      const switchCross30 = engine.switchWorkspaceFamily(wsCross30, 'sec-fam-b', 'AGENTS.md');
+      assert.strictEqual(switchCross30.success, true, 'switchWorkspaceFamily must succeed on family symlink');
+      assert.strictEqual(fs.readFileSync(famARules30, 'utf8'), famABefore30, 'switchWorkspaceFamily must preserve fam-a vault master');
+      assert.strictEqual(fs.readFileSync(famBRules30, 'utf8'), famBBefore30, 'switchWorkspaceFamily must preserve fam-b vault master');
+      try { fs.unlinkSync(crossAgents30); } catch (unlinkErr30) { void unlinkErr30; }
+      fs.symlinkSync(famARules30, crossAgents30, process.platform === 'win32' ? 'file' : undefined);
+      const healCross30 = engine.healWorkspaceLink(wsCross30, 'AGENTS.md');
+      assert.strictEqual(healCross30.success, true, 'healWorkspaceLink must succeed on family symlink');
+      assert.strictEqual(fs.readFileSync(famARules30, 'utf8'), famABefore30, 'healWorkspaceLink must preserve fam-a vault master');
+      assert.strictEqual(fs.readFileSync(famBRules30, 'utf8'), famBBefore30, 'healWorkspaceLink must preserve fam-b vault master');
+      try { fs.unlinkSync(crossAgents30); } catch (unlinkErr30) { void unlinkErr30; }
+      fs.symlinkSync(famBRules30, crossAgents30, process.platform === 'win32' ? 'file' : undefined);
+      const rbSnapId30 = switchCross30.backupSnapshotId || enrolCross30.backupSnapshotId;
+      assert.ok(rbSnapId30, 'Expected backup snapshot id for cross-volume rollback');
+      const rbCross30 = engine.rollback(rbSnapId30);
+      assert.strictEqual(rbCross30.success, true, 'rollback must succeed on family symlink');
+      assert.strictEqual(fs.readFileSync(famARules30, 'utf8'), famABefore30, 'rollback must preserve fam-a vault master');
+      assert.strictEqual(fs.readFileSync(famBRules30, 'utf8'), famBBefore30, 'rollback must preserve fam-b vault master');
+    }
+
+    // (g) Chained directory-alias (a/b/alias -> ../..) + dangling relative escape symlink (escape -> ../outside_new.md)
+    const wsChain30 = path.join(sandbox30, 'ws_chain');
+    const chainParent30 = path.join(wsChain30, 'a', 'b');
+    const chainAlias30 = path.join(chainParent30, 'alias');
+    const chainEscape30 = path.join(wsChain30, 'escape');
+    const outsideNew30 = path.join(sandbox30, 'outside_new.md');
+    fs.mkdirSync(chainParent30, { recursive: true });
+    let chainSymOk30 = false;
+    try {
+      fs.symlinkSync(path.join('..', '..'), chainAlias30, process.platform === 'win32' ? 'dir' : undefined);
+      fs.symlinkSync(path.join('..', 'outside_new.md'), chainEscape30, process.platform === 'win32' ? 'file' : undefined);
+      chainSymOk30 = true;
+    } catch (chainSymErr30) {
+      void chainSymErr30;
+      chainSymOk30 = false;
+    }
+    if (chainSymOk30) {
+      assert.throws(() => engine.initWorkspace(wsChain30, 'sec-fam-a', 'a/b/alias/escape'), /PATH_TRAVERSAL_BLOCKED/);
+      assert.throws(() => engine.enrolWorkspace(wsChain30, 'sec-fam-a', 'a/b/alias/escape'), /PATH_TRAVERSAL_BLOCKED/);
+      assert.throws(() => engine.healWorkspaceLink(wsChain30, 'a/b/alias/escape'), /PATH_TRAVERSAL_BLOCKED/);
+      assert.strictEqual(fs.existsSync(outsideNew30), false, 'Chained dangling escape must not create outside_new.md');
+    }
+
+    // (h) Nested targetFile backup collision, canonical heal target, and rollback preservation
+    const wsNested30 = path.join(sandbox30, 'ws_nested_target');
+    const wsNestedDir30 = path.join(wsNested30, '.agent');
+    const rootAgents30 = path.join(wsNested30, 'AGENTS.md');
+    const nestedAgents30 = path.join(wsNestedDir30, 'AGENTS.md');
+    fs.mkdirSync(wsNestedDir30, { recursive: true });
+    fs.writeFileSync(rootAgents30, 'root-keep', 'utf8');
+    fs.writeFileSync(nestedAgents30, 'nested-keep', 'utf8');
+    const enrolNested30 = engine.enrolWorkspace(wsNested30, 'sec-fam-a', '.agent/AGENTS.md');
+    assert.strictEqual(enrolNested30.success, true, 'Enrolling nested .agent/AGENTS.md must succeed');
+    assert.strictEqual(fs.readFileSync(rootAgents30, 'utf8'), 'root-keep', 'Enrolling nested targetFile must preserve root AGENTS.md');
+    try { fs.rmSync(nestedAgents30, { force: true }); } catch (rmNestedErr30) { void rmNestedErr30; }
+    fs.writeFileSync(nestedAgents30, 'nested-keep', 'utf8');
+    const healNested30 = engine.healWorkspaceLink(wsNested30);
+    assert.strictEqual(healNested30.success, true, 'healWorkspaceLink must resolve enrolled nested targetFile');
+    assert.strictEqual(healNested30.healed, true, 'healWorkspaceLink must heal drifted nested targetFile');
+    assert.strictEqual(fs.readFileSync(rootAgents30, 'utf8'), 'root-keep', 'healWorkspaceLink must preserve root AGENTS.md');
+    const rbNested30 = engine.rollback(healNested30.backupSnapshotId);
+    assert.strictEqual(rbNested30.success, true, 'rollback of nested targetFile backup must succeed');
+    assert.strictEqual(fs.existsSync(rootAgents30), true, 'rollback must keep root AGENTS.md');
+    assert.strictEqual(fs.existsSync(nestedAgents30), true, 'rollback must not delete pre-existing nested .agent/AGENTS.md');
+    assert.strictEqual(fs.readFileSync(rootAgents30, 'utf8'), 'root-keep', 'rollback must restore root AGENTS.md intact');
+    assert.strictEqual(fs.readFileSync(nestedAgents30, 'utf8'), 'nested-keep', 'rollback must restore nested .agent/AGENTS.md intact');
+
+    // (i) Case-insensitive VCS segment rejection (.SVN / .GIT)
+    const wsVcsCase30 = path.join(sandbox30, 'ws_vcs_case');
+    fs.mkdirSync(wsVcsCase30, { recursive: true });
+    for (const badVcsTarget of ['.SVN/AGENTS.md', '.GIT/hooks/pre-commit']) {
+      assert.throws(() => engine.initWorkspace(wsVcsCase30, 'sec-fam-a', badVcsTarget), /PATH_TRAVERSAL_BLOCKED/);
+      assert.throws(() => engine.enrolWorkspace(wsVcsCase30, 'sec-fam-a', badVcsTarget), /PATH_TRAVERSAL_BLOCKED/);
+      assert.throws(() => engine.healWorkspaceLink(wsVcsCase30, badVcsTarget), /PATH_TRAVERSAL_BLOCKED/);
+    }
+
+    testsPassed++;
+    console.log('PASSED [OK]');
+  } catch (err) {
+    console.log('FAILED [FAIL]');
+    console.error(`    Error: ${err.message}`);
+    failures.push({ name: 'Canonical Path Containment (Test 30)', error: err.message });
+  } finally {
+    if (prevTestGovRoot30 === undefined) delete process.env.TEST_GOV_ROOT;
+    else process.env.TEST_GOV_ROOT = prevTestGovRoot30;
+    engine.invalidateAllCaches();
+    if (fs.existsSync(sandbox30)) {
+      try { fs.rmSync(sandbox30, { recursive: true, force: true }); } catch (rmErr30) { void rmErr30; }
+    }
+  }
+
   console.log('\n================================================================');
   console.log(`VERIFICATION SUMMARY: ${testsPassed} / ${testsTotal} PASSED`);
   if (failures.length > 0) {

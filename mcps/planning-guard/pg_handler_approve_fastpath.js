@@ -151,13 +151,44 @@ function validateQuickFixInputs(args, entry, tPath, validateFastPathModelGate) {
     ? args.target_files.map(f => String(f || '').trim()).filter(Boolean)
     : [];
   const sourceTargetFiles = targetFiles.filter(f => !QUICK_FIX_MINIFIED_FILE_REGEX.test(f));
-  if (sourceTargetFiles.length > QUICK_FIX_MAX_SOURCE_FILES) {
+  if (qfIntent.matchedIntent === 'quoted_go_quick_fix') {
+    let autonomyTier = 2;
+    if (entry && entry.workspaceRoot && pgDb && typeof pgDb.getWorkspaceDefaultsInSqlite === 'function') {
+      try {
+        const wdRes = pgDb.getWorkspaceDefaultsInSqlite(entry.workspaceRoot);
+        const rawTier = wdRes && wdRes.found && wdRes.defaults && wdRes.defaults.extras
+          ? wdRes.defaults.extras.autonomy_tier
+          : undefined;
+        const numTier = (typeof rawTier === 'number' || (typeof rawTier === 'string' && rawTier.trim() !== '')) ? Number(rawTier) : NaN;
+        if (Number.isInteger(numTier) && numTier >= 0 && numTier <= 3) {
+          autonomyTier = numTier;
+        }
+      } catch (err) {
+        void err;
+      }
+    }
+    if (autonomyTier < 2) {
+      return {
+        errorResult: {
+          isError: true,
+          content: [{
+            type: 'text',
+            text: `[BLOCKED] **BLOCKED_BY_AUTONOMY_TIER**: \`quoted_go_quick_fix\` requires workspace \`autonomy_tier >= 2\` (current=${autonomyTier}). Escalate to Stage 1 \`cplan\` or explicit \`--fix\`.`
+          }]
+        }
+      };
+    }
+  }
+  const maxSourceFiles = qfIntent.matchedIntent === 'quoted_go_quick_fix'
+    ? Math.min(QUICK_FIX_MAX_SOURCE_FILES, 3)
+    : QUICK_FIX_MAX_SOURCE_FILES;
+  if (sourceTargetFiles.length > maxSourceFiles) {
     return {
       errorResult: {
         isError: true,
         content: [{
           type: 'text',
-          text: `[BLOCKED] **BLOCKED_BY_QUICK_FIX_SCOPE**: \`fast_path: "quick_fix"\` allows at most ${QUICK_FIX_MAX_SOURCE_FILES} source files (.min.* companions excluded; requested ${sourceTargetFiles.length}). Escalate to Stage 1 \`cplan\`.`
+          text: `[BLOCKED] **BLOCKED_BY_QUICK_FIX_SCOPE**: \`fast_path: "quick_fix"\` allows at most ${maxSourceFiles} source files (.min.* companions excluded; requested ${sourceTargetFiles.length}). Escalate to Stage 1 \`cplan\`.`
         }]
       }
     };

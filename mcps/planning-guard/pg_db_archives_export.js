@@ -12,29 +12,10 @@ const crypto = require('node:crypto');
 const pgState = require('./pg_state');
 const { getPlanArchiveInSqlite } = require('./pg_db_archives_crud');
 
-function isPathInsideRoot(candidatePath, rootDir) {
-  if (!candidatePath || !rootDir) return false;
-  const resolvedCand = path.resolve(candidatePath);
-  const resolvedRoot = path.resolve(rootDir);
-  const normCand = process.platform === 'win32' ? resolvedCand.toLowerCase() : resolvedCand;
-  const normRoot = process.platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
-  const rel = path.relative(normRoot, normCand);
-  return Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel));
-}
-
 function getAllowedExportRoots(workspaceRoot, extraRoots = []) {
-  const roots = [];
-  if (workspaceRoot) roots.push(path.resolve(String(workspaceRoot)));
-  const userHome = (pgState && pgState.USER_HOME) || process.env.USERPROFILE || process.env.HOME || '';
-  if (userHome) {
-    roots.push(path.resolve(path.join(userHome, '.gemini', 'antigravity', 'brain')));
-  }
-  if (Array.isArray(extraRoots)) {
-    for (const r of extraRoots) {
-      if (r && String(r).trim()) roots.push(path.resolve(String(r).trim()));
-    }
-  }
-  return roots;
+  return pgState.getAllowedPlanArtifactRoots(workspaceRoot, {
+    extraRoots: Array.isArray(extraRoots) ? extraRoots : []
+  });
 }
 
 function renderArchiveExportSection(ctx, arc) {
@@ -74,19 +55,18 @@ function exportPlanArchiveMarkdown(ctx, workspaceRoot, opts = {}) {
   if (!rawOutPath || typeof rawOutPath !== 'string' || rawOutPath.includes('\0')) {
     return { ok: false, available: true, error: 'INVALID_OUT_PATH', detail: 'A valid out_path inside the workspace or brain directory is required.' };
   }
-  const resolvedOut = path.isAbsolute(rawOutPath)
-    ? path.resolve(rawOutPath)
-    : path.resolve(String(workspaceRoot || '.'), rawOutPath);
   const allowedRoots = getAllowedExportRoots(workspaceRoot, opts.allowedRoots);
-  if (!allowedRoots.some(root => isPathInsideRoot(resolvedOut, root))) {
+  const exportCheck = pgState.assertPlanArtifactPathAllowed(rawOutPath, workspaceRoot, { allowedRoots });
+  if (!exportCheck.ok) {
     return {
       ok: false,
       available: true,
       error: 'PATH_TRAVERSAL_BLOCKED',
-      outPath: resolvedOut,
-      detail: 'out_path must reside strictly inside the active workspace or Antigravity brain directory.'
+      outPath: rawOutPath,
+      detail: exportCheck.error
     };
   }
+  const resolvedOut = exportCheck.canonicalPath;
   const cleanId = opts.archiveId ? ctx.sanitiseAscii(opts.archiveId).trim() : '';
   const cleanColl = opts.collection ? ctx.sanitiseAscii(opts.collection).trim() : '';
   if (!cleanId && !cleanColl) {

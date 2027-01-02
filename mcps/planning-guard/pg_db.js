@@ -170,6 +170,7 @@ const dbExports = {
 const dbLazyGetters = {
   findTargetFileConflictsInSqlite: () => getPgDbLaneConflicts().findTargetFileConflictsInSqlite,
   listSiblingLeasedFilesInSqlite: () => getPgDbLaneConflicts().listSiblingLeasedFilesInSqlite,
+  buildFleetLockMap: () => getPgDbLaneConflicts().buildFleetLockMap,
   SHARED_ADVERSARIAL_DOM_AUDIT_VIEWPORTS: () => getPgDbArchiveCodec().SHARED_ADVERSARIAL_DOM_AUDIT_VIEWPORTS,
   SHARED_ADVERSARIAL_DOM_AUDIT_RUBRIC: () => getPgDbArchiveCodec().SHARED_ADVERSARIAL_DOM_AUDIT_RUBRIC,
   SHARED_ADVERSARIAL_DOM_AUDIT_PROBE: () => getPgDbArchiveCodec().SHARED_ADVERSARIAL_DOM_AUDIT_PROBE,

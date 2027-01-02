@@ -9,83 +9,18 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { invalidateTreeHashCache } = require('./pg_state');
+const {
+  invalidateTreeHashCache,
+  normFsKey,
+  resolveCanonicalPath,
+  tryResolveCanonicalPath,
+  isProtectedGovernancePath
+} = require('./pg_state');
 const { extractTargetFilesForStep } = require('./pg_handler_common');
 const { findShiftLeftQualityViolations } = require('./pg_handler_lanes');
 
-const IS_CASE_INSENSITIVE_OS = process.platform === 'win32' || process.platform === 'darwin';
-
-function normFsKey(filePath, platform = process.platform) {
-  const normalized = String(filePath || '').replace(/\\/g, '/');
-  const caseInsensitive = platform === process.platform
-    ? IS_CASE_INSENSITIVE_OS
-    : (platform === 'win32' || platform === 'darwin');
-  return caseInsensitive ? normalized.toLowerCase() : normalized;
-}
-
-function resolveCanonicalPath(targetPath, depth = 0) {
-  if (depth >= 32) {
-    throw new Error(`SYMLINK_LOOP_DETECTED: Exceeded 32 symlink resolution hops for "${targetPath}"`);
-  }
-  const resolved = path.resolve(targetPath);
-  const trailing = [];
-  let cursor = resolved;
-  while (true) {
-    try {
-      const real = fs.realpathSync(cursor);
-      return trailing.length > 0 ? path.join(real, ...trailing.reverse()) : real;
-    } catch (err) {
-      let lstat = null;
-      try {
-        lstat = fs.lstatSync(cursor);
-      } catch (_) {
-        lstat = null;
-      }
-      if (lstat && lstat.isSymbolicLink()) {
-        const linkTarget = fs.readlinkSync(cursor);
-        const rawLinkDir = path.dirname(cursor);
-        let canonicalLinkDir;
-        try {
-          canonicalLinkDir = fs.realpathSync(rawLinkDir);
-        } catch (_) {
-          canonicalLinkDir = resolveCanonicalPath(rawLinkDir, depth + 1);
-        }
-        const nextAbs = path.resolve(canonicalLinkDir, linkTarget);
-        const reattached = trailing.length > 0 ? path.join(nextAbs, ...trailing.reverse()) : nextAbs;
-        return resolveCanonicalPath(reattached, depth + 1);
-      }
-      if (err && err.code === 'ELOOP') {
-        throw new Error(`SYMLINK_LOOP_DETECTED: Filesystem reported ELOOP for "${cursor}"`);
-      }
-      const parent = path.dirname(cursor);
-      if (parent === cursor) return resolved;
-      trailing.push(path.basename(cursor));
-      cursor = parent;
-    }
-  }
-}
-
-function tryResolveCanonicalPath(targetPath) {
-  try {
-    return { ok: true, value: resolveCanonicalPath(targetPath) };
-  } catch (error) {
-    return { ok: false, error };
-  }
-}
-
 function makeSafeWriteBlock(text) {
   return { isError: true, content: [{ type: 'text', text }] };
-}
-
-function isProtectedGovernancePath(rawResolvedTarget, normTarget) {
-  const isGovName = (name) =>
-    name === 'gemini.md' ||
-    name === 'agents.md' ||
-    name === '.gemini-instructions.md' ||
-    name.endsWith('.anir');
-  const rawBaseLower = path.basename(rawResolvedTarget.replace(/\\/g, '/')).toLowerCase();
-  const baseTargetLower = path.basename(normTarget).toLowerCase();
-  return isGovName(baseTargetLower) || isGovName(rawBaseLower);
 }
 
 function isProtectedSystemPath(normTarget) {
